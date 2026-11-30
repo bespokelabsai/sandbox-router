@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from bespokelabs.sandbox import _jobs
+from bespokelabs.sandbox._callbacks import CallbackScope
 from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.presets import SandboxPreset
@@ -37,6 +38,7 @@ from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     ExposedPort,
+    ExternalFunctions,
     FileInfo,
     JobSpec,
     JobStatus,
@@ -130,13 +132,22 @@ class AsyncSandbox:
 
     @overload
     async def execute_code(
-        self, code: str, language: str = "python"
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult:
         ...
 
     @overload
     async def execute_code(
-        self, code: str, language: str = "python", *, return_type: type[T]
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        return_type: type[T],
+        external_functions: ExternalFunctions | None = None,
     ) -> T:
         ...
 
@@ -146,11 +157,38 @@ class AsyncSandbox:
         language: str = "python",
         *,
         return_type: type[T] | None = None,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult | T:
-        """Async version of :meth:`Sandbox.execute_code`."""
-        return await asyncio.to_thread(
-            self._sandbox.execute_code, code, language, return_type=return_type
-        )
+        """Execute in a worker thread, including synchronous host callbacks.
+
+        Coroutine callbacks are unsupported. Cancellation revokes registration,
+        but cannot interrupt a callback already started or the worker thread.
+        Cleanup waits for that thread to finish; callbacks need host deadlines.
+        """
+        if external_functions is None or self.backend_name != "monty":
+            kwargs = (
+                {}
+                if external_functions is None
+                else {"external_functions": external_functions}
+            )
+            return await asyncio.to_thread(
+                self._sandbox.execute_code,
+                code,
+                language,
+                return_type=return_type,
+                **kwargs,
+            )
+        scope = CallbackScope(external_functions)
+        try:
+            return await asyncio.to_thread(
+                self._sandbox.execute_code,
+                code,
+                language,
+                return_type=return_type,
+                external_functions=scope.functions,
+            )
+        finally:
+            scope.close()
 
     @overload
     async def execute_command(

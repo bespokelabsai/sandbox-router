@@ -309,6 +309,15 @@ def test_control_plane_can_create_and_execute(monty, tmp_path):
             )
             assert response.status_code == 201, response.text
             sandbox_id = response.json()["id"]
+            for forbidden in ("external_functions", "external_lookup"):
+                response = client.post(
+                    f"/v1/sandboxes/{sandbox_id}/execute",
+                    headers=headers,
+                    json={"code": "print(42)", forbidden: {"ask": "callback"}},
+                )
+                assert response.status_code == 422, response.text
+                assert forbidden in response.text
+                assert "extra_forbidden" in response.text
             response = client.post(
                 f"/v1/sandboxes/{sandbox_id}/execute",
                 headers=headers,

@@ -184,6 +184,96 @@ exit is not uniformly converted into an exception. Local, Safehouse, Docker,
 and Ray return exit code `124` on execution timeout. Provider/transport
 failures can instead raise `SandboxError` subclasses.
 
+### Monty host callbacks
+
+Supply `external_functions: ExternalFunctions | None` to a local Monty
+`execute_code` call. `ExternalFunctions` is exported from `bespokelabs.sandbox`
+and is a `Mapping[str, Callable[..., Any]]` of **synchronous** callbacks.
+Names must be Python identifiers and values must be callable.
+
+```python
+from bespokelabs.sandbox import ExternalFunctions, Sandbox
+
+# This function runs on the host. A model client and credentials can stay here.
+def ask(trace: str, questions: dict[str, str]) -> dict[str, float]:
+    return {key: 0.9 if "failure" in trace.lower() else 0.1 for key in questions}
+
+functions: ExternalFunctions = {"ask": ask}
+with Sandbox("monty") as sb:
+    result = sb.execute_code(
+        'scores = ask("failure", {"failure": "Did it fail?"})\n'
+        'print(scores["failure"] > 0.7)',
+        external_functions=functions,
+    )
+    assert result.stdout == "True\n"
+```
+
+Guest code continues to run in the Monty worker. The adapter supplies only the
+registered callbacks through Monty's `external_lookup`; it never evaluates guest
+code on the host or looks up names in host globals. Arguments (including keyword
+arguments) and results cross Monty's value boundary; plain dictionaries, lists,
+strings and numbers work. Only data you intend to share should be returned.
+The callbacks' host globals, closures, filesystem and environment are not made
+available to guest code. A callback itself runs with the host's authority, so
+validate its inputs and keep credentials out of its results and error messages.
+
+Registration is copied for each execution and released on completion or failure.
+Previously saved guest aliases, containers and default arguments can retain a
+function *name*, but cannot call it in a later execution unless that name is
+registered again. Re-registering a name targets the new callback. Other sandboxes
+have independent registrations. Names already defined by guest code or builtins
+are not overridden by `external_lookup`. Omitting callbacks preserves normal
+execution and guest state. Printed output and `return_type=` work as usual.
+
+**Async and cancellation:** `AsyncSandbox.execute_code` accepts the same
+synchronous callbacks and runs them in its worker thread, away from the event
+loop. Coroutine functions (including async callable objects) are rejected with
+`SandboxConfigurationError`. A callback returning an awaitable produces a guest
+`TypeError`; native coroutine results are closed without being scheduled or left
+unawaited. Other awaitables are not driven or cancelled by this package. Use the
+async sandbox wrapper when calling from an event loop: the synchronous API rejects
+callback registration on a running event-loop thread.
+
+Cancelling the async task revokes its registrations, preventing subsequent host
+callback invocations. It cannot interrupt a callback already acquired by the
+worker, undo host side effects, or stop the execution thread. The guest may
+continue after that callback returns, including catching the expired-registration
+error. The session stays serialized: another execution, `destroy()`, or context
+exit waits for the current execution to finish. Always bound host work yourself;
+a callback that never returns can also prevent cleanup from completing.
+
+**Errors, limits and cleanup:** ordinary callback exceptions become guest
+exceptions and can be caught by guest code. Uncaught exceptions produce
+`SandboxResult(exit_code=1, stderr=...)` with a guest traceback; Monty can normalize
+unsupported exception types to `RuntimeError`. Error messages cross the boundary,
+but host tracebacks do not. An uncaught `TimeoutError` (including from a callback)
+returns 124; an uncaught timeout or `MemoryError`, an exhausted suspension budget,
+or a worker crash discards the session. Ordinary errors leave it reusable.
+Host-side interruption while driving the worker also closes the session.
+Callback registration is released in all of these cases; context exit or
+`destroy()` closes the worker pool.
+
+Guest `timeout_secs`, memory, output and suspension limits **do not bound arbitrary
+host callback work**. Host calls can outlast guest timeouts. Callbacks must enforce
+their own request deadlines, input/output sizes, call/token/cost budgets and,
+when needed, cooperative cancellation. Budgets should continue rejecting calls
+after exhaustion even if the guest catches the exception. Application model
+clients and budget policies belong in your application, not in this package.
+Callbacks should not re-enter or destroy the same sandbox while it is executing.
+
+Other backends and `RemoteSandbox` reject `external_functions` with
+`FeatureNotSupportedError`, including an empty mapping. Callables are never
+serialized or sent over HTTP. The HTTP execute schema rejects unknown fields,
+including `external_functions` and `external_lookup`, with 422. Persistent
+`backend_options` cannot register callbacks.
+
+Run [the deterministic example](../examples/monty_host_callbacks.py) with
+`python examples/monty_host_callbacks.py` after installing the Monty extra. It
+uses loops and conditional follow-up calls with an application-owned call budget,
+without API keys or model charges. See also Monty's
+[host functions](https://pydantic.dev/docs/monty/concepts/host-functions/) and
+[value conversion rules](https://pydantic.dev/docs/monty/limitations/host-values/).
+
 ### Running Shell Commands
 
 ```python

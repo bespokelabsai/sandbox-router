@@ -85,7 +85,11 @@ Files live in memory through Monty's `OSAccess`, including writes from code
 and single-file uploads/downloads. `workdir` is an absolute **virtual** POSIX
 path (default `/`), created automatically and reset before each execution.
 Relative SDK paths use that directory. `env_vars` exposes only supplied
-values; host files, environment, network, callbacks and modules are not exposed.
+values; host files, environment, network and modules are not exposed.
+Explicit synchronous host callbacks can be registered for one execution through
+`execute_code(..., external_functions={"ask": ask})`; see the
+[callback API, limits and cancellation contract](SDK_REFERENCE.md#monty-host-callbacks).
+Callbacks run on the host and need their own deadlines and budgets.
 Networking is always unavailable, including with the default legacy
 `allow_internet=True`; explicit `network=` accepts only `none`.
 
@@ -93,7 +97,7 @@ Networking is always unavailable, including with the default legacy
 `timeout_secs` sets the per-feed execution budget, per-turn worker deadline,
 and sleep budget; it is not a single end-to-end wall-clock deadline.
 Timeouts return exit code 124; guest errors return 1. A timeout, memory/output
-limit, or worker crash closes the session: create a new sandbox afterward.
+limit, exhausted suspension budget, or worker crash closes the session: create a new sandbox afterward.
 Ordinary syntax and runtime errors leave the session usable.
 
 Supported `backend_options` are `binary_path` (explicit worker executable),

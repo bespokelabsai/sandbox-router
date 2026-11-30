@@ -6,12 +6,16 @@ import ipaddress
 import json
 import math
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+
+# Synchronous callbacks; arguments and results use Monty-supported values.
+ExternalFunctions: TypeAlias = Mapping[str, Callable[..., Any]]
 
 NetworkMode = Literal["public", "none", "allowlist"]
 
