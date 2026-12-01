@@ -12,9 +12,12 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar, overload
 
-from bespokelabs.sandbox import _jobs, _transfer, pricing
+from bespokelabs.sandbox import _jobs, _transfer, pricing, telemetry
 from bespokelabs.sandbox._usage import (
+    parse_antigravity_result,
     parse_claude_result,
+    parse_codex_result,
+    parse_grok_result,
     parse_opencode_result,
     result_text,
     usage_from_result,
@@ -47,7 +50,10 @@ from bespokelabs.sandbox.protocols import (
 )
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    AppListing,
+    AppStopResult,
     ExposedPort,
+    ExternalFunctions,
     FileInfo,
     JobSpec,
     JobStatus,
@@ -152,6 +158,30 @@ class Sandbox:
         elif isinstance(preset, SandboxPreset):
             resolved_preset = preset
 
+        capabilities = (
+            _backend_client
+            if _backend_client is not None
+            else BACKENDS[backend]
+        )
+        if getattr(capabilities, "supports_commands", True) is False and (
+            resolved_preset is not None or git_repo is not None
+        ):
+            raise FeatureNotSupportedError(
+                f"Backend '{backend}' does not support presets or git_repo; "
+                "seed virtual files with files= instead",
+                backend=backend,
+                op="create",
+            )
+        if (
+            cpu is not None
+            and getattr(capabilities, "supports_cpu_limits", True) is False
+        ):
+            raise FeatureNotSupportedError(
+                f"Backend '{backend}' does not support CPU reservations",
+                backend=backend,
+                op="create",
+            )
+
         # Pick the preset image for this backend: tensorlake uses a
         # project-scoped name (tensorlake_image), while RunPod uses its
         # SSH-ready default image and runs the preset setup commands there.
@@ -226,18 +256,21 @@ class Sandbox:
         self._destroyed = False
         self._usage = Usage()
 
-        try:
-            self._session: SandboxBackendSession = backend_client.create(
-                self._config
-            )
-        except (SandboxError, BackendNotInstalledError):
-            raise
-        except Exception as exc:
-            raise SandboxCreationError(
-                f"Failed to create sandbox on '{backend}': {exc}",
-                backend=backend,
-                op="create",
-            ) from exc
+        preset_name = resolved_preset.name if resolved_preset else None
+        with telemetry.span(telemetry.OP_CREATE, backend, preset=preset_name):
+            try:
+                self._session: SandboxBackendSession = backend_client.create(
+                    self._config
+                )
+            except (SandboxError, BackendNotInstalledError):
+                raise
+            except Exception as exc:
+                raise SandboxCreationError(
+                    f"Failed to create sandbox on '{backend}': {exc}",
+                    backend=backend,
+                    op="create",
+                ) from exc
+        self._created_at = time.monotonic()
 
         # Skip setup commands if the preset image was used (everything
         # is already baked into the image).  Fall back to setup_commands
@@ -253,22 +286,54 @@ class Sandbox:
         # Any failure destroys the sandbox.
         try:
             needs_setup = resolved_preset is not None and not using_preset_image
-            if needs_setup and resolved_preset.setup_before_workspace:
-                self._run_preset_setup(resolved_preset)
-            if git_repo:
-                self._clone_repo(git_repo, git_ref)
-            if files:
-                for path, content in files.items():
-                    self._session.write_file(path, content)
-            if workspace is not None:
-                workspace.apply(self)
-            if needs_setup and not resolved_preset.setup_before_workspace:
-                self._run_preset_setup(resolved_preset)
+            with telemetry.span(
+                telemetry.OP_SETUP, backend, preset=preset_name
+            ):
+                if needs_setup and resolved_preset.setup_before_workspace:
+                    self._run_preset_setup(resolved_preset)
+                if git_repo:
+                    self._clone_repo(git_repo, git_ref)
+                if files:
+                    for path, content in files.items():
+                        self._session.write_file(path, content)
+                if workspace is not None:
+                    workspace.apply(self)
+                if needs_setup and not resolved_preset.setup_before_workspace:
+                    self._run_preset_setup(resolved_preset)
         except Exception:
             self.destroy()
             raise
 
     # -- Core operations ---------------------------------------------------
+
+    def resource_usage(self) -> dict:
+        """Read sandbox-scoped counters without adding a billable execution.
+
+        Requires Linux cgroup v2 and python3; GPU readings require nvidia-smi.
+        Shared-host backends intentionally return unavailable measurements.
+        """
+        self._check_alive()
+        from bespokelabs.sandbox import _resource_probe
+
+        if self.backend_name not in {
+            "docker",
+            "modal",
+            "daytona",
+            "e2b",
+            "runpod",
+            "tensorlake",
+            "boxd",
+        }:
+            return {}
+        script = Path(_resource_probe.__file__).read_text()
+        result = self._session.execute_command("python3", ["-c", script])
+        if result.exit_code != 0 or len(result.stdout) > 65536:
+            return {}
+        try:
+            value = json.loads(result.stdout)
+        except (ValueError, TypeError):
+            return {}
+        return value if isinstance(value, dict) else {}
 
     @property
     def provider_resource_id(self) -> str | None:
@@ -276,15 +341,63 @@ class Sandbox:
         value = getattr(self._session, "provider_resource_id", None)
         return str(value) if value is not None else None
 
+    @property
+    def native(self) -> Any:
+        """Return the provider SDK's own object for this sandbox.
+
+        Use it for provider features this library does not wrap, such as
+        container stats on Docker or extending a sandbox's timeout on E2B.
+        Code that uses it only works on one backend.
+
+        Returns, by backend:
+
+        - ``daytona``, ``e2b``, ``novita``: the provider SDK's ``Sandbox``
+        - ``modal``: ``modal.Sandbox``
+        - ``tensorlake``: the Tensorlake SDK sandbox
+        - ``docker``: the docker SDK ``Container``
+        - ``ray``: the Ray actor handle
+        - ``boxd``: the ``boxd`` client; the machine id is
+          :attr:`provider_resource_id`
+        - ``runpod``, ``maritime``, ``monty``, ``local``, ``safehouse``: raises
+          ``FeatureNotSupportedError``
+
+        The returned type depends on the provider SDK version.  Keep using
+        :meth:`destroy` to end the sandbox: terminating it through the
+        provider object skips this library's cleanup and usage tracking.
+
+        Raises:
+            SandboxError: the sandbox has been destroyed.
+            FeatureNotSupportedError: the backend has no provider object.
+
+        """
+        self._check_alive()
+        if not hasattr(type(self._session), "native"):
+            raise FeatureNotSupportedError(
+                f"The {self._config.backend} backend does not expose a "
+                "provider object",
+                backend=self._config.backend,
+                op="native",
+            )
+        return self._session.native
+
     @overload
     def execute_code(
-        self, code: str, language: str = "python"
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult:
         ...
 
     @overload
     def execute_code(
-        self, code: str, language: str = "python", *, return_type: type[T]
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        return_type: type[T],
+        external_functions: ExternalFunctions | None = None,
     ) -> T:
         ...
 
@@ -294,8 +407,14 @@ class Sandbox:
         language: str = "python",
         *,
         return_type: type[T] | None = None,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult | T:
         """Execute a code snippet and return stdout/stderr/exit_code.
+
+        ``external_functions`` registers synchronous host callbacks for this
+        execution only, on Monty. Other backends reject it. Use AsyncSandbox
+        from an event loop; coroutine callbacks/awaitable results are rejected.
+        Host work needs its own deadlines and budgets (see docs/SDK_REFERENCE.md).
 
         If *return_type* is given, parse stdout as JSON and return an
         instance of that type instead of SandboxResult.  Works with
@@ -303,7 +422,23 @@ class Sandbox:
         accepts ``**kwargs``.
         """
         self._check_alive()
-        result = self._session.execute_code(code, language)
+        if external_functions is not None and self.backend_name != "monty":
+            raise FeatureNotSupportedError(
+                "external_functions is supported only by local Monty executions",
+                backend=self.backend_name,
+                op="exec",
+            )
+        with telemetry.span(telemetry.OP_EXEC, self._config.backend) as sp:
+            if external_functions is None:
+                result = self._session.execute_code(code, language)
+            else:
+                from bespokelabs.sandbox.backends.monty import MontySession
+
+                session = typing.cast(MontySession, self._session)
+                result = session.execute_code(
+                    code, language, external_functions=external_functions
+                )
+            sp.set(exit_code=result.exit_code, kind="code")
         if return_type is not None:
             return _parse_result(result, return_type)
         return result
@@ -344,7 +479,9 @@ class Sandbox:
         if return_type is not None and inject_schema and args:
             args = list(args)
             args[-1] = args[-1] + " " + json_schema(return_type)
-        result = self._session.execute_command(command, args)
+        with telemetry.span(telemetry.OP_EXEC, self._config.backend) as sp:
+            result = self._session.execute_command(command, args)
+            sp.set(exit_code=result.exit_code, kind="command")
         if return_type is not None:
             return _parse_result(result, return_type)
         return result
@@ -414,6 +551,13 @@ class Sandbox:
         sandbox.  Empty source directories are a no-op (returns 0).
         """
         self._check_alive()
+        if getattr(self._session, "supports_directory_transfer", True) is False:
+            raise FeatureNotSupportedError(
+                "Directory transfers are unsupported; seed files with files= "
+                "or upload_file() instead",
+                backend=self.backend_name,
+                op="upload_dir",
+            )
         return _transfer.upload_dir(self, local_dir, remote_dir, method=method)
 
     def download_dir(
@@ -428,6 +572,12 @@ class Sandbox:
         to a per-file loop when ``tar`` is unavailable.
         """
         self._check_alive()
+        if getattr(self._session, "supports_directory_transfer", True) is False:
+            raise FeatureNotSupportedError(
+                "Directory transfers are unsupported; use download_file() instead",
+                backend=self.backend_name,
+                op="download_dir",
+            )
         return _transfer.download_dir(
             self, remote_dir, local_dir, method=method
         )
@@ -541,34 +691,40 @@ class Sandbox:
         output_format: str = "json",
         resume: bool = False,
     ) -> AgentRunResult:
-        """Run an agent on *prompt* and return its answer plus token/cost usage.
+        """Run Claude Code, OpenCode, Grok Build, Codex, or Antigravity CLI.
 
-        Unlike :meth:`execute_command`, this owns the agent's output format so
-        usage data is always available: it invokes ``claude -p <prompt>
-        --output-format json`` (override the binary with *command*), parses the
-        reported token counts and ``total_cost_usd``, and estimates the compute
-        cost of the call (elapsed wall-clock x the backend's per-second price
-        from :mod:`bespokelabs.sandbox.pricing`).
+        JSON output is the default; CLI-reported tokens/cost and estimated
+        sandbox compute cost are returned and added to :attr:`usage`.
+        Unreported LLM cost is zero, not a claim that the run was free. Codex
+        and Antigravity report tokens only. Cached input is counted separately;
+        reasoning is included in output tokens, never counted twice.
 
-        The per-call :class:`Usage` is returned on the result and also added to
-        the sandbox total exposed by :attr:`usage`.  Pass ``resume=True`` to
-        continue the most recent conversation (``-c``) and ``extra_args`` to
-        forward extra CLI flags.
+        ``command`` overrides the selected CLI binary (``agy`` for
+        Antigravity). ``model`` selects the model (provider/model for
+        OpenCode); ``extra_args`` forwards CLI flags. ``resume=True``
+        continues the latest conversation in the workspace (``codex exec
+        resume --last`` for Codex, ``-c`` for the other CLIs). CLI auth,
+        permissions, and session persistence remain caller-owned.
 
-        Select ``harness="opencode"`` to run OpenCode, with ``model`` in
-        provider/model form (for example ``zai/glm-4.7``). Its JSON events
-        are aggregated across steps; reasoning is included in output tokens.
-        ``command`` overrides the selected harness's binary. OpenCode accepts
-        ``json`` or ``default`` output formats (``text`` aliases ``default``).
-
-        ``llm_cost_usd`` and token counts reflect the CLI reports (and may be ``0`` under
-        subscription auth that omits ``total_cost_usd``).  On non-zero exit the
-        result still carries whatever usage was parsed; inspect ``exit_code``.
+        Codex accepts ``json`` or ``text``. Grok accepts ``json``,
+        ``streaming-json``, ``streaming-messages-json``, or ``plain`` (``text``
+        aliases ``plain``). OpenCode accepts ``json`` or ``default`` (``text``
+        aliases ``default``). Antigravity accepts ``json``, ``stream-json``,
+        or ``text``. Plain text has no usage metadata. On non-zero exit, any
+        parsed partial usage is retained; inspect ``exit_code``.
         """
         self._check_alive()
-        if harness not in {"claude-code", "opencode"}:
+        parsers = {
+            "claude-code": parse_claude_result,
+            "opencode": parse_opencode_result,
+            "grok": parse_grok_result,
+            "codex": parse_codex_result,
+            "antigravity": parse_antigravity_result,
+        }
+        if harness not in parsers:
             raise ValueError(f"Unsupported agent harness: {harness!r}")
-        command = command or ("opencode" if harness == "opencode" else "claude")
+        binaries = {"claude-code": "claude", "antigravity": "agy"}
+        command = command or binaries.get(harness, harness)
         if harness == "opencode":
             if output_format not in {"json", "default", "text"}:
                 raise ValueError(
@@ -579,27 +735,67 @@ class Sandbox:
                 "--format",
                 "default" if output_format == "text" else output_format,
             ]
+        elif harness == "codex":
+            if output_format not in {"json", "text"}:
+                raise ValueError("Codex output_format must be json or text")
+            args = ["exec"]
+            if resume:
+                args.extend(["resume", "--last"])
+            if output_format == "json":
+                args.append("--json")
+        elif harness == "grok":
+            if output_format not in {
+                "json",
+                "streaming-json",
+                "streaming-messages-json",
+                "plain",
+                "text",
+            }:
+                raise ValueError(
+                    "Grok output_format must be json, streaming-json, "
+                    "streaming-messages-json, plain, or text"
+                )
+            args = [
+                "--no-auto-update",
+                "--output-format",
+                "plain" if output_format == "text" else output_format,
+            ]
+        elif harness == "antigravity":
+            if output_format not in {"json", "stream-json", "text"}:
+                raise ValueError(
+                    "Antigravity output_format must be json, stream-json, "
+                    "or text"
+                )
+            args = ["--output-format", output_format]
         else:
             args = ["-p", prompt, "--output-format", output_format]
-        if resume:
+        if resume and harness != "codex":
             args.append("-c")
         if model is not None:
             args.extend(["--model", model])
         if extra_args:
             args.extend(extra_args)
-        if harness == "opencode":
+        if harness in {"opencode", "codex"}:
             args.extend(["--", prompt])
+        elif harness == "grok":
+            # Equals form keeps leading hyphens in prompts from becoming flags.
+            args.append(f"--single={prompt}")
+        elif harness == "antigravity":
+            # Same for agy's -p/--print, but agy still rejects a prompt that
+            # is exactly one of its flag names, e.g. "-c" (exit code 2). The
+            # equals form also keeps the local backend from rebasing a prompt
+            # that starts with "/" as if it were a path.
+            args.append(f"--print={prompt}")
 
         start = time.monotonic()
-        result = self._session.execute_command(command, args)
-        elapsed = time.monotonic() - start
+        with telemetry.span(telemetry.OP_EXEC, self._config.backend) as sp:
+            result = self._session.execute_command(command, args)
+            # Measure before the span exits: closing it dispatches telemetry
+            # synchronously, which must not count as billable compute time.
+            elapsed = time.monotonic() - start
+            sp.set(exit_code=result.exit_code, kind="agent")
 
-        parser = (
-            parse_opencode_result
-            if harness == "opencode"
-            else parse_claude_result
-        )
-        record = parser(result.stdout)
+        record = parsers[harness](result.stdout)
         usage = usage_from_result(record) or Usage()
         usage.compute_cost_usd = self.estimate_compute_cost(elapsed)
         self._usage = self._usage + usage
@@ -646,7 +842,15 @@ class Sandbox:
     def destroy(self) -> None:
         """Terminate and clean up the sandbox."""
         if not self._destroyed:
-            self._session.destroy()
+            created = getattr(self, "_created_at", None)
+            with telemetry.span(
+                telemetry.OP_DESTROY,
+                self._config.backend,
+                lifetime_secs=(
+                    time.monotonic() - created if created is not None else None
+                ),
+            ):
+                self._session.destroy()
             self._destroyed = True
 
     # -- Context manager ---------------------------------------------------
@@ -756,6 +960,7 @@ class Sandbox:
         sb._session = session
         sb._destroyed = False
         sb._usage = Usage()
+        sb._created_at = time.monotonic()
         return sb
 
     @classmethod
@@ -887,8 +1092,9 @@ class SandboxClient:
         """List this backend's running sandboxes that carry all of *labels*.
 
         Supported on ``daytona`` (resource labels), ``modal`` (sandbox
-        tags) and ``maritime`` (sandbox metadata); every other backend
-        raises :class:`FeatureNotSupportedError`.
+        tags), ``maritime`` (sandbox metadata), and ``tensorlake`` (which has
+        no labels: the sandbox name is the only key, ``{"name": ...}``);
+        every other backend raises :class:`FeatureNotSupportedError`.
         *labels* must name at least one non-empty label: an unfiltered
         listing is refused, so a caller can never act on sandboxes it did
         not mark.  Provider failures raise; a partial list is never
@@ -910,6 +1116,62 @@ class SandboxClient:
                 op="list",
             )
         return self._backend_client.list_sandboxes(wanted)
+
+    def stop_app(
+        self,
+        app_name: str,
+        *,
+        timeout_secs: float = 30.0,
+        allow_default_app: bool = False,
+    ) -> AppStopResult:
+        """Stop one provider app, ending every sandbox created under it.
+
+        Only ``modal`` groups sandboxes into apps (``app_name=`` at
+        creation); every other backend raises
+        :class:`FeatureNotSupportedError`.  The app is resolved by its exact
+        name and is never created: one that does not exist, or is already
+        stopped, returns ``stopped=False`` with ``reason="not_found"``.  The
+        backend's shared default app is refused with
+        :class:`SandboxConfigurationError` unless ``allow_default_app=True``,
+        because sandboxes created without an ``app_name`` all live in it.
+
+        The call returns within about ``timeout_secs``:
+        :class:`SandboxTimeoutError` (``outcome=unknown``, since the stop may
+        still land) when the provider has not answered by then, and
+        :class:`SandboxExecutionError` on a provider failure.  Stopping is
+        repeatable, so either can be retried.
+        """
+        stopper = getattr(type(self._backend_client), "stop_app", None)
+        if not callable(stopper):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend has no apps to stop",
+                backend=self._backend_name,
+                op="stop_app",
+            )
+        return self._backend_client.stop_app(
+            app_name,
+            timeout_secs=timeout_secs,
+            allow_default_app=allow_default_app,
+        )
+
+    def list_apps(self, *, timeout_secs: float = 30.0) -> list[AppListing]:
+        """List the provider apps that are not stopped.
+
+        Only ``modal`` supports this (apps in the configured Modal
+        environment); every other backend raises
+        :class:`FeatureNotSupportedError`.  The listing covers every app the
+        credentials can see, not only ones this SDK created, so filter by
+        your own naming scheme before passing a name to :meth:`stop_app`.
+        Provider failures raise; a partial list is never returned.
+        """
+        lister = getattr(type(self._backend_client), "list_apps", None)
+        if not callable(lister):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend has no apps to list",
+                backend=self._backend_name,
+                op="list_apps",
+            )
+        return self._backend_client.list_apps(timeout_secs=timeout_secs)
 
     # -- Jobs --------------------------------------------------------------
 

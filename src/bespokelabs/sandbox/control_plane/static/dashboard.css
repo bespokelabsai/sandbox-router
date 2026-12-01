@@ -1485,3 +1485,31 @@ dialog::backdrop {
     transition: none !important;
   }
 }
+
+/* Token usage is separate from sandbox compute billing. */
+.agent-panel { margin-top: 24px; padding-bottom: 18px; }
+.agent-panel > #agentUsageSummary { padding: 0 24px; }
+.agent-metrics { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; margin: 18px 0; }
+.agent-metrics dt { font-size: 12px; color: #69645a; margin-bottom: 6px; }
+.agent-metrics dd { margin: 0; font-size: 22px; font-weight: 600; overflow-wrap: anywhere; }
+.agent-note { font-size: 12px; line-height: 1.6; color: #69645a; margin: 10px 0; }
+.history-list .agent-run { display: block; }
+.agent-run > div { margin-bottom: 8px; }
+.agent-run strong { overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .agent-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+  .agent-metrics dd { font-size: 18px; }
+}
+
+.resource-charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; margin: 16px 0; }
+.resource-chart { min-width: 0; border: 1px solid #ded9ce; border-radius: 10px; padding: 14px; background: #fffdf8; }
+.resource-chart-heading { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
+.resource-chart h4 { margin: 0; font-size: 13px; overflow-wrap: anywhere; }
+.resource-chart strong { font-size: 14px; white-space: nowrap; }
+.resource-chart svg { width: 100%; display: block; margin-top: 12px; }
+.resource-axis { fill: #716c63; font-size: 10px; }
+.resource-gridline { stroke: #e7e2d8; stroke-width: 1; }
+.resource-line { stroke: #d7472e; stroke-width: 2; fill: none; stroke-linejoin: round; }
+.resource-dot { fill: #d7472e; }
+.resource-status { font-size: 13px; font-weight: 600; }
+@media (max-width: 640px) { .resource-charts { grid-template-columns: 1fr; } }

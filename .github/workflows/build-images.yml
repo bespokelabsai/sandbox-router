@@ -1,16 +1,18 @@
-name: Build and push preset images
+name: Build and push optional agent images
 
 # Two modes of operation:
 #
 #   * Push to main  -> build+push :main (mutable dev tag). Library code
 #     never references :main; it exists for manual testing.
 #
-#   * workflow_dispatch -> build+push a pinned, immutable tag (e.g. :v2)
-#     matching PRESET_IMAGE_TAG in src/bespokelabs/sandbox/presets.py.
-#     This is how you cut a new image release: bump the constant in
-#     Python, then run this workflow with the same tag value.
+#   * workflow_dispatch -> build+push a caller-selected release tag.
+#     Built-in presets install at startup and do not reference these images.
+#     Users can opt in through a custom SandboxPreset(image=...).
 #
 # :sha-<short> is always emitted for audit/rollback.
+#
+# images/service is not an agent image and is never built or pushed here: it
+# needs the repository root as its build context and is built by deployers.
 
 on:
   push:
@@ -24,9 +26,8 @@ on:
         required: false
         default: "all"
       tag:
-        description: "Pinned tag to publish (e.g. v2). Must match PRESET_IMAGE_TAG."
+        description: "New release tag to publish for optional custom preset images"
         required: true
-        default: "v2"
 
 env:
   REGISTRY: ghcr.io
@@ -43,17 +44,34 @@ jobs:
           fetch-depth: 2
 
       - id: set-matrix
+        env:
+          INPUT: ${{ github.event.inputs.image }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            INPUT="${{ github.event.inputs.image }}"
             if [[ "$INPUT" == "all" || -z "$INPUT" ]]; then
-              IMAGES=$(ls -d images/*/ | xargs -I{} basename {} | jq -R -s -c 'split("\n") | map(select(. != ""))')
+              # Build all images
+              IMAGES=$(ls -d images/*/ | xargs -I{} basename {} | jq -R -s -c 'split("\n") | map(select(. != "" and . != "service"))')
             else
-              IMAGES=$(echo "[\"$INPUT\"]")
+              # Validate single image input: must be a simple basename
+              if ! [[ "$INPUT" =~ ^[a-z0-9][a-z0-9_-]*$ ]]; then
+                echo "::error::Invalid image name. Must match ^[a-z0-9][a-z0-9_-]*$" >&2
+                exit 1
+              fi
+              if [[ "$INPUT" == "service" ]]; then
+                echo "::error::images/service is not published by this workflow" >&2
+                exit 1
+              fi
+              # Verify the directory exists
+              if [[ ! -d "images/$INPUT" ]]; then
+                echo "::error::Image directory 'images/$INPUT' does not exist" >&2
+                exit 1
+              fi
+              # Build JSON array with jq (safe, no manual JSON construction)
+              IMAGES=$(jq -cn --arg image "$INPUT" '[$image]')
             fi
           else
             # On push, only build images whose Dockerfile changed
-            CHANGED=$(git diff --name-only HEAD~1 HEAD -- images/ | cut -d/ -f2 | sort -u | jq -R -s -c 'split("\n") | map(select(. != ""))')
+            CHANGED=$(git diff --name-only HEAD~1 HEAD -- images/ | cut -d/ -f2 | sort -u | jq -R -s -c 'split("\n") | map(select(. != "" and . != "service"))')
             if [[ "$CHANGED" == "[]" || "$CHANGED" == '[""]' ]]; then
               IMAGES="[]"
             else
@@ -88,7 +106,7 @@ jobs:
         id: meta
         with:
           images: ${{ env.IMAGE_PREFIX }}/${{ matrix.image }}
-          # On workflow_dispatch -> the pinned tag input (e.g. :v2).
+          # On workflow_dispatch -> the explicitly selected release tag.
           # On push to main     -> :main (dev tag, never referenced by library).
           # Always emit :sha-<short> for auditability.
           tags: |

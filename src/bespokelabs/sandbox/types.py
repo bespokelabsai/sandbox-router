@@ -6,12 +6,16 @@ import ipaddress
 import json
 import math
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+
+# Synchronous callbacks; arguments and results use Monty-supported values.
+ExternalFunctions: TypeAlias = Mapping[str, Callable[..., Any]]
 
 NetworkMode = Literal["public", "none", "allowlist"]
 
@@ -80,7 +84,7 @@ class SandboxConfig:
         build), Modal (``Image.from_dockerfile``).  Local paths; the context
         defaults to the Dockerfile's directory.  Mutually exclusive with
         ``image`` and ``snapshot_id``.
-      - template: E2B and RunPod
+      - template: E2B, Novita (Code Interpreter compatible), and RunPod
       - app_name: Modal only
       - allow_internet: legacy best-effort flag, mapped by Docker,
         Tensorlake and boxd, rejected when false on RunPod, ignored
@@ -90,7 +94,7 @@ class SandboxConfig:
         Modal and boxd support every mode, Docker and Tensorlake ``public``
         and ``none``; anything a backend cannot enforce raises.
       - snapshot_id: Tensorlake, Modal, boxd
-      - env_vars: all backends
+      - env_vars: all backends (Monty exposes only the supplied mapping)
       - timeout_secs: all backends (local and ray use subprocess timeout)
       - timeout_secs_explicit: whether ``timeout_secs`` was supplied by the
         caller rather than inherited from a preset or from the default above.
@@ -101,12 +105,19 @@ class SandboxConfig:
       - workdir: Local, Safehouse (host directory used as the sandbox root),
                  Tensorlake, Daytona, RunPod, boxd (command working directory;
                  Tensorlake defaults to /tmp, RunPod to /workspace, boxd to
-                 /home/boxd)
+                 /home/boxd); Monty uses an absolute in-memory virtual path.
       - backend_options: provider-specific escape hatch, merged last into the
         backend's underlying create call (Docker containers.run, Modal
-        Sandbox.create, E2B Sandbox.create, Tensorlake create_and_connect,
+        Sandbox.create, E2B Sandbox.create, Novita code_interpreter.create,
+        Tensorlake create_and_connect,
         Daytona create params, RunPod REST create payload, boxd
-        machines.create). Ignored by local/safehouse/ray.
+        machines.create). Monty accepts only its documented resource/output
+        options and binary_path. Ignored by local/safehouse/ray.
+
+    Monty uses memory_mb as an interpreter allocation budget, not an RSS
+    ceiling. timeout_secs configures execution, worker-turn and sleep budgets,
+    not one end-to-end wall deadline. It supports only network mode "none",
+    and rejects images, disk/GPU configuration and session reattachment.
     """
 
     backend: str
@@ -145,6 +156,10 @@ class Usage:
 
     Token counts and ``llm_cost_usd`` come from the agent CLI's own report
     (e.g. Claude Code's ``total_cost_usd`` and ``usage`` block).
+    Token buckets are disjoint: ``input_tokens`` excludes cache reads/writes;
+    ``output_tokens`` includes reasoning. Unreported or incomplete LLM cost
+    is zero, not a claim that the run is free. Standard Codex events report
+    tokens but no dollar cost. Inspect :attr:`AgentRunResult.raw` for metadata.
     ``compute_cost_usd`` is the SDK's estimate of the sandbox compute the run
     consumed (elapsed wall-clock x the backend's per-second price).
 
@@ -268,7 +283,8 @@ class SandboxListing:
     """One running sandbox that a provider listed by its labels.
 
     Returned by ``SandboxClient.list_sandboxes``.  ``labels`` are the
-    sandbox's own labels (Daytona) or tags (Modal).  ``state`` is the
+    sandbox's own labels (Daytona) or tags (Modal); Tensorlake has neither,
+    so its listings carry the sandbox name as ``{"name": ...}``.  ``state`` is the
     provider's raw state string when it reports one.  ``created_at`` is a
     timezone-aware time when the provider reports it, else ``None`` (Modal's
     listing carries none).  ``labels_complete`` is ``False`` when the SDK
@@ -289,6 +305,46 @@ class SandboxListing:
 
     # Its labels are a dict, so a generated hash would raise on use: unhashable by intent.
     __hash__ = None  # type: ignore[assignment]
+
+
+@dataclass(frozen=True)
+class AppListing:
+    """One provider app (a named group of sandboxes) that a backend listed.
+
+    Returned by ``SandboxClient.list_apps``, which only Modal supports.
+    ``name`` is the name ``SandboxClient.stop_app`` takes, or ``None`` for an
+    app the provider reports without one.  ``state`` is the provider's raw
+    state string (Modal: ``"deployed"``, ``"ephemeral"``, ...).  ``created_at``
+    is a timezone-aware time, or ``None`` when the provider did not report
+    one: an unknown age is never shown as an old one.
+    """
+
+    name: str | None
+    app_id: str
+    state: str | None
+    created_at: datetime | None
+
+
+@dataclass(frozen=True)
+class AppStopResult:
+    """What ``SandboxClient.stop_app`` did to one provider app.
+
+    ``stopped`` is ``True`` when the provider accepted the stop, which ends
+    every sandbox in the app.  Otherwise ``reason`` says why nothing was
+    stopped; the only such outcome that is not an exception is
+    ``"not_found"``: no running app has that exact name (it was never
+    created, or is already stopped).  ``app_id`` is the stopped app's id.
+    """
+
+    app_name: str
+    stopped: bool
+    app_id: str | None = None
+    reason: str | None = None
+
+    @property
+    def not_found(self) -> bool:
+        """Whether the provider has no running app by this name."""
+        return self.reason == "not_found"
 
 
 # -- Jobs ----------------------------------------------------------------------
@@ -344,7 +400,7 @@ class JobSpec:
 
       - command: an argv list (run without a shell) or a shell string (run
         with ``sh -c``).
-      - image: the container image the job runs in.
+      - image: the container image the job runs in (none for a script job).
       - env_vars: literal values exported for the command only.  Names must
         be valid shell identifiers.
       - timeout_secs: the command's own run-time limit.

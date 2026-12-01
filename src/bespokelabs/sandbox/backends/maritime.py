@@ -51,8 +51,9 @@ _DEFAULT_HOME = "/home/user"
 _API_TIMEOUT_SECS = 60.0
 # The API runs a foreground command for at most an hour.
 _MAX_COMMAND_SECS = 3600
-_MIN_LIFETIME_SECS = 60
-_MAX_LIFETIME_SECS = 86400
+_MIN_LIFETIME_MINUTES = 5
+_MAX_LIFETIME_MINUTES = 1440
+_SESSION_METADATA_KEY = "bespokelabs_session"
 _MAX_VCPU = 16
 _MIN_MEMORY_MIB = 1024
 _MAX_MEMORY_MIB = 65536
@@ -210,7 +211,7 @@ class _ControlPlane:
 
     def __init__(self, *, api_key: str, base_url: str) -> None:
         self._headers = {"Authorization": f"Bearer {api_key}"}
-        self._base = base_url.rstrip("/") + "/v1"
+        self._base = base_url.rstrip("/")
 
     def call(
         self,
@@ -219,10 +220,11 @@ class _ControlPlane:
         payload: Any = None,
         *,
         headers: dict[str, str] | None = None,
+        api_prefix: str = "/v1",
     ) -> dict:
         body = _request(
             method,
-            self._base + path,
+            self._base + api_prefix + path,
             headers={**self._headers, **(headers or {})},
             payload=payload,
         )
@@ -270,9 +272,12 @@ class MaritimeClient:
             # sandbox instead of starting a second one.
             sandbox = control.call(
                 "POST",
-                "/sandboxes",
+                "/sandboxes/ephemeral"
+                if config.timeout_secs_explicit
+                else "/sandboxes",
                 payload,
                 headers={"Idempotency-Key": f"bespoke-{uuid.uuid4().hex}"},
+                api_prefix="/api" if config.timeout_secs_explicit else "/v1",
             )
         except _MaritimeApiError as exc:
             raise _classify(
@@ -316,13 +321,14 @@ class MaritimeClient:
                 op="resume",
             )
         # A paused sandbox wakes on its first data plane call.
+        settings = {**_session_settings(sandbox), **data}
         return MaritimeSession(
             control=control,
             sandbox=sandbox,
-            workdir=data.get("workdir"),
-            env_vars=dict(data.get("env_vars") or {}),
+            workdir=settings.get("workdir"),
+            env_vars=dict(settings.get("env_vars") or {}),
             command_timeout_secs=int(
-                data.get("command_timeout_secs") or _MAX_COMMAND_SECS
+                settings.get("command_timeout_secs") or _MAX_COMMAND_SECS
             ),
         )
 
@@ -371,6 +377,7 @@ class MaritimeClient:
                 own = {
                     str(k): str(v)
                     for k, v in (sandbox.get("metadata") or {}).items()
+                    if k != _SESSION_METADATA_KEY
                 }
                 if any(own.get(k) != v for k, v in labels.items()):
                     continue
@@ -382,13 +389,52 @@ class MaritimeClient:
                         created_at=_parse_time(sandbox.get("createdAt")),
                         session_state=SandboxSessionState(
                             backend=_BACKEND,
-                            data={"sandbox_id": str(sandbox_id)},
+                            data={
+                                **_session_settings(sandbox),
+                                "sandbox_id": str(sandbox_id),
+                            },
                         ),
                     )
                 )
             cursor = page.get("nextCursor")
             if not cursor:
                 return listings
+
+
+def _session_settings(sandbox: dict) -> dict:
+    """Recover SDK context without treating it as public listing labels."""
+    raw = (sandbox.get("metadata") or {}).get(_SESSION_METADATA_KEY)
+    if raw is None:
+        return {}  # Legacy/external sandboxes have no recoverable SDK settings.
+    try:
+        settings = json.loads(raw)
+        if (
+            not isinstance(settings, dict)
+            or settings.get("version") != 1
+            or "workdir" not in settings
+            or not (
+                settings["workdir"] is None
+                or isinstance(settings["workdir"], str)
+            )
+            or not isinstance(settings.get("env_vars"), dict)
+            or not all(
+                isinstance(k, str) and isinstance(v, str)
+                for k, v in settings["env_vars"].items()
+            )
+            or type(settings.get("command_timeout_secs")) is not int
+            or not 1 <= settings["command_timeout_secs"] <= _MAX_COMMAND_SECS
+        ):
+            raise ValueError
+    except (ValueError, TypeError) as exc:
+        raise SandboxConfigurationError(
+            "Invalid Maritime SDK session metadata; supply a valid session state",
+            backend=_BACKEND,
+            op="resume",
+        ) from exc
+    return {
+        key: settings[key]
+        for key in ("workdir", "env_vars", "command_timeout_secs")
+    }
 
 
 def _create_payload(config: SandboxConfig) -> dict:
@@ -445,18 +491,51 @@ def _create_payload(config: SandboxConfig) -> dict:
     if config.env_vars:
         payload["env"] = dict(config.env_vars)
     if config.timeout_secs_explicit:
-        # An explicit timeout is a hard deadline for the sandbox.
-        payload["timeLimitSeconds"] = min(
-            max(int(config.timeout_secs), _MIN_LIFETIME_SECS),
-            _MAX_LIFETIME_SECS,
+        # The ephemeral endpoint uses whole minutes, unlike command timeouts.
+        payload["timeLimitMinutes"] = min(
+            max(math.ceil(config.timeout_secs / 60), _MIN_LIFETIME_MINUTES),
+            _MAX_LIFETIME_MINUTES,
         )
     options = dict(config.backend_options or {})
+    if config.timeout_secs_explicit and (
+        options.keys()
+        & {
+            "timeLimitSeconds",
+            "idleTimeoutSeconds",
+            "keepAwake",
+            "timeLimitMinutes",
+            "lifetimeMinutes",
+        }
+    ):
+        raise SandboxConfigurationError(
+            "Explicit timeout_secs uses the ephemeral API; do not combine it "
+            "with raw lifetime fields or legacy timers. Use idleMinutes for idling.",
+            backend=_BACKEND,
+            op="create",
+        )
     metadata = options.pop("metadata", None)
     if metadata:
+        if _SESSION_METADATA_KEY in metadata:
+            raise SandboxConfigurationError(
+                f"Metadata key {_SESSION_METADATA_KEY!r} is reserved for SDK session settings",
+                backend=_BACKEND,
+                op="create",
+            )
         payload["metadata"].update(
             {str(k): str(v) for k, v in dict(metadata).items()}
         )
     payload.update(options)
+    payload["metadata"][_SESSION_METADATA_KEY] = json.dumps(
+        {
+            "version": 1,
+            "workdir": config.workdir,
+            "env_vars": dict(config.env_vars),
+            "command_timeout_secs": min(
+                max(int(config.timeout_secs), 1), _MAX_COMMAND_SECS
+            ),
+        },
+        separators=(",", ":"),
+    )
     return payload
 
 
@@ -486,6 +565,15 @@ class MaritimeSession:
     def provider_resource_id(self) -> str | None:
         """Return the Maritime sandbox id while it is attached."""
         return self._sandbox_id
+
+    @property
+    def native(self) -> Any:
+        """Maritime is driven over REST; there is no provider SDK object."""
+        raise FeatureNotSupportedError(
+            "The maritime backend has no provider object to expose",
+            backend=_BACKEND,
+            op="native",
+        )
 
     # -- Transport ---------------------------------------------------------
 

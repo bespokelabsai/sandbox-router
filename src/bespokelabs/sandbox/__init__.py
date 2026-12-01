@@ -12,6 +12,7 @@ Usage:
         print(result.stdout)
 """
 
+from bespokelabs.sandbox import telemetry
 from bespokelabs.sandbox._transfer import build_files_map
 from bespokelabs.sandbox.agents import (
     AgentCapability,
@@ -42,15 +43,27 @@ from bespokelabs.sandbox.exceptions import (
 )
 from bespokelabs.sandbox.presets import SandboxPreset
 from bespokelabs.sandbox.remote import (
+    RemoteAgentRunResult,
     RemoteSandbox,
     RemoteSandboxClient,
     RemoteSandboxError,
     RemoteSandboxResult,
 )
+from bespokelabs.sandbox.remote_jobs import (
+    RemoteJobClient,
+    RemoteJobError,
+    RemoteJobResult,
+    RemoteJobStatus,
+    RemoteJobTaskFailure,
+    RemoteJobTasks,
+)
 from bespokelabs.sandbox.sandbox import Sandbox, SandboxClient, json_schema
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    AppListing,
+    AppStopResult,
     ExposedPort,
+    ExternalFunctions,
     FileInfo,
     JobSpec,
     JobState,
@@ -73,8 +86,16 @@ from bespokelabs.sandbox.workspace import (
 )
 
 __all__ = [
+    "telemetry",
     "Sandbox",
     "SandboxClient",
+    "RemoteAgentRunResult",
+    "RemoteJobClient",
+    "RemoteJobError",
+    "RemoteJobResult",
+    "RemoteJobStatus",
+    "RemoteJobTaskFailure",
+    "RemoteJobTasks",
     "RemoteSandbox",
     "RemoteSandboxClient",
     "RemoteSandboxError",
@@ -94,10 +115,13 @@ __all__ = [
     "NetworkPolicy",
     "SandboxResult",
     "SandboxListing",
+    "AppListing",
+    "AppStopResult",
     "SandboxSessionState",
     "FileInfo",
     "SnapshotInfo",
     "ExposedPort",
+    "ExternalFunctions",
     "Usage",
     "AgentRunResult",
     "JobSpec",

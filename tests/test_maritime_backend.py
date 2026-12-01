@@ -27,6 +27,7 @@ from bespokelabs.sandbox.exceptions import (
 from bespokelabs.sandbox.types import SandboxConfig
 
 API = "https://api.maritime.sh/v1"
+EPHEMERAL = "https://api.maritime.sh/api/sandboxes/ephemeral"
 DP = "https://api-sbx-test.sb.mtm.sh/v1"
 
 
@@ -123,6 +124,7 @@ class MaritimeTestCase(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("MARITIME_API_URL", None)
         self.api.on("POST", f"{API}/sandboxes", _sandbox())
+        self.api.on("POST", EPHEMERAL, _sandbox())
         self.api.on("DELETE", f"{API}/sandboxes/sbx-test", _sandbox())
 
     def create(self, **config: object) -> mt.MaritimeSession:
@@ -156,24 +158,95 @@ class CreateTests(MaritimeTestCase):
             template="code-interpreter",
             backend_options={"metadata": {"run": "7"}, "onIdle": "kill"},
         )
-        body = self.api.body("POST", f"{API}/sandboxes")
+        body = self.api.body("POST", EPHEMERAL)
         self.assertEqual(body["vcpu"], 2)
         self.assertEqual(body["memoryMib"], 2048)  # whole GiB
         self.assertEqual(body["diskGib"], 5)  # API minimum
         self.assertEqual(body["from"], "code-interpreter")
         self.assertEqual(body["env"], {"A": "1"})
-        self.assertEqual(body["timeLimitSeconds"], 60)  # API minimum
+        self.assertEqual(body["timeLimitMinutes"], 5)  # API minimum
         self.assertEqual(body["onIdle"], "kill")
         self.assertEqual(
-            body["metadata"],
+            {
+                k: v
+                for k, v in body["metadata"].items()
+                if k != mt._SESSION_METADATA_KEY
+            },
             {"created_by": "bespokelabs-sandbox", "run": "7"},
         )
-        req = self.api.last("POST", f"{API}/sandboxes")
+        req = self.api.last("POST", EPHEMERAL)
         self.assertEqual(req["headers"]["authorization"], "Bearer mk_test")
         self.assertTrue(
             req["headers"]["idempotency-key"].startswith("bespoke-")
         )
         self.assertEqual(session.provider_resource_id, "sbx-test")
+
+    def test_explicit_lifetime_uses_minutes_and_preserves_command_timeout(
+        self,
+    ) -> None:
+        self.api.on("POST", f"{DP}/commands", {"exitCode": 0})
+        for seconds, minutes, command_seconds in (
+            (30, 5, 30),
+            (300, 5, 300),
+            (301, 6, 301),
+            (3601, 61, 3600),
+            (86400, 1440, 3600),
+            (90000, 1440, 3600),
+        ):
+            with self.subTest(seconds=seconds):
+                session = self.create(
+                    timeout_secs=seconds, timeout_secs_explicit=True
+                )
+                body = self.api.body("POST", EPHEMERAL)
+                self.assertEqual(body["timeLimitMinutes"], minutes)
+                self.assertNotIn("timeLimitSeconds", body)
+                session.execute_command("true")
+                self.assertEqual(
+                    self.api.body("POST", f"{DP}/commands")["timeoutSeconds"],
+                    command_seconds,
+                )
+        self.assertFalse(
+            any(r["url"] == f"{API}/sandboxes" for r in self.api.requests)
+        )
+
+    def test_ephemeral_uses_custom_api_root_and_idempotency(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"MARITIME_API_URL": "https://proxy.example/"}
+        ):
+            url = "https://proxy.example/api/sandboxes/ephemeral"
+            self.api.on("POST", url, _sandbox())
+            self.create(timeout_secs=600, timeout_secs_explicit=True)
+            request = self.api.last("POST", url)
+        self.assertEqual(request["headers"]["authorization"], "Bearer mk_test")
+        self.assertTrue(
+            request["headers"]["idempotency-key"].startswith("bespoke-")
+        )
+
+    def test_raw_timer_conflicts_are_rejected_before_creating(self) -> None:
+        for key in (
+            "timeLimitSeconds",
+            "idleTimeoutSeconds",
+            "keepAwake",
+            "timeLimitMinutes",
+            "lifetimeMinutes",
+        ):
+            with (
+                self.subTest(key=key),
+                self.assertRaises(SandboxConfigurationError),
+            ):
+                self.create(
+                    timeout_secs=60,
+                    timeout_secs_explicit=True,
+                    backend_options={key: 60},
+                )
+        self.assertEqual(self.api.requests, [])
+
+    def test_reserved_session_metadata_cannot_be_overwritten(self) -> None:
+        with self.assertRaises(SandboxConfigurationError):
+            self.create(
+                backend_options={"metadata": {mt._SESSION_METADATA_KEY: "{}"}}
+            )
+        self.assertEqual(self.api.requests, [])
 
     def test_defaults_leave_lifetime_to_the_platform(self) -> None:
         self.create()
@@ -464,7 +537,12 @@ class LifecycleTests(MaritimeTestCase):
         session = self.create()
         with self.assertRaises(SandboxExecutionError):
             session.destroy()
+        self.assertEqual(session.provider_resource_id, "sbx-test")
         session.destroy()
+        deletes = [r for r in self.api.requests if r["method"] == "DELETE"]
+        self.assertEqual(
+            [r["url"] for r in deletes], [f"{API}/sandboxes/sbx-test"] * 2
+        )
         self.assertIsNone(session.provider_resource_id)
 
     def test_destroy_of_a_gone_sandbox_is_quiet(self) -> None:
@@ -502,6 +580,101 @@ class LifecycleTests(MaritimeTestCase):
             (body["cwd"], body["env"], body["timeoutSeconds"]),
             ("/w", {"K": "v"}, 99),
         )
+
+    def test_listing_resumes_original_context_in_a_fresh_client(self) -> None:
+        original = self.create(
+            workdir="/workspace/a b",
+            env_vars={"MODEL_KEY": "private-value"},
+            timeout_secs=99,
+            backend_options={"metadata": {"run": "7"}},
+        )
+        metadata = self.api.body("POST", f"{API}/sandboxes")["metadata"]
+        self.api.on(
+            "GET", f"{API}/sandboxes", {"data": [_sandbox(metadata=metadata)]}
+        )
+        self.api.on(
+            "GET",
+            f"{API}/sandboxes/sbx-test",
+            _sandbox(metadata=metadata, secret="fresh-token"),
+        )
+        self.api.on("POST", f"{DP}/commands", {"exitCode": 0})
+        self.api.on("GET", f"{DP}/files", b"payload")
+        listing = SandboxClient("maritime").list_sandboxes({"run": "7"})[0]
+        self.assertEqual(listing.session_state.data, original.session_state())
+        self.assertEqual(
+            listing.labels, {"created_by": "bespokelabs-sandbox", "run": "7"}
+        )
+        resumed = SandboxClient("maritime").resume(listing.session_state)
+        resumed.execute_command("true")
+        body = self.api.body("POST", f"{DP}/commands")
+        self.assertEqual(
+            (body["cwd"], body["env"], body["timeoutSeconds"]),
+            ("/workspace/a b", {"MODEL_KEY": "private-value"}, 99),
+        )
+        self.assertEqual(
+            self.api.last("POST", f"{DP}/commands")["headers"][
+                "x-maritime-token"
+            ],
+            "fresh-token",
+        )
+        self.assertEqual(resumed.read_file("relative"), b"payload")
+        self.assertEqual(
+            urllib.parse.parse_qs(
+                urllib.parse.urlsplit(
+                    self.api.last("GET", f"{DP}/files")["url"]
+                ).query
+            )["path"],
+            ["/workspace/a b/relative"],
+        )
+
+    def test_id_only_resume_recovers_context_but_explicit_state_wins(
+        self,
+    ) -> None:
+        self.create(
+            workdir="/original", env_vars={"KEY": "value"}, timeout_secs=120
+        )
+        metadata = self.api.body("POST", f"{API}/sandboxes")["metadata"]
+        self.api.on(
+            "GET", f"{API}/sandboxes/sbx-test", _sandbox(metadata=metadata)
+        )
+        recovered = mt.MaritimeClient().resume({"sandbox_id": "sbx-test"})
+        self.assertEqual(
+            recovered.session_state()["env_vars"], {"KEY": "value"}
+        )
+        override = mt.MaritimeClient().resume(
+            {
+                "sandbox_id": "sbx-test",
+                "env_vars": {},
+                "workdir": "/override",
+                "command_timeout_secs": 60,
+            }
+        )
+        self.assertEqual(
+            override.session_state(),
+            {
+                "sandbox_id": "sbx-test",
+                "workdir": "/override",
+                "command_timeout_secs": 60,
+            },
+        )
+
+    def test_malformed_session_context_fails_without_disclosing_values(
+        self,
+    ) -> None:
+        for raw in (
+            "private-value",
+            "[]",
+            '{"version": 2}',
+            '{"version": 1, "env_vars": {}, "command_timeout_secs": 99}',
+        ):
+            with self.subTest(raw=raw):
+                metadata = {mt._SESSION_METADATA_KEY: raw, "run": "7"}
+                self.api.routes[("GET", f"{API}/sandboxes")] = [
+                    {"data": [_sandbox(metadata=metadata)]}
+                ]
+                with self.assertRaises(SandboxConfigurationError) as ctx:
+                    mt.MaritimeClient().list_sandboxes({"run": "7"})
+                self.assertNotIn("private-value", str(ctx.exception))
 
     def test_resume_of_an_ended_sandbox_raises(self) -> None:
         self.api.on("GET", f"{API}/sandboxes/sbx-test", _sandbox(state="ended"))

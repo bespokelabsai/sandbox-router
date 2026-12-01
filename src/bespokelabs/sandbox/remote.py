@@ -7,10 +7,18 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from bespokelabs.sandbox.types import SandboxResult
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
+from bespokelabs.sandbox.types import (
+    ExternalFunctions,
+    NetworkPolicy,
+    SandboxResult,
+)
 
 
 class RemoteSandboxError(Exception):
@@ -46,6 +54,14 @@ class RemoteSandboxResult(SandboxResult):
     usage: dict[str, str] = field(default_factory=dict)
 
 
+@dataclass
+class RemoteAgentRunResult(RemoteSandboxResult):
+    """Hosted agent output with separate, labeled LLM usage and cost."""
+
+    text: str = ""
+    agent_usage: dict[str, Any] = field(default_factory=dict)
+
+
 class RemoteSandboxClient:
     """Client for the hosted, multi-provider sandbox control plane.
 
@@ -69,9 +85,20 @@ class RemoteSandboxClient:
         backend: str,
         *,
         idempotency_key: str | None = None,
+        network: NetworkPolicy | None = None,
         **config: Any,
     ) -> RemoteSandbox:
         payload = {"backend": backend, **config}
+        if network is not None:
+            if not isinstance(network, NetworkPolicy):
+                raise SandboxConfigurationError(
+                    "network must be a NetworkPolicy"
+                )
+            if config.get("allow_internet") is not None:
+                raise SandboxConfigurationError(
+                    "Pass either network or allow_internet, not both"
+                )
+            payload["network"] = asdict(network)
         record = self._request(
             "POST",
             "/v1/sandboxes",
@@ -186,8 +213,15 @@ class RemoteSandbox:
         code: str,
         language: str = "python",
         *,
+        external_functions: ExternalFunctions | None = None,
         idempotency_key: str | None = None,
     ) -> RemoteSandboxResult:
+        if external_functions is not None:
+            raise FeatureNotSupportedError(
+                "external_functions cannot be sent over HTTP; use local Monty",
+                backend=self.backend_name,
+                op="exec",
+            )
         return self._execute(
             {"code": code, "language": language}, idempotency_key
         )
@@ -201,6 +235,70 @@ class RemoteSandbox:
     ) -> RemoteSandboxResult:
         return self._execute(
             {"command": command, "args": args}, idempotency_key
+        )
+
+    def run_agent(
+        self,
+        prompt: str,
+        *,
+        harness: str = "claude-code",
+        model: str | None = None,
+        command: str | None = None,
+        extra_args: list[str] | None = None,
+        resume: bool = False,
+        idempotency_key: str | None = None,
+    ) -> RemoteAgentRunResult:
+        """Run a hosted agent and persist its usage for the dashboard.
+
+        Returns text/stdout/stderr/exit_code, compute ``usage``, and separate
+        ``agent_usage`` with token counts and nullable, labeled model cost
+        (empty without the ``usage:read`` scope).
+        JSON output is required for metering. Reuse an idempotency key to
+        retrieve the same result without running or billing twice.
+        """
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        result = self._client._request(
+            "POST",
+            f"/v1/sandboxes/{self.id}/agent",
+            {
+                "prompt": prompt,
+                "harness": harness,
+                "model": model,
+                "command": command,
+                "extra_args": extra_args,
+                "resume": resume,
+            },
+            idempotency_key=idempotency_key
+            if idempotency_key is not None
+            else f"req_{uuid.uuid4().hex}",
+        )
+        return RemoteAgentRunResult(
+            text=result["text"],
+            stdout=result["stdout"],
+            stderr=result["stderr"],
+            exit_code=result["exit_code"],
+            request_id=result["request_id"],
+            usage=result["usage"],
+            agent_usage=result.get("agent_usage", {}),
+        )
+
+    def set_network(self, policy: NetworkPolicy) -> None:
+        """Replace egress policy; requires the ``sandboxes:network`` scope.
+
+        Unsupported policies and provider failures raise RemoteSandboxError.
+        This call does not retry automatically.
+        """
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        if not isinstance(policy, NetworkPolicy):
+            raise SandboxConfigurationError(
+                "set_network() takes a NetworkPolicy",
+                backend=self.backend_name,
+                op="set_network",
+            )
+        self._client._request(
+            "PUT", f"/v1/sandboxes/{self.id}/network", asdict(policy)
         )
 
     def destroy(self) -> None:

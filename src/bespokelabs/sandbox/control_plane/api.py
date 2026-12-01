@@ -12,7 +12,7 @@ from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from fastapi import (
     FastAPI,
@@ -23,17 +23,19 @@ from fastapi import (
     Response,
     status,
 )
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from bespokelabs.sandbox.control_plane.errors import (
-    AuthenticationError,
-    AuthorizationError,
-    ConflictError,
-    NotFoundError,
-    PolicyDeniedError,
-    provider_error_payload,
+from bespokelabs.sandbox.control_plane.errors import AuthenticationError
+from bespokelabs.sandbox.control_plane.http_support import (
+    add_security_headers,
+    audit_outcome,
+    bearer,
+    install_exception_handlers,
+    job_route_action,
+    path_job_mutation_action,
 )
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
 from bespokelabs.sandbox.control_plane.security import (
@@ -41,7 +43,11 @@ from bespokelabs.sandbox.control_plane.security import (
     encode_cursor,
 )
 from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.exceptions import ErrorCode, SandboxError
+from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.types import NetworkPolicy
+
+if TYPE_CHECKING:
+    from .job_api import HostedJobConfiguration
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _CSV_NUMERIC_COLUMNS = frozenset(
@@ -70,6 +76,29 @@ class APIKeyCreate(BaseModel):
     expires_at: datetime | None = None
 
 
+class NetworkPolicyRequest(BaseModel):
+    """Validated JSON representation of the SDK egress policy."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mode: Literal["public", "none", "allowlist"] = "public"
+    domains: list[str] = Field(default_factory=list)
+    cidrs: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def validate_policy(self) -> NetworkPolicyRequest:
+        try:
+            self.to_policy()
+        except SandboxConfigurationError as exc:
+            raise ValueError(exc.message) from exc
+        return self
+
+    def to_policy(self) -> NetworkPolicy:
+        return NetworkPolicy(
+            mode=self.mode, domains=tuple(self.domains), cidrs=tuple(self.cidrs)
+        )
+
+
 class SandboxCreate(BaseModel):
     backend: str
     preset: str | None = None
@@ -81,6 +110,7 @@ class SandboxCreate(BaseModel):
     image: str | None = None
     env_vars: dict[str, str] | None = None
     allow_internet: bool | None = None
+    network: NetworkPolicyRequest | None = None
     app_name: str | None = None
     template: str | None = None
     snapshot_id: str | None = None
@@ -116,7 +146,20 @@ class RetentionPolicyUpdate(BaseModel):
     audit_days: int = Field(default=365, ge=1, le=3650)
 
 
+class AgentRequest(BaseModel):
+    prompt: str = Field(min_length=1)
+    harness: Literal[
+        "claude-code", "opencode", "grok", "codex", "antigravity"
+    ] = "claude-code"
+    model: str | None = None
+    command: str | None = None
+    extra_args: list[str] | None = None
+    resume: bool = False
+
+
 class ExecuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     code: str | None = None
     language: str = "python"
     command: str | None = None
@@ -135,12 +178,6 @@ def _sandbox_response(record: SandboxRecord) -> dict[str, Any]:
     if result.get("error"):
         result["error"] = "Sandbox operation failed."
     return result
-
-
-def _bearer(authorization: str | None) -> str:
-    if not authorization or not authorization.startswith("Bearer "):
-        raise AuthenticationError("Bearer API key required")
-    return authorization.removeprefix("Bearer ").strip()
 
 
 def _if_match_version(value: str | None) -> int | None:
@@ -182,6 +219,7 @@ def create_app(
     session_cookie_secure: bool = True,
     enable_local_dashboard_login: bool = False,
     session_ttl_seconds: int = 8 * 60 * 60,
+    hosted_job_configuration: HostedJobConfiguration | None = None,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -204,34 +242,29 @@ def create_app(
     )
     request_auth: ContextVar[dict] = ContextVar("request_auth")
 
-    def add_security_headers(response: Response) -> Response:
-        response.headers["Content-Security-Policy"] = (
-            "default-src 'none'; script-src 'self'; style-src 'self'; "
-            "img-src 'self' data:; connect-src 'self'; font-src 'self'; "
-            "base-uri 'none'; form-action 'self'; frame-ancestors 'none'; "
-            "object-src 'none'"
-        )
-        response.headers["X-Content-Type-Options"] = "nosniff"
-        response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Referrer-Policy"] = "no-referrer"
-        response.headers["Permissions-Policy"] = (
-            "camera=(), microphone=(), geolocation=()"
-        )
-        response.headers["Cross-Origin-Opener-Policy"] = "same-origin"
-        response.headers["Strict-Transport-Security"] = (
-            "max-age=63072000; includeSubDomains"
-        )
-        if response.headers.get("content-type", "").startswith("text/html"):
-            response.headers["Cache-Control"] = "no-store"
-        return response
+    def job_mutation_action(request: Request) -> str | None:
+        # CSRF is checked before routing, so route metadata is not available yet.
+        if hosted_job_configuration is None:
+            return None
+        return path_job_mutation_action(request)
 
     def audit_action(request: Request) -> str:
+        mutation = job_mutation_action(request)
+        if mutation is not None:
+            return mutation
+        if request.url.path.startswith("/v1/jobs"):
+            return job_route_action(request)
         route = request.scope.get("route")
         template = getattr(route, "path", request.url.path)
         names = {
             ("POST", "/v1/sandboxes"): "sandbox.create",
             ("DELETE", "/v1/sandboxes/{sandbox_id}"): "sandbox.terminate",
             ("POST", "/v1/sandboxes/{sandbox_id}/execute"): "sandbox.execute",
+            ("POST", "/v1/sandboxes/{sandbox_id}/attach"): "sandbox.attach",
+            (
+                "PUT",
+                "/v1/sandboxes/{sandbox_id}/network",
+            ): "sandbox.set_network",
             ("PUT", "/v1/policies/current"): "policy.update",
             (
                 "POST",
@@ -252,121 +285,96 @@ def create_app(
     async def security_middleware(request: Request, call_next):
         state: dict = {}
         context_token = request_auth.set(state)
-        cookie = request.cookies.get("bespoke_dashboard_session")
-        if cookie:
-            try:
-                principal, session_id = (
-                    control_plane.store.authenticate_web_session(
-                        cookie, timestamp=control_plane._now().isoformat()
+        try:
+            cookie = request.cookies.get("bespoke_dashboard_session")
+            if cookie:
+                try:
+                    principal, session_id = (
+                        control_plane.store.authenticate_web_session(
+                            cookie, timestamp=control_plane._now().isoformat()
+                        )
                     )
-                )
-            except AuthenticationError:
-                pass
-            else:
-                state["principal"] = principal
-                state["session_id"] = session_id
-        is_login = (
-            request.method == "POST"
-            and request.url.path == "/v1/dashboard/session"
-        )
-        if (
-            state.get("session_id")
-            and not request.headers.get("Authorization")
-            and not request.headers.get("X-Control-Plane-Admin")
-            and request.method in {"POST", "PUT", "PATCH", "DELETE"}
-            and not is_login
-            and not control_plane.store.validate_session_csrf(
-                state["session_id"], request.headers.get("X-CSRF-Token")
+                except AuthenticationError:
+                    pass
+                else:
+                    state["principal"] = principal
+                    state["session_id"] = session_id
+            is_login = (
+                request.method == "POST"
+                and request.url.path == "/v1/dashboard/session"
             )
-        ):
-            request_auth.reset(context_token)
-            return add_security_headers(
-                JSONResponse(
+            supplied_admin = request.headers.get("X-Control-Plane-Admin")
+            # Only organization bootstrap authenticates with the legacy admin token.
+            admin_authenticated = (
+                request.method == "POST"
+                and request.url.path == "/v1/organizations"
+                and admin_token is not None
+                and supplied_admin is not None
+                and secrets.compare_digest(
+                    supplied_admin.encode(), admin_token.encode()
+                )
+            )
+            if (
+                state.get("session_id")
+                and not request.headers.get("Authorization")
+                and not admin_authenticated
+                and request.method in {"POST", "PUT", "PATCH", "DELETE"}
+                and not is_login
+                and not control_plane.store.validate_session_csrf(
+                    state["session_id"], request.headers.get("X-CSRF-Token")
+                )
+            ):
+                action = job_mutation_action(request)
+                if action is not None:
+                    control_plane.record_audit(
+                        state["principal"],
+                        action=action,
+                        outcome="denied",
+                        session_id=state["session_id"],
+                        resource_type="http_route",
+                        resource_id=action,
+                        details={"status_code": 403},
+                    )
+                response = JSONResponse(
                     status_code=403,
                     content={"detail": "CSRF token is missing or invalid"},
                 )
-            )
-        try:
+                if request.url.path.startswith("/v1/jobs"):
+                    response.headers["Cache-Control"] = "no-store"
+                return add_security_headers(response)
             response = await call_next(request)
+            if request.url.path.startswith("/v1/jobs"):
+                response.headers["Cache-Control"] = "no-store"
             principal = state.get("principal")
             should_audit = request.url.path.startswith("/v1/") and (
                 request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 or request.url.path.startswith("/v1/exports/")
+                or request.url.path.startswith("/v1/jobs")
             )
             if principal is not None and should_audit and not is_login:
                 control_plane.record_audit(
                     principal,
                     action=audit_action(request),
-                    outcome=(
-                        "success"
-                        if response.status_code < 400
-                        else "denied"
-                        if response.status_code < 500
-                        else "failure"
-                    ),
+                    outcome=audit_outcome(response.status_code),
                     session_id=state.get("session_id"),
                     resource_type="http_route",
-                    resource_id=request.url.path[:255],
+                    resource_id=(
+                        audit_action(request)
+                        if request.url.path.startswith("/v1/jobs")
+                        else request.url.path[:255]
+                    ),
                     details={"status_code": response.status_code},
                 )
             return add_security_headers(response)
         finally:
             request_auth.reset(context_token)
 
-    @app.exception_handler(AuthenticationError)
-    async def authentication_error(
-        _: Request, exc: AuthenticationError
-    ) -> JSONResponse:
-        return JSONResponse(status_code=401, content={"detail": str(exc)})
-
-    @app.exception_handler(AuthorizationError)
-    async def authorization_error(
-        _: Request, exc: AuthorizationError
-    ) -> JSONResponse:
-        return JSONResponse(status_code=403, content={"detail": str(exc)})
-
-    @app.exception_handler(NotFoundError)
-    async def not_found_error(_: Request, exc: NotFoundError) -> JSONResponse:
-        return JSONResponse(status_code=404, content={"detail": str(exc)})
-
-    @app.exception_handler(ConflictError)
-    async def conflict_error(_: Request, exc: ConflictError) -> JSONResponse:
-        return JSONResponse(status_code=409, content={"detail": str(exc)})
-
-    @app.exception_handler(PolicyDeniedError)
-    async def policy_denied_error(
-        _: Request, exc: PolicyDeniedError
-    ) -> JSONResponse:
-        return JSONResponse(status_code=403, content={"detail": exc.payload()})
-
-    @app.exception_handler(ValueError)
-    async def invalid_request(_: Request, exc: ValueError) -> JSONResponse:
-        return JSONResponse(status_code=422, content={"detail": str(exc)})
-
-    @app.exception_handler(SandboxError)
-    async def provider_error(_: Request, exc: SandboxError) -> JSONResponse:
-        status_code = 504 if exc.code is ErrorCode.TIMEOUT else 502
-        if exc.code in {
-            ErrorCode.BACKEND_NOT_INSTALLED,
-            ErrorCode.CONFIGURATION,
-        }:
-            status_code = 422
-        return JSONResponse(
-            status_code=status_code,
-            content={"detail": provider_error_payload(exc)},
-        )
-
-    @app.exception_handler(Exception)
-    async def unexpected_error(_: Request, __: Exception) -> JSONResponse:
-        return JSONResponse(
-            status_code=500,
-            content={"detail": "Internal control-plane error."},
-        )
+    install_exception_handlers(app)
 
     def current_principal(authorization: str | None) -> Principal:
         state = request_auth.get({})
         if authorization:
-            principal = control_plane.store.authenticate(_bearer(authorization))
+            principal = control_plane.store.authenticate(bearer(authorization))
             state["principal"] = principal
             return principal
         principal = state.get("principal")
@@ -380,6 +388,13 @@ def create_app(
         principal = current_principal(authorization)
         control_plane.require(principal, scope)
         return principal
+
+    if hosted_job_configuration is not None:
+        from .job_api import install_job_routes
+
+        install_job_routes(
+            app, control_plane.store, hosted_job_configuration, authenticate
+        )
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
@@ -728,6 +743,8 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
         values = body.model_dump(exclude={"backend"}, exclude_none=True)
+        if body.network is not None:
+            values["network"] = body.network.to_policy()
         return _sandbox_response(
             control_plane.create_sandbox(
                 principal,
@@ -771,6 +788,44 @@ def create_app(
             execution.pop("response_json", None)
         return detail
 
+    @app.get("/v1/sandboxes/{sandbox_id}/resources")
+    def resource_usage(
+        sandbox_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "usage:read")
+        return control_plane.resource_usage(principal, sandbox_id)
+
+    @app.put("/v1/sandboxes/{sandbox_id}/network")
+    def set_network(
+        sandbox_id: str,
+        body: NetworkPolicyRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:network")
+        return _sandbox_response(
+            control_plane.set_network(principal, sandbox_id, body.to_policy())
+        )
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/attach",
+        operation_id="attach_hosted_sandbox",
+    )
+    async def attach_sandbox(
+        sandbox_id: str,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        if request.query_params or await request.body():
+            # Do not echo rejected provider documents or credential values in
+            # validation responses. The path is the entire attachment request.
+            raise ValueError("Attachment accepts only a hosted sandbox ID.")
+        record = await run_in_threadpool(
+            control_plane.attach_sandbox, principal, sandbox_id
+        )
+        return _sandbox_response(record)
+
     @app.post("/v1/sandboxes/{sandbox_id}/execute")
     def execute(
         sandbox_id: str,
@@ -786,6 +841,21 @@ def create_app(
             language=body.language,
             command=body.command,
             args=body.args,
+            request_id=idempotency_key,
+        )
+
+    @app.post("/v1/sandboxes/{sandbox_id}/agent")
+    def run_agent(
+        sandbox_id: str,
+        body: AgentRequest,
+        authorization: Annotated[str | None, Header()] = None,
+        idempotency_key: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return control_plane.run_agent(
+            principal,
+            sandbox_id,
+            **body.model_dump(),
             request_id=idempotency_key,
         )
 

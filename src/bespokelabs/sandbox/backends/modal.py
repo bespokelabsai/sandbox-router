@@ -2,17 +2,30 @@
 
 from __future__ import annotations
 
+import importlib
 import inspect
+import math
 import pathlib
+import re
+import threading
+import types
+from collections.abc import Callable
+from datetime import datetime
+from typing import Any, TypeVar
 
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
+    ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
+    SandboxError,
     SandboxExecutionError,
+    SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    AppListing,
+    AppStopResult,
     ExposedPort,
     FileInfo,
     NetworkPolicy,
@@ -22,6 +35,15 @@ from bespokelabs.sandbox.types import (
     SandboxSessionState,
     SnapshotInfo,
 )
+
+T = TypeVar("T")
+
+# Sandboxes created without ``app_name`` all share this app.
+DEFAULT_APP_NAME = "sandbox-sdk"
+DEFAULT_APP_TIMEOUT_SECS = 30.0
+
+# ``App.lookup`` also resolves an app *id* on newer SDKs; stop_app takes names only.
+_APP_ID_RE = re.compile(r"ap-[a-zA-Z0-9]{22}")
 
 
 class ModalClient:
@@ -51,7 +73,7 @@ class ModalClient:
     def create(self, config: SandboxConfig) -> ModalSession:
         modal = self._modal
         try:
-            app_name = config.app_name or "sandbox-sdk"
+            app_name = config.app_name or DEFAULT_APP_NAME
             app = modal.App.lookup(app_name, create_if_missing=True)
 
             create_kwargs: dict = {
@@ -123,7 +145,9 @@ class ModalClient:
                 # its labels are that filter, not the sandbox's whole tag set.
                 complete = callable(get_tags)
                 tags = get_tags() if complete else labels
-                own = {str(key): str(value) for key, value in (tags or {}).items()}
+                own = {
+                    str(key): str(value) for key, value in (tags or {}).items()
+                }
                 if any(own.get(key) != value for key, value in labels.items()):
                     continue
                 listings.append(
@@ -133,7 +157,8 @@ class ModalClient:
                         state="running",
                         created_at=None,
                         session_state=SandboxSessionState(
-                            backend="modal", data={"sandbox_id": str(sandbox_id)}
+                            backend="modal",
+                            data={"sandbox_id": str(sandbox_id)},
                         ),
                         labels_complete=complete,
                     )
@@ -146,6 +171,80 @@ class ModalClient:
             ) from exc
         return listings
 
+    def stop_app(
+        self,
+        app_name: str,
+        *,
+        timeout_secs: float = DEFAULT_APP_TIMEOUT_SECS,
+        allow_default_app: bool = False,
+    ) -> AppStopResult:
+        """Stop the app named exactly *app_name*, ending all its sandboxes.
+
+        The app is looked up by name without creating it, so an app that
+        does not exist (or is already stopped) is reported as
+        ``reason="not_found"``.  There is no prefix match and no listing: one
+        call stops at most one app.  The shared default app is refused unless
+        *allow_default_app* is set, and an app id is refused because only a
+        name can be checked against it.
+
+        Uses ``App.stop()`` (modal>=1.6.3), else
+        ``modal.experimental.stop_app`` (modal>=1.2.5); an older SDK raises
+        ``FeatureNotSupportedError``.  The whole call is abandoned after
+        *timeout_secs* with ``SandboxTimeoutError``; the stop may still land.
+        """
+        name = _checked_app_name(app_name, allow_default_app)
+        timeout = _checked_timeout(timeout_secs, "stop_app")
+        modal = self._modal
+        lookup = getattr(getattr(modal, "App", None), "lookup", None)
+        legacy_stop = _experimental_stop_app(modal)
+        if not callable(lookup) or not (
+            callable(getattr(modal.App, "stop", None)) or callable(legacy_stop)
+        ):
+            raise FeatureNotSupportedError(
+                "Stopping a Modal app needs modal>=1.2.5 "
+                "(App.stop or modal.experimental.stop_app); upgrade modal",
+                backend="modal",
+                op="stop_app",
+            )
+        return _call_bounded(
+            lambda: _stop_app_by_name(modal, name, legacy_stop),
+            timeout_secs=timeout,
+            op="stop_app",
+            outcome=ErrorOutcome.UNKNOWN,
+        )
+
+    def list_apps(
+        self, *, timeout_secs: float = DEFAULT_APP_TIMEOUT_SECS
+    ) -> list[AppListing]:
+        """Every app in the configured Modal environment that is not stopped.
+
+        Uses ``Environment.from_context().apps.list()`` and ``App.info()``
+        (modal>=1.6.0; one extra call per app before 1.6.3); an older SDK
+        raises ``FeatureNotSupportedError``.  The list covers every app the
+        credentials can see.  Any failure raises instead of returning part
+        of the list.
+        """
+        timeout = _checked_timeout(timeout_secs, "list_apps")
+        modal = self._modal
+        environment = getattr(modal, "Environment", None)
+        if not (
+            callable(getattr(environment, "from_context", None))
+            and hasattr(environment, "apps")
+            and callable(getattr(getattr(modal, "App", None), "info", None))
+        ):
+            raise FeatureNotSupportedError(
+                "Listing Modal apps needs modal>=1.6.0 "
+                "(Environment.apps.list and App.info); upgrade modal",
+                backend="modal",
+                op="list_apps",
+            )
+        return _call_bounded(
+            lambda: _list_apps(modal),
+            timeout_secs=timeout,
+            op="list_apps",
+            outcome=ErrorOutcome.FAILED,
+        )
+
     def resume(self, data: dict) -> ModalSession:
         try:
             sandbox = self._modal.Sandbox.from_id(data["sandbox_id"])
@@ -154,6 +253,211 @@ class ModalClient:
                 f"Cannot resume Modal sandbox '{data.get('sandbox_id')}': {exc}"
             ) from exc
         return ModalSession(sandbox=sandbox)
+
+
+def _checked_app_name(app_name: object, allow_default_app: bool) -> str:
+    """Return *app_name* if it names exactly one app this call may stop."""
+    if (
+        not isinstance(app_name, str)
+        or not app_name
+        or app_name.strip() != app_name
+    ):
+        raise SandboxConfigurationError(
+            "stop_app needs the app's exact, non-empty name",
+            backend="modal",
+            op="stop_app",
+        )
+    if _APP_ID_RE.fullmatch(app_name):
+        raise SandboxConfigurationError(
+            "stop_app takes an app name, not an app id",
+            backend="modal",
+            op="stop_app",
+        )
+    if app_name == DEFAULT_APP_NAME and not allow_default_app:
+        raise SandboxConfigurationError(
+            f"'{DEFAULT_APP_NAME}' is the default app shared by every sandbox "
+            "created without app_name; pass allow_default_app=True to stop "
+            "them all",
+            backend="modal",
+            op="stop_app",
+        )
+    return app_name
+
+
+def _checked_timeout(timeout_secs: object, op: str) -> float:
+    if (
+        isinstance(timeout_secs, bool)
+        or not isinstance(timeout_secs, (int, float))
+        or not math.isfinite(timeout_secs)
+        or timeout_secs <= 0
+    ):
+        raise SandboxConfigurationError(
+            "timeout_secs must be a finite number greater than 0",
+            backend="modal",
+            op=op,
+        )
+    return float(timeout_secs)
+
+
+def _experimental_stop_app(modal: object) -> Callable[[str], object] | None:
+    """``modal.experimental.stop_app``, the stop call before ``App.stop``."""
+    experimental = getattr(modal, "experimental", None)
+    if experimental is None and isinstance(modal, types.ModuleType):
+        # Older SDKs do not import the submodule with the package.
+        try:
+            experimental = importlib.import_module(
+                f"{modal.__name__}.experimental"
+            )
+        except Exception:
+            return None
+    return getattr(experimental, "stop_app", None)
+
+
+def _not_found_errors(modal: object) -> tuple[type[BaseException], ...]:
+    error = getattr(getattr(modal, "exception", None), "NotFoundError", None)
+    if isinstance(error, type) and issubclass(error, BaseException):
+        return (error,)
+    return ()
+
+
+def _stop_app_by_name(
+    modal: Any, app_name: str, legacy_stop: Callable[[str], object] | None
+) -> AppStopResult:
+    """Look *app_name* up without creating it, then stop that one app."""
+    not_found = _not_found_errors(modal)
+    absent = AppStopResult(app_name=app_name, stopped=False, reason="not_found")
+    try:
+        app = modal.App.lookup(app_name, create_if_missing=False)
+    except not_found:
+        return absent
+    except Exception as exc:
+        raise SandboxExecutionError(
+            f"Modal app lookup failed: {exc}", backend="modal", op="stop_app"
+        ) from exc
+    stop = getattr(app, "stop", None)
+    try:
+        if callable(stop):
+            stop()
+        elif legacy_stop is not None:
+            legacy_stop(app_name)
+        else:
+            raise FeatureNotSupportedError(
+                "This Modal SDK cannot stop an app; upgrade modal",
+                backend="modal",
+                op="stop_app",
+            )
+    except FeatureNotSupportedError:
+        raise
+    except not_found:
+        # Stopped by someone else between the lookup and the stop.
+        return absent
+    except Exception as exc:
+        # The request may have reached Modal before it failed.
+        raise SandboxExecutionError(
+            f"Modal app stop failed: {exc}",
+            backend="modal",
+            op="stop_app",
+            outcome=ErrorOutcome.UNKNOWN,
+        ) from exc
+    app_id = getattr(app, "app_id", None)
+    return AppStopResult(
+        app_name=app_name,
+        stopped=True,
+        app_id=str(app_id) if app_id else None,
+    )
+
+
+def _list_apps(modal: Any) -> list[AppListing]:
+    try:
+        listings: list[AppListing] = []
+        for app in modal.Environment.from_context().apps.list():
+            app_id = getattr(app, "app_id", None)
+            if not app_id:
+                raise SandboxExecutionError(
+                    "Modal listed an app without an id.",
+                    backend="modal",
+                    op="list_apps",
+                )
+            lifecycle = app.info().lifecycle
+            state = getattr(lifecycle, "state", None)
+            state = getattr(state, "value", state)
+            # The SDK's listing normally leaves stopped apps out already.
+            if isinstance(state, str) and state.lower() == "stopped":
+                continue
+            name = getattr(app, "name", None) or getattr(
+                app, "description", None
+            )
+            listings.append(
+                AppListing(
+                    name=str(name) if name else None,
+                    app_id=str(app_id),
+                    state=str(state) if state else None,
+                    created_at=_known_time(
+                        getattr(lifecycle, "created_at", None)
+                    ),
+                )
+            )
+    except SandboxExecutionError:
+        raise
+    except Exception as exc:
+        raise SandboxExecutionError(
+            f"Modal app list failed: {exc}", backend="modal", op="list_apps"
+        ) from exc
+    return listings
+
+
+def _known_time(value: object) -> datetime | None:
+    """Return a timezone-aware time after the epoch, else ``None``.
+
+    A creation time the server left unset arrives as the epoch itself; that
+    is an unknown age, not a very old app.
+    """
+    if not isinstance(value, datetime) or value.tzinfo is None:
+        return None
+    return value if value.timestamp() > 0 else None
+
+
+def _call_bounded(
+    call: Callable[[], T],
+    *,
+    timeout_secs: float,
+    op: str,
+    outcome: ErrorOutcome,
+) -> T:
+    """Run *call* in a daemon thread and give up after *timeout_secs*.
+
+    The SDK's own calls take no deadline, so the bound is enforced here.  A
+    thread still running past it is abandoned; it can only finish *call*.
+    """
+    result: dict[str, Any] = {}
+
+    def target() -> None:
+        try:
+            result["value"] = call()
+        except BaseException as exc:
+            result["error"] = exc
+
+    worker = threading.Thread(target=target, name=f"modal-{op}", daemon=True)
+    worker.start()
+    worker.join(timeout_secs)
+    if worker.is_alive():
+        raise SandboxTimeoutError(
+            f"Modal {op} did not finish within {timeout_secs:g}s",
+            backend="modal",
+            op=op,
+            outcome=outcome,
+        )
+    error = result.get("error")
+    if isinstance(error, Exception):
+        raise error
+    if error is not None:
+        raise SandboxExecutionError(
+            f"Modal {op} was interrupted: {type(error).__name__}",
+            backend="modal",
+            op=op,
+            outcome=outcome,
+        )
+    return result["value"]
 
 
 def _image_from_dockerfile(modal: object, config: SandboxConfig) -> object:
@@ -223,14 +527,34 @@ def _network_kwargs(policy: NetworkPolicy | None) -> dict:
 class ModalSession:
     """One live Modal sandbox."""
 
-    def __init__(self, *, sandbox: object) -> None:
+    def __init__(
+        self, *, sandbox: object, owned_client: object | None = None
+    ) -> None:
         self._sandbox: object = sandbox
+        # Only hosted reconnect's explicit factory client is owned. Native SDK
+        # sessions (including implicit/shared clients) retain legacy behavior.
+        self._owned_client = owned_client
+        # Custody can be consumed, but a hosted handle must never fall back to
+        # legacy exception-swallowing semantics after transport disposal.
+        self._hosted_strict = owned_client is not None
+        self._owned_client_lock = threading.Lock()
+        # One immutable local cache-publication claim for this hosted wrapper.
+        # Never clear it on transfer/disposal: aliases must not be republished.
+        self._attachment_custody: object | None = None
 
     @property
     def provider_resource_id(self) -> str | None:
         """Return the Modal sandbox object ID while it is attached."""
         value = getattr(self._sandbox, "object_id", None)
         return str(value) if value is not None else None
+
+    @property
+    def native(self) -> Any:
+        """Return the ``modal.Sandbox`` object.
+
+        Not portable: see ``Sandbox.native``.
+        """
+        return self._sandbox
 
     def execute_code(
         self, code: str, language: str = "python"
@@ -394,7 +718,65 @@ class ModalSession:
     def session_state(self) -> dict:
         return {"sandbox_id": self._sandbox.object_id}
 
+    def _claim_attachment_custody(self, custody: object) -> bool:
+        """Claim one cache publication, not provider ownership/delete rights."""
+        with self._owned_client_lock:
+            if not self._hosted_strict:
+                return True
+            if self._owned_client is None:
+                return False
+            if self._attachment_custody is None:
+                self._attachment_custody = custody
+            return self._attachment_custody is custody
+
+    def _release_owned_client(
+        self, *, custody: object | None = None, unclaimed_only: bool = False
+    ) -> None:
+        """Release local custody only; never delete a provider resource.
+
+        Rejected reconnects may dispose only unclaimed clients. Published cache
+        custody must match its immutable claim, even after cache displacement.
+        Direct session/service owners retain the existing no-argument disposal.
+        """
+        with self._owned_client_lock:
+            if custody is not None and self._attachment_custody is not custody:
+                return
+            if unclaimed_only and self._attachment_custody is not None:
+                return
+            client, self._owned_client = self._owned_client, None
+        if client is not None:
+            try:
+                client.__exit__(None, None, None)
+            except Exception:
+                # Transport cleanup cannot change a confirmed provider outcome
+                # or expose credentials. Consume ownership even if exit fails.
+                pass
+
     def destroy(self) -> None:
+        if self._hosted_strict:
+            if self._sandbox is None:
+                # A prior confirmed termination stays idempotent after disposal.
+                return
+            if self._owned_client is not None:
+                try:
+                    self._sandbox.terminate()
+                except Exception:
+                    # Keep owned transport for an explicit retry until disposed.
+                    # Raise outside the handler so SDK text is not chained.
+                    pass
+                else:
+                    self._sandbox = None
+                    self._release_owned_client()
+                    return
+            # A released hosted client is not a native/shared session. Refuse
+            # without an RPC, rather than silently claiming cloud termination.
+            raise SandboxError(
+                "Modal sandbox termination could not be confirmed.",
+                backend="modal",
+                op="destroy",
+                outcome=ErrorOutcome.UNKNOWN,
+            )
+        # Preserve native/default SDK cleanup semantics for unowned clients.
         try:
             if self._sandbox:
                 self._sandbox.terminate()
