@@ -6,12 +6,16 @@ import ipaddress
 import json
 import math
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-from typing import Any, Literal
+from typing import Any, Literal, TypeAlias
 
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+
+# Synchronous callbacks; arguments and results use Monty-supported values.
+ExternalFunctions: TypeAlias = Mapping[str, Callable[..., Any]]
 
 NetworkMode = Literal["public", "none", "allowlist"]
 
@@ -396,7 +400,7 @@ class JobSpec:
 
       - command: an argv list (run without a shell) or a shell string (run
         with ``sh -c``).
-      - image: the container image the job runs in.
+      - image: the container image the job runs in (none for a script job).
       - env_vars: literal values exported for the command only.  Names must
         be valid shell identifiers.
       - timeout_secs: the command's own run-time limit.

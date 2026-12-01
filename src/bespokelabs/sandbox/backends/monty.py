@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import math
 import posixpath
 import threading
@@ -9,6 +10,7 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from bespokelabs.sandbox._callbacks import CallbackScope
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     FeatureNotSupportedError,
@@ -18,6 +20,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
 )
 from bespokelabs.sandbox.types import (
+    ExternalFunctions,
     FileInfo,
     SandboxConfig,
     SandboxResult,
@@ -119,7 +122,7 @@ class MontyClient:
 class MontySession:
     """Stateful Python execution, serialized across SDK worker threads.
 
-    No host callbacks, mounts, packages or ambient environment are exposed.
+    Only per-execution callbacks are exposed; no mounts or ambient environment.
     The pool belongs to this session, including for SandboxClient.create().
     """
 
@@ -189,8 +192,24 @@ class MontySession:
             )
 
     def execute_code(
-        self, code: str, language: str = "python"
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult:
+        if external_functions is not None:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                raise SandboxConfigurationError(
+                    "Use AsyncSandbox.execute_code for host callbacks from "
+                    "an event loop",
+                    backend="monty",
+                    op="exec",
+                )
         with self._lock:
             self._check_alive()
             if language not in {"python", "python3"}:
@@ -200,6 +219,11 @@ class MontySession:
             collector = self._sdk.CollectStreams(max_bytes=self._max_output)
             error = ""
             exit_code = 0
+            scope = (
+                CallbackScope(external_functions)
+                if external_functions is not None
+                else None
+            )
             try:
                 # Ignore the trailing expression value: the public contract
                 # returns printed stdout, also used by return_type=.
@@ -208,6 +232,7 @@ class MontySession:
                     os=self._fs,
                     cwd=self._workdir,
                     print_callback=collector,
+                    external_lookup=scope.functions if scope else None,
                 )
             except (
                 self._sdk.MontySyntaxError,
@@ -220,7 +245,15 @@ class MontySession:
                 exit_code = 124 if isinstance(inner, TimeoutError) else 1
                 # Heap and output-cap errors are indistinguishable. Discard
                 # conservatively, including explicit guest MemoryError.
-                if isinstance(inner, (TimeoutError, MemoryError)):
+                suspension_limit = (
+                    isinstance(inner, RuntimeError)
+                    and str(inner).startswith("suspension limit ")
+                    and str(inner).endswith(" exceeded")
+                )
+                if (
+                    isinstance(inner, (TimeoutError, MemoryError))
+                    or suspension_limit
+                ):
                     self.destroy()
             except self._sdk.MontyCrashedError as exc:
                 error = str(exc)
@@ -233,6 +266,13 @@ class MontySession:
                     backend="monty",
                     op="exec",
                 ) from exc
+            except BaseException:
+                # Host interruption can leave a suspended feed. Do not reuse it.
+                self.destroy()
+                raise
+            finally:
+                if scope is not None:
+                    scope.close()
             stdout = "".join(
                 text for stream, text in collector.output if stream == "stdout"
             )

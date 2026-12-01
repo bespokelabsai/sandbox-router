@@ -468,6 +468,11 @@ def _normalize_expiration(value: str | None) -> str | None:
     return parsed.astimezone(timezone.utc).isoformat()
 
 
+def api_key_digest(pepper: bytes, secret: str) -> str:
+    """Keyed digest under which an API key is stored, for every store."""
+    return hmac.new(pepper, secret.encode(), hashlib.sha256).hexdigest()
+
+
 def _parse_time_bound(value: str | None, name: str) -> datetime | None:
     if value is None:
         return None
@@ -573,6 +578,32 @@ class SQLiteStore:
             "name": name,
             "created_at": created_at,
         }
+
+    def ensure_organization(self, name: str) -> dict[str, str]:
+        """Return the oldest organization with this name, creating it if absent."""
+        name = name.strip()
+        if not name:
+            raise ValueError("organization name must not be empty")
+        with self._connect() as connection:
+            # Take the write lock first so two callers cannot both insert.
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT id, name, created_at FROM organizations "
+                "WHERE name = ? ORDER BY created_at, id LIMIT 1",
+                (name,),
+            ).fetchone()
+            if row is not None:
+                return dict(row)
+            organization = {
+                "id": _id("org"),
+                "name": name,
+                "created_at": _now(),
+            }
+            connection.execute(
+                "INSERT INTO organizations(id, name, created_at) VALUES (?, ?, ?)",
+                tuple(organization.values()),
+            )
+        return organization
 
     def issue_api_key(
         self,
@@ -3111,9 +3142,7 @@ class SQLiteStore:
         )
 
     def _digest(self, secret: str) -> str:
-        return hmac.new(
-            self._pepper, secret.encode(), hashlib.sha256
-        ).hexdigest()
+        return api_key_digest(self._pepper, secret)
 
     def _session_csrf_value(self, session_id: str) -> str:
         digest = hmac.new(

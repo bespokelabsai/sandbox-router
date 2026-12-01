@@ -137,6 +137,12 @@ the platform enforces even while the machine sleeps. Without one, a boxd
 machine lives until `destroy()`, and hibernates after 4 hours without network
 traffic.
 
+On Maritime, an explicit `timeout_secs` selects the ephemeral API, with a
+whole-minute lifetime rounded up and clamped to 5 minutes–24 hours. Commands
+keep their separate timeout (capped at an hour). Omitted values request no
+lifetime timer. The ephemeral API also expires idle sandboxes after five
+minutes by default; see the [Maritime guide](BACKENDS.md#maritime-cloud-microvms).
+
 Constructing a `Sandbox` creates the underlying sandbox immediately. To launch
 many sandboxes on one backend, or to use `async`/`await`, see
 [Reusing a client across many sandboxes](#reusing-a-client-across-many-sandboxes)
@@ -183,6 +189,96 @@ By default, inspect `exit_code` on the returned `SandboxResult`; a nonzero
 exit is not uniformly converted into an exception. Local, Safehouse, Docker,
 and Ray return exit code `124` on execution timeout. Provider/transport
 failures can instead raise `SandboxError` subclasses.
+
+### Monty host callbacks
+
+Supply `external_functions: ExternalFunctions | None` to a local Monty
+`execute_code` call. `ExternalFunctions` is exported from `bespokelabs.sandbox`
+and is a `Mapping[str, Callable[..., Any]]` of **synchronous** callbacks.
+Names must be Python identifiers and values must be callable.
+
+```python
+from bespokelabs.sandbox import ExternalFunctions, Sandbox
+
+# This function runs on the host. A model client and credentials can stay here.
+def ask(trace: str, questions: dict[str, str]) -> dict[str, float]:
+    return {key: 0.9 if "failure" in trace.lower() else 0.1 for key in questions}
+
+functions: ExternalFunctions = {"ask": ask}
+with Sandbox("monty") as sb:
+    result = sb.execute_code(
+        'scores = ask("failure", {"failure": "Did it fail?"})\n'
+        'print(scores["failure"] > 0.7)',
+        external_functions=functions,
+    )
+    assert result.stdout == "True\n"
+```
+
+Guest code continues to run in the Monty worker. The adapter supplies only the
+registered callbacks through Monty's `external_lookup`; it never evaluates guest
+code on the host or looks up names in host globals. Arguments (including keyword
+arguments) and results cross Monty's value boundary; plain dictionaries, lists,
+strings and numbers work. Only data you intend to share should be returned.
+The callbacks' host globals, closures, filesystem and environment are not made
+available to guest code. A callback itself runs with the host's authority, so
+validate its inputs and keep credentials out of its results and error messages.
+
+Registration is copied for each execution and released on completion or failure.
+Previously saved guest aliases, containers and default arguments can retain a
+function *name*, but cannot call it in a later execution unless that name is
+registered again. Re-registering a name targets the new callback. Other sandboxes
+have independent registrations. Names already defined by guest code or builtins
+are not overridden by `external_lookup`. Omitting callbacks preserves normal
+execution and guest state. Printed output and `return_type=` work as usual.
+
+**Async and cancellation:** `AsyncSandbox.execute_code` accepts the same
+synchronous callbacks and runs them in its worker thread, away from the event
+loop. Coroutine functions (including async callable objects) are rejected with
+`SandboxConfigurationError`. A callback returning an awaitable produces a guest
+`TypeError`; native coroutine results are closed without being scheduled or left
+unawaited. Other awaitables are not driven or cancelled by this package. Use the
+async sandbox wrapper when calling from an event loop: the synchronous API rejects
+callback registration on a running event-loop thread.
+
+Cancelling the async task revokes its registrations, preventing subsequent host
+callback invocations. It cannot interrupt a callback already acquired by the
+worker, undo host side effects, or stop the execution thread. The guest may
+continue after that callback returns, including catching the expired-registration
+error. The session stays serialized: another execution, `destroy()`, or context
+exit waits for the current execution to finish. Always bound host work yourself;
+a callback that never returns can also prevent cleanup from completing.
+
+**Errors, limits and cleanup:** ordinary callback exceptions become guest
+exceptions and can be caught by guest code. Uncaught exceptions produce
+`SandboxResult(exit_code=1, stderr=...)` with a guest traceback; Monty can normalize
+unsupported exception types to `RuntimeError`. Error messages cross the boundary,
+but host tracebacks do not. An uncaught `TimeoutError` (including from a callback)
+returns 124; an uncaught timeout or `MemoryError`, an exhausted suspension budget,
+or a worker crash discards the session. Ordinary errors leave it reusable.
+Host-side interruption while driving the worker also closes the session.
+Callback registration is released in all of these cases; context exit or
+`destroy()` closes the worker pool.
+
+Guest `timeout_secs`, memory, output and suspension limits **do not bound arbitrary
+host callback work**. Host calls can outlast guest timeouts. Callbacks must enforce
+their own request deadlines, input/output sizes, call/token/cost budgets and,
+when needed, cooperative cancellation. Budgets should continue rejecting calls
+after exhaustion even if the guest catches the exception. Application model
+clients and budget policies belong in your application, not in this package.
+Callbacks should not re-enter or destroy the same sandbox while it is executing.
+
+Other backends and `RemoteSandbox` reject `external_functions` with
+`FeatureNotSupportedError`, including an empty mapping. Callables are never
+serialized or sent over HTTP. The HTTP execute schema rejects unknown fields,
+including `external_functions` and `external_lookup`, with 422. Persistent
+`backend_options` cannot register callbacks.
+
+Run [the deterministic example](../examples/monty_host_callbacks.py) with
+`python examples/monty_host_callbacks.py` after installing the Monty extra. It
+uses loops and conditional follow-up calls with an application-owned call budget,
+without API keys or model charges. See also Monty's
+[host functions](https://pydantic.dev/docs/monty/concepts/host-functions/) and
+[value conversion rules](https://pydantic.dev/docs/monty/limitations/host-values/).
 
 ### Running Shell Commands
 
@@ -493,7 +589,7 @@ with Sandbox("docker") as sb:
 | `docker` | docker SDK `Container` |
 | `ray` | Ray actor handle |
 | `boxd` | The authenticated `boxd` client; pass `sb.provider_resource_id` as the machine id to `client.machines.*` |
-| `runpod`, `monty`, `local`, `safehouse` | Raises `FeatureNotSupportedError` (no provider object) |
+| `runpod`, `maritime`, `monty`, `local`, `safehouse` | Raises `FeatureNotSupportedError` (no provider object) |
 
 Code that uses `native` only works on one backend, and the object's type
 follows the provider SDK version you have installed. Keep ending the sandbox
@@ -528,7 +624,7 @@ Resume skips preset setup and workspace materialization. Provider credentials
 must be available in the resuming process; host-directory sessions require the
 same accessible directory. Session state is not a complete configuration or
 usage checkpoint: wrapper configuration and cumulative agent usage reset on
-resume. Local, Safehouse, and boxd state include the supplied environment
+resume. Local, Safehouse, boxd, and Maritime state include the supplied environment
 overlay, which may contain secrets. Resuming a boxd machine that is in standby,
 hibernated, or stopped wakes it first. Both attached handles refer to the same resource, so
 destroying either affects the other.
@@ -542,13 +638,15 @@ destroying either affects the other.
 | Daytona | sandbox id (`client.get`) | `sandbox_id`, `workdir` (when set) |
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |
 | boxd | machine id (`machines.get`) | `machine_id`, workdir, env vars, org |
+| Maritime | sandbox id (`GET /v1/sandboxes/{id}`) | `sandbox_id`, workdir, env vars, command timeout |
 | Local, Safehouse | host workdir | `workdir`, env overlay |
 | Ray | — (not supported) | raises `FeatureNotSupportedError` |
 
 ### Listing sandboxes by label
 
 `SandboxClient.list_sandboxes(labels)` returns the sandboxes that carry *all*
-of the given labels, on Daytona (resource labels) and Modal (sandbox tags).
+of the given labels, on Daytona (resource labels), Modal (sandbox tags),
+and Maritime (sandbox metadata).
 Each `SandboxListing` has the provider id, the sandbox's own labels, the raw
 provider state, the creation time when the provider reports one (`None` on
 Modal), and a `session_state` to pass to `resume()`, for example to destroy a
@@ -566,6 +664,13 @@ lists sandboxes in any state (a stopped one's session can be destroyed, not run
 in, until it is started); Modal lists running ones only. On a Modal SDK that
 cannot read tags back, `labels` is only the matched filter and
 `labels_complete` is `False`. Other backends raise `FeatureNotSupportedError`.
+
+Maritime lists live sandboxes, including paused ones, matching labels set via
+`backend_options={"metadata": {...}}`. Its reserved `bespokelabs_session`
+metadata restores workdir, environment and command timeout when a listing is
+resumed by a new client. This entry contains environment values and must be
+protected like session state; it is not exposed as a listing label. Legacy
+sandboxes without it require explicit session state to recover custom settings.
 
 Tensorlake sandboxes have no labels or tags, and its SDK lists a whole project
 without a filter. The one caller-chosen value a sandbox carries is its name, so
@@ -710,7 +815,10 @@ on the event loop and accepts a coroutine `on_poll`.
 `failed`, `cancelled` or `unknown`. `succeeded` and `failed` normally come from the
 command's own exit code (`reason="timeout"` when `timeout_secs` stopped it);
 Cloud Batch can also fail a job whose command never ran, with
-`exit_code=None` and `reason="batch_failed"`.
+`exit_code=None` and `reason="batch_failed"`, or one of two more specific
+reasons when Batch names the cause: `"quota_exceeded"` (the project's quota
+does not cover the VMs) and `"capacity_unavailable"` (the zone has no such
+VMs to give right now, a stock-out). See "Capacity failures" below.
 `unknown` is terminal and means the outcome can no longer be established: the
 Batch job is gone (`reason="job_not_found"`). It is never reported as success.
 `JobStatus.done` is true for every terminal state; `started_at` /
@@ -725,7 +833,7 @@ seen, failed reads are retried with backoff (capped at 60s) until the deadline. 
 authentication and not-installed errors raise at once.
 
 **How a Batch job runs.** `SandboxClient("gcp_batch")` runs each job as a Batch
-job with one container task; interactive `Sandbox("gcp_batch")` raises
+job with one task (or `task_count` tasks), a container by default; interactive `Sandbox("gcp_batch")` raises
 `FeatureNotSupportedError`. The job id is the job's resource name,
 `projects/<project>/locations/<region>/jobs/<id>`. `image` is any container
 URI the VMs can pull (e.g. Artifact Registry); `cpu` / `memory_mb` become the
@@ -761,6 +869,135 @@ the task's exit, or the job-level cause when no task exited); the key is
 absent when Batch has given none, so read it with `details.get("message")`. Files reach the job through the
 image or Cloud Storage. Credentials are Application Default Credentials.
 
+**Multi-task jobs.** `task_count` runs the same command as that many tasks
+of one Batch job, and `parallelism` caps how many run at once:
+
+```python
+job_id = client.submit_job(JobSpec(
+    command='python -m worker --shard "$BATCH_TASK_INDEX" --of "$BATCH_TASK_COUNT"',
+    image="us-docker.pkg.dev/example-project/repo/worker:1",
+    backend_options={"task_count": 20, "parallelism": 5},
+))
+status = client.wait_job(job_id)
+tasks = status.details["tasks"]
+print(tasks["succeeded"], tasks["failed"], tasks["other"])
+for failure in tasks["failures"]:
+    print(failure["index"], failure["exit_code"], failure["reason"])
+```
+
+- `task_count` is an integer from 1 (the default) to 10,000
+  (`gcp_batch.MAX_TASK_COUNT`). `parallelism` is an integer from 1 to
+  `task_count`, at most 5,000 (`gcp_batch.MAX_PARALLELISM`); left out, Batch
+  runs as many tasks at once as it can. Both are rejected with
+  `SandboxConfigurationError` otherwise.
+- Batch itself tells each task which one it is: the environment variable
+  `BATCH_TASK_INDEX` is the task's 0-based index and `BATCH_TASK_COUNT` the
+  number of tasks. This SDK adds no variable of its own. `cpu`, `memory_mb`,
+  `timeout_secs` and `max_retry_count` apply to each task.
+- `JobStatus.state` stays the Batch job's state. For a job with more than one
+  task, a status read after the job left `pending` also carries
+  `details["tasks"]`:
+
+  ```python
+  {
+      "count": 20,       # tasks in the job
+      "succeeded": 17,
+      "failed": 2,
+      "other": 1,        # pending, running, never run, or not listed yet
+      "failures": [      # by task index, at most 20 (MAX_TASK_FAILURES)
+          {"index": 3, "exit_code": 2, "reason": "exit_code"},
+          {"index": 11, "exit_code": None, "reason": "capacity_unavailable"},
+      ],
+      "truncated": False,  # True when more failed than are listed
+  }
+  ```
+
+  Each failure's `reason` is one of the job-level failure reasons
+  (`exit_code`, `timeout`, `vm_preempted`, ..., `batch_failed`,
+  `quota_exceeded`, `capacity_unavailable`); the provider's message is not
+  repeated per task. For a failed job, `exit_code`, `reason` and
+  `details["message"]` describe the failed task with the lowest index;
+  `started_at` is when the first task started and `finished_at`, once the job
+  is terminal, when the last one finished. A succeeded job has `exit_code=0`.
+- A status read lists every task of the job, page by page (it asks Batch
+  for 1,000 tasks per page), so it costs more API calls the more tasks the
+  job has. A job that was not created by this SDK and
+  has more than 10,000 tasks is counted up to that many, with
+  `truncated=True`.
+- A job with `task_count` absent or 1 has no `details["tasks"]`; its status is
+  exactly what it was before these options existed. `job_logs` returns the
+  job's log lines whichever task wrote them.
+
+**Capacity failures.** A job that fails before any task exits has
+`exit_code=None`. Its `reason` is:
+
+| `reason` | Meaning | What usually helps |
+|---|---|---|
+| `quota_exceeded` | The project's quota (CPUs, GPUs, disk, ...) in the region does not cover the job's VMs | Another region or project, a smaller request, or a quota increase; retrying the same request fails the same way |
+| `capacity_unavailable` | The zone could not provide the VMs right now (a stock-out), although quota allows them | Another zone or region (`allowed_locations`, `region`), another machine type or provisioning model, or a later retry |
+| `batch_failed` | Any other cause (image pull, permissions, an invalid VM setting, ...), and every case Batch did not label | Read `details["message"]` |
+
+The two capacity reasons are derived from the error codes Batch and Compute
+Engine put in the job's and the task's newest status events
+(`CODE_GCE_QUOTA_EXCEEDED`, `QUOTA_EXCEEDED`;
+`CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED`, `ZONE_RESOURCE_POOL_EXHAUSTED`,
+`STOCKOUT`) and from Compute Engine's fixed wording for them. The reason is
+one of these fixed values and never the provider's text, which stays in
+`details["message"]`. Batch does not always fail such a job: it can keep it
+`pending` while it waits for quota or capacity, and a pending job has no
+reason. A task that did exit keeps its exit-code reason whatever the events
+say.
+
+**Secrets, scripts and VM settings.** These are `backend_options` too:
+
+```python
+client.submit_job(JobSpec(
+    command="#!/bin/bash\nset -euo pipefail\n/opt/worker/run.sh\n",
+    env_vars={"MODE": "fast"},
+    disk_mb=200 * 1024,
+    labels={"team": "evals"},                       # job and VMs
+    backend_options={
+        "runnable": "script",                       # no image: runs on the VM
+        "secret_env_vars": {
+            "API_KEY": "projects/example-project/secrets/api-key/versions/latest",
+        },
+        "boot_disk_image": "projects/example-project/global/images/worker-image",
+        "boot_disk_type": "pd-balanced",
+        "machine_type": "g2-standard-8",
+        "install_gpu_drivers": True,
+        "block_project_ssh_keys": True,
+        "instance_labels": {"pool": "gpu"},         # VMs only
+        "service_account": "worker@example-project.iam.gserviceaccount.com",
+    },
+))
+```
+
+- `secret_env_vars` maps a variable name to a Secret Manager secret version,
+  `projects/<project>/secrets/<name>/versions/<version>` (a number, `latest`
+  or an alias). The job spec carries the reference and Batch reads the value
+  on the VM, so the value is never in the job, this SDK's errors, or
+  `JobStatus`. The VMs' service account needs
+  `roles/secretmanager.secretAccessor` on the secret. A name may not also be
+  in `env_vars`, and a malformed reference is rejected without being echoed.
+- `runnable="script"` runs `command` (a string, the script text) as a Batch
+  script runnable on the VM itself instead of in a container. Start it with a
+  shebang such as `#!/bin/bash`; without one Batch uses `/bin/sh`. A job has
+  exactly one of an `image` or `runnable="script"`: a script job with an
+  `image`, an argv-list `command`, `workdir`, `container_options` or
+  `allow_internet=False` (a container-only network block) is rejected. The
+  script runs with the VM's service account and outside any container.
+- `boot_disk_image` and `boot_disk_type` set the boot disk's image (a Batch
+  image name such as `batch-debian`, or
+  `projects/<project>/global/images/<image>`) and type (`pd-standard`,
+  `pd-balanced`, `pd-ssd`, ...); `disk_mb` stays its size, and either works
+  without it.
+- `install_gpu_drivers` defaults to whether `gpu` is set. `True` without `gpu`
+  needs an accelerator-optimized `machine_type` (A2, A3, A4, G2 or G4), whose
+  VMs carry their GPUs; `False` with `gpu` skips the install for an image that
+  ships its own drivers.
+- `instance_labels` are added to the VMs only. `labels` still go on both the
+  job and the VMs, so a key in both sets (after coercion) is rejected.
+
 | `backend_options` key | Meaning |
 |---|---|
 | `project`, `region` | Where to submit (else `GOOGLE_CLOUD_PROJECT`, and `GOOGLE_CLOUD_REGION` or `CLOUDSDK_COMPUTE_REGION`) |
@@ -770,9 +1007,17 @@ image or Cloud Storage. Credentials are Application Default Credentials.
 | `network`, `subnetwork` | VPC network and subnetwork for the VMs (`projects/<p>/global/networks/<n>`, `projects/<p>/regions/<r>/subnetworks/<s>`) |
 | `no_external_ip` | `True` gives the VMs no external IP; the subnet then needs Private Google Access (Artifact Registry, GCS) or Cloud NAT |
 | `machine_type` | Overrides the chosen machine type |
+| `runnable` | `container` (default) or `script`: run `command` as a script on the VM, with no `image` |
+| `secret_env_vars` | `{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`: environment variables Batch reads from Secret Manager |
+| `boot_disk_image`, `boot_disk_type` | Boot disk image and type, e.g. a custom VM image and `pd-balanced` |
+| `install_gpu_drivers` | Whether Batch installs GPU drivers (default: whether `gpu` is set); `True` without `gpu` needs an accelerator-optimized `machine_type` |
+| `block_project_ssh_keys` | `True` keeps project-wide SSH keys off the VMs |
+| `instance_labels` | Labels for the VMs only, on top of `labels` |
 | `provisioning_model` | `STANDARD`, `SPOT`, `PREEMPTIBLE` or `FLEX_START` |
 | `allowed_locations` | e.g. `["zones/us-central1-a"]` |
 | `max_retry_count` | Task retries (default 0) |
+| `task_count` | Number of tasks, 1 (default) to 10,000; each gets its index in Batch's `BATCH_TASK_INDEX` |
+| `parallelism` | Most tasks running at once, 1 to `task_count` (at most 5,000); default: Batch's own |
 | `container_options` | Extra `docker run` options |
 | `gpu_driver_version` | GPU driver version for Batch to install |
 | `job_id`, `job_id_prefix` | Explicit Batch job id, or its prefix (default `job`) |
@@ -793,7 +1038,11 @@ sb2 = Sandbox("tensorlake", snapshot_id=snap.snapshot_id)
 | Tensorlake | Yes (filesystem + memory) |
 | Modal | Yes (filesystem) |
 | boxd | Yes (memory and disk, running processes included) |
+| Maritime | Yes (disk, as a named snapshot) |
 | Daytona, E2B, Local, Ray, RunPod, Safehouse | No |
+
+Maritime snapshots outlive the sandbox; delete them through Maritime when no
+longer needed. Pass their name as `snapshot_id=` to restore.
 
 Restore a Docker snapshot using `image=snap.snapshot_id`; Docker does not map
 `snapshot_id`. Modal, Tensorlake, and boxd accept `snapshot_id`; boxd snapshots

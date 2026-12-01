@@ -9,6 +9,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Supported Backends](#supported-backends)
 - [Local](#local)
 - [Cloud](#cloud)
+- [Maritime: cloud microVMs](#maritime-cloud-microvms)
 - [Monty: local Python execution](#monty-local-python-execution)
 - [Novita: Code Interpreter](#novita-code-interpreter)
 - [Feature Support Matrix](#feature-support-matrix)
@@ -40,6 +41,7 @@ the runtime requirements listed below.
 | [E2B](https://e2b.dev) | `[e2b]` | `E2B_API_KEY` |
 | [Novita](https://novita.ai) | `[novita]` | `NOVITA_API_KEY` |
 | [boxd](https://boxd.sh) | `[boxd]` | `BOXD_API_KEY` |
+| [Maritime](https://maritime.sh) | _(none)_ | `MARITIME_API_KEY` |
 | [Google Cloud Batch](https://cloud.google.com/batch) (jobs only) | `[gcp-batch]` | Application Default Credentials |
 
 You only need to install the backend you use. The others are lazily imported.
@@ -49,6 +51,55 @@ environment. Their workspace path rewriting is a convenience, not an OS
 security boundary. Safehouse wraps subprocesses with its macOS policy, while
 its file helpers still access the host directly. Use the isolation properties
 of your selected backend when deciding which workloads to run.
+
+## Maritime: cloud microVMs
+
+`Sandbox("maritime")` uses Maritime's REST API with the Python standard
+library. Set `MARITIME_API_KEY`; optionally set `MARITIME_API_URL` to another
+API root. No extra package is needed. Use `template=` or `snapshot_id=` for
+a provider template or saved disk; the adapter rejects `image=`, `dockerfile=`
+and `gpu=`. Preset setup runs on first boot.
+
+```python
+with Sandbox("maritime", cpu=2, memory_mb=4096,
+             timeout_secs=600, workdir="/home/user") as sb:
+    sb.write_file("hello.py", "print('hello')")
+    print(sb.execute_command("python3", ["hello.py"]).stdout)
+```
+
+CPU rounds up to whole vCPUs (1–16), memory to whole GiB (1–64), and disk
+has a 5 GiB minimum. Commands run through Bash in `/home/user` or `workdir`,
+with supplied environment variables. The binary-safe file API resolves
+relative paths against the same directory.
+
+`timeout_secs` remains the per-command timeout, capped at one hour. An
+explicit value also selects `POST /api/sandboxes/ephemeral` and sets
+`timeLimitMinutes`, rounded up to whole minutes and clamped to Maritime's
+5-minute minimum and 24-hour maximum. The ephemeral API has a separate
+idle expiry (default five minutes); `backend_options={"idleMinutes": 60}`
+can change it. Omitted timeouts use `POST /v1/sandboxes` without adding a
+lifetime timer. Legacy timer fields cannot be mixed with an explicit
+`timeout_secs`. See Maritime's
+[ephemeral API](https://maritime.sh/docs/ephemeral-sandboxes).
+
+All network modes work at creation and through `set_network()`. Allowlists
+accept hostnames and wildcard domains, not CIDRs. `expose_port()` returns a
+private URL containing the sandbox's token: treat the URL as a credential.
+`snapshot()` creates a named disk snapshot that outlives the sandbox.
+`native` raises `FeatureNotSupportedError`; use `provider_resource_id` with
+the provider's REST API when needed.
+
+`list_sandboxes(labels)` filters all pages of live sandboxes by metadata,
+including paused sandboxes. Set labels through
+`backend_options={"metadata": {"run": "42"}}`. The adapter reserves the
+`bespokelabs_session` metadata key to retain the original workdir, environment
+overlay and command timeout across clients. **This metadata and serialized
+session state contain supplied environment values, which may be secrets.**
+Protect access to them and avoid logging them. The reserved entry is excluded
+from `SandboxListing.labels` and cannot be overwritten through backend options.
+Legacy or externally created sandboxes without this entry resume with default
+settings; an explicit serialized session state can provide the settings.
+Malformed reserved metadata raises instead of silently losing context.
 
 ## Monty: local Python execution
 
@@ -85,7 +136,11 @@ Files live in memory through Monty's `OSAccess`, including writes from code
 and single-file uploads/downloads. `workdir` is an absolute **virtual** POSIX
 path (default `/`), created automatically and reset before each execution.
 Relative SDK paths use that directory. `env_vars` exposes only supplied
-values; host files, environment, network, callbacks and modules are not exposed.
+values; host files, environment, network and modules are not exposed.
+Explicit synchronous host callbacks can be registered for one execution through
+`execute_code(..., external_functions={"ask": ask})`; see the
+[callback API, limits and cancellation contract](SDK_REFERENCE.md#monty-host-callbacks).
+Callbacks run on the host and need their own deadlines and budgets.
 Networking is always unavailable, including with the default legacy
 `allow_internet=True`; explicit `network=` accepts only `none`.
 
@@ -93,7 +148,7 @@ Networking is always unavailable, including with the default legacy
 `timeout_secs` sets the per-feed execution budget, per-turn worker deadline,
 and sleep budget; it is not a single end-to-end wall-clock deadline.
 Timeouts return exit code 124; guest errors return 1. A timeout, memory/output
-limit, or worker crash closes the session: create a new sandbox afterward.
+limit, exhausted suspension budget, or worker crash closes the session: create a new sandbox afterward.
 Ordinary syntax and runtime errors leave the session usable.
 
 Supported `backend_options` are `binary_path` (explicit worker executable),
@@ -249,6 +304,36 @@ unverified and outside this acceptance scope. Other providers' cloud tests
 were not executed. Do not collect `tests/test_regression.py` for Novita-only
 validation: its collection can create unrelated provider resources.
 
+## Google Cloud Batch: detached jobs
+
+`gcp_batch` runs detached jobs only (`SandboxClient("gcp_batch").submit_job`);
+it has no interactive sandboxes. A job is one Batch job with one task, or
+with `task_count` tasks of the same command, on VMs
+in your own project, authenticated with Application Default Credentials.
+
+Beyond the generic `JobSpec` fields, `backend_options` reaches these Batch
+features:
+
+| Feature | `backend_options` |
+|---|---|
+| Container (default) or a shell script on the VM | `runnable` (`container` / `script`); a script job takes `command` as the script text and no `image` |
+| Environment variables from Secret Manager | `secret_env_vars` (`{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`); the VMs' service account needs `roles/secretmanager.secretAccessor` |
+| Boot disk | `boot_disk_image`, `boot_disk_type` (size is `JobSpec.disk_mb`) |
+| GPU drivers | Installed when `JobSpec.gpu` is set; `install_gpu_drivers` requests them for an accelerator-optimized `machine_type`, or turns them off |
+| VM hardening | `block_project_ssh_keys`, `no_external_ip`, `network` / `subnetwork`, `service_account` |
+| Labels | `JobSpec.labels` on the job and its VMs; `instance_labels` on the VMs only |
+| Placement and cost | `region` / `regions` / `region_quota`, `allowed_locations`, `machine_type`, `provisioning_model` |
+| Several tasks in one job | `task_count` (1 to 10,000) and `parallelism` (1 to `task_count`); each task reads its index from Batch's `BATCH_TASK_INDEX`, and the status counts tasks by outcome in `details["tasks"]` |
+
+A job that fails before any task exits reports why in `JobStatus.reason`:
+`quota_exceeded` when the project's quota does not cover the VMs,
+`capacity_unavailable` when the zone has none to give (a stock-out, worth
+retrying in another zone or region), and `batch_failed` for anything else.
+
+See [Detached jobs](SDK_REFERENCE.md#detached-jobs-google-cloud-batch) for
+every key and its validation, and [Hosted jobs](HOSTED_JOBS.md) for which of
+them a remote caller of the hosted API may send.
+
 ## Feature Support Matrix
 
 This table describes the adapters in this repository, not every feature offered
@@ -259,28 +344,28 @@ Monty's Python-only capability set is described [above](#monty-local-python-exec
 Novita's reattachment limitations are covered in the
 [Novita section](#novita-code-interpreter).
 
-| Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | boxd |
-|---|---|---|---|---|---|---|---|---|---|---|---|
-| `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter |
-| `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell |
-| `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK |
-| `read_file` | Native | Native | `get_archive` | Native | Native SDK | via `cat` | Native SDK | via SSH | Native SDK | Binary SDK | Native SDK |
-| `write_file` | Native | Native | `put_archive` | Native | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Native SDK | Native SDK |
-| `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK |
-| `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK |
-| `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes |
-| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected |
-| `expose_port` | No | No | Published port | No | Preview link + token | No | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy |
-| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) |
-| `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes |
-| `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all |
-| `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No |
-| `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No |
-| `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes |
-| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM |
-| `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | `boxd` client |
-| `gpu=` reservation | No | No | No | No | No | No | Yes | Yes | No | No | No |
-| Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key |
+| Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | boxd | Maritime |
+|---|---|---|---|---|---|---|---|---|---|---|---| --- |
+| `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter | Interpreter |
+| `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell | Shell |
+| `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | File API |
+| `read_file` | Native | Native | `get_archive` | Native | Native SDK | via `cat` | Native SDK | via SSH | Native SDK | Binary SDK | Native SDK | Binary file API |
+| `write_file` | Native | Native | `put_archive` | Native | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | Binary file API |
+| `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
+| `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
+| `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) |
+| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected |
+| `expose_port` | No | No | Published port | No | Preview link + token | No | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token |
+| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk |
+| `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes |
+| `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) |
+| `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata |
+| `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No |
+| `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes |
+| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM |
+| `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No |
+| `gpu=` reservation | No | No | No | No | No | No | Yes | Yes | No | No | No | No |
+| Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key |
 
 Daytona applies CPU/RAM/disk overrides when creating from `image`; the snapshot
 creation path uses the snapshot's resources. RunPod CPU/RAM values are minimums
@@ -297,6 +382,8 @@ first one on a machine waits for its TLS certificate, which takes about 20
 seconds.
 
 ## Environment Variables
+
+Maritime reads `MARITIME_API_KEY` and optionally `MARITIME_API_URL`.
 
 ```bash
 # Docker — no auth needed, just a running Docker daemon

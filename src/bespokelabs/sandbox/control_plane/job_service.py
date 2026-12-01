@@ -11,6 +11,7 @@ from typing import Callable, Iterable
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .errors import AuthorizationError, ConflictError, ControlPlaneError
+from .job_interfaces import JobRepository
 from .job_models import (
     CancellationUnavailable,
     ConfiguredJobBinding,
@@ -23,8 +24,8 @@ from .job_models import (
     ProviderMissing,
     bounded_log_text,
     bounded_tail,
+    bounded_task_summary,
 )
-from .job_store import HostedJobRepository
 from .models import Principal
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
@@ -32,6 +33,8 @@ _SAFE_REASONS = {
     "cancelled",
     "timeout",
     "batch_failed",
+    "quota_exceeded",
+    "capacity_unavailable",
     "exit_code",
     "vm_preempted",
     "vm_lost",
@@ -45,7 +48,7 @@ class HostedJobService:
 
     def __init__(
         self,
-        repository: HostedJobRepository,
+        repository: JobRepository,
         bindings: Iterable[ConfiguredJobBinding],
         *,
         clock: Callable[[], float] = time.time,
@@ -362,6 +365,13 @@ class HostedJobService:
                 if status.finished_at
                 else None,
             }
+            # Present only for a multi-task job; a single-task result keeps
+            # exactly the five keys above.
+            tasks = bounded_task_summary(
+                status.details.get("tasks"), _SAFE_REASONS
+            )
+            if tasks is not None:
+                result["tasks"] = tasks
         return self.repository.complete_observation(
             record,
             now=self._clock(),

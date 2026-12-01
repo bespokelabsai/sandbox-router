@@ -53,6 +53,7 @@ from bespokelabs.sandbox.types import (
     AppListing,
     AppStopResult,
     ExposedPort,
+    ExternalFunctions,
     FileInfo,
     JobSpec,
     JobStatus,
@@ -75,7 +76,7 @@ class Sandbox:
     """A live sandbox session with a unified interface across backends.
 
     Supported backends are Local, Safehouse, Docker, Ray, Daytona, Tensorlake,
-    Modal, RunPod, E2B, and boxd.
+    Modal, RunPod, E2B, boxd, and Maritime.
 
     Usage:
         with Sandbox("safehouse", timeout_secs=300) as sb:
@@ -185,13 +186,14 @@ class Sandbox:
         # project-scoped name (tensorlake_image), while RunPod uses its
         # SSH-ready default image and runs the preset setup commands there.
         # The ordinary preset OCI images do not run an SSH daemon. boxd
-        # machines boot boxd's own image, so presets run their setup commands
-        # there too. Everything else uses the OCI `image` field.
+        # machines boot boxd's own image, and Maritime sandboxes boot a
+        # Maritime template, so presets run their setup commands there too.
+        # Everything else uses the OCI `image` field.
         preset_image_for_backend = None
         if resolved_preset:
             if backend == "tensorlake":
                 preset_image_for_backend = resolved_preset.tensorlake_image
-            elif backend not in ("runpod", "boxd"):
+            elif backend not in ("runpod", "boxd", "maritime"):
                 preset_image_for_backend = resolved_preset.image
         if dockerfile_path is not None:
             # The Dockerfile replaces the preset image; setup commands run.
@@ -356,7 +358,7 @@ class Sandbox:
         - ``ray``: the Ray actor handle
         - ``boxd``: the ``boxd`` client; the machine id is
           :attr:`provider_resource_id`
-        - ``runpod``, ``monty``, ``local``, ``safehouse``: raises
+        - ``runpod``, ``maritime``, ``monty``, ``local``, ``safehouse``: raises
           ``FeatureNotSupportedError``
 
         The returned type depends on the provider SDK version.  Keep using
@@ -380,13 +382,22 @@ class Sandbox:
 
     @overload
     def execute_code(
-        self, code: str, language: str = "python"
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult:
         ...
 
     @overload
     def execute_code(
-        self, code: str, language: str = "python", *, return_type: type[T]
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        return_type: type[T],
+        external_functions: ExternalFunctions | None = None,
     ) -> T:
         ...
 
@@ -396,8 +407,14 @@ class Sandbox:
         language: str = "python",
         *,
         return_type: type[T] | None = None,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult | T:
         """Execute a code snippet and return stdout/stderr/exit_code.
+
+        ``external_functions`` registers synchronous host callbacks for this
+        execution only, on Monty. Other backends reject it. Use AsyncSandbox
+        from an event loop; coroutine callbacks/awaitable results are rejected.
+        Host work needs its own deadlines and budgets (see docs/SDK_REFERENCE.md).
 
         If *return_type* is given, parse stdout as JSON and return an
         instance of that type instead of SandboxResult.  Works with
@@ -405,8 +422,22 @@ class Sandbox:
         accepts ``**kwargs``.
         """
         self._check_alive()
+        if external_functions is not None and self.backend_name != "monty":
+            raise FeatureNotSupportedError(
+                "external_functions is supported only by local Monty executions",
+                backend=self.backend_name,
+                op="exec",
+            )
         with telemetry.span(telemetry.OP_EXEC, self._config.backend) as sp:
-            result = self._session.execute_code(code, language)
+            if external_functions is None:
+                result = self._session.execute_code(code, language)
+            else:
+                from bespokelabs.sandbox.backends.monty import MontySession
+
+                session = typing.cast(MontySession, self._session)
+                result = session.execute_code(
+                    code, language, external_functions=external_functions
+                )
             sp.set(exit_code=result.exit_code, kind="code")
         if return_type is not None:
             return _parse_result(result, return_type)
@@ -1061,9 +1092,9 @@ class SandboxClient:
         """List this backend's running sandboxes that carry all of *labels*.
 
         Supported on ``daytona`` (resource labels), ``modal`` (sandbox
-        tags) and ``tensorlake`` (which has no labels: the sandbox name is
-        the only key, ``{"name": ...}``); every other backend raises
-        :class:`FeatureNotSupportedError`.
+        tags), ``maritime`` (sandbox metadata), and ``tensorlake`` (which has
+        no labels: the sandbox name is the only key, ``{"name": ...}``);
+        every other backend raises :class:`FeatureNotSupportedError`.
         *labels* must name at least one non-empty label: an unfiltered
         listing is refused, so a caller can never act on sandboxes it did
         not mark.  Provider failures raise; a partial list is never

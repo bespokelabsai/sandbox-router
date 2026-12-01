@@ -86,6 +86,39 @@ must not be treated as verified completion or successful cloud cleanup.
 `RemoteJobResult` preserves nullable state, exit code, reason, and timezone-aware
 ISO timestamp strings. Missing exit codes are never replaced with zero.
 
+`RemoteJobResult.reason` is `None` or one of the service's fixed values
+([the full table](HOSTED_JOBS.md#result-reasons-and-multi-task-results)). Three
+of them describe a job that failed before any task exited, and they call for
+different handling:
+
+| `reason` | Retry? |
+| --- | --- |
+| `quota_exceeded` | Not as is: the project's quota in that region does not cover the job. Use another binding, a smaller request, or more quota |
+| `capacity_unavailable` | Yes, later or through a binding for another region: the zone had no such VMs to give (a stock-out) |
+| `batch_failed` | Unclassified: any other cause, including capacity problems the provider did not label |
+
+```python
+result = client.result(job.id)
+if result is not None and result.state == "failed":
+    if result.reason == "capacity_unavailable":
+        ...  # submit to another binding with a NEW idempotency key
+    elif result.reason == "quota_exceeded":
+        ...  # do not retry the same request against the same binding
+```
+
+A retry is a new operation: use a new idempotency key, never the failed job's.
+
+For a job submitted with `backend_options={"task_count": N}` (N > 1,
+optionally with `"parallelism"`), `RemoteJobResult.tasks` is a
+`RemoteJobTasks`: `count`, `succeeded`, `failed`, `other`, a `failures` tuple
+of at most 20 `RemoteJobTaskFailure` (`index`, `exit_code`, `reason`) ordered
+by task index, and `truncated`, which is `True` when more tasks failed than are
+listed. For a single-task job `tasks` is `None`, because the service sends no
+such key. Each task learns its index from the provider's `BATCH_TASK_INDEX`
+environment variable. A client older than these fields rejects a multi-task
+result as an invalid response (it forbids unknown keys); single-task results
+parse as before.
+
 ## HTTP and security behavior
 
 - `base_url` must be an HTTP(S) origin with an optional plain path prefix, such
@@ -94,8 +127,8 @@ ISO timestamp strings. Missing exit codes are never replaced with zero.
   ASCII letters/digits/underscore/hyphen identifiers, never paths or URLs.
 - Use HTTPS outside trusted local tests. The client sends only the explicit
   bearer key; no dashboard cookies, CSRF tokens, ambient API credentials, or
-  admin headers are supplied. Existing server bearer/cookie/CSRF precedence is
-  unchanged. Do not include keys in URLs or log client credentials.
+  admin headers are supplied, apart from any `extra_headers` you configure
+  (see below). Existing server bearer/cookie/CSRF precedence is unchanged. Do not include keys in URLs or log client credentials.
 - All redirects, including same-origin redirects, are rejected rather than
   forwarding credentials or implicitly replaying a POST. Configure the final
   service URL, including any reverse-proxy prefix.
@@ -114,14 +147,75 @@ ISO timestamp strings. Missing exit codes are never replaced with zero.
   create a new submission operation. Log content is authorized workload output,
   not automatically redacted data; callers must handle it accordingly.
 
+## Calling a service behind a platform that authenticates requests
+
+Some deployments put the service behind a layer that authenticates every
+request before it reaches the application: an identity-aware proxy, a private
+container platform that requires a platform identity token, or a gateway that
+expects its own header. The API key still authenticates the caller to the
+service; `extra_headers` carries the additional credential for the layer in
+front of it.
+
+`extra_headers` is either a mapping, copied when the client is constructed, or
+a zero-argument callable returning a mapping. The callable is evaluated for
+every request, so it can return a fresh short-lived token each time. The client
+never retries, so a call you repeat yourself evaluates it again.
+
+```python
+import os
+
+from bespokelabs.sandbox import RemoteJobClient
+
+
+def platform_headers() -> dict[str, str]:
+    # Replace with your platform's way of obtaining an identity token for
+    # this service, cached until shortly before it expires.
+    token = fetch_platform_identity_token(audience="https://jobs.example.test")
+    return {"X-Platform-Identity-Token": token}
+
+
+client = RemoteJobClient(
+    "https://jobs.example.test",
+    os.environ["SANDBOX_API_KEY"],
+    extra_headers=platform_headers,
+)
+```
+
+Use the header name your platform documents. The client is synchronous, so the
+callable runs inline on each request; cache the token rather than fetching one
+every time.
+
+- A caller cannot set a header the client or its transport owns:
+  `Authorization` (the API key), `Idempotency-Key`, `Content-Type`, `Accept`,
+  `Host`, `Content-Length`, `Transfer-Encoding`, `Connection`, or `User-Agent`,
+  in any letter case. A platform that only accepts its credential in
+  `Authorization` cannot be used together with the API key through this client.
+- At most 32 headers. Names are HTTP tokens of at most 256 characters, unique
+  ignoring case. Values are 1 to 8192 printable ASCII characters (spaces and
+  tabs allowed) with no line breaks.
+- A violation raises `RemoteJobError` with `code="extra_headers"`: at
+  construction for a mapping, and on the call for a callable. Nothing is sent.
+  If the callable raises, the error names only the exception type, because the
+  message could contain a credential.
+- Header values never appear in errors or in the client's `repr`. They are
+  credentials: keep them out of your own logs too.
+- When a forward proxy from the environment tunnels an HTTPS request, the
+  transport hands a `Proxy-Authorization` header to that proxy instead of the
+  service. Set `trust_env=False` if the header is meant for the service's
+  platform.
+
 ## Service limitations remain unchanged
 
-This client supports distributed **callers**, not horizontally scaled service
-replicas. The [existing SQLite operations constraints](CONTROL_PLANE_OPERATIONS.md)
-still apply: one active API process per SQLite database, a single writer, and one
-active supervisor. A client does not replace durable host storage, shared runtime
+This client supports distributed **callers**; it does not itself make a service
+horizontally scalable. With the default SQLite store, the
+[existing SQLite operations constraints](CONTROL_PLANE_OPERATIONS.md) still
+apply: one active API process per SQLite database, a single writer, and one
+active supervisor. The hosted-job routes alone can run as several instances on
+the optional [PostgreSQL store](HOSTED_JOBS.md#postgresql-store); the sandbox
+control plane's runtime registry and supervisor remain single-process either
+way. A client does not replace durable host storage, shared runtime
 custody, restart recovery, or operator admission/security/live-provider gates.
-No database rewrite, workers, hosting configuration, or deployment is included.
+No workers, hosting configuration, or deployment is included.
 This SDK addition is not evidence that a service is production-ready or deployed.
 
 The API currently lacks listing/discovery, version-pinned submission replay,

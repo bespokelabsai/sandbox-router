@@ -2,7 +2,7 @@
 
 Unified Python API for cloud sandbox providers.
 Supports Local, Safehouse, Docker, Ray, Daytona, Tensorlake, Modal, RunPod,
-E2B, and boxd as interchangeable backends, plus detached jobs on Google Cloud Batch.
+E2B, boxd, and Maritime as interchangeable backends, plus detached jobs on Google Cloud Batch.
 
 Usage:
     from bespokelabs.sandbox import Sandbox
@@ -54,6 +54,8 @@ from bespokelabs.sandbox.remote_jobs import (
     RemoteJobError,
     RemoteJobResult,
     RemoteJobStatus,
+    RemoteJobTaskFailure,
+    RemoteJobTasks,
 )
 from bespokelabs.sandbox.sandbox import Sandbox, SandboxClient, json_schema
 from bespokelabs.sandbox.types import (
@@ -61,6 +63,7 @@ from bespokelabs.sandbox.types import (
     AppListing,
     AppStopResult,
     ExposedPort,
+    ExternalFunctions,
     FileInfo,
     JobSpec,
     JobState,
@@ -91,6 +94,8 @@ __all__ = [
     "RemoteJobError",
     "RemoteJobResult",
     "RemoteJobStatus",
+    "RemoteJobTaskFailure",
+    "RemoteJobTasks",
     "RemoteSandbox",
     "RemoteSandboxClient",
     "RemoteSandboxError",
@@ -116,6 +121,7 @@ __all__ = [
     "FileInfo",
     "SnapshotInfo",
     "ExposedPort",
+    "ExternalFunctions",
     "Usage",
     "AgentRunResult",
     "JobSpec",

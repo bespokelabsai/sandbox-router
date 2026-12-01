@@ -62,6 +62,9 @@ pip install 'bespokelabs-sandbox[gcp-batch]'   # detached jobs on Google Cloud B
 pip install 'bespokelabs-sandbox[all]'
 ```
 
+Maritime needs no extra package: set `MARITIME_API_KEY` and use
+`Sandbox("maritime")`. `MARITIME_API_URL` optionally selects another API root.
+
 `[all]` installs all optional provider SDKs, but does not include `[server]`
 or `[dev]`. Install `'bespokelabs-sandbox[server,e2b]'`, for example, to run
 the API with E2B support. The remote HTTP client needs only the core package.

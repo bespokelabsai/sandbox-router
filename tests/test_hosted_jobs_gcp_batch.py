@@ -91,6 +91,65 @@ def test_real_public_client_receives_reserved_name_and_reports_actual_ownership(
     rpc.create_job.assert_called_once()
 
 
+def test_real_batch_request_carries_the_new_options(sdk_harness):
+    h, rpc, _ = sdk_harness
+    secret = "projects/example-project/secrets/api-key/versions/latest"
+    image = "projects/example-project/global/images/worker"
+    h.spec = replace(
+        h.spec,
+        command="#!/bin/bash\necho hello\n",
+        image=None,
+        env_vars={"MODE": "fast"},
+        disk_mb=100 * 1024,
+        labels={"team": "evals"},
+        backend_options={
+            "runnable": "script",
+            "secret_env_vars": {"API_KEY": secret},
+            "boot_disk_image": image,
+            "boot_disk_type": "pd-balanced",
+            "machine_type": "g2-standard-8",
+            "install_gpu_drivers": True,
+            "instance_labels": {"pool": "gpu"},
+        },
+    )
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE
+    request = rpc.create_job.call_args.kwargs["request"]
+    # Routing is still the binding's, whatever the options carry.
+    assert request.parent == (
+        f"projects/{h.binding.project}/locations/{h.binding.region}"
+    )
+    task = request.job.task_groups[0].task_spec
+    assert task.runnables[0].script.text == h.spec.command
+    assert "container" not in task.runnables[0]
+    assert dict(task.environment.variables) == {"MODE": "fast"}
+    assert dict(task.environment.secret_variables) == {"API_KEY": secret}
+    instances = request.job.allocation_policy.instances[0]
+    assert instances.install_gpu_drivers is True
+    assert instances.policy.machine_type == "g2-standard-8"
+    disk = instances.policy.boot_disk
+    assert (disk.size_gb, disk.image, disk.type_) == (100, image, "pd-balanced")
+    marker = {OWNERSHIP_LABEL: record.ownership_marker}
+    assert dict(request.job.labels) == {"team": "evals", **marker}
+    assert dict(request.job.allocation_policy.labels) == {
+        "team": "evals",
+        "pool": "gpu",
+        **marker,
+    }
+
+
+def test_real_batch_request_blocks_project_ssh_keys(sdk_harness):
+    policy = batch.AllocationPolicy.InstancePolicyOrTemplate
+    if "block_project_ssh_keys" not in policy.meta.fields:
+        pytest.skip("this google-cloud-batch has no block_project_ssh_keys")
+    h, rpc, _ = sdk_harness
+    h.spec = replace(h.spec, backend_options={"block_project_ssh_keys": True})
+    assert h.submit().phase is JobPhase.ACTIVE
+    request = rpc.create_job.call_args.kwargs["request"]
+    instances = request.job.allocation_policy.instances[0]
+    assert instances.block_project_ssh_keys is True
+
+
 @pytest.mark.parametrize("change", ["uid", "owner"])
 def test_real_status_details_not_request_labels_gate_cancel(
     sdk_harness, change
@@ -452,3 +511,111 @@ def test_logging_factory_missing_fails_closed_without_native_fallback(
         ):
             adapter.logs(record, 1)
         native.assert_not_called()
+
+
+def test_real_batch_request_carries_task_count_and_parallelism(sdk_harness):
+    h, rpc, _ = sdk_harness
+    h.spec = replace(
+        h.spec, backend_options={"task_count": 6, "parallelism": 2}
+    )
+    assert h.submit().phase is JobPhase.ACTIVE
+    group = rpc.create_job.call_args.kwargs["request"].job.task_groups[0]
+    assert (group.task_count, group.parallelism) == (6, 2)
+
+
+def _real_task(name, index, state, exit_code=None, text=""):
+    event = batch.StatusEvent(
+        task_state=batch.TaskStatus.State[state], description=text
+    )
+    if exit_code is not None:
+        event.task_execution = batch.TaskExecution(exit_code=exit_code)
+    return batch.Task(
+        name=f"{name}/taskGroups/group0/tasks/{index}",
+        status=batch.TaskStatus(
+            state=batch.TaskStatus.State[state], status_events=[event]
+        ),
+    )
+
+
+def test_real_multi_task_status_becomes_a_sanitized_result(sdk_harness):
+    h, rpc, jobs = sdk_harness
+    h.spec = replace(h.spec, backend_options={"task_count": 4})
+    record = h.submit()
+    job = jobs[record.resource_name]
+    job.task_groups = [batch.TaskGroup(task_count=4)]
+    job.status.state = batch.JobStatus.State.FAILED
+    stockout = (
+        "Batch Error: code - CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED, "
+        "description - The zone does not have enough resources available"
+    )
+    rpc.list_tasks.return_value = iter(
+        [
+            _real_task(job.name, 0, "SUCCEEDED"),
+            _real_task(job.name, 1, "FAILED", 9, "exit text"),
+            _real_task(job.name, 2, "FAILED", None, stockout),
+            _real_task(job.name, 3, "UNEXECUTED"),
+        ]
+    )
+    result = h.service.result(h.principal, record.id)
+    assert result == {
+        "state": "failed",
+        "exit_code": 9,
+        "reason": "exit_code",
+        "started_at": None,
+        "finished_at": None,
+        "tasks": {
+            "count": 4,
+            "succeeded": 1,
+            "failed": 2,
+            "other": 1,
+            "failures": [
+                {"index": 1, "exit_code": 9, "reason": "exit_code"},
+                {
+                    "index": 2,
+                    "exit_code": None,
+                    "reason": "capacity_unavailable",
+                },
+            ],
+            "truncated": False,
+        },
+    }
+    parent = rpc.list_tasks.call_args.kwargs["request"].parent
+    assert parent == f"{record.resource_name}/taskGroups/group0"
+
+
+@pytest.mark.parametrize(
+    "text,reason",
+    [
+        (
+            "Job failed due to: Batch Error: code - CODE_GCE_QUOTA_EXCEEDED, "
+            "description - Quota 'CPUS' exceeded.  Limit: 24.0 in region "
+            "us-central1.",
+            "quota_exceeded",
+        ),
+        (
+            "Job failed due to: Batch Error: code - "
+            "CODE_GCE_ZONE_RESOURCE_POOL_EXHAUSTED, description - The zone "
+            "does not have enough resources available to fulfill the request.",
+            "capacity_unavailable",
+        ),
+        ("Job failed: the image could not be pulled", "batch_failed"),
+    ],
+)
+def test_real_capacity_failures_have_distinct_hosted_reasons(
+    sdk_harness, text, reason
+):
+    h, _, jobs = sdk_harness
+    record = h.submit()
+    job = jobs[record.resource_name]
+    job.status.state = batch.JobStatus.State.FAILED
+    job.status.status_events = [batch.StatusEvent(description=text)]
+    result = h.service.result(h.principal, record.id)
+    assert result == {
+        "state": "failed",
+        "exit_code": None,
+        "reason": reason,
+        "started_at": None,
+        "finished_at": None,
+    }
+    # The provider's message is neither stored nor returned.
+    assert "Limit: 24.0" not in repr(h.service.get(h.principal, record.id))

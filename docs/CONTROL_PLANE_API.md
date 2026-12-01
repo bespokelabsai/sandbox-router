@@ -82,6 +82,12 @@ identical request returns the same logical sandbox; changing the request returns
 `409`. Termination accepts a positive version in `If-Match` and rejects a stale
 revision with `409`, while an already completed termination remains idempotent.
 
+The execute request accepts only `code`, `language`, `command`, and `args`;
+unknown fields receive HTTP 422. Host callbacks (`external_functions` or
+`external_lookup`) are supported only through the local Monty SDK, never through
+HTTP. `RemoteSandbox.execute_code(..., external_functions=...)` rejects the
+argument before sending a request.
+
 ## Network policies
 
 `POST /v1/sandboxes` accepts a `network` object using the SDK's `NetworkPolicy`
