@@ -14,6 +14,7 @@ import math
 import os
 import pathlib
 import posixpath
+import re
 import shlex
 import urllib.error
 import urllib.parse
@@ -194,12 +195,13 @@ def _parse_time(value: object) -> datetime | None:
     if not isinstance(value, str) or not value:
         return None
     text = value.replace("Z", "+00:00")
-    # Python 3.10 rejects fractional seconds longer than six digits.
-    if "." in text:
-        head, _, tail = text.partition(".")
-        digits = "".join(ch for ch in tail if ch.isdigit())
-        zone = tail[len(digits) :]
-        text = f"{head}.{digits[:6]}{zone}"
+    # Normalize fractional seconds for Python 3.10 without consuming digits
+    # from the timezone offset, which must remain intact.
+    text = re.sub(
+        r"\.(\d+)",
+        lambda match: "." + match.group(1)[:6].ljust(6, "0"),
+        text,
+    )
     try:
         return datetime.fromisoformat(text)
     except ValueError:

@@ -9,6 +9,7 @@ import tempfile
 import unittest
 import urllib.error
 import urllib.parse
+from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 from bespokelabs.sandbox import NetworkPolicy, Sandbox, SandboxClient
@@ -143,6 +144,39 @@ class RegistrationTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(SandboxAuthenticationError):
                 mt.MaritimeClient().create(SandboxConfig(backend="maritime"))
+
+
+class TimestampTests(unittest.TestCase):
+
+    def test_fractional_seconds_preserve_timezone(self) -> None:
+        for suffix, microseconds, offset in (
+            (".414250031Z", 414250, 0),
+            (".123456789+05:30", 123456, 330),
+            (".1234567-07:00", 123456, -420),
+            (".1+00:00", 100000, 0),
+            ("Z", 0, 0),
+        ):
+            with self.subTest(suffix=suffix):
+                parsed = mt._parse_time("2026-11-04T23:06:40" + suffix)
+                self.assertEqual(
+                    parsed,
+                    datetime(
+                        2026,
+                        11,
+                        4,
+                        23,
+                        6,
+                        40,
+                        microseconds,
+                        tzinfo=timezone(timedelta(minutes=offset)),
+                    ),
+                )
+                self.assertEqual(parsed.utcoffset(), timedelta(minutes=offset))
+
+    def test_missing_or_invalid_timestamps(self) -> None:
+        for value in (None, "", "not a timestamp", 42):
+            with self.subTest(value=value):
+                self.assertIsNone(mt._parse_time(value))
 
 
 class CreateTests(MaritimeTestCase):
