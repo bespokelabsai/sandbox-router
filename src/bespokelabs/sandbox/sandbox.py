@@ -76,7 +76,7 @@ class Sandbox:
     """A live sandbox session with a unified interface across backends.
 
     Supported backends are Local, Safehouse, Docker, Ray, Daytona, Tensorlake,
-    Modal, RunPod, E2B, and boxd.
+    Modal, RunPod, E2B, boxd, and Maritime.
 
     Usage:
         with Sandbox("safehouse", timeout_secs=300) as sb:
@@ -186,13 +186,14 @@ class Sandbox:
         # project-scoped name (tensorlake_image), while RunPod uses its
         # SSH-ready default image and runs the preset setup commands there.
         # The ordinary preset OCI images do not run an SSH daemon. boxd
-        # machines boot boxd's own image, so presets run their setup commands
-        # there too. Everything else uses the OCI `image` field.
+        # machines boot boxd's own image, and Maritime sandboxes boot a
+        # Maritime template, so presets run their setup commands there too.
+        # Everything else uses the OCI `image` field.
         preset_image_for_backend = None
         if resolved_preset:
             if backend == "tensorlake":
                 preset_image_for_backend = resolved_preset.tensorlake_image
-            elif backend not in ("runpod", "boxd"):
+            elif backend not in ("runpod", "boxd", "maritime"):
                 preset_image_for_backend = resolved_preset.image
         if dockerfile_path is not None:
             # The Dockerfile replaces the preset image; setup commands run.
@@ -357,7 +358,7 @@ class Sandbox:
         - ``ray``: the Ray actor handle
         - ``boxd``: the ``boxd`` client; the machine id is
           :attr:`provider_resource_id`
-        - ``runpod``, ``monty``, ``local``, ``safehouse``: raises
+        - ``runpod``, ``maritime``, ``monty``, ``local``, ``safehouse``: raises
           ``FeatureNotSupportedError``
 
         The returned type depends on the provider SDK version.  Keep using
@@ -1091,9 +1092,9 @@ class SandboxClient:
         """List this backend's running sandboxes that carry all of *labels*.
 
         Supported on ``daytona`` (resource labels), ``modal`` (sandbox
-        tags) and ``tensorlake`` (which has no labels: the sandbox name is
-        the only key, ``{"name": ...}``); every other backend raises
-        :class:`FeatureNotSupportedError`.
+        tags), ``maritime`` (sandbox metadata), and ``tensorlake`` (which has
+        no labels: the sandbox name is the only key, ``{"name": ...}``);
+        every other backend raises :class:`FeatureNotSupportedError`.
         *labels* must name at least one non-empty label: an unfiltered
         listing is refused, so a caller can never act on sandboxes it did
         not mark.  Provider failures raise; a partial list is never

@@ -12,6 +12,7 @@ from bespokelabs.sandbox.backends.daytona import DaytonaSession
 from bespokelabs.sandbox.backends.docker import DockerSession
 from bespokelabs.sandbox.backends.e2b import E2BSession
 from bespokelabs.sandbox.backends.local import LocalSession
+from bespokelabs.sandbox.backends.maritime import MaritimeSession
 from bespokelabs.sandbox.backends.modal import ModalSession
 from bespokelabs.sandbox.backends.monty import MontySession
 from bespokelabs.sandbox.backends.novita import NovitaSession
@@ -68,6 +69,7 @@ class NativeUnsupportedTests(unittest.TestCase):
     def test_backends_without_a_provider_object_raise(self) -> None:
         for backend, cls in [
             ("runpod", RunpodSession),
+            ("maritime", MaritimeSession),
             ("monty", MontySession),
             ("safehouse", SafehouseSession),
             ("local", LocalSession),

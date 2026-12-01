@@ -137,6 +137,12 @@ the platform enforces even while the machine sleeps. Without one, a boxd
 machine lives until `destroy()`, and hibernates after 4 hours without network
 traffic.
 
+On Maritime, an explicit `timeout_secs` selects the ephemeral API, with a
+whole-minute lifetime rounded up and clamped to 5 minutes–24 hours. Commands
+keep their separate timeout (capped at an hour). Omitted values request no
+lifetime timer. The ephemeral API also expires idle sandboxes after five
+minutes by default; see the [Maritime guide](BACKENDS.md#maritime-cloud-microvms).
+
 Constructing a `Sandbox` creates the underlying sandbox immediately. To launch
 many sandboxes on one backend, or to use `async`/`await`, see
 [Reusing a client across many sandboxes](#reusing-a-client-across-many-sandboxes)
@@ -583,7 +589,7 @@ with Sandbox("docker") as sb:
 | `docker` | docker SDK `Container` |
 | `ray` | Ray actor handle |
 | `boxd` | The authenticated `boxd` client; pass `sb.provider_resource_id` as the machine id to `client.machines.*` |
-| `runpod`, `monty`, `local`, `safehouse` | Raises `FeatureNotSupportedError` (no provider object) |
+| `runpod`, `maritime`, `monty`, `local`, `safehouse` | Raises `FeatureNotSupportedError` (no provider object) |
 
 Code that uses `native` only works on one backend, and the object's type
 follows the provider SDK version you have installed. Keep ending the sandbox
@@ -618,7 +624,7 @@ Resume skips preset setup and workspace materialization. Provider credentials
 must be available in the resuming process; host-directory sessions require the
 same accessible directory. Session state is not a complete configuration or
 usage checkpoint: wrapper configuration and cumulative agent usage reset on
-resume. Local, Safehouse, and boxd state include the supplied environment
+resume. Local, Safehouse, boxd, and Maritime state include the supplied environment
 overlay, which may contain secrets. Resuming a boxd machine that is in standby,
 hibernated, or stopped wakes it first. Both attached handles refer to the same resource, so
 destroying either affects the other.
@@ -632,13 +638,15 @@ destroying either affects the other.
 | Daytona | sandbox id (`client.get`) | `sandbox_id`, `workdir` (when set) |
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |
 | boxd | machine id (`machines.get`) | `machine_id`, workdir, env vars, org |
+| Maritime | sandbox id (`GET /v1/sandboxes/{id}`) | `sandbox_id`, workdir, env vars, command timeout |
 | Local, Safehouse | host workdir | `workdir`, env overlay |
 | Ray | — (not supported) | raises `FeatureNotSupportedError` |
 
 ### Listing sandboxes by label
 
 `SandboxClient.list_sandboxes(labels)` returns the sandboxes that carry *all*
-of the given labels, on Daytona (resource labels) and Modal (sandbox tags).
+of the given labels, on Daytona (resource labels), Modal (sandbox tags),
+and Maritime (sandbox metadata).
 Each `SandboxListing` has the provider id, the sandbox's own labels, the raw
 provider state, the creation time when the provider reports one (`None` on
 Modal), and a `session_state` to pass to `resume()`, for example to destroy a
@@ -656,6 +664,13 @@ lists sandboxes in any state (a stopped one's session can be destroyed, not run
 in, until it is started); Modal lists running ones only. On a Modal SDK that
 cannot read tags back, `labels` is only the matched filter and
 `labels_complete` is `False`. Other backends raise `FeatureNotSupportedError`.
+
+Maritime lists live sandboxes, including paused ones, matching labels set via
+`backend_options={"metadata": {...}}`. Its reserved `bespokelabs_session`
+metadata restores workdir, environment and command timeout when a listing is
+resumed by a new client. This entry contains environment values and must be
+protected like session state; it is not exposed as a listing label. Legacy
+sandboxes without it require explicit session state to recover custom settings.
 
 Tensorlake sandboxes have no labels or tags, and its SDK lists a whole project
 without a filter. The one caller-chosen value a sandbox carries is its name, so
@@ -1023,7 +1038,11 @@ sb2 = Sandbox("tensorlake", snapshot_id=snap.snapshot_id)
 | Tensorlake | Yes (filesystem + memory) |
 | Modal | Yes (filesystem) |
 | boxd | Yes (memory and disk, running processes included) |
+| Maritime | Yes (disk, as a named snapshot) |
 | Daytona, E2B, Local, Ray, RunPod, Safehouse | No |
+
+Maritime snapshots outlive the sandbox; delete them through Maritime when no
+longer needed. Pass their name as `snapshot_id=` to restore.
 
 Restore a Docker snapshot using `image=snap.snapshot_id`; Docker does not map
 `snapshot_id`. Modal, Tensorlake, and boxd accept `snapshot_id`; boxd snapshots

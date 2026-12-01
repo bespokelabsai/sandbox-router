@@ -346,9 +346,12 @@ def test_readiness_stops_waiting_for_a_check_that_never_answers(h):
             assert client.get("/healthz").status_code == 200
         finally:
             release.set()
-        entered.clear()
+        # This request may still join the released probe before it finishes.
         assert client.get("/readyz").status_code == 200
-        assert len(calls) == 2
+        completed_calls = len(calls)
+        # Once that response is complete, another probe must run a fresh check.
+        assert client.get("/readyz").status_code == 200
+        assert len(calls) == completed_calls + 1
 
 
 def test_only_job_and_health_routes_exist(h):
