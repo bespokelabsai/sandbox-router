@@ -158,6 +158,8 @@ class AgentRequest(BaseModel):
 
 
 class ExecuteRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     code: str | None = None
     language: str = "python"
     command: str | None = None

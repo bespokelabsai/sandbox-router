@@ -10,8 +10,15 @@ import uuid
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
-from bespokelabs.sandbox.types import NetworkPolicy, SandboxResult
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
+from bespokelabs.sandbox.types import (
+    ExternalFunctions,
+    NetworkPolicy,
+    SandboxResult,
+)
 
 
 class RemoteSandboxError(Exception):
@@ -206,8 +213,15 @@ class RemoteSandbox:
         code: str,
         language: str = "python",
         *,
+        external_functions: ExternalFunctions | None = None,
         idempotency_key: str | None = None,
     ) -> RemoteSandboxResult:
+        if external_functions is not None:
+            raise FeatureNotSupportedError(
+                "external_functions cannot be sent over HTTP; use local Monty",
+                backend=self.backend_name,
+                op="exec",
+            )
         return self._execute(
             {"code": code, "language": language}, idempotency_key
         )

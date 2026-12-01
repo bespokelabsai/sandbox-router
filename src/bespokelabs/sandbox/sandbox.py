@@ -53,6 +53,7 @@ from bespokelabs.sandbox.types import (
     AppListing,
     AppStopResult,
     ExposedPort,
+    ExternalFunctions,
     FileInfo,
     JobSpec,
     JobStatus,
@@ -380,13 +381,22 @@ class Sandbox:
 
     @overload
     def execute_code(
-        self, code: str, language: str = "python"
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult:
         ...
 
     @overload
     def execute_code(
-        self, code: str, language: str = "python", *, return_type: type[T]
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        return_type: type[T],
+        external_functions: ExternalFunctions | None = None,
     ) -> T:
         ...
 
@@ -396,8 +406,14 @@ class Sandbox:
         language: str = "python",
         *,
         return_type: type[T] | None = None,
+        external_functions: ExternalFunctions | None = None,
     ) -> SandboxResult | T:
         """Execute a code snippet and return stdout/stderr/exit_code.
+
+        ``external_functions`` registers synchronous host callbacks for this
+        execution only, on Monty. Other backends reject it. Use AsyncSandbox
+        from an event loop; coroutine callbacks/awaitable results are rejected.
+        Host work needs its own deadlines and budgets (see docs/SDK_REFERENCE.md).
 
         If *return_type* is given, parse stdout as JSON and return an
         instance of that type instead of SandboxResult.  Works with
@@ -405,8 +421,22 @@ class Sandbox:
         accepts ``**kwargs``.
         """
         self._check_alive()
+        if external_functions is not None and self.backend_name != "monty":
+            raise FeatureNotSupportedError(
+                "external_functions is supported only by local Monty executions",
+                backend=self.backend_name,
+                op="exec",
+            )
         with telemetry.span(telemetry.OP_EXEC, self._config.backend) as sp:
-            result = self._session.execute_code(code, language)
+            if external_functions is None:
+                result = self._session.execute_code(code, language)
+            else:
+                from bespokelabs.sandbox.backends.monty import MontySession
+
+                session = typing.cast(MontySession, self._session)
+                result = session.execute_code(
+                    code, language, external_functions=external_functions
+                )
             sp.set(exit_code=result.exit_code, kind="code")
         if return_type is not None:
             return _parse_result(result, return_type)
