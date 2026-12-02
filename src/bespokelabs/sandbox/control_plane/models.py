@@ -75,6 +75,8 @@ class SandboxRecord:
     terminated_by_api_key_id: str | None = None
     terminated_by_api_key_name: str | None = None
     termination_reason: str | None = None
+    last_activity_at: str | None = None
+    idle_timeout_secs: int | None = None
 
 
 @dataclass(frozen=True)

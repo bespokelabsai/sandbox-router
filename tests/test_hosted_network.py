@@ -291,10 +291,12 @@ def test_failed_update_preserves_record_and_structured_errors(
         outcome,
     )
     assert "secret token" not in response.text
-    assert (
-        client.get(f"/v1/sandboxes/{record['id']}", headers=headers(key)).json()
-        == record
-    )
+    after = client.get(
+        f"/v1/sandboxes/{record['id']}", headers=headers(key)
+    ).json()
+    # An attempted update is still use of the sandbox; nothing else changes.
+    assert after.pop("last_activity_at") >= record.pop("last_activity_at")
+    assert after == record
 
 
 def test_runtime_without_setter_returns_unsupported(hosted):

@@ -505,10 +505,10 @@ class SQLiteMigrationTest(unittest.TestCase):
                 ).fetchall()
 
             # Assert the new tip and retain every original phase-5 assertion.
-            self.assertEqual(versions.pop(), (11,))
+            self.assertEqual(versions.pop(), (12,))
             self.assertEqual(
                 versions,
-                [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,)],
+                [(n,) for n in range(1, 12)],
             )
             self.assertIsNone(alerts.budget_threshold_percent)
             self.assertTrue(alerts.provider_degradation_enabled)
@@ -578,10 +578,10 @@ class SQLiteMigrationTest(unittest.TestCase):
                        'audit_log', 'retention_policies') ORDER BY name"""
                 ).fetchall()
             self.assertFalse(store.resource_is_held(record.id))
-            self.assertEqual(versions.pop(), (11,))
+            self.assertEqual(versions.pop(), (12,))
             self.assertEqual(
                 versions,
-                [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,), (9,), (10,)],
+                [(n,) for n in range(1, 12)],
             )
             self.assertEqual(observation_table, ("provider_observations",))
             self.assertEqual(policy_table, ("organization_policies",))
