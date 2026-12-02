@@ -744,6 +744,80 @@ never returned. To stop stale apps safely, see
 An older SDK raises `FeatureNotSupportedError`, as does every other backend.
 Both calls use the SDK's ambient credentials and environment, like `create`.
 
+### Bounded control calls on a running Modal sandbox
+
+A resumed `Sandbox` shares the Modal SDK's one process-wide connection, and its
+calls take no deadline. That is fine for a script. A long-lived supervisor that
+polls many sandboxes cannot afford it: one wedged channel hangs every later
+call in the process. `SandboxClient.control(state)` returns a `SandboxControl`
+whose every call opens a connection of its own, looks the sandbox up by id,
+does one thing within `timeout_secs`, and closes the connection:
+
+```python
+client = SandboxClient("modal")
+sandbox = client.create(image="python:3.12-slim", timeout_secs=3600)
+state = sandbox.session_state()     # or a list_sandboxes() entry's session_state
+
+control = client.control(state)     # sends nothing yet
+control.write_file("/work/job.sh", script, timeout_secs=600)
+code = control.execute_command("nohup sh /work/job.sh >/dev/null 2>&1 &")
+
+status = control.read_file("/work/status.json", timeout_secs=30)
+...
+control.terminate(timeout_secs=30)  # returns once Modal accepted it
+```
+
+| Call | Returns | Default `timeout_secs` |
+|---|---|---|
+| `execute_command(command)` | The exit code of `bash -c command`. Output is not read. | 30 |
+| `read_file(path)` | The file's bytes | 30 |
+| `write_file(path, content)` | `None` | 1800 |
+| `list_files(path)` | `list[FileInfo]` | 30 |
+| `terminate()` | `None`, once Modal accepted the request; it does not wait for the sandbox to end | 30 |
+| `end()` | A `SandboxEnd` (`status`, `exit_code`, `detail`) once the sandbox has ended, `None` while it runs | 5 |
+| `was_scheduled()` | `True` if Modal ever placed the sandbox on a worker, `False` if none took it within `timeout_secs`, `None` if it cannot be told | 10 |
+
+Errors keep the Modal SDK's own exception as `__cause__`:
+
+| What happened | Raised |
+|---|---|
+| The call did not finish within `timeout_secs` | `SandboxTimeoutError`. `outcome=unknown` for `execute_command`, `write_file` and `terminate`, which may still have landed |
+| Modal reports the sandbox or the path not found | `SandboxNotFoundError` |
+| Any other provider failure | `SandboxExecutionError` |
+| The installed SDK lacks the call | `FeatureNotSupportedError` |
+| `timeout_secs` is not a finite number above 0 | `SandboxConfigurationError` |
+
+A timeout or a transport failure says nothing about the sandbox; only
+`SandboxNotFoundError` is the provider's own answer that it is gone. `terminate`
+never swallows a failure, unlike `Sandbox.destroy()` on Modal, so a caller that
+records what became of a sandbox can tell "terminated" from "could not be
+confirmed". Terminating is repeatable. Resend `execute_command` after a timeout
+only when the command is safe to run twice.
+
+`end()` is for explaining a sandbox that stopped: `status` is Modal's own word
+(`SUCCESS`, `FAILURE`, `TERMINATED`, `TIMEOUT`, ...). An exit code of 137 with
+`FAILURE` is Modal killing the container, most often for exceeding its memory
+limit; a sandbox terminated on request can report 137 too, under another
+status, so read the two together. `was_scheduled()` is for
+a new sandbox that never accepted a command: `False` means Modal had no worker
+with the requested resources free. It never raises for a provider failure.
+
+Each call uses the SDK's configured credentials and server, like `create`, and
+blocks the calling thread; from inside a running event loop, call it through
+`asyncio.to_thread`. The connections are never registered with the SDK's
+process-wide shutdown list, so making many calls keeps none alive.
+
+| Call | Modal SDK call | Needs |
+|---|---|---|
+| every call | `Client(...)`, `Sandbox.from_id(id, client=client)` | an SDK with async `Sandbox.from_id` |
+| `execute_command` | `Sandbox.exec("bash", "-c", command)`, `wait()` | |
+| `read_file`, `write_file`, `list_files` | `Sandbox.filesystem.read_bytes`, `write_bytes`, `list_files` | `modal>=1.5.2` |
+| `terminate` | `Sandbox.terminate(wait=False)` | |
+| `end` | the result `Sandbox.from_id` loaded, and `Sandbox.returncode` | reads an SDK-internal field; `FeatureNotSupportedError` where it is absent |
+| `was_scheduled` | the SDK's internal task-id lookup | `None` where it is absent |
+
+Every other backend raises `FeatureNotSupportedError` from `control`.
+
 ### Tensorlake retries and failed creates
 
 The Tensorlake backend retries calls that are safe to repeat (listing,

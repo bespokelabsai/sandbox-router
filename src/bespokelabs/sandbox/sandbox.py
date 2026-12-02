@@ -47,6 +47,7 @@ from bespokelabs.sandbox.presets import (
 from bespokelabs.sandbox.protocols import (
     SandboxBackendClient,
     SandboxBackendSession,
+    SandboxControl,
 )
 from bespokelabs.sandbox.types import (
     AgentRunResult,
@@ -1087,6 +1088,36 @@ class SandboxClient:
         return Sandbox._resume_with(
             self._backend_name, self._backend_client, state
         )
+
+    def control(self, state: SandboxSessionState) -> SandboxControl:
+        """Bounded calls on a running sandbox, each on its own connection.
+
+        Only ``modal`` supports this; every other backend raises
+        :class:`FeatureNotSupportedError`.  *state* is a sandbox's
+        ``session_state()`` (or a listing's ``session_state``).  Nothing is
+        sent to the provider here.  Each call on the returned
+        :class:`SandboxControl` opens a provider connection of its own, does
+        one thing within its ``timeout_secs``, and closes the connection, so
+        a call that hangs raises :class:`SandboxTimeoutError` instead of
+        blocking the process, and cannot affect any other call.  Use it for
+        the calls a supervisor makes on a sandbox it does not hold open:
+        polling a file, sending a command, terminating, and asking why a
+        sandbox ended.
+        """
+        if state.backend != self._backend_name:
+            raise SandboxError(
+                f"Session state is for backend '{state.backend}', not "
+                f"'{self._backend_name}'"
+            )
+        opener = getattr(type(self._backend_client), "control", None)
+        if not callable(opener):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend has no bounded control "
+                "calls",
+                backend=self._backend_name,
+                op="control",
+            )
+        return self._backend_client.control(state.data)
 
     def list_sandboxes(self, labels: Mapping[str, str]) -> list[SandboxListing]:
         """List this backend's running sandboxes that carry all of *labels*.

@@ -42,6 +42,7 @@ from bespokelabs.sandbox.exceptions import (
     WorkspaceError,
 )
 from bespokelabs.sandbox.presets import SandboxPreset
+from bespokelabs.sandbox.protocols import SandboxControl
 from bespokelabs.sandbox.remote import (
     RemoteAgentRunResult,
     RemoteSandbox,
@@ -70,6 +71,7 @@ from bespokelabs.sandbox.types import (
     JobStatus,
     NetworkPolicy,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SandboxSessionState,
@@ -117,6 +119,8 @@ __all__ = [
     "SandboxListing",
     "AppListing",
     "AppStopResult",
+    "SandboxControl",
+    "SandboxEnd",
     "SandboxSessionState",
     "FileInfo",
     "SnapshotInfo",
