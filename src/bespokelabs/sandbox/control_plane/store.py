@@ -445,6 +445,20 @@ _MIGRATIONS = (
                             NOT IN ('deleted', 'not_found')))""",
         ),
     ),
+    (
+        12,
+        (
+            "ALTER TABLE sandboxes ADD COLUMN last_activity_at TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN idle_timeout_secs INTEGER",
+            "ALTER TABLE sandboxes ADD COLUMN supervision_reason TEXT",
+            # Earlier use of an existing sandbox was never recorded. Start its
+            # idle clock at the upgrade, which can only postpone a reap; rows
+            # left NULL are never idle-reaped.
+            """UPDATE sandboxes
+               SET last_activity_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
+               WHERE status = 'running'""",
+        ),
+    ),
 )
 
 
@@ -1275,6 +1289,7 @@ class SQLiteStore:
             if request_payload is not None
             else {"backend": backend, **config}
         )
+        idle_timeout_secs = config.get("idle_timeout_secs")
         requested_timeout = config.get("timeout_secs")
         expires_at = None
         if requested_timeout is not None:
@@ -1341,8 +1356,9 @@ class SQLiteStore:
                         id, organization_id, backend, status, config_json,
                         created_at, idempotency_key, request_fingerprint,
                         requested_at, provisioning_at, hourly_rate_usd,
-                        currency, pricing_source, creator_api_key_id, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        currency, pricing_source, creator_api_key_id, expires_at,
+                        last_activity_at, idle_timeout_secs
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.id,
@@ -1360,6 +1376,10 @@ class SQLiteStore:
                         pricing_source,
                         creator_api_key_id,
                         expires_at,
+                        timestamp,
+                        int(idle_timeout_secs)
+                        if idle_timeout_secs is not None
+                        else None,
                     ),
                 )
                 connection.execute(
@@ -1455,6 +1475,7 @@ class SQLiteStore:
                     error = NULL,
                     hourly_rate_usd = COALESCE(?, hourly_rate_usd),
                     running_at = CASE WHEN ? = 'running' THEN ? ELSE running_at END,
+                    last_activity_at = CASE WHEN ? = 'running' THEN ? ELSE last_activity_at END,
                     failed_at = CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
                     resource_hold = ?,
                     version = version + 1
@@ -1469,6 +1490,8 @@ class SQLiteStore:
                     str(hourly_rate_usd)
                     if hourly_rate_usd is not None
                     else None,
+                    status,
+                    completed_at,
                     status,
                     completed_at,
                     status,
@@ -1611,6 +1634,92 @@ class SQLiteStore:
                     """UPDATE sandboxes SET status='stopping',
                        stopping_at=COALESCE(stopping_at, ?),
                        supervision_owner=?, supervision_claimed_at=?,
+                       supervision_reason=NULL,
+                       version=version+1 WHERE id=?""",
+                    (timestamp, owner, timestamp, sandbox_id),
+                )
+                self._invalidate_attachment(connection, sandbox_id)
+        return [self.get_sandbox_internal(sandbox_id) for sandbox_id in ids]
+
+    def touch_sandbox_activity(
+        self, sandbox_ids: Iterable[str], timestamp: str
+    ) -> None:
+        """Record that running sandboxes were used at ``timestamp``.
+
+        The clock never moves backwards, and the record version is unchanged so
+        activity does not invalidate a client's ``If-Match`` revision.
+        """
+        with self._connect() as connection:
+            connection.executemany(
+                """UPDATE sandboxes SET last_activity_at=?
+                   WHERE id=? AND status='running'
+                   AND (last_activity_at IS NULL OR last_activity_at < ?)""",
+                [
+                    (timestamp, sandbox_id, timestamp)
+                    for sandbox_id in sandbox_ids
+                ],
+            )
+
+    def claim_idle_sandboxes(
+        self,
+        *,
+        timestamp: str,
+        owner: str,
+        stale_before: str,
+        default_idle_timeout_secs: float | None,
+        exclude_ids: Iterable[str] = (),
+    ) -> list[SandboxRecord]:
+        """Claim running sandboxes unused for longer than their idle timeout.
+
+        A sandbox's own ``idle_timeout_secs`` wins over the service default;
+        with neither it is never claimed, and neither is a row whose last
+        activity is unknown or unreadable. An idle claim that stalled, or whose
+        provider cleanup was recorded as failed, is claimed again once stale.
+        """
+        excluded = set(exclude_ids)
+        now = datetime.fromisoformat(timestamp)
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            rows = connection.execute(
+                """SELECT id, status, last_activity_at, idle_timeout_secs
+                   FROM sandboxes
+                   WHERE (status='running' AND last_activity_at IS NOT NULL)
+                   OR (supervision_reason='idle_timeout'
+                       AND terminated_at IS NULL AND destroyed_at IS NULL
+                       AND ((status='stopping'
+                             AND COALESCE(supervision_claimed_at,
+                                          stopping_at) < ?)
+                            OR (status='failed' AND resource_hold=1
+                                AND COALESCE(failed_at,
+                                             supervision_claimed_at) < ?)))
+                   ORDER BY last_activity_at""",
+                (stale_before, stale_before),
+            ).fetchall()
+            ids = []
+            for row in rows:
+                if row["id"] in excluded:
+                    continue
+                if row["status"] == "running":
+                    timeout = row["idle_timeout_secs"]
+                    if timeout is None:
+                        timeout = default_idle_timeout_secs
+                    if not timeout or timeout <= 0:
+                        continue
+                    try:
+                        idle_for = now - datetime.fromisoformat(
+                            row["last_activity_at"]
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    if idle_for < timedelta(seconds=timeout):
+                        continue
+                ids.append(row["id"])
+            for sandbox_id in ids:
+                connection.execute(
+                    """UPDATE sandboxes SET status='stopping',
+                       stopping_at=COALESCE(stopping_at, ?),
+                       supervision_owner=?, supervision_claimed_at=?,
+                       supervision_reason='idle_timeout',
                        version=version+1 WHERE id=?""",
                     (timestamp, owner, timestamp, sandbox_id),
                 )
@@ -3199,6 +3308,8 @@ class SQLiteStore:
             terminated_by_api_key_id=row["terminated_by_api_key_id"],
             terminated_by_api_key_name=row["terminated_by_api_key_name"],
             termination_reason=row["termination_reason"],
+            last_activity_at=row["last_activity_at"],
+            idle_timeout_secs=row["idle_timeout_secs"],
         )
 
     @staticmethod

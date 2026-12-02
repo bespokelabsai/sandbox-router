@@ -82,6 +82,28 @@ identical request returns the same logical sandbox; changing the request returns
 `409`. Termination accepts a positive version in `If-Match` and rejects a stale
 revision with `409`, while an already completed termination remains idempotent.
 
+## Idle timeout
+
+`POST /v1/sandboxes` accepts an optional `idle_timeout_secs` (integer, at least
+`60`). The supervisor destroys the sandbox once it has gone that long without
+being used through this API, and records `termination_reason` as
+`idle_timeout`. When the field is omitted the server's default applies, which
+is off unless the operator configured one. A request cannot switch a
+server-configured default off, only replace it with another duration.
+
+```json
+{"backend": "daytona", "idle_timeout_secs": 1800}
+```
+
+Use is creation, attach, a network-policy update, and every execute or agent
+request for its whole duration, so a long-running command is never treated as
+idle. Reads do not count. Sandbox responses include `last_activity_at`, the
+time of the most recent recorded use, and `idle_timeout_secs`, the per-sandbox
+value (`null` when the server default applies). Recording activity does not
+change `version`. This is independent of `timeout_secs`, which sets a hard
+deadline regardless of use. See
+[Idle sandbox reaping](CONTROL_PLANE_OPERATIONS.md#idle-sandbox-reaping).
+
 The execute request accepts only `code`, `language`, `command`, and `args`;
 unknown fields receive HTTP 422. Host callbacks (`external_functions` or
 `external_lookup`) are supported only through the local Monty SDK, never through

@@ -8,7 +8,8 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -78,6 +79,7 @@ _SANDBOX_CONFIG_FIELDS = {
     "disk_mb",
     "gpu",
     "timeout_secs",
+    "idle_timeout_secs",
     "image",
     "env_vars",
     "allow_internet",
@@ -89,6 +91,11 @@ _SANDBOX_CONFIG_FIELDS = {
     "git_repo",
     "git_ref",
 }
+
+# An idle timeout must comfortably exceed the in-flight heartbeat, so another
+# service instance always sees a running operation as recent activity.
+_MIN_IDLE_TIMEOUT_SECS = 60
+_ACTIVITY_HEARTBEAT_SECS = 15.0
 
 
 class SandboxRuntime(Protocol):
@@ -143,6 +150,7 @@ class ControlPlane:
         attachment_adapters: dict[str, SDKAttachmentAdapter] | None = None,
         supervision_interval_secs: float = 30,
         resource_sampling_interval_secs: float = 15,
+        idle_timeout_secs: float | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
@@ -201,6 +209,17 @@ class ControlPlane:
         self._provider_health_checks = provider_health_checks or {}
         self._provider_terminators = provider_terminators or {}
         self._supervision_interval_secs = supervision_interval_secs
+        if idle_timeout_secs and idle_timeout_secs < _MIN_IDLE_TIMEOUT_SECS:
+            raise ValueError(
+                "idle_timeout_secs must be 0 (disabled) or at least "
+                f"{_MIN_IDLE_TIMEOUT_SECS} seconds"
+            )
+        # None or 0 disables idle reaping unless a sandbox sets its own timeout.
+        self._idle_timeout_secs = idle_timeout_secs or None
+        # Sandbox id -> operations in flight in this process. Guarded by _lock.
+        self._active_operations: dict[str, int] = {}
+        self._activity_heartbeat_secs = _ACTIVITY_HEARTBEAT_SECS
+        self._activity_heartbeat_thread: threading.Thread | None = None
         self._supervisor_stop = threading.Event()
         self._supervisor_thread: threading.Thread | None = None
         self._supervisor_owner = f"supervisor-{uuid.uuid4().hex}"
@@ -302,6 +321,18 @@ class ControlPlane:
         request_config = dict(config)
         if network is not None:
             request_config["network"] = asdict(network)
+        # A control-plane setting, recorded with the sandbox but never passed
+        # to the provider.
+        idle_timeout = config.pop("idle_timeout_secs", None)
+        if idle_timeout is not None and (
+            isinstance(idle_timeout, bool)
+            or not isinstance(idle_timeout, int)
+            or idle_timeout < _MIN_IDLE_TIMEOUT_SECS
+        ):
+            raise ValueError(
+                "idle_timeout_secs must be an integer of at least "
+                f"{_MIN_IDLE_TIMEOUT_SECS} seconds"
+            )
         persisted_config = dict(request_config)
         env_vars = persisted_config.pop("env_vars", None)
         if env_vars:
@@ -481,6 +512,68 @@ class ControlPlane:
                 sandbox_id, threading.Lock()
             )
 
+    @contextmanager
+    def _sandbox_activity(self, sandbox_id: str) -> Iterator[None]:
+        """Count an operation as use of the sandbox for as long as it runs.
+
+        Call only after the caller's access to the sandbox is established. The
+        watchdog never idle-claims a sandbox registered here; the heartbeat
+        keeps its recorded activity fresh for other service instances.
+        """
+        with self._lock:
+            self._active_operations[sandbox_id] = (
+                self._active_operations.get(sandbox_id, 0) + 1
+            )
+            self._ensure_activity_heartbeat()
+        try:
+            self.store.touch_sandbox_activity(
+                (sandbox_id,), self._now().isoformat()
+            )
+            yield
+        finally:
+            try:
+                self.store.touch_sandbox_activity(
+                    (sandbox_id,), self._now().isoformat()
+                )
+            except Exception:
+                # Never replace the operation's own outcome. The start and
+                # heartbeat records still stand.
+                pass
+            finally:
+                with self._lock:
+                    remaining = self._active_operations.get(sandbox_id, 1) - 1
+                    if remaining > 0:
+                        self._active_operations[sandbox_id] = remaining
+                    else:
+                        self._active_operations.pop(sandbox_id, None)
+
+    def _ensure_activity_heartbeat(self) -> None:
+        """Caller holds ``_lock``. Run one heartbeat while operations exist."""
+        thread = self._activity_heartbeat_thread
+        if thread is not None and thread.is_alive():
+            return
+        self._activity_heartbeat_thread = threading.Thread(
+            target=self._activity_heartbeat_loop,
+            name="sandbox-activity-heartbeat",
+            daemon=True,
+        )
+        self._activity_heartbeat_thread.start()
+
+    def _activity_heartbeat_loop(self) -> None:
+        while True:
+            time.sleep(self._activity_heartbeat_secs)
+            with self._lock:
+                sandbox_ids = tuple(self._active_operations)
+                if not sandbox_ids:
+                    self._activity_heartbeat_thread = None
+                    return
+            try:
+                self.store.touch_sandbox_activity(
+                    sandbox_ids, self._now().isoformat()
+                )
+            except Exception:
+                continue
+
     def _creation_binding(
         self, principal: Principal, backend: str
     ) -> ProviderBinding:
@@ -623,9 +716,10 @@ class ControlPlane:
                 op="attach",
             )
         with self._lifecycle_lock(sandbox_id):
-            self._resolve_runtime(
-                principal, sandbox_id, scope="sandboxes:execute"
-            )
+            with self._sandbox_activity(sandbox_id):
+                self._resolve_runtime(
+                    principal, sandbox_id, scope="sandboxes:execute"
+                )
             return self.store.get_sandbox(principal.organization_id, sandbox_id)
 
     def set_network(
@@ -642,33 +736,34 @@ class ControlPlane:
             )
         # Hold through persistence so termination cannot strand an applied policy.
         with self._lifecycle_lock(sandbox_id):
-            record = self.store.get_sandbox(
-                principal.organization_id, sandbox_id
-            )
-            if record.status != "running":
-                raise ConflictError(f"sandbox is {record.status}")
-            runtime = self._resolve_runtime(
-                principal, sandbox_id, scope="sandboxes:network"
-            )
-            try:
-                setter = getattr(runtime, "set_network", None)
-                if setter is None:
-                    raise FeatureNotSupportedError(
-                        "Backend cannot change the network policy of a running sandbox",
-                        backend=record.backend,
-                        op="set_network",
-                    )
-                setter(policy)
-            except Exception as exc:
-                provider_error = normalize_provider_error(
-                    exc, backend=record.backend, op="set_network"
+            with self._sandbox_activity(sandbox_id):
+                record = self.store.get_sandbox(
+                    principal.organization_id, sandbox_id
                 )
-                if provider_error is exc:
-                    raise
-                raise provider_error from exc
-            self.store.update_sandbox_network(
-                principal.organization_id, sandbox_id, asdict(policy)
-            )
+                if record.status != "running":
+                    raise ConflictError(f"sandbox is {record.status}")
+                runtime = self._resolve_runtime(
+                    principal, sandbox_id, scope="sandboxes:network"
+                )
+                try:
+                    setter = getattr(runtime, "set_network", None)
+                    if setter is None:
+                        raise FeatureNotSupportedError(
+                            "Backend cannot change the network policy of a running sandbox",
+                            backend=record.backend,
+                            op="set_network",
+                        )
+                    setter(policy)
+                except Exception as exc:
+                    provider_error = normalize_provider_error(
+                        exc, backend=record.backend, op="set_network"
+                    )
+                    if provider_error is exc:
+                        raise
+                    raise provider_error from exc
+                self.store.update_sandbox_network(
+                    principal.organization_id, sandbox_id, asdict(policy)
+                )
             return self.store.get_sandbox(principal.organization_id, sandbox_id)
 
     def execute(
@@ -704,66 +799,67 @@ class ControlPlane:
             return cached
         if record.status != "running":
             raise ConflictError(f"sandbox is {record.status}")
-        with self._lifecycle_lock(sandbox_id):
-            runtime = self._resolve_runtime(
-                principal, sandbox_id, scope="sandboxes:execute"
-            )
+        with self._sandbox_activity(sandbox_id):
+            with self._lifecycle_lock(sandbox_id):
+                runtime = self._resolve_runtime(
+                    principal, sandbox_id, scope="sandboxes:execute"
+                )
 
-        execution_id, cached = self.store.begin_execution(
-            principal.organization_id,
-            sandbox_id,
-            request_id,
-            request_fingerprint=fingerprint,
-        )
-        if cached is not None:
-            return cached
+            execution_id, cached = self.store.begin_execution(
+                principal.organization_id,
+                sandbox_id,
+                request_id,
+                request_fingerprint=fingerprint,
+            )
+            if cached is not None:
+                return cached
 
-        started = time.monotonic()
-        try:
-            if code is not None:
-                result = runtime.execute_code(code, language)
-            else:
-                result = runtime.execute_command(command or "", args)
-            elapsed = time.monotonic() - started
-            usage = self._record_usage(
-                principal,
-                record,
-                runtime,
-                execution_id,
-                request_id,
-                elapsed,
-            )
-            response = {
-                "request_id": request_id,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "exit_code": result.exit_code,
-                "usage": usage,
-            }
-            self.store.finish_execution(execution_id, response)
-            return response
-        except Exception as exc:
-            elapsed = time.monotonic() - started
-            self._record_usage(
-                principal,
-                record,
-                runtime,
-                execution_id,
-                request_id,
-                elapsed,
-            )
-            provider_error = normalize_provider_error(
-                exc, backend=record.backend, op="execute"
-            )
-            self.store.fail_execution(
-                execution_id,
-                json.dumps(
-                    provider_error_payload(provider_error), sort_keys=True
-                ),
-            )
-            if provider_error is exc:
-                raise
-            raise provider_error from exc
+            started = time.monotonic()
+            try:
+                if code is not None:
+                    result = runtime.execute_code(code, language)
+                else:
+                    result = runtime.execute_command(command or "", args)
+                elapsed = time.monotonic() - started
+                usage = self._record_usage(
+                    principal,
+                    record,
+                    runtime,
+                    execution_id,
+                    request_id,
+                    elapsed,
+                )
+                response = {
+                    "request_id": request_id,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "exit_code": result.exit_code,
+                    "usage": usage,
+                }
+                self.store.finish_execution(execution_id, response)
+                return response
+            except Exception as exc:
+                elapsed = time.monotonic() - started
+                self._record_usage(
+                    principal,
+                    record,
+                    runtime,
+                    execution_id,
+                    request_id,
+                    elapsed,
+                )
+                provider_error = normalize_provider_error(
+                    exc, backend=record.backend, op="execute"
+                )
+                self.store.fail_execution(
+                    execution_id,
+                    json.dumps(
+                        provider_error_payload(provider_error), sort_keys=True
+                    ),
+                )
+                if provider_error is exc:
+                    raise
+                raise provider_error from exc
 
     def run_agent(
         self,
@@ -821,74 +917,75 @@ class ControlPlane:
             return visible_response(cached)
         if record.status != "running":
             raise ConflictError(f"sandbox is {record.status}")
-        with self._lifecycle_lock(sandbox_id):
-            runtime = self._resolve_runtime(
-                principal, sandbox_id, scope="sandboxes:execute"
+        with self._sandbox_activity(sandbox_id):
+            with self._lifecycle_lock(sandbox_id):
+                runtime = self._resolve_runtime(
+                    principal, sandbox_id, scope="sandboxes:execute"
+                )
+            execution_id, cached = self.store.begin_execution(
+                principal.organization_id,
+                sandbox_id,
+                request_id,
+                request_fingerprint=fingerprint,
             )
-        execution_id, cached = self.store.begin_execution(
-            principal.organization_id,
-            sandbox_id,
-            request_id,
-            request_fingerprint=fingerprint,
-        )
-        if cached is not None:
-            return visible_response(cached)
-        started = time.monotonic()
-        agent_usage = agent_usage_record(
-            AgentRunResult(), harness=harness, model=model
-        )
-        try:
-            result = runtime.run_agent(prompt, **options)
-            elapsed = time.monotonic() - started
+            if cached is not None:
+                return visible_response(cached)
+            started = time.monotonic()
             agent_usage = agent_usage_record(
-                result,
-                harness=harness,
-                model=model,
-                extra_args=extra_args,
+                AgentRunResult(), harness=harness, model=model
             )
-            runtime_usage = self._record_usage(
-                principal,
-                record,
-                runtime,
-                execution_id,
-                request_id,
-                elapsed,
-            )
-            response = {
-                "request_id": request_id,
-                "text": result.text,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "exit_code": result.exit_code,
-                "usage": runtime_usage,
-                "agent_usage": agent_usage,
-            }
-            self.store.finish_execution(
-                execution_id, response, agent_usage=agent_usage
-            )
-            return visible_response(response)
-        except Exception as exc:
-            self._record_usage(
-                principal,
-                record,
-                runtime,
-                execution_id,
-                request_id,
-                time.monotonic() - started,
-            )
-            provider_error = normalize_provider_error(
-                exc, backend=record.backend, op="execute"
-            )
-            self.store.fail_execution(
-                execution_id,
-                json.dumps(
-                    provider_error_payload(provider_error), sort_keys=True
-                ),
-                agent_usage=agent_usage,
-            )
-            if provider_error is exc:
-                raise
-            raise provider_error from exc
+            try:
+                result = runtime.run_agent(prompt, **options)
+                elapsed = time.monotonic() - started
+                agent_usage = agent_usage_record(
+                    result,
+                    harness=harness,
+                    model=model,
+                    extra_args=extra_args,
+                )
+                runtime_usage = self._record_usage(
+                    principal,
+                    record,
+                    runtime,
+                    execution_id,
+                    request_id,
+                    elapsed,
+                )
+                response = {
+                    "request_id": request_id,
+                    "text": result.text,
+                    "stdout": result.stdout,
+                    "stderr": result.stderr,
+                    "exit_code": result.exit_code,
+                    "usage": runtime_usage,
+                    "agent_usage": agent_usage,
+                }
+                self.store.finish_execution(
+                    execution_id, response, agent_usage=agent_usage
+                )
+                return visible_response(response)
+            except Exception as exc:
+                self._record_usage(
+                    principal,
+                    record,
+                    runtime,
+                    execution_id,
+                    request_id,
+                    time.monotonic() - started,
+                )
+                provider_error = normalize_provider_error(
+                    exc, backend=record.backend, op="execute"
+                )
+                self.store.fail_execution(
+                    execution_id,
+                    json.dumps(
+                        provider_error_payload(provider_error), sort_keys=True
+                    ),
+                    agent_usage=agent_usage,
+                )
+                if provider_error is exc:
+                    raise
+                raise provider_error from exc
 
     def destroy_sandbox(
         self,
@@ -1774,7 +1871,7 @@ class ControlPlane:
         self._supervisor_thread = None
 
     def run_watchdog_once(self) -> dict[str, int]:
-        """Clean expired and orphaned provider resources idempotently."""
+        """Clean expired, idle, and orphaned provider resources idempotently."""
         when = self._now()
         timestamp = when.isoformat()
         stale_before = (
@@ -1790,80 +1887,41 @@ class ControlPlane:
                 stale_before=stale_before,
                 exclude_ids=tuple(self._lifecycle_locks),
             )
+            # Idle reaping additionally spares every operation in flight here.
+            idle = self.store.claim_idle_sandboxes(
+                timestamp=timestamp,
+                owner=self._supervisor_owner,
+                stale_before=stale_before,
+                default_idle_timeout_secs=self._idle_timeout_secs,
+                exclude_ids=(
+                    *self._lifecycle_locks,
+                    *self._active_operations,
+                ),
+            )
         result = {
             "expired_claimed": len(expired),
             "expired_terminated": 0,
             "expired_failed": 0,
+            "idle_claimed": len(idle),
+            "idle_terminated": 0,
+            "idle_failed": 0,
             "orphans_deleted": 0,
             "orphan_failures": 0,
         }
         for record in expired:
-            with self._runtime_lock:
-                runtime = self._runtimes.pop(record.id, None)
-                self._runtime_attachment_records.pop(record.id, None)
-            coordinator = self._attachment_coordinators.get(record.backend)
-            if coordinator is not None:
-                coordinator.forget(
-                    record.organization_id,
-                    record.id,
-                    release_transport=runtime is None,
-                )
-            try:
-                if runtime is not None:
-                    runtime.destroy()
-                elif (
-                    record.provider_resource_id
-                    and record.backend in self._provider_terminators
-                ):
-                    self._provider_terminators[record.backend](
-                        record.provider_resource_id
-                    )
-                else:
-                    raise RuntimeError("provider terminator is unavailable")
-            except Exception:
-                error = normalize_provider_error(
-                    RuntimeError("supervised cleanup failed"),
-                    backend=record.backend,
-                    op="destroy",
-                )
-                self.store.fail_termination(
-                    record.id,
-                    timestamp=timestamp,
-                    error=provider_error_payload(error),
-                    expected_version=record.version,
-                )
-                configuration = self.store.get_alert_configuration(
-                    record.organization_id
-                )
-                if configuration.failed_cleanup_enabled:
-                    self.store.record_alert(
-                        record.organization_id,
-                        alert_type="failed_cleanup",
-                        severity="critical",
-                        message="Expired sandbox cleanup failed.",
-                        resource_type="sandbox",
-                        resource_id=record.id,
-                        dedupe_key=f"failed_cleanup:sandbox:{record.id}:{timestamp}",
-                        created_at=timestamp,
-                    )
+            if self._supervised_destroy(
+                record, timestamp, reason="ttl_expired"
+            ):
+                result["expired_terminated"] += 1
+            else:
                 result["expired_failed"] += 1
-                continue
-            finally:
-                if runtime is not None:
-                    release_owned_transport(runtime)
-            self.store.mark_lifecycle(
-                record.id,
-                "destroyed",
-                timestamp,
-                reason="ttl_expired",
-            )
-            final = self.store.get_sandbox_internal(record.id)
-            self._record_lifecycle_estimate(
-                final,
-                timestamp,
-                observation_id=f"watchdog-expiry:{record.id}:{record.expires_at}",
-            )
-            result["expired_terminated"] += 1
+        for record in idle:
+            if self._supervised_destroy(
+                record, timestamp, reason="idle_timeout"
+            ):
+                result["idle_terminated"] += 1
+            else:
+                result["idle_failed"] += 1
 
         for backend, reconciler in self._provider_reconcilers.items():
             terminator = self._provider_terminators.get(backend)
@@ -1937,6 +1995,99 @@ class ControlPlane:
         for organization_id in self.store.list_organization_ids():
             self._evaluate_alerts(organization_id)
         return result
+
+    def _supervised_destroy(
+        self, record: SandboxRecord, timestamp: str, *, reason: str
+    ) -> bool:
+        """Destroy a sandbox this supervisor claimed; False if cleanup failed."""
+        idle = reason == "idle_timeout"
+        with self._runtime_lock:
+            runtime = self._runtimes.pop(record.id, None)
+            self._runtime_attachment_records.pop(record.id, None)
+        coordinator = self._attachment_coordinators.get(record.backend)
+        if coordinator is not None:
+            coordinator.forget(
+                record.organization_id,
+                record.id,
+                release_transport=runtime is None,
+            )
+        retained = False
+        try:
+            if runtime is not None:
+                runtime.destroy()
+            elif (
+                record.provider_resource_id
+                and record.backend in self._provider_terminators
+            ):
+                self._provider_terminators[record.backend](
+                    record.provider_resource_id
+                )
+            else:
+                raise RuntimeError("provider terminator is unavailable")
+        except Exception:
+            error = normalize_provider_error(
+                RuntimeError("supervised cleanup failed"),
+                backend=record.backend,
+                op="destroy",
+            )
+            self.store.fail_termination(
+                record.id,
+                timestamp=timestamp,
+                error=provider_error_payload(error),
+                expected_version=record.version,
+            )
+            if idle and runtime is not None:
+                # Idle cleanup is retried on a later pass; keep the only handle
+                # that can reach the provider without a terminator. A failed
+                # sandbox is never executable through it.
+                with self._runtime_lock:
+                    self._runtimes.setdefault(record.id, runtime)
+                retained = True
+            configuration = self.store.get_alert_configuration(
+                record.organization_id
+            )
+            if configuration.failed_cleanup_enabled:
+                self.store.record_alert(
+                    record.organization_id,
+                    alert_type="failed_cleanup",
+                    severity="critical",
+                    message=(
+                        "Idle sandbox cleanup failed."
+                        if idle
+                        else "Expired sandbox cleanup failed."
+                    ),
+                    resource_type="sandbox",
+                    resource_id=record.id,
+                    # Idle cleanup retries until it succeeds: alert once per
+                    # sandbox rather than once per attempt.
+                    dedupe_key=(
+                        f"failed_cleanup:sandbox:{record.id}:idle_timeout"
+                        if idle
+                        else f"failed_cleanup:sandbox:{record.id}:{timestamp}"
+                    ),
+                    created_at=timestamp,
+                )
+            return False
+        finally:
+            if runtime is not None and not retained:
+                release_owned_transport(runtime)
+        self.store.mark_lifecycle(
+            record.id,
+            "destroyed",
+            timestamp,
+            reason=reason,
+        )
+        final = self.store.get_sandbox_internal(record.id)
+        self._record_lifecycle_estimate(
+            final,
+            timestamp,
+            observation_id=(
+                f"watchdog-idle:{record.id}:{record.last_activity_at}"
+                if idle
+                else f"watchdog-expiry:{record.id}:{record.expires_at}"
+            ),
+        )
+        return True
 
     def _evaluate_alerts(self, organization_id: str) -> None:
         configuration = self.store.get_alert_configuration(organization_id)

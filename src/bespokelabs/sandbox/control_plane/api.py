@@ -107,6 +107,7 @@ class SandboxCreate(BaseModel):
     disk_mb: int | None = Field(default=None, gt=0)
     gpu: str | None = None
     timeout_secs: int | None = Field(default=None, gt=0)
+    idle_timeout_secs: int | None = Field(default=None, ge=60)
     image: str | None = None
     env_vars: dict[str, str] | None = None
     allow_internet: bool | None = None

@@ -26,7 +26,8 @@ Optional operational values are:
 | Variable | Default | Purpose |
 |---|---:|---|
 | `BESPOKE_CUSTOMER_MARKUP` | `1` | Customer/provider cost multiplier |
-| `BESPOKE_SUPERVISION_INTERVAL_SECS` | `30` | TTL, cleanup, orphan, and alert scan interval; `0` disables the loop |
+| `BESPOKE_SUPERVISION_INTERVAL_SECS` | `30` | TTL, idle, cleanup, orphan, and alert scan interval; `0` disables the loop |
+| `BESPOKE_IDLE_TIMEOUT_SECS` | `0` | Destroy a sandbox unused for this many seconds; `0` disables idle reaping. See [Idle sandbox reaping](#idle-sandbox-reaping) |
 | `BESPOKE_SESSION_COOKIE_SECURE` | `1` | Keep `1` behind HTTPS |
 | `BESPOKE_DASHBOARD_SESSION_TTL_SECS` | `28800` | Browser session lifetime |
 | `BESPOKE_ENABLE_LOCAL_DASHBOARD_LOGIN` | `0` | Enables `/dashboard/local`; development only |
@@ -109,6 +110,61 @@ Schedule reconciliation at a frequency compatible with provider rate limits
 and billing freshness. Treat a missing checker or reconciler as `unchecked`,
 not healthy.
 
+### Idle sandbox reaping
+
+A sandbox that nobody uses keeps costing money until something destroys it.
+The supervisor can destroy a running sandbox once it has gone unused for a
+configured time, recording `termination_reason=idle_timeout`.
+
+**Idle reaping is off by default** (`BESPOKE_IDLE_TIMEOUT_SECS=0`, or
+`ControlPlane(idle_timeout_secs=None)`), so upgrading does not change what an
+existing deployment destroys. Turning it on is recommended for any deployment
+that bills for runtime: `BESPOKE_IDLE_TIMEOUT_SECS=3600` (one hour) is a
+reasonable starting point; choose a value longer than the longest pause you
+expect between two operations on a sandbox that is still wanted. The minimum is
+60 seconds. A create request may set its own `idle_timeout_secs`, which
+replaces the service default for that sandbox and also works when the service
+default is off. A request cannot disable the default, but there is no upper
+bound on the value it may ask for. The supervisor loop must be running
+(`BESPOKE_SUPERVISION_INTERVAL_SECS` above `0`) for any of this to happen.
+
+What counts as use:
+
+- Creating the sandbox, and it becoming `running`.
+- Every execute and agent request, for as long as it runs: activity is
+  recorded when the request starts, periodically while it is in flight, and
+  when it finishes. A long command is never idle.
+- Attaching to the sandbox and changing its network policy, including
+  attempts that fail.
+
+What does not count: reading the sandbox record, detail, resource samples,
+costs, or a replayed idempotent response; and anything the control plane cannot
+see, such as a background process that an earlier command left running or
+traffic that reaches the sandbox directly. A sandbox that does unattended work
+between requests needs a longer `idle_timeout_secs` of its own.
+
+Safety properties:
+
+- A sandbox whose last use is unknown is never idle-reaped. Sandboxes that
+  were already running when the database was upgraded have their idle clock
+  started at the upgrade, never earlier, so they get a full timeout after it.
+- A sandbox with an operation in flight in the supervising process is never
+  claimed. Other instances see that operation through the recorded activity,
+  which is refreshed every 15 seconds; this is why the minimum timeout is 60
+  seconds.
+- Claims are made in one database transaction, so two supervisors do not both
+  destroy the same sandbox. A claim abandoned by a crashed process is taken
+  over once it is stale (the larger of 60 seconds and three scan intervals).
+- A failed idle cleanup marks the sandbox `failed`, keeps it held as possibly
+  still running, raises one `failed_cleanup` alert for that sandbox, and is
+  retried on later passes once stale until the provider confirms deletion.
+- A hard deadline (`timeout_secs`) still applies and wins when both are due.
+
+`run_watchdog_once()` reports `idle_claimed`, `idle_terminated`, and
+`idle_failed` next to the expiry counts. As with expiry, destroying a sandbox
+whose in-memory runtime was lost in a restart needs an injected provider
+terminator; without one the cleanup fails, alerts, and keeps retrying.
+
 ## Alerts, audit, and retention
 
 Each tenant can configure budget percentage, repeated-failure count/window,
@@ -149,7 +205,9 @@ resource exists, terminate it with the provider identifier and confirm deletion
 before marking the incident resolved. For failed TTL cleanup, preserve the
 alert/audit trail, verify provider credentials and reachability, then perform a
 deliberate, scoped provider-side deletion. The current watchdog does not retry
-a sandbox row after termination has been recorded as failed.
+a TTL cleanup after termination has been recorded as failed. A failed idle
+cleanup is retried automatically; if its `failed_cleanup` alert persists, the
+provider is still rejecting the deletion and needs the same investigation.
 
 For an orphan alert, verify tenant/account ownership and the absence of a local
 sandbox record before deletion. Never bulk-delete using an unbounded provider

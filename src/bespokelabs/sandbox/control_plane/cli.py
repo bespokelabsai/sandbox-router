@@ -71,6 +71,9 @@ def main() -> None:
         resource_sampling_interval_secs=float(
             os.environ.get("BESPOKE_RESOURCE_SAMPLING_INTERVAL_SECS", "15")
         ),
+        idle_timeout_secs=float(
+            os.environ.get("BESPOKE_IDLE_TIMEOUT_SECS", "0")
+        ),
     )
     app = create_app(
         control_plane,

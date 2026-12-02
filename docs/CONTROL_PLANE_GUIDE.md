@@ -328,6 +328,13 @@ is not repeated. Set `BESPOKE_SUPERVISION_INTERVAL_SECS` to tune the scan
 interval. These restart-recovery and reconciliation behaviors require injected
 terminator/reconciler adapters; the stock CLI does not supply them.
 
+The supervisor can also destroy sandboxes that are simply left unused. Set
+`BESPOKE_IDLE_TIMEOUT_SECS` on the server, or `idle_timeout_secs` on a create
+request, and a sandbox with no create, execute, agent, attach, or network
+request for that long is terminated with reason `idle_timeout`. It is off by
+default; see
+[Idle sandbox reaping](CONTROL_PLANE_OPERATIONS.md#idle-sandbox-reaping).
+
 </details>
 
 ### 5. Inspect usage in the dashboard
