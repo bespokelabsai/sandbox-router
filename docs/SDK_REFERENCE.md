@@ -782,17 +782,43 @@ Errors keep the Modal SDK's own exception as `__cause__`:
 | What happened | Raised |
 |---|---|
 | The call did not finish within `timeout_secs` | `SandboxTimeoutError`. `outcome=unknown` for `execute_command`, `write_file` and `terminate`, which may still have landed |
-| Modal reports the sandbox or the path not found | `SandboxNotFoundError` |
-| Any other provider failure | `SandboxExecutionError` |
+| Modal reports that the sandbox does not exist or has ended | `SandboxNotFoundError` |
+| The sandbox answered, but the file or directory is not there | `SandboxExecutionError` with `code == ErrorCode.NOT_FOUND` |
+| The SDK could not reach the sandbox | `SandboxConnectionError` |
+| Any other provider failure, including a timeout the SDK raised itself | `SandboxExecutionError` |
 | The installed SDK lacks the call | `FeatureNotSupportedError` |
 | `timeout_secs` is not a finite number above 0 | `SandboxConfigurationError` |
 
-A timeout or a transport failure says nothing about the sandbox; only
-`SandboxNotFoundError` is the provider's own answer that it is gone. `terminate`
-never swallows a failure, unlike `Sandbox.destroy()` on Modal, so a caller that
-records what became of a sandbox can tell "terminated" from "could not be
-confirmed". Terminating is repeatable. Resend `execute_command` after a timeout
-only when the command is safe to run twice.
+Only `SandboxNotFoundError` is the provider's own answer that the sandbox is
+gone. A timeout or a transport failure says nothing about it, and a missing
+path means the sandbox is running:
+
+```python
+from bespokelabs.sandbox import ErrorCode, SandboxExecutionError, SandboxNotFoundError
+
+try:
+    control.list_files("/work")
+except SandboxNotFoundError:
+    ...  # the sandbox is gone
+except SandboxExecutionError as error:
+    if error.code is ErrorCode.NOT_FOUND:
+        ...  # the sandbox is up; /work does not exist
+    else:
+        raise  # nothing is known about the sandbox; ask again later
+```
+
+The classification uses the Modal SDK's own exception types (`NotFoundError`
+for the sandbox, `SandboxFilesystemNotFoundError` for a path) on the error and
+the errors it was explicitly raised from. An exception that only has "NotFound"
+in its name, such as a local `FileNotFoundError`, is not one of them. The SDK's
+file calls report a service or connection error as "the sandbox is
+unavailable" using `NotFoundError`; that case is raised as
+`SandboxConnectionError`, not as a missing sandbox.
+
+`terminate` never swallows a failure, unlike `Sandbox.destroy()` on Modal, so a
+caller that records what became of a sandbox can tell "terminated" from "could
+not be confirmed". Terminating is repeatable. Resend `execute_command` after a
+timeout only when the command is safe to run twice.
 
 `end()` is for explaining a sandbox that stopped: `status` is Modal's own word
 (`SUCCESS`, `FAILURE`, `TERMINATED`, `TIMEOUT`, ...). An exit code of 137 with
@@ -800,7 +826,9 @@ only when the command is safe to run twice.
 limit; a sandbox terminated on request can report 137 too, under another
 status, so read the two together. `was_scheduled()` is for
 a new sandbox that never accepted a command: `False` means Modal had no worker
-with the requested resources free. It never raises for a provider failure.
+with the requested resources free within `timeout_secs`. Any other failure to
+ask, including a timeout raised by the lookup itself, is `None`; it never raises
+for a provider failure.
 
 Each call uses the SDK's configured credentials and server, like `create`, and
 blocks the calling thread; from inside a running event loop, call it through

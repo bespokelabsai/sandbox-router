@@ -17,9 +17,11 @@ from bespokelabs.sandbox import (
 from bespokelabs.sandbox.backends import modal as modal_backend
 from bespokelabs.sandbox.backends.modal import ModalClient, ModalControl
 from bespokelabs.sandbox.exceptions import (
+    ErrorCode,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
@@ -41,7 +43,15 @@ class _NotFoundError(Exception):
 
 
 class _FilesystemNotFoundError(Exception):
-    """Named like the SDK's file error, which is no subclass of NotFoundError."""
+    """The SDK's file error, which is no subclass of its NotFoundError."""
+
+
+class _ServiceError(Exception):
+    """The SDK's error for a control plane that could not serve the call."""
+
+
+class _LookalikeNotFoundError(Exception):
+    """Not the SDK's: only its name says "NotFound"."""
 
 
 class _FakeClient:
@@ -114,6 +124,8 @@ class _FakeSandbox:
 
     async def _read(self, path):
         self.sdk.calls.append(("read", path))
+        if self.sdk.read_raises is not None:
+            self.sdk.read_raises()
         if path not in self.sdk.files:
             raise _FilesystemNotFoundError(path)
         return self.sdk.files[path]
@@ -146,7 +158,11 @@ class _FakeModal:
             if config_as_module
             else settings
         )
-        self.exception = types.SimpleNamespace(NotFoundError=_NotFoundError)
+        self.exception = types.SimpleNamespace(
+            NotFoundError=_NotFoundError,
+            SandboxFilesystemNotFoundError=_FilesystemNotFoundError,
+            ServiceError=_ServiceError,
+        )
         self.public_close = public_close
         self.clients: list[_FakeClient] = []
         self.calls: list[tuple] = []
@@ -161,6 +177,7 @@ class _FakeModal:
         self.close_error: Exception | None = None
         self.terminate_error: Exception | None = None
         self.list_error: Exception | None = None
+        self.read_raises = None
         self.exec_hangs = False
         self.close_hangs = False
 
@@ -340,16 +357,153 @@ class ModalControlFailureTests(_ControlCase):
         self.assertIs(raised.exception.__cause__, sdk.lookup_error)
         self.assert_each_client_opened_and_closed(sdk, 1)
 
-    def test_a_missing_path_is_not_found(self) -> None:
+    def test_a_missing_sandbox_is_found_down_the_explicit_cause_chain(
+        self,
+    ) -> None:
         sdk = _FakeModal()
 
-        with self.assertRaises(SandboxNotFoundError) as raised:
+        def raises():
+            try:
+                raise _NotFoundError("sandbox ended")
+            except _NotFoundError as exc:
+                raise RuntimeError("read failed") from exc
+
+        sdk.read_raises = raises
+
+        with self.assertRaises(SandboxNotFoundError):
+            sdk.control().read_file("/work/a")
+
+    def test_a_missing_path_is_not_a_missing_sandbox(self) -> None:
+        sdk = _FakeModal()
+
+        with self.assertRaises(SandboxExecutionError) as raised:
             sdk.control().read_file("/work/absent")
 
+        self.assertNotIsInstance(raised.exception, SandboxNotFoundError)
+        self.assertIs(raised.exception.code, ErrorCode.NOT_FOUND)
         self.assertEqual(raised.exception.context["path"], "/work/absent")
         self.assertIsInstance(
             raised.exception.__cause__, _FilesystemNotFoundError
         )
+
+    def test_a_local_file_not_found_error_is_not_the_providers_answer(
+        self,
+    ) -> None:
+        sdk = _FakeModal()
+        sdk.list_error = FileNotFoundError("/home/me/.config/token")
+
+        with self.assertRaises(SandboxExecutionError) as raised:
+            sdk.control().list_files("/work")
+
+        self.assertNotIsInstance(raised.exception, SandboxNotFoundError)
+        self.assertIs(raised.exception.code, ErrorCode.EXECUTION_FAILED)
+
+    def test_a_name_that_only_says_not_found_is_not_the_providers_answer(
+        self,
+    ) -> None:
+        sdk = _FakeModal()
+        sdk.list_error = _LookalikeNotFoundError("something else")
+
+        with self.assertRaises(SandboxExecutionError) as raised:
+            sdk.control().list_files("/work")
+
+        self.assertNotIsInstance(raised.exception, SandboxNotFoundError)
+        self.assertIs(raised.exception.code, ErrorCode.EXECUTION_FAILED)
+
+    def test_a_transport_failure_while_handling_not_found_is_not_not_found(
+        self,
+    ) -> None:
+        """Only an explicit ``raise ... from`` carries the provider's answer."""
+        for handled in (
+            FileNotFoundError("local cache miss"),
+            _NotFoundError("a different lookup"),
+            _FilesystemNotFoundError("a different path"),
+        ):
+            with self.subTest(handled=type(handled).__name__):
+                sdk = _FakeModal()
+
+                def raises(handled=handled):
+                    try:
+                        raise handled
+                    except Exception:
+                        # Implicit chaining on purpose: no ``from``.
+                        raise ConnectionError("stream reset")  # noqa: B904
+
+                sdk.read_raises = raises
+
+                with self.assertRaises(SandboxExecutionError) as raised:
+                    sdk.control().read_file("/work/a")
+
+                error = raised.exception
+                self.assertNotIsInstance(error, SandboxNotFoundError)
+                self.assertIs(error.code, ErrorCode.EXECUTION_FAILED)
+                self.assertIsInstance(error.__cause__, ConnectionError)
+
+    def test_unavailable_reported_as_not_found_is_a_connection_error(
+        self,
+    ) -> None:
+        """A service error the SDK reports as not-found is not an answer.
+
+        The SDK's file calls raise its NotFoundError in place of a service
+        error, suppressing the original.
+        """
+        sdk = _FakeModal()
+
+        def raises():
+            try:
+                raise _ServiceError("control plane 503")
+            except _ServiceError:
+                raise _NotFoundError("The sandbox is unavailable.") from None
+
+        sdk.read_raises = raises
+
+        with self.assertRaises(SandboxConnectionError) as raised:
+            sdk.control().read_file("/work/a")
+
+        self.assertNotIsInstance(raised.exception, SandboxNotFoundError)
+        self.assertTrue(raised.exception.retryable)
+
+    def test_not_found_translated_from_not_found_is_a_missing_sandbox(
+        self,
+    ) -> None:
+        sdk = _FakeModal()
+
+        def raises():
+            try:
+                raise _NotFoundError("sandbox not found")
+            except _NotFoundError:
+                raise _NotFoundError("The sandbox is unavailable.") from None
+
+        sdk.read_raises = raises
+
+        with self.assertRaises(SandboxNotFoundError):
+            sdk.control().read_file("/work/a")
+
+    def test_not_found_with_unrelated_context_is_a_missing_sandbox(
+        self,
+    ) -> None:
+        sdk = _FakeModal()
+
+        def raises():
+            try:
+                raise KeyError("cache")
+            except KeyError:
+                raise _NotFoundError("sandbox not found") from None
+
+        sdk.read_raises = raises
+
+        with self.assertRaises(SandboxNotFoundError):
+            sdk.control().read_file("/work/a")
+
+    def test_a_timeout_the_sdk_raised_is_not_the_calls_deadline(self) -> None:
+        sdk = _FakeModal()
+        sdk.list_error = TimeoutError("transport deadline")
+
+        with self.assertRaises(SandboxExecutionError) as raised:
+            sdk.control().list_files("/work", timeout_secs=30)
+
+        self.assertNotIsInstance(raised.exception, SandboxTimeoutError)
+        self.assertIs(raised.exception.__cause__, sdk.list_error)
 
     def test_any_other_failure_is_an_execution_error_with_its_cause(
         self,
@@ -499,6 +653,18 @@ class ModalControlScheduledTests(_ControlCase):
 
         self.assertIs(sdk.control().was_scheduled(timeout_secs=0.05), False)
         self.assert_each_client_opened_and_closed(sdk, 1)
+
+    def test_a_timeout_raised_by_the_lookup_is_unknown_not_unscheduled(
+        self,
+    ) -> None:
+        sdk = _FakeModal()
+
+        async def transport_timeout():
+            raise TimeoutError("transport deadline")
+
+        sdk.task_lookup = transport_timeout
+
+        self.assertIsNone(sdk.control().was_scheduled(timeout_secs=5))
 
     def test_unknown_when_the_sdk_or_the_lookup_cannot_say(self) -> None:
         sdk = _FakeModal()

@@ -17,9 +17,11 @@ from typing import Any, TypeVar
 
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
+    ErrorCode,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
@@ -504,9 +506,17 @@ class ModalControl:
     process-wide shutdown list, so a long-lived process that makes many calls
     keeps none of them alive.
 
-    Failures keep the SDK's own exception as ``__cause__``: Modal's not-found
-    is ``SandboxNotFoundError``, a deadline is ``SandboxTimeoutError``, and
-    anything else is ``SandboxExecutionError``.
+    Failures keep the SDK's own exception as ``__cause__``:
+
+    - the sandbox does not exist or has ended: ``SandboxNotFoundError``;
+    - the sandbox answered, but the file or directory is not there:
+      ``SandboxExecutionError`` with ``code == ErrorCode.NOT_FOUND``;
+    - the call's own bound ran out: ``SandboxTimeoutError``;
+    - the SDK could not reach the sandbox: ``SandboxConnectionError``;
+    - anything else, a timeout the SDK raised included:
+      ``SandboxExecutionError``.
+
+    Only the first is an answer that the sandbox is gone.
     """
 
     def __init__(self, modal: Any, sandbox_id: str) -> None:
@@ -579,9 +589,11 @@ class ModalControl:
     ) -> list[FileInfo]:
         """List the entries of the directory at *path*.
 
-        A sandbox that has ended, or a directory that does not exist, raises
-        ``SandboxNotFoundError``: the provider's own answer, unlike a timeout
-        or a transport failure, which say nothing about the sandbox.
+        A sandbox that has ended raises ``SandboxNotFoundError``: the
+        provider's own answer, unlike a timeout or a transport failure, which
+        say nothing about the sandbox.  A directory that does not exist in a
+        running sandbox is ``SandboxExecutionError`` with
+        ``code == ErrorCode.NOT_FOUND``.
         """
 
         async def list_entries(sandbox: Any) -> list[FileInfo]:
@@ -641,8 +653,10 @@ class ModalControl:
             if get_task_id is None:
                 return None
             try:
-                await asyncio.wait_for(get_task_id.aio(), timeout=timeout)
-            except asyncio.TimeoutError:
+                await _within(get_task_id.aio(), timeout)
+            except _DeadlinePassed:
+                # Only the probe's own bound running out is "not scheduled";
+                # a timeout raised by the lookup itself is a failure to ask.
                 return False
             return True
 
@@ -695,13 +709,13 @@ class ModalControl:
                 await _close_own_client(client)
 
         async def bounded() -> T:
-            return await asyncio.wait_for(call(), timeout=timeout)
+            return await _within(call(), timeout)
 
         try:
             return _run_blocking(bounded)
         except SandboxError:
             raise
-        except asyncio.TimeoutError as exc:
+        except _DeadlinePassed as exc:
             raise SandboxTimeoutError(
                 f"Modal {op} did not finish within {timeout:g}s",
                 backend="modal",
@@ -710,11 +724,29 @@ class ModalControl:
                 context=context,
             ) from exc
         except Exception as exc:
-            if _reports_not_found(modal, exc):
+            missing = _what_is_missing(modal, exc)
+            if missing == "sandbox":
                 raise SandboxNotFoundError(
                     f"Modal {op} failed: {exc}",
                     backend="modal",
                     op=op,
+                    context=context,
+                ) from exc
+            if missing == "path":
+                # The sandbox answered: it is there, the path is not.
+                raise SandboxExecutionError(
+                    f"Modal {op} failed: {exc}",
+                    backend="modal",
+                    op=op,
+                    code=ErrorCode.NOT_FOUND,
+                    context=context,
+                ) from exc
+            if missing == "unreachable":
+                raise SandboxConnectionError(
+                    f"Modal {op} failed: {exc}",
+                    backend="modal",
+                    op=op,
+                    outcome=outcome,
                     context=context,
                 ) from exc
             raise SandboxExecutionError(
@@ -726,21 +758,80 @@ class ModalControl:
             ) from exc
 
 
-def _reports_not_found(modal: Any, exc: BaseException) -> bool:
-    """Whether *exc*, or an error it was raised from, is Modal's not-found.
+class _DeadlinePassed(Exception):
+    """A call's own bound ran out (never a timeout the SDK raised)."""
 
-    The sandbox lookup raises the SDK's ``NotFoundError``; the file calls
-    raise their own ``...NotFoundError``, which is not a subclass of it.
+
+async def _within(awaitable: Awaitable[T], timeout: float) -> T:
+    """Await *awaitable* for at most *timeout* seconds.
+
+    Unlike ``asyncio.wait_for``, running out of time raises
+    ``_DeadlinePassed``, so a ``TimeoutError`` the awaitable raises itself (a
+    transport timeout inside the SDK) is never mistaken for this bound.
     """
-    known = _not_found_errors(modal)
+    task = asyncio.ensure_future(awaitable)
+    try:
+        done, _ = await asyncio.wait({task}, timeout=timeout)
+    except BaseException:
+        task.cancel()
+        raise
+    if not done:
+        task.cancel()
+        # Let the cancelled call run its cleanup, which is bounded.
+        await asyncio.wait({task})
+        raise _DeadlinePassed()
+    return task.result()
+
+
+def _sdk_errors(modal: Any, *names: str) -> tuple[type[BaseException], ...]:
+    """Return the SDK exception classes with these names, where it has them."""
+    module = getattr(modal, "exception", None)
+    found = (getattr(module, name, None) for name in names)
+    return tuple(
+        error
+        for error in found
+        if isinstance(error, type) and issubclass(error, BaseException)
+    )
+
+
+def _what_is_missing(modal: Any, exc: BaseException) -> str | None:
+    """Classify *exc* as Modal's own not-found answer, if it is one.
+
+    Returns ``"sandbox"`` for the SDK's ``NotFoundError`` (the sandbox does
+    not exist or has ended), ``"path"`` for its
+    ``SandboxFilesystemNotFoundError`` (the sandbox answered; the file or
+    directory is not there), ``"unreachable"`` when the SDK reported the
+    sandbox unavailable only because a service or connection error stopped
+    it asking, and ``None`` for everything else.
+
+    Only the SDK's own exception types count, on *exc* and the errors it was
+    explicitly raised from (``__cause__``).  A class that merely has
+    "NotFound" in its name, such as a local ``FileNotFoundError``, and an
+    error that only surfaced while another was being handled
+    (``__context__``) are not the provider's answer.
+    """
+    sandbox_missing = _sdk_errors(modal, "NotFoundError")
+    path_missing = _sdk_errors(modal, "SandboxFilesystemNotFoundError")
+    unreachable = _sdk_errors(modal, "ServiceError", "ConnectionError")
     seen: set[int] = set()
     current: BaseException | None = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, known) or "NotFound" in type(current).__name__:
-            return True
-        current = current.__cause__ or current.__context__
-    return False
+        if isinstance(current, path_missing):
+            return "path"
+        if isinstance(current, sandbox_missing):
+            # The SDK's file calls replace a service or connection error with
+            # NotFoundError ("the sandbox is unavailable"), keeping the
+            # original only as the suppressed context.  That is a failure to
+            # reach the sandbox, not an answer about it.  Without that exact
+            # evidence the SDK's NotFoundError stands as its answer.
+            if current.__suppress_context__ and isinstance(
+                current.__context__, unreachable
+            ):
+                return "unreachable"
+            return "sandbox"
+        current = current.__cause__
+    return None
 
 
 def _run_blocking(make: Callable[[], Awaitable[T]]) -> T:
@@ -751,7 +842,12 @@ def _run_blocking(make: Callable[[], Awaitable[T]]) -> T:
     """
     try:
         asyncio.get_running_loop()
+        in_loop = True
     except RuntimeError:
+        in_loop = False
+    if not in_loop:
+        # Outside the handler above: an error re-raised inside it would have
+        # its ``__context__`` replaced, which ``_what_is_missing`` reads.
         return asyncio.run(make())  # type: ignore[arg-type]
     with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
         return pool.submit(
