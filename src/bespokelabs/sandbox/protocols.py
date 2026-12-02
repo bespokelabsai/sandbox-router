@@ -11,6 +11,7 @@ from bespokelabs.sandbox.types import (
     JobSpec,
     JobStatus,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SnapshotInfo,
@@ -152,4 +153,62 @@ class SandboxAppBackend(Protocol):
         ...
 
     def list_apps(self, *, timeout_secs: float = ...) -> list[AppListing]:
+        ...
+
+
+@runtime_checkable
+class SandboxControl(Protocol):
+    """Bounded calls on one running sandbox, each on its own connection.
+
+    Returned by ``SandboxClient.control``.  Every call does one thing within
+    its ``timeout_secs`` and raises ``SandboxTimeoutError`` past it, without
+    touching the connection any other call uses.  ``terminate`` returns only
+    when the provider accepted the request.  ``end`` is the provider's
+    recorded result once the sandbox has ended, and ``was_scheduled`` whether
+    the provider ever placed it on a machine (``None`` when it cannot say).
+    """
+
+    @property
+    def provider_resource_id(self) -> str:
+        ...
+
+    def execute_command(
+        self, command: str, *, timeout_secs: float = ...
+    ) -> int:
+        ...
+
+    def read_file(self, path: str, *, timeout_secs: float = ...) -> bytes:
+        ...
+
+    def write_file(
+        self, path: str, content: bytes | str, *, timeout_secs: float = ...
+    ) -> None:
+        ...
+
+    def list_files(
+        self, path: str, *, timeout_secs: float = ...
+    ) -> list[FileInfo]:
+        ...
+
+    def terminate(self, *, timeout_secs: float = ...) -> None:
+        ...
+
+    def end(self, *, timeout_secs: float = ...) -> SandboxEnd | None:
+        ...
+
+    def was_scheduled(self, *, timeout_secs: float = ...) -> bool | None:
+        ...
+
+
+@runtime_checkable
+class SandboxControlBackend(Protocol):
+    """A backend client that offers bounded control calls (Modal).
+
+    ``control`` takes a session-state payload and returns a
+    ``SandboxControl`` without contacting the provider.
+    ``SandboxClient.control`` raises ``FeatureNotSupportedError`` on a
+    backend client without it.
+    """
+
+    def control(self, data: dict) -> SandboxControl:
         ...

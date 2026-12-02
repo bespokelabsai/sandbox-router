@@ -326,6 +326,23 @@ class AppListing:
 
 
 @dataclass(frozen=True)
+class SandboxEnd:
+    """The provider's recorded result for a sandbox that has ended.
+
+    Returned by ``SandboxControl.end``.  ``status`` is the provider's own
+    word for how the sandbox ended (on Modal: ``SUCCESS``, ``FAILURE``,
+    ``TERMINATED``, ``TIMEOUT``, ...), ``exit_code`` the exit code it
+    recorded, when it recorded one, and ``detail`` its message, which may be
+    empty.  The exit code alone does not say who ended the sandbox: read it
+    with ``status``.
+    """
+
+    status: str
+    exit_code: int | None = None
+    detail: str = ""
+
+
+@dataclass(frozen=True)
 class AppStopResult:
     """What ``SandboxClient.stop_app`` did to one provider app.
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import importlib
 import inspect
 import math
@@ -9,7 +11,7 @@ import pathlib
 import re
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime
 from typing import Any, TypeVar
 
@@ -21,6 +23,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
@@ -30,6 +33,7 @@ from bespokelabs.sandbox.types import (
     FileInfo,
     NetworkPolicy,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SandboxSessionState,
@@ -41,6 +45,16 @@ T = TypeVar("T")
 # Sandboxes created without ``app_name`` all share this app.
 DEFAULT_APP_NAME = "sandbox-sdk"
 DEFAULT_APP_TIMEOUT_SECS = 30.0
+
+# Bounds for ``ModalControl`` calls.  A control call (a command, a small read,
+# a terminate) is one round trip to a running sandbox; a file write may carry
+# a large archive.  Closing a call's own connection never extends the call by
+# more than CONTROL_CLOSE_TIMEOUT_SECS.
+DEFAULT_CONTROL_TIMEOUT_SECS = 30.0
+DEFAULT_CONTROL_WRITE_TIMEOUT_SECS = 30 * 60.0
+DEFAULT_CONTROL_END_TIMEOUT_SECS = 5.0
+DEFAULT_CONTROL_SCHEDULED_TIMEOUT_SECS = 10.0
+CONTROL_CLOSE_TIMEOUT_SECS = 5.0
 
 # ``App.lookup`` also resolves an app *id* on newer SDKs; stop_app takes names only.
 _APP_ID_RE = re.compile(r"ap-[a-zA-Z0-9]{22}")
@@ -254,6 +268,21 @@ class ModalClient:
             ) from exc
         return ModalSession(sandbox=sandbox)
 
+    def control(self, data: dict) -> ModalControl:
+        """Bounded calls on the running sandbox *data* names.
+
+        Nothing is sent to Modal here: the sandbox is looked up by each call
+        on the returned ``ModalControl``, on that call's own connection.
+        """
+        sandbox_id = (data or {}).get("sandbox_id")
+        if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+            raise SandboxConfigurationError(
+                "control needs the sandbox's id (session state 'sandbox_id')",
+                backend="modal",
+                op="control",
+            )
+        return ModalControl(self._modal, sandbox_id)
+
 
 def _checked_app_name(app_name: object, allow_default_app: bool) -> str:
     """Return *app_name* if it names exactly one app this call may stop."""
@@ -458,6 +487,401 @@ def _call_bounded(
             outcome=outcome,
         )
     return result["value"]
+
+
+class ModalControl:
+    """Bounded calls on one running Modal sandbox, each on its own connection.
+
+    A ``ModalSession`` shares the SDK's process-wide connection and its calls
+    take no deadline, so one wedged channel can hang every later call in the
+    process.  Each call here opens a connection of its own, looks the sandbox
+    up by id, does one thing, and closes the connection again, all within
+    ``timeout_secs``.  A call that runs out of time raises
+    ``SandboxTimeoutError`` and costs nothing but that one call.
+
+    The connection is built from the SDK's configured credentials and server
+    (the same ones ``create`` uses) and is never registered with the SDK's
+    process-wide shutdown list, so a long-lived process that makes many calls
+    keeps none of them alive.
+
+    Failures keep the SDK's own exception as ``__cause__``: Modal's not-found
+    is ``SandboxNotFoundError``, a deadline is ``SandboxTimeoutError``, and
+    anything else is ``SandboxExecutionError``.
+    """
+
+    def __init__(self, modal: Any, sandbox_id: str) -> None:
+        self._modal = modal
+        self._sandbox_id = sandbox_id
+
+    @property
+    def provider_resource_id(self) -> str:
+        """The Modal sandbox id every call looks up."""
+        return self._sandbox_id
+
+    def session_state(self) -> dict:
+        return {"sandbox_id": self._sandbox_id}
+
+    def execute_command(
+        self,
+        command: str,
+        *,
+        timeout_secs: float = DEFAULT_CONTROL_TIMEOUT_SECS,
+    ) -> int:
+        """Run *command* under ``bash -c`` and return its exit code.
+
+        Output is not read, so a command that leaves a background process
+        holding its output open still returns when the shell exits.  A
+        timeout says nothing about whether the command ran (``outcome`` is
+        ``unknown``): resend only a command that is safe to run twice.
+        """
+
+        async def run(sandbox: Any) -> int:
+            process = await sandbox.exec.aio("bash", "-c", command)
+            return int(await process.wait.aio())
+
+        return self._call(
+            "exec", run, timeout_secs, outcome=ErrorOutcome.UNKNOWN
+        )
+
+    def read_file(
+        self, path: str, *, timeout_secs: float = DEFAULT_CONTROL_TIMEOUT_SECS
+    ) -> bytes:
+        """Return the bytes of the file at *path*."""
+
+        async def read(sandbox: Any) -> bytes:
+            return await _filesystem(sandbox, "read_bytes").aio(path)
+
+        return self._call("read_file", read, timeout_secs, path=path)
+
+    def write_file(
+        self,
+        path: str,
+        content: bytes | str,
+        *,
+        timeout_secs: float = DEFAULT_CONTROL_WRITE_TIMEOUT_SECS,
+    ) -> None:
+        """Write *content* to *path*, replacing the file."""
+        data = content if isinstance(content, bytes) else content.encode()
+
+        async def write(sandbox: Any) -> None:
+            await _filesystem(sandbox, "write_bytes").aio(data, path)
+
+        self._call(
+            "write_file",
+            write,
+            timeout_secs,
+            outcome=ErrorOutcome.UNKNOWN,
+            path=path,
+        )
+
+    def list_files(
+        self, path: str, *, timeout_secs: float = DEFAULT_CONTROL_TIMEOUT_SECS
+    ) -> list[FileInfo]:
+        """List the entries of the directory at *path*.
+
+        A sandbox that has ended, or a directory that does not exist, raises
+        ``SandboxNotFoundError``: the provider's own answer, unlike a timeout
+        or a transport failure, which say nothing about the sandbox.
+        """
+
+        async def list_entries(sandbox: Any) -> list[FileInfo]:
+            entries = await _filesystem(sandbox, "list_files").aio(path)
+            return [_file_info(path, entry) for entry in entries or ()]
+
+        return self._call("list_files", list_entries, timeout_secs, path=path)
+
+    def terminate(
+        self, *, timeout_secs: float = DEFAULT_CONTROL_TIMEOUT_SECS
+    ) -> None:
+        """Ask Modal to terminate the sandbox, without waiting for it to end.
+
+        Returns only when Modal accepted the request.  Any failure raises
+        (``outcome`` is ``unknown``, since the request may still have
+        landed), so a caller never records a sandbox as ended on a guess.
+        Terminating is repeatable.
+        """
+
+        async def end(sandbox: Any) -> None:
+            await _terminate_without_waiting(sandbox)
+
+        self._call("terminate", end, timeout_secs, outcome=ErrorOutcome.UNKNOWN)
+
+    def end(
+        self, *, timeout_secs: float = DEFAULT_CONTROL_END_TIMEOUT_SECS
+    ) -> SandboxEnd | None:
+        """Modal's recorded result for the sandbox, or ``None`` while it has none.
+
+        A running sandbox has no result.  The exit code alone cannot tell a
+        sandbox Modal killed from one that was terminated on request, so the
+        result carries Modal's status too (see ``SandboxEnd``).
+        """
+
+        async def read(sandbox: Any) -> SandboxEnd | None:
+            return _recorded_end(self._modal, sandbox)
+
+        return self._call("end", read, timeout_secs)
+
+    def was_scheduled(
+        self,
+        *,
+        timeout_secs: float = DEFAULT_CONTROL_SCHEDULED_TIMEOUT_SECS,
+    ) -> bool | None:
+        """Whether Modal ever placed the sandbox on a worker; ``None`` if unknown.
+
+        Diagnostic only, for a sandbox that never accepted a command: ``False``
+        means no worker took it within *timeout_secs* (no capacity for what it
+        asked for), ``True`` that one did.  It never raises for a provider
+        failure: an SDK without the lookup, or a lookup that fails, is
+        ``None``.
+        """
+        timeout = _checked_timeout(timeout_secs, "was_scheduled")
+
+        async def probe(sandbox: Any) -> bool | None:
+            get_task_id = getattr(sandbox, "_get_task_id", None)
+            if get_task_id is None:
+                return None
+            try:
+                await asyncio.wait_for(get_task_id.aio(), timeout=timeout)
+            except asyncio.TimeoutError:
+                return False
+            return True
+
+        try:
+            # The probe's own wait is the answer; the allowance covers opening
+            # the connection and looking the sandbox up around it.
+            return self._call(
+                "was_scheduled",
+                probe,
+                timeout + DEFAULT_CONTROL_TIMEOUT_SECS,
+            )
+        except SandboxConfigurationError:
+            raise
+        except SandboxError:
+            return None
+
+    def _call(
+        self,
+        op: str,
+        action: Callable[[Any], Awaitable[T]],
+        timeout_secs: float,
+        *,
+        outcome: ErrorOutcome = ErrorOutcome.FAILED,
+        path: str | None = None,
+    ) -> T:
+        """Run *action* on the sandbox over a connection this call owns."""
+        timeout = _checked_timeout(timeout_secs, op)
+        modal = self._modal
+        sandbox_id = self._sandbox_id
+        context = {"sandbox_id": sandbox_id}
+        if path is not None:
+            context["path"] = path
+        from_id = getattr(getattr(modal, "Sandbox", None), "from_id", None)
+        if not callable(getattr(from_id, "aio", None)) or not callable(
+            getattr(modal, "Client", None)
+        ):
+            raise FeatureNotSupportedError(
+                "Bounded control calls need a Modal SDK with async "
+                "Sandbox.from_id and an explicit Client; upgrade modal",
+                backend="modal",
+                op=op,
+            )
+
+        async def call() -> T:
+            client = await _open_own_client(modal)
+            try:
+                sandbox = await from_id.aio(sandbox_id, client=client)
+                return await action(sandbox)
+            finally:
+                await _close_own_client(client)
+
+        async def bounded() -> T:
+            return await asyncio.wait_for(call(), timeout=timeout)
+
+        try:
+            return _run_blocking(bounded)
+        except SandboxError:
+            raise
+        except asyncio.TimeoutError as exc:
+            raise SandboxTimeoutError(
+                f"Modal {op} did not finish within {timeout:g}s",
+                backend="modal",
+                op=op,
+                outcome=outcome,
+                context=context,
+            ) from exc
+        except Exception as exc:
+            if _reports_not_found(modal, exc):
+                raise SandboxNotFoundError(
+                    f"Modal {op} failed: {exc}",
+                    backend="modal",
+                    op=op,
+                    context=context,
+                ) from exc
+            raise SandboxExecutionError(
+                f"Modal {op} failed: {exc}",
+                backend="modal",
+                op=op,
+                outcome=outcome,
+                context=context,
+            ) from exc
+
+
+def _reports_not_found(modal: Any, exc: BaseException) -> bool:
+    """Whether *exc*, or an error it was raised from, is Modal's not-found.
+
+    The sandbox lookup raises the SDK's ``NotFoundError``; the file calls
+    raise their own ``...NotFoundError``, which is not a subclass of it.
+    """
+    known = _not_found_errors(modal)
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, known) or "NotFound" in type(current).__name__:
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _run_blocking(make: Callable[[], Awaitable[T]]) -> T:
+    """Run one coroutine to its end on an event loop of its own.
+
+    From a thread that is already running a loop, the coroutine gets a loop
+    in a helper thread, so the call blocks the caller either way.
+    """
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(make())  # type: ignore[arg-type]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(
+            lambda: asyncio.run(make())  # type: ignore[arg-type]
+        ).result()
+
+
+async def _open_own_client(modal: Any) -> Any:
+    """Open a Modal client this call owns, from the SDK's configuration.
+
+    Not the SDK's shared environment client, which every other call in the
+    process uses, and not ``Client.from_credentials``: before modal 1.6.4 that
+    factory registers each client with a process-wide shutdown list nothing
+    prunes, so a client per call would never be freed.  The constructor plus
+    ``_open`` is the same connection, and ``_close_own_client`` releases it.
+    """
+    from modal_proto import api_pb2  # type: ignore[import-untyped]
+
+    settings = getattr(modal.config, "config", modal.config)
+    credentials = (settings["token_id"], settings["token_secret"])
+    client = modal.Client(
+        settings["server_url"], api_pb2.CLIENT_TYPE_CLIENT, credentials
+    )
+    await client._open.aio()
+    return client
+
+
+async def _close_own_client(client: Any) -> None:
+    """Close a client from ``_open_own_client``, bounded and never raising.
+
+    modal 1.6.4 replaced the private ``_close`` with a public ``close`` that
+    also unregisters the shutdown hook its ``_open`` adds; an older SDK has
+    only ``_close``.  A close that fails or hangs must not turn a bounded
+    call into an unbounded one, so it is abandoned.
+    """
+    close = getattr(client, "_close", None) or getattr(client, "close", None)
+    if close is None:
+        return
+    try:
+        await asyncio.wait_for(close.aio(), timeout=CONTROL_CLOSE_TIMEOUT_SECS)
+    except Exception:
+        pass
+
+
+def _filesystem(sandbox: Any, method: str) -> Any:
+    """``sandbox.filesystem.<method>``, the SDK's byte-level file API."""
+    operation = getattr(getattr(sandbox, "filesystem", None), method, None)
+    if not callable(getattr(operation, "aio", None)):
+        raise FeatureNotSupportedError(
+            f"Bounded file calls need Sandbox.filesystem.{method} "
+            "(modal>=1.5.2); upgrade modal",
+            backend="modal",
+            op=method,
+        )
+    return operation
+
+
+async def _terminate_without_waiting(sandbox: Any) -> None:
+    """``Sandbox.terminate`` that returns once Modal accepted the request."""
+    terminate = sandbox.terminate
+    try:
+        params = inspect.signature(terminate.aio).parameters
+    except (TypeError, ValueError):
+        params = None
+    if params is not None and not (
+        "wait" in params
+        or any(p.kind is p.VAR_KEYWORD for p in params.values())
+    ):
+        # An SDK whose terminate takes no ``wait`` never waits.
+        await terminate.aio()
+        return
+    await terminate.aio(wait=False)
+
+
+def _recorded_end(modal: Any, sandbox: Any) -> SandboxEnd | None:
+    """Return the result Modal recorded on a looked-up sandbox, if it ended.
+
+    The SDK exposes the exit code (``returncode``) but not the status beside
+    it, which is read from the object behind the SDK's sync/async wrapper:
+    its ``_result`` before modal 1.6.4, ``_impl.result`` from it.  An SDK
+    where neither can be read raises ``FeatureNotSupportedError``.
+    """
+    try:
+        from modal._utils.async_utils import (  # type: ignore[import-untyped]
+            synchronizer,
+        )
+        from modal_proto import api_pb2  # type: ignore[import-untyped]
+
+        inner = synchronizer._translate_in(sandbox)
+        if hasattr(inner, "_result"):
+            result = inner._result
+        else:
+            result = inner._impl.result
+    except Exception as exc:
+        raise FeatureNotSupportedError(
+            "This Modal SDK does not expose a sandbox's recorded result",
+            backend="modal",
+            op="end",
+        ) from exc
+    if result is None or not result.status:
+        return None
+    status = api_pb2.GenericResult.GenericStatus.Name(result.status)
+    return SandboxEnd(
+        status=status.removeprefix("GENERIC_STATUS_"),
+        exit_code=sandbox.returncode,
+        detail=str(result.exception or ""),
+    )
+
+
+def _file_info(directory: str, entry: Any) -> FileInfo:
+    """One ``Sandbox.filesystem.list_files`` entry as a ``FileInfo``."""
+    if isinstance(entry, str):
+        return FileInfo(path=f"{directory.rstrip('/')}/{entry}")
+    path = getattr(entry, "path", None)
+    if not path:
+        name = getattr(entry, "name", None) or str(entry)
+        path = f"{directory.rstrip('/')}/{name}"
+    is_dir = getattr(entry, "is_dir", None)
+    if callable(is_dir):
+        is_dir = is_dir()
+    if is_dir is None:
+        kind = getattr(entry, "type", None)
+        kind = getattr(kind, "name", kind)
+        is_dir = isinstance(kind, str) and "DIR" in kind.upper()
+    size = getattr(entry, "size", None)
+    return FileInfo(
+        path=str(path),
+        is_dir=bool(is_dir),
+        size=size if isinstance(size, int) else None,
+    )
 
 
 def _image_from_dockerfile(modal: object, config: SandboxConfig) -> object:
