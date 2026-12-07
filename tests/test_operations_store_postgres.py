@@ -32,8 +32,6 @@ from tests.test_sandbox_record_store_postgres import (
 
 # Protocol methods the PostgreSQL store does not implement yet.
 NOT_YET = {
-    "get_policy",
-    "set_policy",
     "policy_summary",
     "record_lifecycle_cost",
     "reconcile_provider_observation",

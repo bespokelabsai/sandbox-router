@@ -36,15 +36,22 @@ from .attachments import (
     InvalidDescriptor,
     SandboxAuthority,
 )
-from .errors import AuthenticationError, ConflictError, NotFoundError
+from .errors import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    PolicyDeniedError,
+)
 from .labels import labels_match
 from .models import (
     AlertConfiguration,
     IssuedAPIKey,
+    OrganizationPolicy,
     Principal,
     RetentionPolicy,
     SandboxRecord,
 )
+from .policy import normalized_policy_values, policy_from_row, policy_violation
 from .security import redact_payload
 from .store import (
     SQLiteStore,
@@ -731,8 +738,8 @@ class PostgresSandboxRecordStore:
     Runtime-attachment descriptors live in ``attachment_repository`` on the
     same database: a descriptor is published in the creation transaction and
     invalidated in the transaction of every transition that stops a sandbox.
-    Organization policies are not stored here yet, so ``enforce_policy`` is
-    refused rather than ignored.
+    Organization policies are stored by ``PostgresStore``; on its own this
+    class refuses ``enforce_policy`` rather than ignoring it.
     """
 
     def __init__(
@@ -803,10 +810,6 @@ class PostgresSandboxRecordStore:
         record with ``claimed=False`` and never starts another attempt, also
         when two instances send the same key at once.
         """
-        if enforce_policy:
-            raise NotImplementedError(
-                _UNSUPPORTED.format("Organization policies are")
-            )
         timestamp = timestamp or _now()
         sandbox_id = _id("sbx")
         fingerprint = request_fingerprint(
@@ -829,70 +832,124 @@ class PostgresSandboxRecordStore:
             )
             if cursor.fetchone() is None:
                 raise NotFoundError("organization not found")
-            # A concurrent claim of this key blocks here until the other
-            # transaction ends, then inserts nothing; the read below runs in
-            # a new statement snapshot and so sees the winner's committed row.
-            cursor.execute(
-                """INSERT INTO sandboxes(
-                       id, organization_id, backend, status, config_json,
-                       created_at, idempotency_key, request_fingerprint,
-                       requested_at, provisioning_at, hourly_rate_usd,
-                       currency, pricing_source, creator_api_key_id,
-                       expires_at, last_activity_at, idle_timeout_secs,
-                       labels_json
-                   ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
-                             %s, %s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
-                (
-                    sandbox_id,
-                    organization_id,
-                    backend,
-                    json.dumps(config, sort_keys=True),
-                    timestamp,
-                    idempotency_key,
-                    fingerprint,
-                    timestamp,
-                    timestamp,
-                    str(hourly_rate_usd),
-                    currency,
-                    pricing_source,
-                    creator_api_key_id,
-                    expires_at,
-                    timestamp,
-                    int(idle_timeout_secs)
-                    if idle_timeout_secs is not None
-                    else None,
-                    json.dumps(labels or {}, sort_keys=True),
-                ),
-            )
-            claimed = cursor.rowcount == 1
-            if claimed:
-                cursor.execute(
-                    """INSERT INTO sandbox_creation_attempts(
-                           id, sandbox_id, attempt_number, status,
-                           retry_status, started_at
-                       ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s)""",
-                    (_id("att"), sandbox_id, timestamp),
-                )
-            else:
-                cursor.execute(
-                    """SELECT id, request_fingerprint FROM sandboxes
-                       WHERE organization_id=%s AND idempotency_key=%s""",
-                    (organization_id, idempotency_key),
-                )
-                existing = cursor.fetchone()
-                if existing is None:
-                    # Only reachable above READ COMMITTED; never invent one.
-                    raise ConflictError("sandbox creation claim is not visible")
-                if not hmac.compare_digest(
-                    existing["request_fingerprint"], fingerprint
-                ):
-                    raise ConflictError(
-                        "idempotency key was already used with a different request"
+            denied = None
+            if enforce_policy:
+                # One creation at a time per organization, on every instance:
+                # the limits below are checked against a count that cannot
+                # change before this transaction ends.
+                self._lock_organization_policy(cursor, organization_id)
+                replayed = False
+                if idempotency_key is not None:
+                    cursor.execute(
+                        """SELECT 1 FROM sandboxes
+                           WHERE organization_id=%s AND idempotency_key=%s""",
+                        (organization_id, idempotency_key),
                     )
-                sandbox_id = existing["id"]
-            record = self._load(cursor, sandbox_id, organization_id)
+                    replayed = cursor.fetchone() is not None
+                if not replayed:
+                    denied = self._policy_denial(
+                        cursor,
+                        organization_id,
+                        backend=backend,
+                        gpu=config.get("gpu"),
+                        requested_timeout_secs=requested_timeout,
+                        timestamp=timestamp,
+                        api_key_id=creator_api_key_id,
+                    )
+            if denied is None:
+                # A concurrent claim of this key blocks here until the other
+                # transaction ends, then inserts nothing; the read below runs in
+                # a new statement snapshot and so sees the winner's committed row.
+                cursor.execute(
+                    """INSERT INTO sandboxes(
+                           id, organization_id, backend, status, config_json,
+                           created_at, idempotency_key, request_fingerprint,
+                           requested_at, provisioning_at, hourly_rate_usd,
+                           currency, pricing_source, creator_api_key_id,
+                           expires_at, last_activity_at, idle_timeout_secs,
+                           labels_json
+                       ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
+                                 %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
+                    (
+                        sandbox_id,
+                        organization_id,
+                        backend,
+                        json.dumps(config, sort_keys=True),
+                        timestamp,
+                        idempotency_key,
+                        fingerprint,
+                        timestamp,
+                        timestamp,
+                        str(hourly_rate_usd),
+                        currency,
+                        pricing_source,
+                        creator_api_key_id,
+                        expires_at,
+                        timestamp,
+                        int(idle_timeout_secs)
+                        if idle_timeout_secs is not None
+                        else None,
+                        json.dumps(labels or {}, sort_keys=True),
+                    ),
+                )
+                claimed = cursor.rowcount == 1
+                if claimed:
+                    cursor.execute(
+                        """INSERT INTO sandbox_creation_attempts(
+                               id, sandbox_id, attempt_number, status,
+                               retry_status, started_at
+                           ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s)""",
+                        (_id("att"), sandbox_id, timestamp),
+                    )
+                else:
+                    cursor.execute(
+                        """SELECT id, request_fingerprint FROM sandboxes
+                           WHERE organization_id=%s AND idempotency_key=%s""",
+                        (organization_id, idempotency_key),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is None:
+                        # Only reachable above READ COMMITTED; never invent one.
+                        raise ConflictError(
+                            "sandbox creation claim is not visible"
+                        )
+                    if not hmac.compare_digest(
+                        existing["request_fingerprint"], fingerprint
+                    ):
+                        raise ConflictError(
+                            "idempotency key was already used with a different request"
+                        )
+                    sandbox_id = existing["id"]
+                record = self._load(cursor, sandbox_id, organization_id)
+        if denied is not None:
+            # Raised after the transaction, so the denial record is kept.
+            raise denied
         return record, claimed
+
+    @staticmethod
+    def _lock_organization_policy(cursor: Any, organization_id: str) -> None:
+        key = hashlib.sha256(f"policy\0{organization_id}".encode()).digest()[:8]
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (int.from_bytes(key, "big", signed=True),),
+        )
+
+    def _policy_denial(
+        self,
+        cursor: Any,
+        organization_id: str,
+        *,
+        backend: str,
+        gpu: object,
+        requested_timeout_secs: object,
+        timestamp: str,
+        api_key_id: str | None,
+    ) -> PolicyDeniedError | None:
+        """Return why policy denies this creation; the record store has none."""
+        raise NotImplementedError(
+            _UNSUPPORTED.format("Organization policies are")
+        )
 
     def complete_sandbox_creation(
         self,
@@ -1601,6 +1658,23 @@ _CONTROL_PLANE_MIGRATIONS = (
             "ON provider_observations(sandbox_id, observed_at)",
         ),
     ),
+    (
+        2,
+        (
+            """CREATE TABLE organization_policies (
+                organization_id TEXT PRIMARY KEY REFERENCES organizations(id),
+                max_concurrent_sandboxes INTEGER,
+                hourly_spend_limit_usd TEXT,
+                daily_spend_limit_usd TEXT,
+                allowed_backends_json TEXT,
+                allowed_gpu_types_json TEXT,
+                max_sandbox_lifetime_secs INTEGER,
+                version BIGINT NOT NULL DEFAULT 1,
+                updated_at TEXT COLLATE "C" NOT NULL,
+                updated_by_api_key_id TEXT REFERENCES api_keys(id)
+            )""",
+        ),
+    ),
 )
 
 
@@ -1611,8 +1685,9 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
     with the hosted-job repository, which can be built on the same
     connections. On top of the authority and sandbox-record stores it holds
     dashboard sessions, alerts, retention and provider health. It does not
-    implement the whole ``SandboxStore`` protocol yet: policies, executions,
-    billing and reconciliation are still SQLite-only.
+    implement the whole ``SandboxStore`` protocol yet: executions, billing
+    and reconciliation are still SQLite-only, so a policy that sets a spend
+    limit refuses creations instead of going unchecked.
     """
 
     def __init__(
@@ -1634,6 +1709,140 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
 
     def _digest(self, secret: str) -> str:
         return api_key_digest(self._pepper, secret)
+
+    def get_policy(self, organization_id: str) -> OrganizationPolicy:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT * FROM organization_policies WHERE organization_id=%s",
+                (organization_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return OrganizationPolicy(organization_id=organization_id)
+        return policy_from_row(row)
+
+    def set_policy(
+        self,
+        organization_id: str,
+        *,
+        actor_api_key_id: str,
+        max_concurrent_sandboxes: int | None,
+        hourly_spend_limit_usd: Decimal | None,
+        daily_spend_limit_usd: Decimal | None,
+        allowed_backends: Iterable[str] | None,
+        allowed_gpu_types: Iterable[str] | None,
+        max_sandbox_lifetime_secs: int | None,
+        timestamp: str | None = None,
+    ) -> OrganizationPolicy:
+        backend_values = normalized_policy_values(allowed_backends)
+        gpu_values = normalized_policy_values(allowed_gpu_types)
+        with transaction(self._connections) as cursor:
+            # Not while a creation is being checked against the old policy.
+            self._lock_organization_policy(cursor, organization_id)
+            cursor.execute(
+                """INSERT INTO organization_policies AS p (
+                       organization_id, max_concurrent_sandboxes,
+                       hourly_spend_limit_usd, daily_spend_limit_usd,
+                       allowed_backends_json, allowed_gpu_types_json,
+                       max_sandbox_lifetime_secs, version, updated_at,
+                       updated_by_api_key_id
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                   ON CONFLICT (organization_id) DO UPDATE SET
+                       max_concurrent_sandboxes=excluded.max_concurrent_sandboxes,
+                       hourly_spend_limit_usd=excluded.hourly_spend_limit_usd,
+                       daily_spend_limit_usd=excluded.daily_spend_limit_usd,
+                       allowed_backends_json=excluded.allowed_backends_json,
+                       allowed_gpu_types_json=excluded.allowed_gpu_types_json,
+                       max_sandbox_lifetime_secs=excluded.max_sandbox_lifetime_secs,
+                       version=p.version+1,
+                       updated_at=excluded.updated_at,
+                       updated_by_api_key_id=excluded.updated_by_api_key_id""",
+                (
+                    organization_id,
+                    max_concurrent_sandboxes,
+                    str(hourly_spend_limit_usd)
+                    if hourly_spend_limit_usd is not None
+                    else None,
+                    str(daily_spend_limit_usd)
+                    if daily_spend_limit_usd is not None
+                    else None,
+                    json.dumps(backend_values)
+                    if backend_values is not None
+                    else None,
+                    json.dumps(gpu_values) if gpu_values is not None else None,
+                    max_sandbox_lifetime_secs,
+                    timestamp or _now(),
+                    actor_api_key_id,
+                ),
+            )
+        return self.get_policy(organization_id)
+
+    def _policy_denial(
+        self,
+        cursor: Any,
+        organization_id: str,
+        *,
+        backend: str,
+        gpu: object,
+        requested_timeout_secs: object,
+        timestamp: str,
+        api_key_id: str | None,
+    ) -> PolicyDeniedError | None:
+        """Apply the shared policy rules, recording a denial in the claim."""
+        cursor.execute(
+            "SELECT * FROM organization_policies WHERE organization_id=%s",
+            (organization_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+
+        def count_active() -> int:
+            cursor.execute(
+                """SELECT COUNT(*) AS active FROM sandboxes
+                   WHERE organization_id=%s
+                   AND (status IN ('creating', 'running', 'stopping')
+                        OR resource_hold=1)""",
+                (organization_id,),
+            )
+            return cursor.fetchone()["active"]
+
+        def spend_between(start: str, end: str) -> Decimal:
+            # Usage and lifecycle ledgers are not stored here yet. A limit
+            # that cannot be checked refuses the creation.
+            raise NotImplementedError(_UNSUPPORTED.format("Spend limits are"))
+
+        denied = policy_violation(
+            policy_from_row(row),
+            backend=backend,
+            gpu=gpu,
+            requested_timeout_secs=requested_timeout_secs,
+            timestamp=timestamp,
+            count_active=count_active,
+            spend_between=spend_between,
+        )
+        if denied is not None:
+            cursor.execute(
+                """INSERT INTO policy_denials(
+                       id, organization_id, api_key_id, policy, message,
+                       backend, gpu, requested_timeout_secs, current_value,
+                       limit_value, created_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    _id("deny"),
+                    organization_id,
+                    api_key_id,
+                    denied.policy,
+                    str(denied),
+                    backend,
+                    gpu,
+                    requested_timeout_secs,
+                    str(denied.current) if denied.current is not None else None,
+                    str(denied.limit) if denied.limit is not None else None,
+                    timestamp,
+                ),
+            )
+        return denied
 
     def revoke_api_key(self, organization_id: str, key_id: str) -> None:
         with transaction(self._connections) as cursor:

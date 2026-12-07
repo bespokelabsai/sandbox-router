@@ -112,8 +112,8 @@ store = PostgresStore(pool, key_pepper=key_pepper)
 `PostgresStore` is the one store for a PostgreSQL deployment. It is the
 authority store (`PostgresAuthorityStore`: organizations, API keys, audit) and
 the sandbox record store (`PostgresSandboxRecordStore`) in one object, and adds
-dashboard sessions, API-key revocation, audit reads, alerts, retention and
-provider health. Hosted jobs use the same database and the same
+dashboard sessions, API-key revocation, audit reads, alerts, retention,
+provider health and organization policies. Hosted jobs use the same database and the same
 `organizations`, `api_keys` and `audit_log` tables: build
 `PostgresHostedJobRepository` on the same pool.
 
@@ -134,12 +134,21 @@ environment variable selects it: `bespokelabs-sandbox-api` always opens
 `BESPOKE_CONTROL_PLANE_DB` as SQLite. `ControlPlane` needs the whole
 `SandboxStore`, and these parts exist only in SQLite:
 
-- organization policies and policy denials (so `claim_sandbox_creation`
-  refuses `enforce_policy=True` instead of skipping the check);
 - executions and their idempotent replay, usage events and ledgers, lifecycle
-  cost, agent usage, and resource samples;
+  cost, agent usage, and resource samples. Spend limits are computed from
+  those ledgers, so until they are stored a creation under a policy that sets
+  an hourly or daily spend limit is refused rather than left unchecked, and
+  the policy summary is unavailable;
 - provider observations and reconciliation;
 - cost summaries and CSV exports.
+
+Policies are enforced with the same rules as SQLite
+(`control_plane/policy.py`). A creation that enforces policy takes a
+transaction-scoped advisory lock for its organization before it counts active
+sandboxes, so the concurrent-sandbox limit holds when every instance receives
+creations at once; organizations do not wait for each other. A creation
+replayed with an idempotency key that was already admitted is not counted
+again. A denial is recorded even though the creation is refused.
 
 Alerts are recorded once per dedupe key whichever instance raises them, and
 concurrent updates of the alert configuration or retention policy each advance
