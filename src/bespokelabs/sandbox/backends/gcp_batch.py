@@ -47,7 +47,13 @@ Configuration (``JobSpec.backend_options`` wins over the environment):
   provisioning_model  ``STANDARD`` (default), ``SPOT``, ``PREEMPTIBLE`` or
                    ``FLEX_START``.
   allowed_locations   List such as ``["zones/us-central1-a"]``.
-  max_retry_count  Task retries (default 0).
+  max_retry_count  Task retries (default 0).  Any failure is retried,
+                   unless ``retry_exit_codes`` is given.
+  retry_exit_codes    Exit codes worth retrying, e.g. ``[50001]`` (Batch's
+                   code for a preempted Spot VM).  A task that fails with
+                   one of them is retried, up to ``max_retry_count`` times;
+                   any other failure fails the task at once.  Needs
+                   ``max_retry_count`` of at least 1.
   task_count       Number of tasks (default 1, at most ``MAX_TASK_COUNT``).
                    Every task runs the same command; Batch gives each one
                    its index in ``BATCH_TASK_INDEX`` (0-based) and the total
@@ -116,6 +122,7 @@ _OPTION_KEYS = frozenset(
         "provisioning_model",
         "allowed_locations",
         "max_retry_count",
+        "retry_exit_codes",
         "task_count",
         "parallelism",
         "container_options",
@@ -164,6 +171,8 @@ _RUNNABLES = ("container", "script")
 MAX_TASK_COUNT = 10_000
 #: Most tasks one job may run at once (Batch's own per-job limit).
 MAX_PARALLELISM = 5_000
+#: Most exit codes ``retry_exit_codes`` may list.
+MAX_RETRY_EXIT_CODES = 16
 #: Most failed tasks described in ``JobStatus.details["tasks"]["failures"]``.
 MAX_TASK_FAILURES = 20
 _TASK_PAGE_SIZE = 1000
@@ -492,6 +501,32 @@ def task_counts(spec: JobSpec) -> tuple[int, int | None]:
     return task_count, parallelism
 
 
+def retry_exit_codes(spec: JobSpec) -> list[int]:
+    """Return the validated ``retry_exit_codes`` option, empty when unset."""
+    options = spec.backend_options
+    codes = options.get("retry_exit_codes")
+    if codes is None:
+        return []
+    if (
+        not isinstance(codes, (list, tuple))
+        or not 0 < len(codes) <= MAX_RETRY_EXIT_CODES
+        # Exactly int: not bool, and not a subclass that may not hash.
+        or not all(type(code) is int and 0 < code < 2**31 for code in codes)
+        or len(set(codes)) != len(codes)
+    ):
+        raise _invalid(
+            "backend_options['retry_exit_codes'] must be a list of up to "
+            f"{MAX_RETRY_EXIT_CODES} distinct positive exit codes"
+        )
+    retries = options.get("max_retry_count")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 1:
+        raise _invalid(
+            "backend_options['retry_exit_codes'] retries nothing without "
+            "max_retry_count of at least 1"
+        )
+    return list(codes)
+
+
 def _event_time(event: Any) -> float | None:
     stamp = getattr(event, "event_time", None)
     try:
@@ -538,11 +573,12 @@ def validate_options(spec: JobSpec) -> None:
 
     Covers ``runnable``, ``secret_env_vars``, ``boot_disk_image``,
     ``boot_disk_type``, ``install_gpu_drivers``, ``block_project_ssh_keys``,
-    ``instance_labels``, ``task_count`` and ``parallelism``; ``build_job``
-    checks the rest.
+    ``instance_labels``, ``task_count``, ``parallelism`` and
+    ``retry_exit_codes``; ``build_job`` checks the rest.
     """
     options = spec.backend_options
     task_counts(spec)
+    retry_exit_codes(spec)
     runnable = options.get("runnable", "container")
     if runnable not in _RUNNABLES:
         raise _invalid(
@@ -782,6 +818,19 @@ class GcpBatchClient:
             max_run_duration=datetime.timedelta(seconds=int(spec.timeout_secs)),
             max_retry_count=int(options.get("max_retry_count", 0)),
         )
+        codes = retry_exit_codes(spec)
+        if codes:
+            # With a RETRY_TASK policy Batch retries a failure whose exit code
+            # matches and fails the task on any other, instead of retrying
+            # every failure up to max_retry_count.
+            task.lifecycle_policies = [
+                batch.LifecyclePolicy(
+                    action=batch.LifecyclePolicy.Action.RETRY_TASK,
+                    action_condition=batch.LifecyclePolicy.ActionCondition(
+                        exit_codes=codes
+                    ),
+                )
+            ]
         secrets = secret_env_vars(spec)
         if spec.env_vars or secrets:
             task.environment = batch.Environment(variables=dict(spec.env_vars))

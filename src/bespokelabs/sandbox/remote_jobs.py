@@ -153,6 +153,10 @@ class RemoteJobStatus(_Response):
         | None
     )
     result: RemoteJobResult | None
+    #: Present only when the service chose the job's region among several.
+    region: str | None = Field(
+        default=None, pattern="^[a-zA-Z0-9_.:-]+$", max_length=255
+    )
 
     @field_validator("id")
     @classmethod

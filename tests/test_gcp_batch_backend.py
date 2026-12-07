@@ -33,6 +33,7 @@ if _HAS_BATCH:
     from bespokelabs.sandbox.backends import gcp_batch
     from bespokelabs.sandbox.backends.gcp_batch import (
         MAX_PARALLELISM,
+        MAX_RETRY_EXIT_CODES,
         MAX_TASK_COUNT,
         MAX_TASK_FAILURES,
         GcpBatchClient,
@@ -552,6 +553,78 @@ class BuildJobTests(GcpBatchTestCase):
             {"task_count": 4, "parallelism": 5},
             {"task_count": 4, "parallelism": "2"},
             {"task_count": MAX_TASK_COUNT, "parallelism": MAX_PARALLELISM + 1},
+        ):
+            with self.subTest(options=options):
+                with self.assertRaises(SandboxConfigurationError):
+                    self.backend.build_job(
+                        JobSpec(command="x", image="i", backend_options=options)
+                    )
+
+    def test_retry_exit_codes_become_a_retry_task_policy(self) -> None:
+        job = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                backend_options={
+                    "max_retry_count": 2,
+                    "retry_exit_codes": [50001, 50002, 75],
+                },
+            )
+        )
+        task = job.task_groups[0].task_spec
+        self.assertEqual(task.max_retry_count, 2)
+        [policy] = task.lifecycle_policies
+        self.assertEqual(
+            policy.action, batch_v1.LifecyclePolicy.Action.RETRY_TASK
+        )
+        self.assertEqual(
+            list(policy.action_condition.exit_codes), [50001, 50002, 75]
+        )
+        # The REST field names Batch documents for the same policy.
+        self.assertEqual(
+            batch_v1.TaskSpec.to_dict(task, use_integers_for_enums=False)[
+                "lifecycle_policies"
+            ],
+            [
+                {
+                    "action": "RETRY_TASK",
+                    "action_condition": {"exit_codes": [50001, 50002, 75]},
+                }
+            ],
+        )
+        # Without the option every failure is retried, as before.
+        job = self.backend.build_job(
+            JobSpec(
+                command="x", image="i", backend_options={"max_retry_count": 2}
+            )
+        )
+        self.assertEqual(
+            len(job.task_groups[0].task_spec.lifecycle_policies), 0
+        )
+
+    def test_retry_exit_codes_rejections(self) -> None:
+        unhashable = type("Unhashable", (int,), {"__hash__": None})
+        for options in (
+            {"retry_exit_codes": [unhashable(7)], "max_retry_count": 1},
+            {"retry_exit_codes": [50001]},
+            {"retry_exit_codes": [50001], "max_retry_count": 0},
+            {"retry_exit_codes": [50001], "max_retry_count": True},
+            {"retry_exit_codes": [], "max_retry_count": 1},
+            {"retry_exit_codes": 50001, "max_retry_count": 1},
+            {"retry_exit_codes": "50001", "max_retry_count": 1},
+            {"retry_exit_codes": [0], "max_retry_count": 1},
+            {"retry_exit_codes": [-1], "max_retry_count": 1},
+            {"retry_exit_codes": [True], "max_retry_count": 1},
+            {"retry_exit_codes": ["1"], "max_retry_count": 1},
+            {"retry_exit_codes": [1.0], "max_retry_count": 1},
+            {"retry_exit_codes": [[1]], "max_retry_count": 1},
+            {"retry_exit_codes": [{}, 1], "max_retry_count": 1},
+            {"retry_exit_codes": [7, 7], "max_retry_count": 1},
+            {"retry_exit_codes": [2**31], "max_retry_count": 1},
+            {
+                "retry_exit_codes": list(range(1, MAX_RETRY_EXIT_CODES + 2)),
+                "max_retry_count": 1,
+            },
         ):
             with self.subTest(options=options):
                 with self.assertRaises(SandboxConfigurationError):

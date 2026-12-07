@@ -60,6 +60,7 @@ _MIGRATIONS = (
             )""",
         ),
     ),
+    (2, ("ALTER TABLE hosted_jobs ADD COLUMN region TEXT",)),
 )
 
 

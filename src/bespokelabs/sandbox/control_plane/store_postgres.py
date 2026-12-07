@@ -28,6 +28,7 @@ from bespokelabs.sandbox.common.postgres import (
     transaction,
 )
 
+from .accounting import LifecycleAccounting
 from .attachments import (
     AttachmentConflict,
     AttachmentDescriptor,
@@ -36,14 +37,34 @@ from .attachments import (
     InvalidDescriptor,
     SandboxAuthority,
 )
-from .errors import AuthenticationError, ConflictError, NotFoundError
+from .errors import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+    PolicyDeniedError,
+)
+from .executions import (
+    agent_run_from_row,
+    replay_cached_execution,
+    replay_claimed_execution,
+    summarize_agent_runs,
+    validate_agent_grouping,
+)
 from .labels import labels_match
 from .models import (
     AlertConfiguration,
     IssuedAPIKey,
+    OrganizationPolicy,
     Principal,
     RetentionPolicy,
     SandboxRecord,
+)
+from .policy import (
+    normalized_policy_values,
+    policy_from_row,
+    policy_violation,
+    spend_window_starts,
+    sum_amounts,
 )
 from .security import redact_payload
 from .store import (
@@ -51,6 +72,7 @@ from .store import (
     _id,
     _normalize_expiration,
     _now,
+    _parse_time_bound,
     api_key_digest,
     request_fingerprint,
     session_csrf_value,
@@ -731,9 +753,11 @@ class PostgresSandboxRecordStore:
     Runtime-attachment descriptors live in ``attachment_repository`` on the
     same database: a descriptor is published in the creation transaction and
     invalidated in the transaction of every transition that stops a sandbox.
-    Organization policies are not stored here yet, so ``enforce_policy`` is
-    refused rather than ignored.
+    Organization policies are stored by ``PostgresStore``; on its own this
+    class refuses ``enforce_policy`` rather than ignoring it.
     """
+
+    _stores_policies = False
 
     def __init__(
         self, connections: ConnectionSource, *, key_pepper: str
@@ -803,7 +827,8 @@ class PostgresSandboxRecordStore:
         record with ``claimed=False`` and never starts another attempt, also
         when two instances send the same key at once.
         """
-        if enforce_policy:
+        if enforce_policy and not self._stores_policies:
+            # Also for a replayed key: never claim to have enforced a policy.
             raise NotImplementedError(
                 _UNSUPPORTED.format("Organization policies are")
             )
@@ -829,70 +854,124 @@ class PostgresSandboxRecordStore:
             )
             if cursor.fetchone() is None:
                 raise NotFoundError("organization not found")
-            # A concurrent claim of this key blocks here until the other
-            # transaction ends, then inserts nothing; the read below runs in
-            # a new statement snapshot and so sees the winner's committed row.
-            cursor.execute(
-                """INSERT INTO sandboxes(
-                       id, organization_id, backend, status, config_json,
-                       created_at, idempotency_key, request_fingerprint,
-                       requested_at, provisioning_at, hourly_rate_usd,
-                       currency, pricing_source, creator_api_key_id,
-                       expires_at, last_activity_at, idle_timeout_secs,
-                       labels_json
-                   ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
-                             %s, %s, %s, %s, %s, %s, %s, %s)
-                   ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
-                (
-                    sandbox_id,
-                    organization_id,
-                    backend,
-                    json.dumps(config, sort_keys=True),
-                    timestamp,
-                    idempotency_key,
-                    fingerprint,
-                    timestamp,
-                    timestamp,
-                    str(hourly_rate_usd),
-                    currency,
-                    pricing_source,
-                    creator_api_key_id,
-                    expires_at,
-                    timestamp,
-                    int(idle_timeout_secs)
-                    if idle_timeout_secs is not None
-                    else None,
-                    json.dumps(labels or {}, sort_keys=True),
-                ),
-            )
-            claimed = cursor.rowcount == 1
-            if claimed:
-                cursor.execute(
-                    """INSERT INTO sandbox_creation_attempts(
-                           id, sandbox_id, attempt_number, status,
-                           retry_status, started_at
-                       ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s)""",
-                    (_id("att"), sandbox_id, timestamp),
-                )
-            else:
-                cursor.execute(
-                    """SELECT id, request_fingerprint FROM sandboxes
-                       WHERE organization_id=%s AND idempotency_key=%s""",
-                    (organization_id, idempotency_key),
-                )
-                existing = cursor.fetchone()
-                if existing is None:
-                    # Only reachable above READ COMMITTED; never invent one.
-                    raise ConflictError("sandbox creation claim is not visible")
-                if not hmac.compare_digest(
-                    existing["request_fingerprint"], fingerprint
-                ):
-                    raise ConflictError(
-                        "idempotency key was already used with a different request"
+            denied = None
+            if enforce_policy:
+                # One creation at a time per organization, on every instance:
+                # the limits below are checked against a count that cannot
+                # change before this transaction ends.
+                self._lock_organization_policy(cursor, organization_id)
+                replayed = False
+                if idempotency_key is not None:
+                    cursor.execute(
+                        """SELECT 1 FROM sandboxes
+                           WHERE organization_id=%s AND idempotency_key=%s""",
+                        (organization_id, idempotency_key),
                     )
-                sandbox_id = existing["id"]
-            record = self._load(cursor, sandbox_id, organization_id)
+                    replayed = cursor.fetchone() is not None
+                if not replayed:
+                    denied = self._policy_denial(
+                        cursor,
+                        organization_id,
+                        backend=backend,
+                        gpu=config.get("gpu"),
+                        requested_timeout_secs=requested_timeout,
+                        timestamp=timestamp,
+                        api_key_id=creator_api_key_id,
+                    )
+            if denied is None:
+                # A concurrent claim of this key blocks here until the other
+                # transaction ends, then inserts nothing; the read below runs in
+                # a new statement snapshot and so sees the winner's committed row.
+                cursor.execute(
+                    """INSERT INTO sandboxes(
+                           id, organization_id, backend, status, config_json,
+                           created_at, idempotency_key, request_fingerprint,
+                           requested_at, provisioning_at, hourly_rate_usd,
+                           currency, pricing_source, creator_api_key_id,
+                           expires_at, last_activity_at, idle_timeout_secs,
+                           labels_json
+                       ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
+                                 %s, %s, %s, %s, %s, %s, %s, %s)
+                       ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
+                    (
+                        sandbox_id,
+                        organization_id,
+                        backend,
+                        json.dumps(config, sort_keys=True),
+                        timestamp,
+                        idempotency_key,
+                        fingerprint,
+                        timestamp,
+                        timestamp,
+                        str(hourly_rate_usd),
+                        currency,
+                        pricing_source,
+                        creator_api_key_id,
+                        expires_at,
+                        timestamp,
+                        int(idle_timeout_secs)
+                        if idle_timeout_secs is not None
+                        else None,
+                        json.dumps(labels or {}, sort_keys=True),
+                    ),
+                )
+                claimed = cursor.rowcount == 1
+                if claimed:
+                    cursor.execute(
+                        """INSERT INTO sandbox_creation_attempts(
+                               id, sandbox_id, attempt_number, status,
+                               retry_status, started_at
+                           ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s)""",
+                        (_id("att"), sandbox_id, timestamp),
+                    )
+                else:
+                    cursor.execute(
+                        """SELECT id, request_fingerprint FROM sandboxes
+                           WHERE organization_id=%s AND idempotency_key=%s""",
+                        (organization_id, idempotency_key),
+                    )
+                    existing = cursor.fetchone()
+                    if existing is None:
+                        # Only reachable above READ COMMITTED; never invent one.
+                        raise ConflictError(
+                            "sandbox creation claim is not visible"
+                        )
+                    if not hmac.compare_digest(
+                        existing["request_fingerprint"], fingerprint
+                    ):
+                        raise ConflictError(
+                            "idempotency key was already used with a different request"
+                        )
+                    sandbox_id = existing["id"]
+                record = self._load(cursor, sandbox_id, organization_id)
+        if denied is not None:
+            # Raised after the transaction, so the denial record is kept.
+            raise denied
         return record, claimed
+
+    @staticmethod
+    def _lock_organization_policy(cursor: Any, organization_id: str) -> None:
+        key = hashlib.sha256(f"policy\0{organization_id}".encode()).digest()[:8]
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (int.from_bytes(key, "big", signed=True),),
+        )
+
+    def _policy_denial(
+        self,
+        cursor: Any,
+        organization_id: str,
+        *,
+        backend: str,
+        gpu: object,
+        requested_timeout_secs: object,
+        timestamp: str,
+        api_key_id: str | None,
+    ) -> PolicyDeniedError | None:
+        """Return why policy denies this creation; the record store has none."""
+        raise NotImplementedError(
+            _UNSUPPORTED.format("Organization policies are")
+        )
 
     def complete_sandbox_creation(
         self,
@@ -1601,19 +1680,145 @@ _CONTROL_PLANE_MIGRATIONS = (
             "ON provider_observations(sandbox_id, observed_at)",
         ),
     ),
+    (
+        2,
+        (
+            """CREATE TABLE organization_policies (
+                organization_id TEXT PRIMARY KEY REFERENCES organizations(id),
+                max_concurrent_sandboxes INTEGER,
+                hourly_spend_limit_usd TEXT,
+                daily_spend_limit_usd TEXT,
+                allowed_backends_json TEXT,
+                allowed_gpu_types_json TEXT,
+                max_sandbox_lifetime_secs INTEGER,
+                version BIGINT NOT NULL DEFAULT 1,
+                updated_at TEXT COLLATE "C" NOT NULL,
+                updated_by_api_key_id TEXT REFERENCES api_keys(id)
+            )""",
+        ),
+    ),
+    (
+        3,
+        (
+            """CREATE TABLE executions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                request_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_json TEXT,
+                error TEXT,
+                created_at TEXT COLLATE "C" NOT NULL,
+                completed_at TEXT COLLATE "C",
+                request_fingerprint TEXT,
+                UNIQUE(organization_id, sandbox_id, request_id)
+            )""",
+            """CREATE TABLE usage_events (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                execution_id TEXT REFERENCES executions(id),
+                request_id TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                provider_cost_usd TEXT NOT NULL,
+                customer_cost_usd TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                UNIQUE(organization_id, sandbox_id, request_id, metric)
+            )""",
+            "CREATE INDEX usage_events_org_idx "
+            "ON usage_events(organization_id, created_at)",
+            """CREATE TABLE ledger_entries (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                usage_event_id TEXT NOT NULL REFERENCES usage_events(id),
+                kind TEXT NOT NULL,
+                amount_usd TEXT NOT NULL,
+                price_version TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                UNIQUE(usage_event_id, kind)
+            )""",
+            "CREATE INDEX ledger_entries_org_created_idx "
+            "ON ledger_entries(organization_id, created_at)",
+            """CREATE TABLE agent_usage (
+                execution_id TEXT PRIMARY KEY REFERENCES executions(id),
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                usage_json TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL
+            )""",
+            "CREATE INDEX agent_usage_org_created_idx "
+            "ON agent_usage(organization_id, created_at)",
+            """CREATE TABLE resource_samples (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                collected_at TEXT COLLATE "C" NOT NULL,
+                sample_json TEXT NOT NULL
+            )""",
+            "CREATE INDEX resource_samples_sandbox_idx "
+            "ON resource_samples(organization_id, sandbox_id, id)",
+            "CREATE INDEX resource_samples_time_idx "
+            "ON resource_samples(collected_at)",
+        ),
+    ),
+    (
+        4,
+        (
+            """CREATE TABLE lifecycle_costs (
+                sandbox_id TEXT PRIMARY KEY REFERENCES sandboxes(id),
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                billable_seconds TEXT NOT NULL,
+                estimated_cost_usd TEXT NOT NULL,
+                provider_reported_cost_usd TEXT,
+                effective_cost_usd TEXT NOT NULL,
+                customer_cost_usd TEXT NOT NULL,
+                currency TEXT NOT NULL,
+                pricing_source TEXT NOT NULL,
+                cost_state TEXT NOT NULL,
+                updated_at TEXT COLLATE "C" NOT NULL
+            )""",
+            """CREATE TABLE lifecycle_ledger_entries (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                observation_id TEXT NOT NULL,
+                provider_delta_usd TEXT NOT NULL,
+                customer_delta_usd TEXT NOT NULL,
+                cost_state TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                billable_seconds_delta TEXT NOT NULL DEFAULT '0',
+                UNIQUE(sandbox_id, observation_id)
+            )""",
+            "CREATE INDEX lifecycle_ledger_org_idx "
+            "ON lifecycle_ledger_entries(organization_id, created_at)",
+            """CREATE TABLE lifecycle_observations (
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                observation_id TEXT NOT NULL,
+                PRIMARY KEY(sandbox_id, observation_id)
+            )""",
+        ),
+    ),
 )
 
 
-class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
+class PostgresStore(
+    PostgresAuthorityStore, PostgresSandboxRecordStore, LifecycleAccounting
+):
     """One PostgreSQL database for organizations, keys, audit and sandboxes.
 
     It shares the ``organizations``, ``api_keys`` and ``audit_log`` tables
     with the hosted-job repository, which can be built on the same
     connections. On top of the authority and sandbox-record stores it holds
     dashboard sessions, alerts, retention and provider health. It does not
-    implement the whole ``SandboxStore`` protocol yet: policies, executions,
-    billing and reconciliation are still SQLite-only.
+    implement the whole ``SandboxStore`` protocol yet: sandbox detail, cost
+    summaries and exports are still SQLite-only. Lifecycle cost and provider
+    reconciliation use the rules in ``LifecycleAccounting``, as SQLite does.
     """
+
+    _stores_policies = True
 
     def __init__(
         self, connections: ConnectionSource, *, key_pepper: str
@@ -1634,6 +1839,688 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
 
     def _digest(self, secret: str) -> str:
         return api_key_digest(self._pepper, secret)
+
+    def get_policy(self, organization_id: str) -> OrganizationPolicy:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT * FROM organization_policies WHERE organization_id=%s",
+                (organization_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return OrganizationPolicy(organization_id=organization_id)
+        return policy_from_row(row)
+
+    def set_policy(
+        self,
+        organization_id: str,
+        *,
+        actor_api_key_id: str,
+        max_concurrent_sandboxes: int | None,
+        hourly_spend_limit_usd: Decimal | None,
+        daily_spend_limit_usd: Decimal | None,
+        allowed_backends: Iterable[str] | None,
+        allowed_gpu_types: Iterable[str] | None,
+        max_sandbox_lifetime_secs: int | None,
+        timestamp: str | None = None,
+    ) -> OrganizationPolicy:
+        backend_values = normalized_policy_values(allowed_backends)
+        gpu_values = normalized_policy_values(allowed_gpu_types)
+        with transaction(self._connections) as cursor:
+            # Not while a creation is being checked against the old policy.
+            self._lock_organization_policy(cursor, organization_id)
+            cursor.execute(
+                """INSERT INTO organization_policies AS p (
+                       organization_id, max_concurrent_sandboxes,
+                       hourly_spend_limit_usd, daily_spend_limit_usd,
+                       allowed_backends_json, allowed_gpu_types_json,
+                       max_sandbox_lifetime_secs, version, updated_at,
+                       updated_by_api_key_id
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                   ON CONFLICT (organization_id) DO UPDATE SET
+                       max_concurrent_sandboxes=excluded.max_concurrent_sandboxes,
+                       hourly_spend_limit_usd=excluded.hourly_spend_limit_usd,
+                       daily_spend_limit_usd=excluded.daily_spend_limit_usd,
+                       allowed_backends_json=excluded.allowed_backends_json,
+                       allowed_gpu_types_json=excluded.allowed_gpu_types_json,
+                       max_sandbox_lifetime_secs=excluded.max_sandbox_lifetime_secs,
+                       version=p.version+1,
+                       updated_at=excluded.updated_at,
+                       updated_by_api_key_id=excluded.updated_by_api_key_id""",
+                (
+                    organization_id,
+                    max_concurrent_sandboxes,
+                    str(hourly_spend_limit_usd)
+                    if hourly_spend_limit_usd is not None
+                    else None,
+                    str(daily_spend_limit_usd)
+                    if daily_spend_limit_usd is not None
+                    else None,
+                    json.dumps(backend_values)
+                    if backend_values is not None
+                    else None,
+                    json.dumps(gpu_values) if gpu_values is not None else None,
+                    max_sandbox_lifetime_secs,
+                    timestamp or _now(),
+                    actor_api_key_id,
+                ),
+            )
+        return self.get_policy(organization_id)
+
+    def _policy_denial(
+        self,
+        cursor: Any,
+        organization_id: str,
+        *,
+        backend: str,
+        gpu: object,
+        requested_timeout_secs: object,
+        timestamp: str,
+        api_key_id: str | None,
+    ) -> PolicyDeniedError | None:
+        """Apply the shared policy rules, recording a denial in the claim."""
+        cursor.execute(
+            "SELECT * FROM organization_policies WHERE organization_id=%s",
+            (organization_id,),
+        )
+        row = cursor.fetchone()
+        if row is None:
+            return None
+
+        def count_active() -> int:
+            cursor.execute(
+                """SELECT COUNT(*) AS active FROM sandboxes
+                   WHERE organization_id=%s
+                   AND (status IN ('creating', 'running', 'stopping')
+                        OR resource_hold=1)""",
+                (organization_id,),
+            )
+            return cursor.fetchone()["active"]
+
+        def spend_between(start: str, end: str) -> Decimal:
+            return self._spend_between(cursor, organization_id, start, end)
+
+        denied = policy_violation(
+            policy_from_row(row),
+            backend=backend,
+            gpu=gpu,
+            requested_timeout_secs=requested_timeout_secs,
+            timestamp=timestamp,
+            count_active=count_active,
+            spend_between=spend_between,
+        )
+        if denied is not None:
+            cursor.execute(
+                """INSERT INTO policy_denials(
+                       id, organization_id, api_key_id, policy, message,
+                       backend, gpu, requested_timeout_secs, current_value,
+                       limit_value, created_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    _id("deny"),
+                    organization_id,
+                    api_key_id,
+                    denied.policy,
+                    str(denied),
+                    backend,
+                    gpu,
+                    requested_timeout_secs,
+                    str(denied.current) if denied.current is not None else None,
+                    str(denied.limit) if denied.limit is not None else None,
+                    timestamp,
+                ),
+            )
+        return denied
+
+    def fingerprint_execution_request(self, payload: dict) -> str:
+        """Key an ordinary execution's canonical request digest with the store pepper."""
+        return request_fingerprint(self._pepper, payload)
+
+    def begin_execution(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        request_id: str,
+        *,
+        request_fingerprint: str | None = None,
+    ) -> tuple[str, dict | None]:
+        """Claim a request ID once, whichever instances receive it.
+
+        The first caller gets a new running execution. Anyone repeating the
+        key gets the saved response if that execution completed with the
+        same request, and a conflict otherwise.
+        """
+        execution_id = _id("exe")
+        with transaction(self._connections) as cursor:
+            # A concurrent claim of this key blocks here until the other
+            # transaction ends, then inserts nothing.
+            cursor.execute(
+                """INSERT INTO executions(
+                       id, organization_id, sandbox_id, request_id, status,
+                       created_at, request_fingerprint
+                   ) VALUES (%s, %s, %s, %s, 'running', %s, %s)
+                   ON CONFLICT (organization_id, sandbox_id, request_id)
+                   DO NOTHING""",
+                (
+                    execution_id,
+                    organization_id,
+                    sandbox_id,
+                    request_id,
+                    _now(),
+                    request_fingerprint,
+                ),
+            )
+            if cursor.rowcount == 1:
+                return execution_id, None
+            cursor.execute(
+                """SELECT id, status, response_json, error,
+                          request_fingerprint FROM executions
+                   WHERE organization_id=%s AND sandbox_id=%s
+                         AND request_id=%s""",
+                (organization_id, sandbox_id, request_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            # Only reachable above READ COMMITTED; never invent a result.
+            raise ConflictError("execution claim is not visible")
+        return row["id"], replay_claimed_execution(row, request_fingerprint)
+
+    def _insert_agent_usage(
+        self, cursor: Any, execution_id: str, usage: dict
+    ) -> None:
+        # Atomic with execution completion; one usage row per execution.
+        cursor.execute(
+            """INSERT INTO agent_usage(
+                   execution_id, organization_id, sandbox_id, usage_json,
+                   created_at)
+               SELECT id, organization_id, sandbox_id, %s, %s
+               FROM executions WHERE id=%s
+               ON CONFLICT (execution_id) DO NOTHING""",
+            (json.dumps(usage), _now(), execution_id),
+        )
+
+    def finish_execution(
+        self,
+        execution_id: str,
+        response: dict,
+        *,
+        agent_usage: dict | None = None,
+    ) -> None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE executions
+                   SET status='completed', response_json=%s, completed_at=%s
+                   WHERE id=%s""",
+                (json.dumps(response), _now(), execution_id),
+            )
+            if agent_usage is not None:
+                self._insert_agent_usage(cursor, execution_id, agent_usage)
+
+    def fail_execution(
+        self, execution_id: str, error: str, *, agent_usage: dict | None = None
+    ) -> None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE executions
+                   SET status='failed', error=%s, completed_at=%s
+                   WHERE id=%s""",
+                (error, _now(), execution_id),
+            )
+            if agent_usage is not None:
+                self._insert_agent_usage(cursor, execution_id, agent_usage)
+
+    def _stored_execution(
+        self, organization_id: str, sandbox_id: str, request_id: str
+    ) -> dict | None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT status, response_json, error, request_fingerprint
+                   FROM executions
+                   WHERE organization_id=%s AND sandbox_id=%s
+                         AND request_id=%s""",
+                (organization_id, sandbox_id, request_id),
+            )
+            return cursor.fetchone()
+
+    def cached_execution(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        request_id: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """Replay a verified result without needing a live sandbox runtime."""
+        return replay_cached_execution(
+            self._stored_execution(organization_id, sandbox_id, request_id),
+            fingerprint,
+            agent=False,
+        )
+
+    def cached_agent_execution(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        request_id: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """Replay completed agent requests even after runtime shutdown/restart."""
+        return replay_cached_execution(
+            self._stored_execution(organization_id, sandbox_id, request_id),
+            fingerprint,
+            agent=True,
+        )
+
+    def record_runtime_usage(
+        self,
+        *,
+        organization_id: str,
+        sandbox_id: str,
+        execution_id: str | None,
+        request_id: str,
+        runtime_seconds: Decimal,
+        provider_cost_usd: Decimal,
+        customer_cost_usd: Decimal,
+        price_version: str,
+    ) -> bool:
+        """Meter a request once: one usage event and its two ledger entries."""
+        from psycopg import IntegrityError
+
+        event_id = _id("use")
+        created_at = _now()
+        try:
+            with transaction(self._connections) as cursor:
+                cursor.execute(
+                    """INSERT INTO usage_events(
+                           id, organization_id, sandbox_id, execution_id,
+                           request_id, metric, quantity, unit,
+                           provider_cost_usd, customer_cost_usd, created_at
+                       ) VALUES (%s, %s, %s, %s, %s, 'runtime_seconds', %s,
+                                 'second', %s, %s, %s)
+                       ON CONFLICT (organization_id, sandbox_id, request_id,
+                                    metric) DO NOTHING""",
+                    (
+                        event_id,
+                        organization_id,
+                        sandbox_id,
+                        execution_id,
+                        request_id,
+                        str(runtime_seconds),
+                        str(provider_cost_usd),
+                        str(customer_cost_usd),
+                        created_at,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    return False
+                for kind, amount in (
+                    ("provider_cost", provider_cost_usd),
+                    ("customer_cost", customer_cost_usd),
+                ):
+                    cursor.execute(
+                        """INSERT INTO ledger_entries(
+                               id, organization_id, sandbox_id,
+                               usage_event_id, kind, amount_usd,
+                               price_version, created_at
+                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                        (
+                            _id("led"),
+                            organization_id,
+                            sandbox_id,
+                            event_id,
+                            kind,
+                            str(amount),
+                            price_version,
+                            created_at,
+                        ),
+                    )
+            return True
+        except IntegrityError:
+            # As in SQLite: usage that cannot be attached is not recorded.
+            return False
+
+    def record_resource_sample(
+        self, organization_id: str, sandbox_id: str, sample: dict
+    ) -> None:
+        """Keep the latest 240 observations, excluding terminated sandboxes."""
+        with transaction(self._connections) as cursor:
+            # One writer per sandbox at a time: two that trimmed from the
+            # same snapshot would each leave their own row over the cap.
+            key = hashlib.sha256(
+                f"samples\0{organization_id}\0{sandbox_id}".encode()
+            ).digest()[:8]
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (int.from_bytes(key, "big", signed=True),),
+            )
+            cursor.execute(
+                """INSERT INTO resource_samples(
+                       organization_id, sandbox_id, collected_at, sample_json)
+                   SELECT organization_id, id, %s, %s FROM sandboxes
+                   WHERE organization_id=%s AND id=%s AND status='running'""",
+                (
+                    sample["collected_at"],
+                    json.dumps(sample, allow_nan=False),
+                    organization_id,
+                    sandbox_id,
+                ),
+            )
+            cursor.execute(
+                """DELETE FROM resource_samples
+                   WHERE organization_id=%s AND sandbox_id=%s
+                   AND id NOT IN (
+                       SELECT id FROM resource_samples
+                       WHERE organization_id=%s AND sandbox_id=%s
+                       ORDER BY id DESC LIMIT 240)""",
+                (organization_id, sandbox_id, organization_id, sandbox_id),
+            )
+
+    def resource_samples(
+        self, organization_id: str, sandbox_id: str
+    ) -> list[dict]:
+        """Return bounded, tenant-scoped history in chronological order."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT sample_json FROM resource_samples
+                   WHERE organization_id=%s AND sandbox_id=%s
+                   ORDER BY id DESC LIMIT 240""",
+                (organization_id, sandbox_id),
+            )
+            rows = cursor.fetchall()
+        return [json.loads(row["sample_json"]) for row in reversed(rows)]
+
+    def prune_resource_samples(self, before: str) -> None:
+        """Expire telemetry independently of billing/audit retention."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "DELETE FROM resource_samples WHERE collected_at < %s",
+                (before,),
+            )
+
+    def agent_runs(
+        self,
+        organization_id: str,
+        *,
+        sandbox_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[dict]:
+        """Read durable, tenant-scoped run usage; timestamps use [start, end)."""
+        start_at = _parse_time_bound(start, "start")
+        end_at = _parse_time_bound(end, "end")
+        if start_at is not None and end_at is not None and start_at >= end_at:
+            raise ValueError("start must be before end")
+        sandbox = sandbox_id
+        lower = start_at.isoformat() if start_at else None
+        upper = end_at.isoformat() if end_at else None
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT a.*, s.backend FROM agent_usage a
+                   JOIN sandboxes s ON s.id=a.sandbox_id
+                   WHERE a.organization_id=%s
+                   AND (%s::text IS NULL OR a.sandbox_id=%s)
+                   AND (%s::text IS NULL OR a.created_at>=%s)
+                   AND (%s::text IS NULL OR a.created_at<%s)
+                   ORDER BY a.created_at DESC, a.execution_id""",
+                (organization_id, sandbox, sandbox, lower, lower, upper, upper),
+            )
+            return [agent_run_from_row(row) for row in cursor.fetchall()]
+
+    def summarize_agent_usage(
+        self,
+        organization_id: str,
+        *,
+        group_by: str = "sandbox",
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, dict]:
+        # Before the read, so an invalid grouping is reported first.
+        validate_agent_grouping(group_by)
+        return summarize_agent_runs(
+            self.agent_runs(organization_id, start=start, end=end), group_by
+        )
+
+    @staticmethod
+    def _spend_between(
+        cursor: Any, organization_id: str, start: str, end: str
+    ) -> Decimal:
+        """Return customer spend posted in ``[start, end]``, as SQLite does."""
+        cursor.execute(
+            """SELECT customer_delta_usd AS amount FROM lifecycle_ledger_entries
+               WHERE organization_id=%s AND created_at>=%s AND created_at<=%s""",
+            (organization_id, start, end),
+        )
+        lifecycle = [row["amount"] for row in cursor.fetchall()]
+        cursor.execute(
+            """SELECT u.customer_cost_usd AS amount FROM usage_events u
+               WHERE u.organization_id=%s
+               AND u.created_at>=%s AND u.created_at<=%s
+               AND NOT EXISTS (SELECT 1 FROM lifecycle_costs lc
+                               WHERE lc.sandbox_id=u.sandbox_id)""",
+            (organization_id, start, end),
+        )
+        legacy = [row["amount"] for row in cursor.fetchall()]
+        return sum_amounts([*lifecycle, *legacy])
+
+    def policy_summary(
+        self, organization_id: str, *, timestamp: str | None = None
+    ) -> dict:
+        when, hour_start, day_start = spend_window_starts(timestamp or _now())
+        policy = self.get_policy(organization_id)
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT COUNT(*) AS active FROM sandboxes
+                   WHERE organization_id=%s
+                   AND (status IN ('creating', 'running', 'stopping')
+                        OR resource_hold=1)""",
+                (organization_id,),
+            )
+            active = cursor.fetchone()["active"]
+            hourly = self._spend_between(
+                cursor,
+                organization_id,
+                hour_start.isoformat(),
+                when.isoformat(),
+            )
+            daily = self._spend_between(
+                cursor, organization_id, day_start.isoformat(), when.isoformat()
+            )
+            cursor.execute(
+                """SELECT d.policy, d.message, d.backend, d.gpu,
+                          d.requested_timeout_secs, d.current_value,
+                          d.limit_value, d.created_at, d.api_key_id,
+                          (SELECT k.name FROM api_keys k
+                           WHERE k.id=d.api_key_id) AS api_key_name
+                   FROM policy_denials d WHERE d.organization_id=%s
+                   ORDER BY d.created_at DESC LIMIT 20""",
+                (organization_id,),
+            )
+            denials = [dict(row) for row in cursor.fetchall()]
+        return {
+            "policy": policy,
+            "usage": {
+                "active_sandboxes": active,
+                "hourly_spend_usd": str(hourly),
+                "daily_spend_usd": str(daily),
+            },
+            "denials": denials,
+        }
+
+    # -- LifecycleAccounting storage primitives -----------------------------
+
+    @contextmanager
+    def _accounting_transaction(
+        self, connection: Any = None, *, immediate: bool = True
+    ) -> Iterator[Any]:
+        if connection is not None:
+            yield connection
+            return
+        with transaction(self._connections) as cursor:
+            yield cursor
+
+    def _tx_sandbox_row(self, tx: Any, organization_id: str, sandbox_id: str):
+        # The row lock is this store's write lock: every lifecycle
+        # transition and every accounting write for the sandbox takes it, so
+        # what is decided from this row cannot be overtaken before commit.
+        tx.execute(
+            "SELECT * FROM sandboxes WHERE id=%s AND organization_id=%s "
+            "FOR UPDATE",
+            (sandbox_id, organization_id),
+        )
+        return tx.fetchone()
+
+    def _tx_provider_observations(self, tx: Any, sandbox_id: str):
+        tx.execute(
+            "SELECT status, observed_at FROM provider_observations "
+            "WHERE sandbox_id=%s",
+            (sandbox_id,),
+        )
+        return [(row["status"], row["observed_at"]) for row in tx.fetchall()]
+
+    def _tx_observation_identity_used(
+        self, tx: Any, sandbox_id: str, observation_id: str
+    ) -> bool:
+        tx.execute(
+            """SELECT 1 FROM provider_observations
+               WHERE sandbox_id=%s AND observation_id=%s
+               UNION ALL
+               SELECT 1 FROM lifecycle_observations
+               WHERE sandbox_id=%s AND observation_id=%s""",
+            (sandbox_id, observation_id, sandbox_id, observation_id),
+        )
+        return tx.fetchone() is not None
+
+    def _tx_insert_provider_observation(self, tx: Any, values: tuple) -> bool:
+        from psycopg import IntegrityError
+
+        try:
+            # A savepoint: a refused insert must not abort the caller's
+            # transaction, which goes on to decide what else to keep.
+            with tx.connection.transaction():
+                tx.execute(
+                    """INSERT INTO provider_observations(
+                           id, organization_id, sandbox_id, observation_id,
+                           provider_resource_id, status, observed_at,
+                           provider_cost_usd, currency, missing
+                       ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                    (_id("obs"), *values),
+                )
+        except IntegrityError:
+            return False
+        return True
+
+    def _tx_update_observed_lifecycle(
+        self,
+        tx: Any,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        observed_at: str,
+        missing: bool,
+        normalized: str | None,
+    ) -> int:
+        tx.execute(
+            """UPDATE sandboxes SET last_provider_observed_at=%(at)s,
+                   provider_missing=%(missing)s,
+                   status=COALESCE(%(to)s::text, status),
+                   resource_hold=CASE
+                       WHEN %(to)s::text IN ('destroyed', 'failed') THEN 0
+                       ELSE resource_hold END,
+                   provisioning_at=CASE WHEN %(to)s::text = 'creating'
+                       THEN COALESCE(provisioning_at, %(at)s)
+                       ELSE provisioning_at END,
+                   running_at=CASE WHEN %(to)s::text = 'running'
+                       THEN COALESCE(running_at, %(at)s) ELSE running_at END,
+                   stopping_at=CASE WHEN %(to)s::text = 'stopping'
+                       THEN COALESCE(stopping_at, %(at)s) ELSE stopping_at END,
+                   failed_at=CASE WHEN %(to)s::text = 'failed'
+                       THEN %(at)s ELSE failed_at END,
+                   terminated_at=CASE WHEN %(to)s::text = 'destroyed'
+                       THEN %(at)s ELSE terminated_at END,
+                   version=version+1
+               WHERE id=%(id)s AND organization_id=%(org)s""",
+            {
+                "at": observed_at,
+                "missing": int(missing),
+                "to": normalized,
+                "id": sandbox_id,
+                "org": organization_id,
+            },
+        )
+        return tx.rowcount
+
+    def _tx_invalidate_attachment(self, tx: Any, sandbox_id: str) -> None:
+        self._invalidate_attachment(tx, sandbox_id)
+
+    def _tx_lifecycle_cost_row(
+        self, tx: Any, organization_id: str, sandbox_id: str
+    ):
+        tx.execute(
+            """SELECT billable_seconds, estimated_cost_usd,
+                      provider_reported_cost_usd, effective_cost_usd,
+                      customer_cost_usd, currency, pricing_source, cost_state,
+                      updated_at
+               FROM lifecycle_costs
+               WHERE sandbox_id=%s AND organization_id=%s""",
+            (sandbox_id, organization_id),
+        )
+        row = tx.fetchone()
+        return tuple(row.values()) if row is not None else None
+
+    def _tx_claim_lifecycle_observation(
+        self, tx: Any, sandbox_id: str, observation_id: str
+    ) -> bool:
+        tx.execute(
+            """INSERT INTO lifecycle_observations(sandbox_id, observation_id)
+               VALUES (%s, %s) ON CONFLICT DO NOTHING""",
+            (sandbox_id, observation_id),
+        )
+        return tx.rowcount == 1
+
+    def _tx_write_lifecycle_cost(
+        self,
+        tx: Any,
+        *,
+        organization_id: str,
+        sandbox_id: str,
+        entries: list[tuple],
+        cost: tuple,
+        state: str,
+        currency: str,
+        pricing_source: str,
+    ) -> None:
+        for entry in entries:
+            tx.execute(
+                """INSERT INTO lifecycle_ledger_entries(
+                       id, organization_id, sandbox_id, observation_id,
+                       provider_delta_usd, customer_delta_usd, cost_state,
+                       created_at, billable_seconds_delta
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                (_id("lcl"), organization_id, sandbox_id, *entry),
+            )
+        tx.execute(
+            """INSERT INTO lifecycle_costs(
+                   sandbox_id, organization_id, billable_seconds,
+                   estimated_cost_usd, provider_reported_cost_usd,
+                   effective_cost_usd, customer_cost_usd, currency,
+                   pricing_source, cost_state, updated_at
+               ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+               ON CONFLICT (sandbox_id) DO UPDATE SET
+                   billable_seconds=excluded.billable_seconds,
+                   estimated_cost_usd=excluded.estimated_cost_usd,
+                   provider_reported_cost_usd=excluded.provider_reported_cost_usd,
+                   effective_cost_usd=excluded.effective_cost_usd,
+                   customer_cost_usd=excluded.customer_cost_usd,
+                   currency=excluded.currency,
+                   pricing_source=excluded.pricing_source,
+                   cost_state=excluded.cost_state,
+                   updated_at=excluded.updated_at""",
+            (sandbox_id, organization_id, *cost),
+        )
+        tx.execute(
+            "UPDATE sandboxes SET cost_state=%s, currency=%s, "
+            "pricing_source=%s WHERE id=%s",
+            (state, currency, pricing_source, sandbox_id),
+        )
 
     def revoke_api_key(self, organization_id: str, key_id: str) -> None:
         with transaction(self._connections) as cursor:

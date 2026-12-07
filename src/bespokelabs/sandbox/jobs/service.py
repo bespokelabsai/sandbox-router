@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import copy
+import logging
 import time
 import uuid
 from dataclasses import asdict, replace
+from datetime import datetime, timezone
 from typing import Callable, Iterable
 
 from bespokelabs.sandbox.control_plane.errors import (
@@ -24,6 +26,7 @@ from .models import (
     HostedJobAdapter,
     JobObservation,
     JobPhase,
+    JobPlacement,
     ObservationConfidence,
     OwnershipConflict,
     ProviderMissing,
@@ -31,6 +34,8 @@ from .models import (
     bounded_tail,
     bounded_task_summary,
 )
+
+logger = logging.getLogger(__name__)
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
 _SAFE_REASONS = {
@@ -58,6 +63,7 @@ class HostedJobService:
         clock: Callable[[], float] = time.time,
         observation_lease_secs: float = 30,
         submit_timeout_secs: float = 60,
+        audit: Callable[..., object] | None = None,
     ) -> None:
         if not 0 < observation_lease_secs < float("inf"):
             raise ValueError("Observation lease must be positive and finite")
@@ -79,6 +85,57 @@ class HostedJobService:
             self._bindings[key] = configured
         self._clock = clock
         self._lease_secs = observation_lease_secs
+        # Called like ``AuthorityStore.record_audit``; a failure is logged and
+        # never changes the outcome of the job operation that reported it.
+        self._audit = audit
+
+    def _record_audit(
+        self, record: HostedJob, action: str, outcome: str, details: dict
+    ) -> None:
+        if self._audit is None:
+            return
+        try:
+            self._audit(
+                record.organization_id,
+                action=action,
+                outcome=outcome,
+                resource_type="hosted_job",
+                resource_id=record.id,
+                details=details,
+                created_at=datetime.fromtimestamp(
+                    self._clock(), timezone.utc
+                ).isoformat(),
+            )
+        except Exception as exc:
+            logger.warning(
+                "hosted-job audit record %s failed: %s",
+                action,
+                type(exc).__name__,
+            )
+
+    def _report_placement(
+        self, record: HostedJob, placement: JobPlacement
+    ) -> None:
+        if not placement.probed:
+            return
+        details = {
+            "region": placement.region,
+            "probed": placement.probed,
+            "unreadable": placement.unreadable,
+            "has_capacity": placement.has_capacity,
+        }
+        if placement.unreadable or not placement.has_capacity:
+            logger.warning(
+                "hosted job %s region choice degraded: %s",
+                record.id,
+                details,
+            )
+        self._record_audit(
+            record,
+            "job.place",
+            "failure" if placement.unreadable else "success",
+            details,
+        )
 
     @staticmethod
     def _authorize(principal: Principal, operation: str) -> None:
@@ -162,12 +219,24 @@ class HostedJobService:
             resource_name,
             uuid.uuid4().hex,
         )
+        placement = None
+        if record.phase is JobPhase.RESERVED and not record.cancel_requested:
+            # Reads capacity only. A replay racing this one may read it too,
+            # but only the winner of the compare-and-swap below is dispatched.
+            try:
+                placement = adapter.place(record, runtime_spec)
+            except Exception:
+                raise ControlPlaneError(
+                    "Hosted-job provider is unavailable"
+                ) from None
         if (
             record.phase is JobPhase.RESERVED
             and self.repository.start_dispatch(
-                record, self._clock(), self._submit_timeout_secs
+                record, self._clock(), self._submit_timeout_secs, placement
             )
         ):
+            if placement is not None:
+                self._report_placement(record, placement)
             # No code path ever changes a dispatched job back to reserved. A
             # process death even immediately before this RPC requires observation,
             # not a second attempt. A pre-dispatch reservation needs client replay.

@@ -224,8 +224,8 @@ def test_job_routes_require_exactly_one_storage_source(tmp_path):
 
 
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
-    journal = "SELECT version FROM hosted_jobs_schema_migrations"
-    assert pg.rows(journal) == [(1,)]
+    journal = "SELECT version FROM hosted_jobs_schema_migrations ORDER BY 1"
+    assert pg.rows(journal) == [(1,), (2,)]
     assert pg.rows("SELECT version FROM authority_schema_migrations") == [(1,)]
     applied = pg.rows("SELECT * FROM hosted_jobs_schema_migrations")
     record = pg.submit()
@@ -273,16 +273,33 @@ def test_instances_starting_together_migrate_once(pg):
             for future in [executor.submit(start) for _ in range(RACERS)]:
                 future.result(30)
         with psycopg.connect(pg.dsn, options=options) as connection:
-            for journal in (
-                "authority_schema_migrations",
-                "hosted_jobs_schema_migrations",
+            for journal, versions in (
+                ("authority_schema_migrations", [(1,)]),
+                ("hosted_jobs_schema_migrations", [(1,), (2,)]),
             ):
-                assert connection.execute(
-                    f"SELECT version FROM {journal}"
-                ).fetchall() == [(1,)]
+                assert (
+                    connection.execute(
+                        f"SELECT version FROM {journal} ORDER BY 1"
+                    ).fetchall()
+                    == versions
+                )
     finally:
         with psycopg.connect(pg.dsn, autocommit=True) as connection:
             connection.execute(f"DROP SCHEMA {schema} CASCADE")
+
+
+def test_rows_from_before_the_region_column_stay_observable(pg):
+    record = pg.submit()
+    with pg.connect() as connection:
+        connection.execute("ALTER TABLE hosted_jobs DROP COLUMN region")
+        connection.execute(
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version=2"
+        )
+    reopened = pg.service_for(pg.repo())
+    pg.finish(record)
+    finished = reopened.get(pg.principal, record.id)
+    assert finished.phase is JobPhase.TERMINAL and finished.region is None
+    assert pg.backend.submits == 1
 
 
 def test_authority_keys_use_the_sqlite_digest_scheme(pg, tmp_path):

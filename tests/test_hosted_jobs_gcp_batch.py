@@ -11,6 +11,7 @@ from bespokelabs.sandbox.control_plane.errors import ControlPlaneError
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
+    RegionCandidate,
 )
 from bespokelabs.sandbox.jobs.models import (
     MAX_LOG_BYTES,
@@ -20,7 +21,7 @@ from bespokelabs.sandbox.jobs.models import (
 )
 from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.types import JobState
-from tests.test_hosted_jobs import Harness
+from tests.test_hosted_jobs import _REGIONS, Harness, regional
 
 batch = pytest.importorskip("google.cloud.batch_v1")
 
@@ -96,6 +97,36 @@ def test_real_public_client_receives_reserved_name_and_reports_actual_ownership(
     rpc.create_job.assert_called_once()
 
 
+def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
+    h, rpc, jobs = sdk_harness
+    # The first candidate with the quota free is neither first, second nor
+    # last, so nothing but the probe's answer can lead there.
+    central, east, west = _REGIONS
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-west1": {"CPUS": 1},
+            "us-east1": {"CPUS": 64},
+            "us-south1": {"CPUS": 64},
+        },
+        regions=(central, west, east, RegionCandidate("us-south1")),
+    )
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"
+    request = rpc.create_job.call_args.kwargs["request"]
+    assert request.parent == "projects/example-project/locations/us-east1"
+    assert f"{request.parent}/jobs/{request.job_id}" == record.resource_name
+    [interface] = request.job.allocation_policy.network.network_interfaces
+    assert interface.network == "global/networks/jobs"
+    assert interface.subnetwork == "regions/us-east1/subnetworks/jobs"
+    # A later read addresses the job in its recorded region.
+    jobs[record.resource_name].status.state = batch.JobStatus.State.RUNNING
+    rpc.get_job.reset_mock()
+    assert h.service.get(h.principal, record.id).state == "running"
+    rpc.get_job.assert_called_with(name=record.resource_name)
+
+
 def test_real_batch_request_carries_the_new_options(sdk_harness):
     h, rpc, _ = sdk_harness
     secret = "projects/example-project/secrets/api-key/versions/latest"
@@ -168,6 +199,20 @@ def test_real_batch_request_fits_the_boot_disk_to_its_image(sdk_harness):
         request.job.allocation_policy.instances[0].policy.boot_disk.size_gb
         == 60
     )
+
+
+def test_real_batch_request_retries_only_the_listed_exit_codes(sdk_harness):
+    h, rpc, _ = sdk_harness
+    h.spec.backend_options = {
+        "max_retry_count": 1,
+        "retry_exit_codes": [50001, 50002, 50003],
+    }
+    assert h.submit().phase is JobPhase.ACTIVE
+    task = rpc.create_job.call_args.kwargs["request"].job.task_groups[0]
+    assert task.task_spec.max_retry_count == 1
+    [policy] = task.task_spec.lifecycle_policies
+    assert policy.action == batch.LifecyclePolicy.Action.RETRY_TASK
+    assert list(policy.action_condition.exit_codes) == [50001, 50002, 50003]
 
 
 def test_real_batch_request_blocks_project_ssh_keys(sdk_harness):
