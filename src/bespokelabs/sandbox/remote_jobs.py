@@ -158,6 +158,12 @@ class RemoteJobStatus(_Response):
         default=None, pattern="^[a-zA-Z0-9_.:-]+$", max_length=255
     )
 
+    #: The provider's own name for the job, when the service is configured
+    #: to return it; use it to find the job in the provider's logs or bill.
+    provider_resource_id: str | None = Field(
+        default=None, pattern="^[A-Za-z0-9_.:/-]+$", max_length=1024
+    )
+
     @field_validator("id")
     @classmethod
     def _job_id(cls, value: str) -> str:
