@@ -248,8 +248,10 @@ as needed and record what they see. Without the sweeper:
 ### The sweeper
 
 `create_job_app(..., sweep_interval_secs=30)` starts one daemon thread per
-instance that calls `HostedJobService.sweep_once` on that interval and stops
-it at shutdown, before `on_shutdown`. Each pass:
+instance that calls `HostedJobService.sweep_once` on that interval. At
+shutdown the thread is stopped after the job it is on, and `on_shutdown` runs
+only once it has ended, so a pool closed there is no longer in use. Each
+pass:
 
 - takes up to `sweep_limit` (default 100) dispatched, unfinished jobs that
   nothing has checked for `sweep_stale_after_secs` (default 60), the
@@ -285,6 +287,10 @@ Operating notes:
   not run the thread reliably. There, leave `sweep_interval_secs` at 0 and
   call `app.state.hosted_jobs.sweep_once()` from a scheduled job or an
   operator-only process instead; the function is the same.
+- The control-plane app (`create_app(..., hosted_job_configuration=...)`)
+  starts no sweeper of its own. Its service is `app.state.hosted_jobs` too:
+  call `sweep_once()` on a schedule, or `start_sweeper(...)` after startup
+  and `stop_sweeper()` before the store is closed.
 - An `uncertain` job whose resource the provider does not have is read again
   each time it goes stale. That is one cheap read per such job per
   `sweep_stale_after_secs`; there is no automatic give-up.

@@ -95,6 +95,7 @@ class HostedJobService:
         self._job_lifetime = job_lifetime
         self._sweeper: threading.Thread | None = None
         self._sweeper_stop = threading.Event()
+        self._sweeper_lock = threading.Lock()
 
     def _record_audit(
         self, record: HostedJob, action: str, outcome: str, details: dict
@@ -348,6 +349,10 @@ class HostedJobService:
             "deadline_cancellations": 0,
             "failed": 0,
         }
+        # One cutoff for the whole pass: a job checked during the pass, by
+        # this sweep or by a poll, is not due again within it.
+        stale_before = self._clock() - stale_after_secs
+        seen: set[str] = set()
         for _ in range(limit):
             if (
                 threading.current_thread() is self._sweeper
@@ -357,10 +362,17 @@ class HostedJobService:
                 break
             now = self._clock()
             claimed = self.repository.claim_stale(
-                now, now - stale_after_secs, self._lease_secs
+                now, stale_before, self._lease_secs
             )
             if claimed is None:
                 break
+            if claimed.id in seen:
+                # Only a deadline that could not be acted on makes a job due
+                # twice in a pass. It was put behind every other due job, so
+                # those have had their turn: leave it for the next pass.
+                self.repository.release_observation(claimed)
+                break
+            seen.add(claimed.id)
             result["claimed"] += 1
             try:
                 record = self._sweep(claimed, now, result)
@@ -415,9 +427,6 @@ class HostedJobService:
         """Run ``sweep_once(**options)`` on a daemon thread every interval."""
         if not 0 < interval_secs < math.inf:
             raise ValueError("Sweep interval must be positive and finite")
-        if self._sweeper is not None and self._sweeper.is_alive():
-            return
-        self._sweeper_stop.clear()
 
         def loop() -> None:
             while not self._sweeper_stop.wait(interval_secs):
@@ -428,17 +437,29 @@ class HostedJobService:
                         "hosted-job sweep failed: %s", type(exc).__name__
                     )
 
-        self._sweeper = threading.Thread(
-            target=loop, name="hosted-job-sweeper", daemon=True
-        )
-        self._sweeper.start()
+        # One thread per service, however many callers start it at once.
+        with self._sweeper_lock:
+            if self._sweeper is not None and self._sweeper.is_alive():
+                return
+            self._sweeper_stop.clear()
+            self._sweeper = threading.Thread(
+                target=loop, name="hosted-job-sweeper", daemon=True
+            )
+            self._sweeper.start()
 
     def stop_sweeper(self) -> None:
-        self._sweeper_stop.set()
-        thread = self._sweeper
+        """Stop the sweeper thread and wait for the job it is on to finish."""
+        with self._sweeper_lock:
+            self._sweeper_stop.set()
+            thread = self._sweeper
+        # The thread ends its pass after the job it is on, and it is still
+        # the sweeper until then. Wait for it, outside the lock and without
+        # a time limit: the caller may close the stores it is using next.
         if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=self._lease_secs + 1)
-        self._sweeper = None
+            thread.join()
+        with self._sweeper_lock:
+            if self._sweeper is thread:
+                self._sweeper = None
 
     def _refresh(
         self,

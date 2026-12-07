@@ -76,7 +76,7 @@ STALE_JOB = (
     "SELECT id FROM hosted_jobs "
     "WHERE phase IN ('submitting','uncertain','active') "
     "AND (lease_until IS NULL OR lease_until <= {0}) "
-    "AND (COALESCE(checked_at, 0) <= {0} "
+    "AND (COALESCE(checked_at, 0) < {0} "
     "OR (deadline <= {0} AND cancel_requested = 0)) "
     "ORDER BY COALESCE(checked_at, 0), id LIMIT 1"
 )

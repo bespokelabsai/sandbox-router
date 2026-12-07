@@ -82,7 +82,7 @@ class JobRepository(Protocol):
     ) -> HostedJob | None:
         """Lease one dispatched, unfinished job that is due for a sweep.
 
-        A job is due when nothing checked it since ``stale_before``, or when
+        A job is due when its last check was before ``stale_before``, or when
         its deadline passed and no cancellation was requested yet. The job
         checked longest ago comes first. Concurrent callers never receive
         the same job, and the claim itself counts as a check.

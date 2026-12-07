@@ -40,6 +40,8 @@ from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.jobs.store import HostedJobRepository
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
+RACERS = 8
+
 
 class NativeBackend:
     """A direct SandboxJobBackend fake, not a hosted-adapter shortcut."""
@@ -1498,11 +1500,43 @@ def test_sweep_isolates_a_failing_job_and_returns_its_lease(h):
     assert event["action"] == "job.sweep" and event["outcome"] == "failure"
     assert event["resource_id"] == first.id
     assert event["details"] == {"error": "RuntimeError"}
-    # An audit sink that fails does not stop the pass either.
+    # An audit sink that fails does not stop the pass either: the job due
+    # after the failing one is still observed.
     service._audit = lambda *args, **kwargs: 1 / 0
+    h.now += 1
+    third = h.submit(key="third")
+    h.finish(third)
     h.now += 100
     with patch.object(service, "_refresh", failing):
-        assert service.sweep_once()["failed"] == 1
+        swept = service.sweep_once()
+    assert (swept["claimed"], swept["failed"], swept["terminal"]) == (2, 1, 1)
+    assert h.repository.get(h.org, third.id).phase is JobPhase.TERMINAL
+
+
+def test_sweep_visits_each_due_job_once_per_pass(h):
+    service = sweeping(
+        h, job_lifetime=lambda spec: 50 if spec.command == "brief" else None
+    )
+    records = [h.submit(JobSpec("brief"), key="brief")]
+    records += [h.submit(key=f"job-{index}") for index in range(2)]
+    reads = h.backend.reads
+    h.now += 1
+    # With no staleness asked for, every job is due at once, but none is
+    # due again in the pass that just observed it.
+    swept = service.sweep_once(stale_after_secs=0, limit=50)
+    assert swept["claimed"] == 3 and swept["active"] == 3
+    assert h.backend.reads == reads + 3
+    assert service.sweep_once(stale_after_secs=0)["claimed"] == 0
+    # A deadline that cannot be acted on keeps its job due. The job fails
+    # once, the others still get their turn, and the pass ends.
+    h.now += 100
+    with patch.object(
+        h.repository, "request_cancel", side_effect=RuntimeError("down")
+    ):
+        swept = service.sweep_once(limit=50)
+    assert (swept["claimed"], swept["failed"], swept["active"]) == (3, 1, 2)
+    for record in records:
+        assert h.repository.get(h.org, record.id).lease_token is None
 
 
 @pytest.mark.parametrize("lifetime", [0, -5, float("inf"), "soon", None])
@@ -1544,3 +1578,48 @@ def test_sweeper_thread_sweeps_until_stopped(h):
     assert h.repository.get(h.org, record.id).phase is JobPhase.TERMINAL
     with pytest.raises(ValueError):
         service.start_sweeper(0)
+
+
+def test_sweeper_starts_once_and_stops_between_jobs(h):
+    service = sweeping(h)
+    for index in range(3):
+        h.submit(key=f"job-{index}")
+    h.now += 100
+    passes = []
+    sweep_once = service.sweep_once
+    sweep = service._sweep
+
+    def stop_during_first_job(claimed, now, result):
+        # Shutdown arrives while the pass is on its first job.
+        service._sweeper_stop.set()
+        return sweep(claimed, now, result)
+
+    def record_pass(**options):
+        passes.append(sweep_once(**options))
+        return passes[-1]
+
+    barrier = threading.Barrier(RACERS)
+
+    def start():
+        barrier.wait()
+        service.start_sweeper(0.01)
+
+    with (
+        patch.object(service, "_sweep", stop_during_first_job),
+        patch.object(service, "sweep_once", record_pass),
+    ):
+        with ThreadPoolExecutor(max_workers=RACERS) as executor:
+            for _ in range(RACERS):
+                executor.submit(start)
+        thread = service._sweeper
+        thread.join(5)
+        sweepers = [
+            t for t in threading.enumerate() if t.name == "hosted-job-sweeper"
+        ]
+        service.stop_sweeper()
+    # Every caller raced to start it; one thread ran, and it left the other
+    # two jobs for a later pass instead of finishing its batch.
+    assert sweepers == [] and not thread.is_alive()
+    assert [p["claimed"] for p in passes] == [1]
+    # The same call from any other thread is not cut short.
+    assert sweep_once()["claimed"] == 2

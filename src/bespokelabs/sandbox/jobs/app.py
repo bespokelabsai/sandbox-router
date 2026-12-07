@@ -145,7 +145,7 @@ def create_job_app(
             raise AuthorizationError(f"API key requires scope: {scope}")
         return principal
 
-    app.state.hosted_jobs = install_job_routes(
+    install_job_routes(
         app,
         None,
         configuration,

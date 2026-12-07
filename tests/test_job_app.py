@@ -603,7 +603,14 @@ def test_service_image_is_unprivileged_and_never_published():
 def test_app_sweeper_finishes_a_job_without_a_poll(h):
     from fastapi.testclient import TestClient
 
-    app = h.new_app(sweep_interval_secs=0.01, sweep_stale_after_secs=0)
+    stopped_first = []
+    app = h.new_app(
+        sweep_interval_secs=0.01,
+        sweep_stale_after_secs=0,
+        on_shutdown=lambda: stopped_first.append(
+            not thread.is_alive() and service._sweeper is None
+        ),
+    )
     service = app.state.hosted_jobs
     assert service._sweeper is None
     with TestClient(app) as client:
@@ -618,7 +625,7 @@ def test_app_sweeper_finishes_a_job_without_a_poll(h):
             thread.join(0.01)
         assert h.repository.get(h.org, job["id"]).phase.value == "terminal"
     # Shutdown stops the thread before the host closes its stores.
-    assert not thread.is_alive() and service._sweeper is None
+    assert stopped_first == [True]
     # Off by default: the service is still there for a host-run sweep.
     idle = h.new_app()
     with TestClient(idle):

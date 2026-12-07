@@ -230,7 +230,8 @@ def install_job_routes(
     ``audit`` is the authority's ``record_audit`` for events that are not an
     HTTP request, such as a sweep; it defaults to ``store``'s.
 
-    Returns the service behind the routes, so the host can run its sweeper.
+    Returns the service behind the routes, also set as
+    ``app.state.hosted_jobs``, so the host can run its sweeper.
     """
     if not isinstance(configuration, HostedJobConfiguration):
         raise ValueError("Explicit hosted-job server configuration is required")
@@ -366,4 +367,5 @@ def install_job_routes(
         )
         return invoke(lambda: _job_response(service.cancel(principal, job_id)))
 
+    app.state.hosted_jobs = service
     return service
