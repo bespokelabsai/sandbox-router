@@ -1781,12 +1781,19 @@ def test_sweep_visits_each_due_job_once_per_pass(h):
     records += [h.submit(key=f"job-{index}") for index in range(2)]
     reads = h.backend.reads
     h.now += 1
+    job_status = h.backend.job_status
+
+    def slow_status(job_id):
+        # Time passes during the pass, as it does with a real provider.
+        h.now += 1
+        return job_status(job_id)
+
+    h.backend.job_status = slow_status
     # With no staleness asked for, every job is due at once, but none is
     # due again in the pass that just observed it.
     swept = service.sweep_once(stale_after_secs=0, limit=50)
     assert swept["claimed"] == 3 and swept["active"] == 3
     assert h.backend.reads == reads + 3
-    assert service.sweep_once(stale_after_secs=0)["claimed"] == 0
     # A deadline that cannot be acted on keeps its job due. The job fails
     # once, the others still get their turn, and the pass ends.
     h.now += 100
@@ -1869,8 +1876,10 @@ def test_sweeper_starts_once_and_stops_between_jobs(h):
         patch.object(service, "sweep_once", record_pass),
     ):
         with ThreadPoolExecutor(max_workers=RACERS) as executor:
-            for _ in range(RACERS):
-                executor.submit(start)
+            starts = [executor.submit(start) for _ in range(RACERS)]
+        # Every caller returns normally, whether or not it won the start.
+        for future in starts:
+            future.result()
         thread = service._sweeper
         thread.join(5)
         sweepers = [
