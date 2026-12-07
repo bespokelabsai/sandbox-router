@@ -225,7 +225,7 @@ def test_job_routes_require_exactly_one_storage_source(tmp_path):
 
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT version FROM hosted_jobs_schema_migrations ORDER BY 1"
-    assert pg.rows(journal) == [(1,), (2,)]
+    assert pg.rows(journal) == [(1,), (2,), (3,)]
     assert pg.rows("SELECT version FROM authority_schema_migrations") == [(1,)]
     applied = pg.rows("SELECT * FROM hosted_jobs_schema_migrations")
     record = pg.submit()
@@ -275,7 +275,7 @@ def test_instances_starting_together_migrate_once(pg):
         with psycopg.connect(pg.dsn, options=options) as connection:
             for journal, versions in (
                 ("authority_schema_migrations", [(1,)]),
-                ("hosted_jobs_schema_migrations", [(1,), (2,)]),
+                ("hosted_jobs_schema_migrations", [(1,), (2,), (3,)]),
             ):
                 assert (
                     connection.execute(
@@ -291,9 +291,11 @@ def test_instances_starting_together_migrate_once(pg):
 def test_rows_from_before_the_region_column_stay_observable(pg):
     record = pg.submit()
     with pg.connect() as connection:
-        connection.execute("ALTER TABLE hosted_jobs DROP COLUMN region")
+        connection.execute("DROP INDEX hosted_jobs_unfinished")
+        for column in ("region", "deadline", "checked_at"):
+            connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(
-            "DELETE FROM hosted_jobs_schema_migrations WHERE version=2"
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version>=2"
         )
     reopened = pg.service_for(pg.repo())
     pg.finish(record)
@@ -484,6 +486,100 @@ def test_racing_claims_grant_one_lease(pg):
         assert current.version == snapshot.version + 1
         # A live lease excludes every later claimant until it expires.
         assert pg.repo().claim_observation(current, pg.now, 10) is None
+
+
+def test_racing_sweepers_claim_disjoint_jobs(pg):
+    jobs = 3 * RACERS
+    ids = {pg.submit(key=f"swept-{index}").id for index in range(jobs)}
+    pg.now += 100
+    barrier = threading.Barrier(RACERS, timeout=10)
+    repositories = [pg.repo() for _ in range(RACERS)]
+
+    def sweep(repository):
+        barrier.wait()
+        claimed = []
+        while True:
+            record = repository.claim_stale(pg.now, pg.now - 60, 10)
+            if record is None:
+                return claimed
+            claimed.append(record)
+
+    with ThreadPoolExecutor(max_workers=RACERS) as executor:
+        claims = [
+            c for batch in executor.map(sweep, repositories) for c in batch
+        ]
+    # Every job leased exactly once across all sweepers, each under its own
+    # token, and none is due again while those leases live.
+    assert sorted(c.id for c in claims) == sorted(ids)
+    assert len({c.lease_token for c in claims}) == jobs
+    for claim in claims:
+        current = pg.repository.get(pg.org, claim.id)
+        assert current.lease_token == claim.lease_token
+        assert current.version == claim.version
+        assert current.checked_at == pg.now
+    assert pg.repo().claim_stale(pg.now, pg.now - 60, 10) is None
+
+
+def test_sweeper_skips_a_row_another_transaction_holds(pg):
+    first = pg.submit(key="held")
+    pg.now += 1
+    second = pg.submit(key="free")
+    pg.now += 100
+    holder = pg.connect()
+    executor = ThreadPoolExecutor(max_workers=1)
+    try:
+        holder.execute(
+            "SELECT id FROM hosted_jobs WHERE id=%s FOR UPDATE", (first.id,)
+        )
+        # The longest-unchecked job is locked: take the next, do not wait.
+        claimed = executor.submit(
+            pg.repository.claim_stale, pg.now, pg.now - 60, 10
+        ).result(10)
+        assert claimed.id == second.id
+        assert pg.repository.claim_stale(pg.now, pg.now - 60, 10) is None
+    finally:
+        # Release the row first, so a claim that did wait can finish.
+        holder.rollback()
+        holder.close()
+        executor.shutdown()
+    assert pg.repository.claim_stale(pg.now, pg.now - 60, 10).id == first.id
+
+
+def test_two_services_sweeping_together_observe_each_job_once(pg):
+    records = [pg.submit(key=f"finished-{index}") for index in range(12)]
+    for record in records:
+        pg.finish(record)
+    pg.now += 100
+    reads = pg.backend.reads
+    services = [pg.service_for(pg.repo()) for _ in range(2)]
+    barrier = threading.Barrier(2, timeout=10)
+
+    def sweep(service):
+        barrier.wait()
+        return service.sweep_once()
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first, second = executor.map(sweep, services)
+    assert first["claimed"] + second["claimed"] == 12
+    assert first["terminal"] + second["terminal"] == 12
+    assert first["failed"] == second["failed"] == 0
+    assert pg.backend.reads == reads + 12
+    assert pg.rows("SELECT DISTINCT phase FROM hosted_jobs") == [("terminal",)]
+
+
+def test_rows_from_before_the_sweep_columns_are_swept_first(pg):
+    record = pg.submit()
+    with pg.connect() as connection:
+        connection.execute("DROP INDEX hosted_jobs_unfinished")
+        for column in ("deadline", "checked_at"):
+            connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
+        connection.execute(
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version=3"
+        )
+    reopened = pg.service_for(pg.repo())
+    pg.finish(record)
+    # Never checked, as far as the new column knows: due at once.
+    assert reopened.sweep_once()["terminal"] == 1
 
 
 def test_racing_cancel_and_observation_update_apply_exactly_one(pg):

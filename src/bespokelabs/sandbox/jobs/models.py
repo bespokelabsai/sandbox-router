@@ -150,6 +150,11 @@ class HostedJob:
     #: Set at dispatch when the binding chose among regions; else ``None``
     #: and the job is in ``binding.region``.
     region: str | None = None
+    #: When the job must be over, if the host set a lifetime; the sweeper
+    #: cancels a job still running after it.
+    deadline: float | None = None
+    #: Last time an observation of the job was claimed or recorded.
+    checked_at: float | None = None
 
 
 @dataclass(frozen=True)
