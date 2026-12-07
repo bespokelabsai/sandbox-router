@@ -324,7 +324,7 @@ features:
 | Boot disk | `boot_disk_image`, `boot_disk_type` (size is `JobSpec.disk_mb`) |
 | GPU drivers | Installed when `JobSpec.gpu` is set; `install_gpu_drivers` requests them for an accelerator-optimized `machine_type`, or turns them off |
 | VM hardening | `block_project_ssh_keys`, `no_external_ip`, `network` / `subnetwork`, `service_account` |
-| Labels | `JobSpec.labels` on the job and its VMs; `instance_labels` on the VMs only |
+| Labels | `JobSpec.labels` on the job and its VMs; `instance_labels` on the VMs only; `job_labels_on_instances=False` keeps job labels off the VMs |
 | Placement and cost | `region` / `regions` / `region_quota`, `allowed_locations`, `machine_type`, `provisioning_model` |
 | Retries | `max_retry_count` retries any failed task; with `retry_exit_codes` (e.g. `[50001]` for a preempted Spot VM) only those exit codes are retried and any other failure is final |
 | Several tasks in one job | `task_count` (1 to 10,000) and `parallelism` (1 to `task_count`); each task reads its index from Batch's `BATCH_TASK_INDEX`, and the status counts tasks by outcome in `details["tasks"]` |

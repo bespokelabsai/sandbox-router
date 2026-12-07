@@ -1044,6 +1044,12 @@ client.submit_job(JobSpec(
   ships its own drivers.
 - `instance_labels` are added to the VMs only. `labels` still go on both the
   job and the VMs, so a key in both sets (after coercion) is rejected.
+- `job_labels_on_instances=False` keeps `labels` on the job alone: the VMs
+  then carry exactly `instance_labels` (none, if that is absent), and an
+  instance label may reuse a job label's key. Use it when VM labels feed
+  something that must not see every job label, such as a cost export keyed on
+  a fixed label set. The default, `True`, copies job labels to the VMs so
+  their cost is attributed like the job's.
 
 | `backend_options` key | Meaning |
 |---|---|
@@ -1060,6 +1066,7 @@ client.submit_job(JobSpec(
 | `install_gpu_drivers` | Whether Batch installs GPU drivers (default: whether `gpu` is set); `True` without `gpu` needs an accelerator-optimized `machine_type` |
 | `block_project_ssh_keys` | `True` keeps project-wide SSH keys off the VMs |
 | `instance_labels` | Labels for the VMs only, on top of `labels` |
+| `job_labels_on_instances` | `False` keeps `labels` off the VMs, which then carry exactly `instance_labels` (default `True`) |
 | `provisioning_model` | `STANDARD`, `SPOT`, `PREEMPTIBLE` or `FLEX_START` |
 | `allowed_locations` | e.g. `["zones/us-central1-a"]` |
 | `max_retry_count` | Task retries (default 0); every failure is retried unless `retry_exit_codes` is set |
