@@ -62,6 +62,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     JobSpec,
@@ -223,9 +224,13 @@ class KubernetesClient:
     """
 
     # Built in the cluster and pushed to backend_options["build_registry"].
-    supports_dockerfile = True
     # "allowlist" covers CIDRs only; domains raise in create().
-    network_modes = frozenset({"public", "none", "allowlist"})
+    capabilities = BackendCapabilities(
+        dockerfile=True,
+        network_modes=frozenset({"public", "none", "allowlist"}),
+        expose_port=True,
+        image_based=True,
+    )
 
     def __init__(self) -> None:
         try:

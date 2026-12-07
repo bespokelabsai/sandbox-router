@@ -6,6 +6,7 @@ import dataclasses
 import json
 import re
 import shlex
+import threading
 import time
 import typing
 from collections.abc import Callable, Mapping
@@ -47,11 +48,16 @@ from bespokelabs.sandbox.presets import (
 from bespokelabs.sandbox.protocols import (
     SandboxBackendClient,
     SandboxBackendSession,
+    SandboxNetworkBackend,
+    SandboxPortBackend,
+    SandboxSuspendBackend,
+    get_backend_capabilities,
 )
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     AppListing,
     AppStopResult,
+    BackendCapabilities,
     ExposedPort,
     ExternalFunctions,
     FileInfo,
@@ -134,14 +140,18 @@ class Sandbox:
                 context={"backend": backend},
             )
 
+        caps = get_backend_capabilities(
+            _backend_client
+            if _backend_client is not None
+            else BACKENDS[backend]
+        )
+
         _check_network_args(
             backend,
             network,
             allow_internet,
             backend_options,
-            _backend_client
-            if _backend_client is not None
-            else BACKENDS[backend],
+            caps,
         )
 
         dockerfile_path, context_path = _resolve_dockerfile(
@@ -159,12 +169,7 @@ class Sandbox:
         elif isinstance(preset, SandboxPreset):
             resolved_preset = preset
 
-        capabilities = (
-            _backend_client
-            if _backend_client is not None
-            else BACKENDS[backend]
-        )
-        if getattr(capabilities, "supports_commands", True) is False and (
+        if not caps.commands and (
             resolved_preset is not None or git_repo is not None
         ):
             raise FeatureNotSupportedError(
@@ -173,10 +178,7 @@ class Sandbox:
                 backend=backend,
                 op="create",
             )
-        if (
-            cpu is not None
-            and getattr(capabilities, "supports_cpu_limits", True) is False
-        ):
+        if cpu is not None and not caps.cpu_limits:
             raise FeatureNotSupportedError(
                 f"Backend '{backend}' does not support CPU reservations",
                 backend=backend,
@@ -237,13 +239,7 @@ class Sandbox:
         # Capabilities are class attributes, so check them before the
         # adapter is built: an unsupported build should not depend on
         # whether that backend's SDK happens to be installed.
-        if dockerfile_path is not None and not getattr(
-            _backend_client
-            if _backend_client is not None
-            else BACKENDS[backend],
-            "supports_dockerfile",
-            False,
-        ):
+        if dockerfile_path is not None and not caps.dockerfile:
             raise FeatureNotSupportedError(
                 f"Backend '{backend}' cannot build from a Dockerfile; use image=",
                 backend=backend,
@@ -254,8 +250,10 @@ class Sandbox:
             if _backend_client is not None
             else BACKENDS[backend]()
         )
+        self._capabilities = caps
         self._destroyed = False
         self._usage = Usage()
+        self._usage_lock = threading.Lock()
 
         preset_name = resolved_preset.name if resolved_preset else None
         with telemetry.span(telemetry.OP_CREATE, backend, preset=preset_name):
@@ -276,17 +274,10 @@ class Sandbox:
         # Skip setup commands if the preset image was used (everything
         # is already baked into the image).  Fall back to setup_commands
         # for backends that don't support images (local, ray, etc.).
-        image_backends = {
-            "docker",
-            "daytona",
-            "modal",
-            "tensorlake",
-            "kubernetes",
-        }
         using_preset_image = (
             preset_image_for_backend is not None
             and self._config.image == preset_image_for_backend
-            and backend in image_backends
+            and caps.image_based
         )
         # Presets may install prerequisites before cloning. Otherwise setup
         # runs after materialization, so it can rely on workspace files.
@@ -322,15 +313,7 @@ class Sandbox:
         self._check_alive()
         from bespokelabs.sandbox import _resource_probe
 
-        if self.backend_name not in {
-            "docker",
-            "modal",
-            "daytona",
-            "e2b",
-            "runpod",
-            "tensorlake",
-            "boxd",
-        }:
+        if not self._capabilities.resource_usage:
             return {}
         script = Path(_resource_probe.__file__).read_text()
         result = self._session.execute_command("python3", ["-c", script])
@@ -558,7 +541,11 @@ class Sandbox:
         sandbox.  Empty source directories are a no-op (returns 0).
         """
         self._check_alive()
-        if getattr(self._session, "supports_directory_transfer", True) is False:
+        if (
+            not self._capabilities.directory_transfer
+            or getattr(self._session, "supports_directory_transfer", True)
+            is False
+        ):
             raise FeatureNotSupportedError(
                 "Directory transfers are unsupported; seed files with files= "
                 "or upload_file() instead",
@@ -579,7 +566,11 @@ class Sandbox:
         to a per-file loop when ``tar`` is unavailable.
         """
         self._check_alive()
-        if getattr(self._session, "supports_directory_transfer", True) is False:
+        if (
+            not self._capabilities.directory_transfer
+            or getattr(self._session, "supports_directory_transfer", True)
+            is False
+        ):
             raise FeatureNotSupportedError(
                 "Directory transfers are unsupported; use download_file() instead",
                 backend=self.backend_name,
@@ -614,14 +605,13 @@ class Sandbox:
                 backend=self._config.backend,
                 op="expose_port",
             )
-        expose = getattr(self._session, "expose_port", None)
-        if expose is None:
+        if not isinstance(self._session, SandboxPortBackend):
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' cannot expose ports",
                 backend=self._config.backend,
                 op="expose_port",
             )
-        return expose(port)
+        return self._session.expose_port(port)
 
     # -- Network -----------------------------------------------------------
 
@@ -638,15 +628,14 @@ class Sandbox:
                 backend=self._config.backend,
                 op="set_network",
             )
-        setter = getattr(self._session, "set_network", None)
-        if setter is None:
+        if not isinstance(self._session, SandboxNetworkBackend):
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' cannot change the network "
                 "policy of a running sandbox",
                 backend=self._config.backend,
                 op="set_network",
             )
-        setter(policy)
+        self._session.set_network(policy)
         self._config.network = policy
 
     # -- Lifecycle ---------------------------------------------------------
@@ -669,7 +658,10 @@ class Sandbox:
                 backend=self._config.backend,
                 op="snapshot",
             )
-        if kind not in getattr(self._session, "snapshot_kinds", ()):
+        allowed_kinds = self._capabilities.snapshot_kinds or frozenset(
+            getattr(self._session, "snapshot_kinds", ())
+        )
+        if kind not in allowed_kinds:
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' cannot take a {kind} "
                 "snapshot on request",
@@ -721,14 +713,13 @@ class Sandbox:
 
     def _lifecycle_call(self, name: str, phrase: str) -> None:
         self._check_alive()
-        call = getattr(self._session, name, None)
-        if call is None:
+        if not isinstance(self._session, SandboxSuspendBackend):
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' sandboxes cannot {phrase}",
                 backend=self._config.backend,
                 op=name,
             )
-        call()
+        getattr(self._session, name)()
 
     def session_state(self) -> SandboxSessionState:
         """Serialize a reattachable handle to this *running* sandbox.
@@ -743,6 +734,7 @@ class Sandbox:
         return SandboxSessionState(
             backend=self._config.backend,
             data=self._session.session_state(),
+            config=_serialize_session_config(self._config),
         )
 
     # -- Agent helpers -----------------------------------------------------
@@ -881,7 +873,8 @@ class Sandbox:
         record = parsers[harness](result.stdout)
         usage = usage_from_result(record) or Usage()
         usage.compute_cost_usd = self.estimate_compute_cost(elapsed)
-        self._usage = self._usage + usage
+        with self._usage_lock:
+            self._usage = self._usage + usage
 
         text = result_text(record)
         return AgentRunResult(
@@ -957,6 +950,11 @@ class Sandbox:
         return self._config.backend
 
     @property
+    def capabilities(self) -> BackendCapabilities:
+        """Declared capabilities for this sandbox's backend."""
+        return self._capabilities
+
+    @property
     def is_alive(self) -> bool:
         return not self._destroyed
 
@@ -968,7 +966,8 @@ class Sandbox:
         calls, not the sandbox's full wall-clock lifetime (idle time between
         calls is not billed here).
         """
-        return self._usage
+        with self._usage_lock:
+            return self._usage
 
     # -- Presets -----------------------------------------------------------
 
@@ -1041,8 +1040,12 @@ class Sandbox:
         sb._config = config
         sb._preset = None
         sb._session = session
+        sb._capabilities = get_backend_capabilities(
+            BACKENDS.get(config.backend)
+        )
         sb._destroyed = False
         sb._usage = Usage()
+        sb._usage_lock = threading.Lock()
         sb._created_at = time.monotonic()
         return sb
 
@@ -1068,9 +1071,10 @@ class Sandbox:
                 backend=backend_name,
                 op="resume",
             ) from exc
-        return cls._from_session(
-            backend_name, session, SandboxConfig(backend=backend_name)
-        )
+        config = _config_for_resumed_session(backend_name, session, state)
+        sb = cls._from_session(backend_name, session, config)
+        sb._capabilities = get_backend_capabilities(backend_client)
+        return sb
 
 
 class SandboxClient:
@@ -1104,6 +1108,11 @@ class SandboxClient:
     @property
     def backend_name(self) -> str:
         return self._backend_name
+
+    @property
+    def capabilities(self) -> BackendCapabilities:
+        """Declared capabilities for this client's backend."""
+        return get_backend_capabilities(self._backend_client)
 
     def create(
         self,
@@ -1416,12 +1425,64 @@ def _resolve_dockerfile(
     return str(dockerfile_path), str(context_path)
 
 
+def _serialize_session_config(config: SandboxConfig) -> dict[str, Any]:
+    """Extract JSON-safe resource metadata from a SandboxConfig for resume."""
+    meta: dict[str, Any] = {
+        "cpu": config.cpu,
+        "memory_mb": config.memory_mb,
+        "timeout_secs": config.timeout_secs,
+        "allow_internet": config.allow_internet,
+    }
+    for key in (
+        "disk_mb",
+        "gpu",
+        "image",
+        "app_name",
+        "template",
+        "snapshot_id",
+        "workdir",
+    ):
+        val = getattr(config, key)
+        if val is not None:
+            meta[key] = val
+    return meta
+
+
+def _config_for_resumed_session(
+    backend_name: str,
+    session: SandboxBackendSession,
+    state: SandboxSessionState,
+) -> SandboxConfig:
+    """Reconstruct resource metadata for a resumed sandbox when available."""
+    session_config = getattr(session, "config", None)
+    if isinstance(session_config, SandboxConfig):
+        return session_config
+    kwargs: dict[str, Any] = {"backend": backend_name}
+    if isinstance(state.config, Mapping):
+        for key in (
+            "cpu",
+            "memory_mb",
+            "disk_mb",
+            "gpu",
+            "timeout_secs",
+            "image",
+            "allow_internet",
+            "app_name",
+            "template",
+            "snapshot_id",
+            "workdir",
+        ):
+            if key in state.config and state.config[key] is not None:
+                kwargs[key] = state.config[key]
+    return SandboxConfig(**kwargs)
+
+
 def _check_network_args(
     backend: str,
     network: NetworkPolicy | None,
     allow_internet: bool | None,
     backend_options: dict | None,
-    capabilities: object,
+    capabilities: BackendCapabilities | object,
 ) -> None:
     """Validate ``network`` against the backend's class-level capabilities.
 
@@ -1442,19 +1503,19 @@ def _check_network_args(
             backend=backend,
             op="create",
         )
-    if network.mode != "public" and network.mode not in getattr(
-        capabilities, "network_modes", ()
-    ):
+    caps = (
+        capabilities
+        if isinstance(capabilities, BackendCapabilities)
+        else get_backend_capabilities(capabilities)
+    )
+    if network.mode != "public" and network.mode not in caps.network_modes:
         raise FeatureNotSupportedError(
             f"Backend '{backend}' cannot enforce network mode '{network.mode}'",
             backend=backend,
             op="create",
         )
     # backend_options merge last, so these keys would override the policy.
-    clashes = sorted(
-        set(backend_options or ())
-        & set(getattr(capabilities, "network_option_keys", ()))
-    )
+    clashes = sorted(set(backend_options or ()) & set(caps.network_option_keys))
     if clashes:
         raise SandboxConfigurationError(
             f"backend_options {clashes} control networking and would "

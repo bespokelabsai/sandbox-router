@@ -23,6 +23,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     FileInfo,
     SandboxConfig,
     SandboxResult,
@@ -36,6 +37,8 @@ class SafehouseClient:
     Verifies the platform and CLI availability once at construction;
     create() only has to set up a per-session working directory.
     """
+
+    capabilities = BackendCapabilities()
 
     def __init__(self) -> None:
         if platform.system() != "Darwin":

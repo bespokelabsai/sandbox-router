@@ -41,6 +41,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     NetworkPolicy,
@@ -225,8 +226,12 @@ class BoxdClient:
     organization when the credential can reach more than one.
     """
 
-    supports_dockerfile = False
-    network_modes = frozenset({"public", "none", "allowlist"})
+    capabilities = BackendCapabilities(
+        dockerfile=False,
+        network_modes=frozenset({"public", "none", "allowlist"}),
+        expose_port=True,
+        resource_usage=True,
+    )
 
     def __init__(self) -> None:
         try:

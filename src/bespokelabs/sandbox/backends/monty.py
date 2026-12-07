@@ -20,6 +20,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExternalFunctions,
     FileInfo,
     SandboxConfig,
@@ -52,9 +53,12 @@ def _positive(name: str, value: object, *, integer: bool = False) -> None:
 class MontyClient:
     """Lazy SDK import; each session owns and closes its single-worker pool."""
 
-    supports_commands = False
-    supports_cpu_limits = False
-    network_modes = {"none"}
+    capabilities = BackendCapabilities(
+        commands=False,
+        cpu_limits=False,
+        directory_transfer=False,
+        network_modes=frozenset({"none"}),
+    )
 
     def __init__(self) -> None:
         try:

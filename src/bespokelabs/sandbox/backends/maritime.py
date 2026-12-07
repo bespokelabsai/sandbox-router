@@ -35,6 +35,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     NetworkPolicy,
@@ -252,9 +253,12 @@ class MaritimeClient:
     first create() or resume(); construction does no network I/O.
     """
 
-    supports_dockerfile = False
-    network_modes = frozenset({"public", "none", "allowlist"})
-    network_option_keys = frozenset({"network"})
+    capabilities = BackendCapabilities(
+        dockerfile=False,
+        network_modes=frozenset({"public", "none", "allowlist"}),
+        network_option_keys=frozenset({"network"}),
+        expose_port=True,
+    )
 
     def __init__(self) -> None:
         # Only the standard library is needed, so there is nothing to import.

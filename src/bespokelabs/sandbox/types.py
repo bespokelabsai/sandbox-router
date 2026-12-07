@@ -28,6 +28,35 @@ def _as_tuple(value: object) -> tuple[str, ...]:
 
 
 @dataclass(frozen=True)
+class BackendCapabilities:
+    """Explicit contract declaring what a sandbox backend supports.
+
+    Every built-in backend client exposes a class-level ``capabilities``
+    instance of this dataclass so ``Sandbox`` and callers can check support
+    without probing ad-hoc attributes or hardcoding backend names.
+    """
+
+    commands: bool = True
+    cpu_limits: bool = True
+    dockerfile: bool = False
+    sessions: bool = True
+    directory_transfer: bool = True
+    network_modes: frozenset[str] = frozenset()
+    network_option_keys: frozenset[str] = frozenset()
+    snapshot_kinds: frozenset[str] = frozenset()
+    expose_port: bool = False
+    suspend_wake: bool = False
+    resource_usage: bool = False
+    image_based: bool = False
+
+    def __post_init__(self) -> None:
+        for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):
+            val = getattr(self, attr)
+            if not isinstance(val, frozenset):
+                object.__setattr__(self, attr, frozenset(val))
+
+
+@dataclass(frozen=True)
 class NetworkPolicy:
     """Outbound network policy for a sandbox.
 
@@ -279,20 +308,30 @@ class SandboxSessionState:
     Produced by Sandbox.session_state() and consumed by
     SandboxClient.resume() / Sandbox.resume(), including from another
     process.  ``data`` is a backend-specific JSON-safe payload (e.g. a
-    container or sandbox id).  Unlike a snapshot, this does not save
-    state — it reattaches to a sandbox that is still alive.
+    container or sandbox id).  ``config`` optionally carries resource
+    metadata (cpu, memory_mb, etc.) so resumed sandboxes preserve their
+    resource shape for cost estimation.  Unlike a snapshot, this does not
+    save state — it reattaches to a sandbox that is still alive.
     """
 
     backend: str
     data: dict
+    config: dict[str, Any] | None = None
 
     def to_json(self) -> str:
-        return json.dumps({"backend": self.backend, "data": self.data})
+        payload: dict[str, Any] = {"backend": self.backend, "data": self.data}
+        if self.config is not None:
+            payload["config"] = self.config
+        return json.dumps(payload)
 
     @classmethod
     def from_json(cls, raw: str) -> SandboxSessionState:
         obj = json.loads(raw)
-        return cls(backend=obj["backend"], data=obj["data"])
+        return cls(
+            backend=obj["backend"],
+            data=obj["data"],
+            config=obj.get("config"),
+        )
 
 
 @dataclass(frozen=True)

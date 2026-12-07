@@ -19,15 +19,19 @@ from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxQuotaError,
+    SandboxRateLimitError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     NetworkPolicy,
@@ -78,6 +82,13 @@ def _classify_daytona_error(
         DaytonaNotFoundError = ()
         DaytonaTimeoutError = ()
 
+    try:
+        from daytona.common.errors import (  # type: ignore[import-untyped]
+            DaytonaRateLimitError,
+        )
+    except ImportError:
+        DaytonaRateLimitError = ()
+
     context: dict[str, str | int] = {}
     provider_status = getattr(exc, "status_code", None)
     provider_code = getattr(exc, "code", None)
@@ -101,9 +112,29 @@ def _classify_daytona_error(
         "context": context,
         "outcome": outcome,
     }
+    lower = str(exc).lower()
     if isinstance(exc, (DaytonaAuthenticationError, DaytonaForbiddenError)):
         return SandboxAuthenticationError(
             "Daytona authentication failed.", **common
+        )
+    if (
+        isinstance(exc, DaytonaRateLimitError)
+        or provider_status == 429
+        or "rate limit" in lower
+        or "too many requests" in lower
+    ):
+        return SandboxRateLimitError(
+            f"Daytona {op} was rate limited.",
+            retryable=outcome is ErrorOutcome.FAILED,
+            **common,
+        )
+    if "quota" in lower or "limit exceeded" in lower:
+        return SandboxQuotaError(f"Daytona {op} exceeded quota.", **common)
+    if provider_status == 503 or "capacity" in lower or "insufficient" in lower:
+        return SandboxCapacityError(
+            f"Daytona {op} has no available capacity.",
+            retryable=outcome is ErrorOutcome.FAILED,
+            **common,
         )
     if isinstance(exc, DaytonaTimeoutError) or isinstance(exc, TimeoutError):
         return SandboxTimeoutError(
@@ -140,10 +171,15 @@ class DaytonaClient:
     created through this client.
     """
 
-    supports_dockerfile = True
-    network_modes = frozenset({"public", "none", "allowlist"})
-    network_option_keys = frozenset(
-        {"network_block_all", "network_allow_list", "domain_allow_list"}
+    capabilities = BackendCapabilities(
+        dockerfile=True,
+        network_modes=frozenset({"public", "none", "allowlist"}),
+        network_option_keys=frozenset(
+            {"network_block_all", "network_allow_list", "domain_allow_list"}
+        ),
+        expose_port=True,
+        resource_usage=True,
+        image_based=True,
     )
 
     def __init__(self) -> None:
@@ -622,36 +658,28 @@ class DaytonaSession:
                 for e in entries
             ]
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Daytona list_files failed: {exc}"
-            ) from exc
+            raise _classify_daytona_error(exc, op="list_files") from exc
 
     def read_file(self, path: str) -> bytes:
         try:
             content = self._sandbox.fs.download_file(path)
             return content if isinstance(content, bytes) else content.encode()
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Daytona read_file failed: {exc}"
-            ) from exc
+            raise _classify_daytona_error(exc, op="read_file") from exc
 
     def write_file(self, path: str, content: bytes | str) -> None:
         try:
             data = content if isinstance(content, bytes) else content.encode()
             self._sandbox.fs.upload_file(data, path)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Daytona write_file failed: {exc}"
-            ) from exc
+            raise _classify_daytona_error(exc, op="write_file") from exc
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
             self._sandbox.fs.upload_file(data, remote_path)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Daytona upload_file failed: {exc}"
-            ) from exc
+            raise _classify_daytona_error(exc, op="upload_file") from exc
 
     def download_file(self, remote_path: str, local_path: str) -> None:
         try:
@@ -659,9 +687,7 @@ class DaytonaSession:
             content = data if isinstance(data, bytes) else data.encode()
             pathlib.Path(local_path).write_bytes(content)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Daytona download_file failed: {exc}"
-            ) from exc
+            raise _classify_daytona_error(exc, op="download_file") from exc
 
     def expose_port(self, port: int) -> ExposedPort:
         """Return the port's preview link; the sandbox stays private.
