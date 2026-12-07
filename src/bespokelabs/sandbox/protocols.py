@@ -110,7 +110,27 @@ def _set_attr(obj: object, name: str) -> frozenset[str]:
     return frozenset()
 
 
-def get_backend_capabilities(client: object) -> BackendCapabilities:
+_LEGACY_IMAGE_BACKENDS = frozenset(
+    {"docker", "daytona", "modal", "tensorlake", "kubernetes"}
+)
+_LEGACY_RESOURCE_USAGE_BACKENDS = frozenset(
+    {
+        "docker",
+        "daytona",
+        "e2b",
+        "modal",
+        "runpod",
+        "tensorlake",
+        "boxd",
+        "kubernetes",
+        "maritime",
+    }
+)
+
+
+def get_backend_capabilities(
+    client: object, *, backend: str | None = None
+) -> BackendCapabilities:
     """Return the :class:`BackendCapabilities` for a backend client or class.
 
     Reads ``client.capabilities`` when it is a :class:`BackendCapabilities`
@@ -125,6 +145,7 @@ def get_backend_capabilities(client: object) -> BackendCapabilities:
     caps = getattr(client, "capabilities", None)
     if isinstance(caps, BackendCapabilities):
         return caps
+    normalized = backend.lower().strip() if isinstance(backend, str) else None
     return BackendCapabilities(
         commands=_bool_attr(client, "supports_commands", True),
         cpu_limits=_bool_attr(client, "supports_cpu_limits", True),
@@ -136,6 +157,8 @@ def get_backend_capabilities(client: object) -> BackendCapabilities:
         network_modes=_set_attr(client, "network_modes"),
         network_option_keys=_set_attr(client, "network_option_keys"),
         snapshot_kinds=_set_attr(client, "snapshot_kinds"),
+        resource_usage=normalized in _LEGACY_RESOURCE_USAGE_BACKENDS,
+        image_based=normalized in _LEGACY_IMAGE_BACKENDS,
     )
 
 

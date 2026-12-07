@@ -143,7 +143,8 @@ class Sandbox:
         caps = get_backend_capabilities(
             _backend_client
             if _backend_client is not None
-            else BACKENDS[backend]
+            else BACKENDS[backend],
+            backend=backend,
         )
 
         _check_network_args(
@@ -274,19 +275,10 @@ class Sandbox:
         # Skip setup commands if the preset image was used (everything
         # is already baked into the image).  Fall back to setup_commands
         # for backends that don't support images (local, ray, etc.).
-        has_explicit_caps = isinstance(
-            getattr(backend_client, "capabilities", None), BackendCapabilities
-        )
-        image_based = (
-            caps.image_based
-            if has_explicit_caps
-            else backend
-            in {"docker", "daytona", "modal", "tensorlake", "kubernetes"}
-        )
         using_preset_image = (
             preset_image_for_backend is not None
             and self._config.image == preset_image_for_backend
-            and image_based
+            and caps.image_based
         )
         # Presets may install prerequisites before cloning. Otherwise setup
         # runs after materialization, so it can rely on workspace files.
