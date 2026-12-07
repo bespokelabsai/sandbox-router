@@ -7,14 +7,17 @@ PostgreSQL.
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from bespokelabs.sandbox.control_plane.errors import (
     AuthenticationError,
     NotFoundError,
 )
+from bespokelabs.sandbox.control_plane.service import ControlPlane
 from tests import test_sandbox_record_store as records_suite
-from tests.test_sandbox_record_store import at
+from tests.test_sandbox_record_store import T0, at
 
 DAY = 86400
 
@@ -329,14 +332,22 @@ def test_provider_health_keeps_the_latest_check(h):
         },
     }
     # A check that finished earlier but was written later changes nothing.
-    h.store().record_provider_health(
+    before = h.ops.list_provider_health()
+    assert not h.store().record_provider_health(
         "daytona",
         status="healthy",
         checked_at=at(1.5),
         message="late",
         actor_api_key_id=None,
     )
-    assert h.ops.list_provider_health()["daytona"]["status"] == "degraded"
+    assert h.ops.list_provider_health() == before
+    assert h.ops.record_provider_health(
+        "daytona",
+        status="healthy",
+        checked_at=at(2),
+        message="same instant",
+        actor_api_key_id=None,
+    )
     with pytest.raises(ValueError):
         h.ops.record_provider_health(
             "e2b",
@@ -345,3 +356,37 @@ def test_provider_health_keeps_the_latest_check(h):
             message="",
             actor_api_key_id=None,
         )
+
+
+def test_a_stale_provider_check_is_dropped_without_an_alert(tmp_path):
+    # The service needs the whole store, so this one runs on SQLite only.
+    h = Harness(tmp_path / "service.sqlite")
+    service = ControlPlane(
+        h.store(),
+        allowed_backends={"daytona"},
+        provider_settings={"daytona": {"token": "configured"}},
+        provider_health_checks={"daytona": lambda _: False},
+        supervision_interval_secs=0,
+        resource_sampling_interval_secs=0,
+        now=lambda: T0,
+    )
+    principal = h.ops.authenticate(h.key.secret)
+    # Another instance finished a later check first.
+    h.ops.record_provider_health(
+        "daytona",
+        status="healthy",
+        checked_at=at(60),
+        message="ok",
+        actor_api_key_id=None,
+    )
+    service.check_provider_health(principal, "daytona")
+    assert h.ops.list_provider_health()["daytona"]["status"] == "healthy"
+    assert service.alert_history(principal, offset=0, limit=10)[0] == []
+
+    # The same failing check, when it is the newest, is kept and alerts.
+    service._now = lambda: T0 + timedelta(seconds=120)
+    service.check_provider_health(principal, "daytona")
+    assert h.ops.list_provider_health()["daytona"]["status"] == "degraded"
+    (alert,) = service.alert_history(principal, offset=0, limit=10)[0]
+    assert alert["alert_type"] == "provider_degradation"
+    service.close()

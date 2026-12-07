@@ -2024,7 +2024,7 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
         checked_at: str,
         message: str,
         actor_api_key_id: str | None,
-    ) -> None:
+    ) -> bool:
         if status not in {
             "healthy",
             "degraded",
@@ -2044,6 +2044,7 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
                    WHERE h.checked_at <= excluded.checked_at""",
                 (backend, status, checked_at, message, actor_api_key_id),
             )
+            return cursor.rowcount == 1
 
     def list_provider_health(self) -> dict[str, dict]:
         with transaction(self._connections) as cursor:

@@ -1966,7 +1966,7 @@ class SQLiteStore:
         checked_at: str,
         message: str,
         actor_api_key_id: str | None,
-    ) -> None:
+    ) -> bool:
         if status not in {
             "healthy",
             "degraded",
@@ -1975,7 +1975,7 @@ class SQLiteStore:
         }:
             raise ValueError("invalid provider health status")
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """INSERT INTO provider_health(
                    backend, status, checked_at, message,
                    checked_by_api_key_id) VALUES (?, ?, ?, ?, ?)
@@ -1992,6 +1992,7 @@ class SQLiteStore:
                     actor_api_key_id,
                 ),
             )
+        return cursor.rowcount == 1
 
     def list_provider_health(self) -> dict[str, dict]:
         with self._connect() as connection:
