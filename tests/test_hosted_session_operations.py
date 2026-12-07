@@ -44,6 +44,7 @@ class FakeSession:
         self.files: dict[str, bytes] = {}
         self.calls: list[tuple] = []
         self.port_headers = {"X-Preview-Token": "per-port-token"}
+        self.snapshot_id = "snap-1"
 
     def execute_code(
         self, code: str, language: str = "python"
@@ -78,7 +79,7 @@ class FakeSession:
     def snapshot(self, kind: str | None = None) -> SnapshotInfo:
         self.calls.append(("snapshot", kind))
         return SnapshotInfo(
-            snapshot_id="snap-1",
+            snapshot_id=self.snapshot_id,
             backend=self.backend_name,
             created_at="2026-01-01T00:00:00+00:00",
             kind=kind or "filesystem",
@@ -298,6 +299,131 @@ def test_snapshot_returns_snapshot_info_and_restores_through_create(hosted):
     assert runtimes[1].config["snapshot_id"] == "snap-1"
 
 
+def snapshot_of(hosted, sandbox_id, key=None, snapshot_id="snap-1"):
+    _, client, own_key, runtimes = hosted
+    for runtime in runtimes:
+        if isinstance(runtime, FakeSession):
+            runtime.snapshot_id = snapshot_id
+    response = client.post(
+        f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key or own_key)
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["snapshot_id"]
+
+
+def create_from(hosted, snapshot_id, key=None, backend="daytona"):
+    _, client, own_key, _ = hosted
+    return client.post(
+        "/v1/sandboxes",
+        json={"backend": backend, "snapshot_id": snapshot_id},
+        headers=auth(key or own_key),
+    )
+
+
+def test_snapshots_are_recorded_and_listed_for_their_organization(hosted):
+    service, client, key, _ = hosted
+    _, other_key = service.bootstrap_organization("Other tenant")
+    sandbox_id = create(hosted)
+    snapshot_of(hosted, sandbox_id, snapshot_id="snap-a")
+    snapshot_of(hosted, sandbox_id, snapshot_id="snap-b")
+
+    listed = client.get("/v1/snapshots", headers=auth(key))
+    assert listed.status_code == 200, listed.text
+    items = listed.json()["items"]
+    assert sorted(item["snapshot_id"] for item in items) == ["snap-a", "snap-b"]
+    assert set(items[0]) == {
+        "snapshot_id",
+        "backend",
+        "sandbox_id",
+        "kind",
+        "created_at",
+    }
+    assert {item["sandbox_id"] for item in items} == {sandbox_id}
+    assert {item["backend"] for item in items} == {"daytona"}
+    assert client.get("/v1/snapshots", headers=auth(other_key)).json() == {
+        "items": []
+    }
+    assert client.get("/v1/snapshots").status_code == 401
+    denied = client.get(
+        "/v1/snapshots", headers=scoped(hosted, "sandboxes:execute")
+    )
+    assert denied.status_code == 403
+
+
+def test_only_the_owning_organization_can_create_from_a_snapshot(hosted):
+    service, client, key, runtimes = hosted
+    _, other_key = service.bootstrap_organization("Other tenant")
+    snapshot_id = snapshot_of(hosted, create(hosted))
+    created = len(runtimes)
+
+    def count(for_key):
+        return len(client.get("/v1/sandboxes", headers=auth(for_key)).json())
+
+    # Another organization's snapshot, an unknown one, and the right ID on
+    # the wrong backend all look the same, and nothing is created.
+    refusals = [
+        create_from(hosted, snapshot_id, other_key),
+        create_from(hosted, "snap-unknown"),
+        create_from(hosted, snapshot_id, backend="docker"),
+    ]
+    for refused in refusals:
+        assert refused.status_code == 404, refused.text
+        assert refused.json() == {"detail": "snapshot not found"}
+    assert len(runtimes) == created
+    assert (count(key), count(other_key)) == (1, 0)
+
+    allowed = create_from(hosted, snapshot_id)
+    assert allowed.status_code == 201, allowed.text
+    assert runtimes[-1].config["snapshot_id"] == snapshot_id
+
+
+def test_unrecorded_snapshots_need_the_operator_setting(hosted):
+    service, client, key, runtimes = hosted
+    _, other_key = service.bootstrap_organization("Other tenant")
+    snapshot_id = snapshot_of(hosted, create(hosted))
+    assert create_from(hosted, "snap-legacy").status_code == 404
+
+    service._allow_unrecorded_snapshots = True
+    legacy = create_from(hosted, "snap-legacy", other_key)
+    assert legacy.status_code == 201, legacy.text
+    assert runtimes[-1].config["snapshot_id"] == "snap-legacy"
+    # The setting admits unrecorded IDs only: a recorded snapshot still
+    # belongs to its organization.
+    assert create_from(hosted, snapshot_id, other_key).status_code == 404
+
+    # An operator can instead give a legacy snapshot to one organization.
+    service._allow_unrecorded_snapshots = False
+    principal = service.store.authenticate(key.secret)
+    source = service.list_sandboxes(principal)[-1]
+    service.store.record_snapshot(
+        principal.organization_id,
+        backend="daytona",
+        snapshot_id="snap-adopted",
+        sandbox_id=source.id,
+        kind=None,
+        created_at=source.created_at,
+    )
+    assert create_from(hosted, "snap-adopted").status_code == 201
+    assert create_from(hosted, "snap-adopted", other_key).status_code == 404
+
+
+def test_a_snapshot_id_already_owned_elsewhere_is_never_reassigned(hosted):
+    service, client, key, _ = hosted
+    _, other_key = service.bootstrap_organization("Other tenant")
+    snapshot_of(hosted, create(hosted), snapshot_id="snap-shared")
+    other_sandbox = client.post(
+        "/v1/sandboxes", json={"backend": "daytona"}, headers=auth(other_key)
+    ).json()["id"]
+    hosted[3][-1].snapshot_id = "snap-shared"
+
+    clash = client.post(
+        f"/v1/sandboxes/{other_sandbox}/snapshots", headers=auth(other_key)
+    )
+    assert clash.status_code == 409
+    assert create_from(hosted, "snap-shared", other_key).status_code == 404
+    assert create_from(hosted, "snap-shared").status_code == 201
+
+
 def test_suspend_and_wake_return_the_sandbox_record(hosted):
     _, client, key, runtimes = hosted
     sandbox_id = create(hosted)
@@ -513,6 +639,10 @@ def test_remote_sandbox_operations_through_the_http_api(hosted, tmp_path):
         assert isinstance(snapshot, SnapshotInfo)
         assert (snapshot.snapshot_id, snapshot.kind) == ("snap-1", "memory")
         assert sandbox.snapshot().kind == "filesystem"
+        assert [s["snapshot_id"] for s in client.list_snapshots()] == ["snap-1"]
+        with pytest.raises(RemoteSandboxError) as unknown:
+            client.create("daytona", snapshot_id="snap-unknown")
+        assert unknown.value.status_code == 404
 
         sandbox.suspend()
         sandbox.wake()

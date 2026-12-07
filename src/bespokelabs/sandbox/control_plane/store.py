@@ -466,6 +466,21 @@ _MIGRATIONS = (
             "ALTER TABLE sandboxes ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
         ),
     ),
+    (
+        14,
+        (
+            """CREATE TABLE sandbox_snapshots (
+                backend TEXT NOT NULL,
+                snapshot_id TEXT NOT NULL,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                kind TEXT,
+                created_at TEXT NOT NULL,
+                PRIMARY KEY(backend, snapshot_id)
+            )""",
+            "CREATE INDEX sandbox_snapshots_org_idx ON sandbox_snapshots(organization_id, created_at)",
+        ),
+    ),
 )
 
 
@@ -500,6 +515,22 @@ def request_fingerprint(pepper: bytes, payload: dict) -> str:
         payload, sort_keys=True, separators=(",", ":")
     ).encode()
     return hmac.new(pepper, canonical, hashlib.sha256).hexdigest()
+
+
+def snapshot_from_row(row, organization_id: str) -> dict:
+    """Return a snapshot record for its owner, for every store."""
+    if row["organization_id"] != organization_id:
+        raise ConflictError("snapshot is recorded for another organization")
+    return {
+        key: row[key]
+        for key in (
+            "snapshot_id",
+            "backend",
+            "sandbox_id",
+            "kind",
+            "created_at",
+        )
+    }
 
 
 def _parse_time_bound(value: str | None, name: str) -> datetime | None:
@@ -1742,6 +1773,63 @@ class SQLiteStore:
                 )
                 self._invalidate_attachment(connection, sandbox_id)
         return [self.get_sandbox_internal(sandbox_id) for sandbox_id in ids]
+
+    def record_snapshot(
+        self,
+        organization_id: str,
+        *,
+        backend: str,
+        snapshot_id: str,
+        sandbox_id: str,
+        kind: str | None,
+        created_at: str,
+    ) -> dict:
+        """Record the organization that owns a snapshot; never reassign one."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """INSERT OR IGNORE INTO sandbox_snapshots(
+                       backend, snapshot_id, organization_id, sandbox_id,
+                       kind, created_at)
+                   VALUES (?, ?, ?, ?, ?, ?)""",
+                (
+                    backend,
+                    snapshot_id,
+                    organization_id,
+                    sandbox_id,
+                    kind,
+                    created_at,
+                ),
+            )
+            row = connection.execute(
+                """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                          kind, created_at
+                   FROM sandbox_snapshots WHERE backend=? AND snapshot_id=?""",
+                (backend, snapshot_id),
+            ).fetchone()
+        return snapshot_from_row(row, organization_id)
+
+    def snapshot_owner(self, backend: str, snapshot_id: str) -> str | None:
+        """Return the organization that owns a recorded snapshot, if any."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT organization_id FROM sandbox_snapshots
+                   WHERE backend=? AND snapshot_id=?""",
+                (backend, snapshot_id),
+            ).fetchone()
+        return row["organization_id"] if row else None
+
+    def list_snapshots(self, organization_id: str) -> list[dict]:
+        """List a tenant's recorded snapshots, newest first."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                          kind, created_at
+                   FROM sandbox_snapshots WHERE organization_id=?
+                   ORDER BY created_at DESC, snapshot_id""",
+                (organization_id,),
+            ).fetchall()
+        return [snapshot_from_row(row, organization_id) for row in rows]
 
     def list_organization_ids(self) -> list[str]:
         with self._connect() as connection:

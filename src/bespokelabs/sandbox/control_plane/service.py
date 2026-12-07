@@ -39,6 +39,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     AuthorizationError,
     ConflictError,
     FileTooLargeError,
+    NotFoundError,
     normalize_provider_error,
     provider_error_payload,
 )
@@ -164,9 +165,13 @@ class ControlPlane:
         supervision_interval_secs: float = 30,
         resource_sampling_interval_secs: float = 15,
         idle_timeout_secs: float | None = None,
+        allow_unrecorded_snapshots: bool = False,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
+        # Off: a create may only name a snapshot this service recorded for
+        # the caller's organization.
+        self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
         self._sandbox_factory = sandbox_factory
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
@@ -320,6 +325,10 @@ class ControlPlane:
             raise ValueError("idempotency key must contain 1 to 255 characters")
 
         config = dict(config)
+        if config.get("snapshot_id") is not None:
+            self._require_snapshot_access(
+                principal, backend, config["snapshot_id"]
+            )
         network = config.get("network")
         if network is not None:
             if not isinstance(network, NetworkPolicy):
@@ -1163,9 +1172,40 @@ class ControlPlane:
             method="snapshot",
             args=() if kind is None else (kind,),
         )
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        # Ownership is what later lets this organization, and no other,
+        # create a sandbox from the snapshot.
+        self.store.record_snapshot(
+            principal.organization_id,
+            backend=record.backend,
+            snapshot_id=str(snapshot.snapshot_id),
+            sandbox_id=sandbox_id,
+            kind=snapshot.kind,
+            created_at=self._now().isoformat(),
+        )
         result = asdict(snapshot)
         result["details"] = redact_payload(result.get("details") or {})
         return result
+
+    def list_snapshots(self, principal: Principal) -> list[dict]:
+        """List the snapshots this organization took through the service."""
+        self.require(principal, "sandboxes:read")
+        return self.store.list_snapshots(principal.organization_id)
+
+    def _require_snapshot_access(
+        self, principal: Principal, backend: str, snapshot_id: object
+    ) -> None:
+        """Allow a create from the organization's own recorded snapshot only.
+
+        Another organization's snapshot and an unknown one look the same to
+        the caller, so the response does not reveal which IDs exist.
+        """
+        owner = self.store.snapshot_owner(backend, str(snapshot_id))
+        if owner == principal.organization_id:
+            return
+        if owner is None and self._allow_unrecorded_snapshots:
+            return
+        raise NotFoundError("snapshot not found")
 
     def suspend_sandbox(
         self, principal: Principal, sandbox_id: str

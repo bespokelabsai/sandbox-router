@@ -74,6 +74,10 @@ def main() -> None:
         idle_timeout_secs=float(
             os.environ.get("BESPOKE_IDLE_TIMEOUT_SECS", "0")
         ),
+        allow_unrecorded_snapshots=os.environ.get(
+            "BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS", "0"
+        )
+        == "1",
     )
     app = create_app(
         control_plane,

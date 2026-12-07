@@ -174,7 +174,7 @@ def test_postgres_store_imports_without_the_driver():
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT * FROM sandbox_schema_migrations"
     applied = pg.rows(journal)
-    assert [row[0] for row in applied] == [1]
+    assert [row[0] for row in applied] == [1, 2]
     record = pg.create()
     pg.store()
     assert pg.rows(journal) == applied
@@ -222,8 +222,8 @@ def test_instances_starting_together_migrate_once(pg):
                 future.result(30)
         with psycopg.connect(pg.dsn, options=options) as connection:
             assert connection.execute(
-                "SELECT version FROM sandbox_schema_migrations"
-            ).fetchall() == [(1,)]
+                "SELECT version FROM sandbox_schema_migrations ORDER BY version"
+            ).fetchall() == [(1,), (2,)]
     finally:
         with psycopg.connect(pg.dsn, autocommit=True) as connection:
             connection.execute(f"DROP SCHEMA {schema} CASCADE")
@@ -387,6 +387,29 @@ def test_simultaneous_terminations_begin_once(pg):
     assert pg.records.get_sandbox(pg.org, record.id).version == (
         record.version + 1
     )
+
+
+def test_simultaneous_snapshot_records_have_one_owner(pg):
+    sources = [pg.create(), pg.create(pg.other_org)]
+    stores = [pg.store() for _ in range(RACERS)]
+
+    def record(index):
+        org = (pg.org, pg.other_org)[index % 2]
+        return org, stores[index].record_snapshot(
+            org,
+            backend="local",
+            snapshot_id="contended",
+            sandbox_id=sources[index % 2].id,
+            kind=None,
+            created_at=at(index),
+        )
+
+    results = _race(RACERS, record)
+    owners = {r[0] for r in results if not isinstance(r, ConflictError)}
+    assert len(owners) == 1
+    assert sum(isinstance(r, ConflictError) for r in results) == RACERS // 2
+    assert pg.records.snapshot_owner("local", "contended") in owners
+    assert pg.rows("SELECT count(*) FROM sandbox_snapshots") == [(1,)]
 
 
 def test_simultaneous_orphan_claims_have_one_owner(pg):

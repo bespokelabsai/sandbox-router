@@ -37,6 +37,7 @@ from .store import (
     _now,
     api_key_digest,
     request_fingerprint,
+    snapshot_from_row,
 )
 
 _JOURNAL = "authority_schema_migrations"
@@ -361,6 +362,22 @@ _SANDBOX_MIGRATIONS = (
                 claim_id TEXT,
                 PRIMARY KEY(backend, provider_resource_id)
             )""",
+        ),
+    ),
+    (
+        2,
+        (
+            """CREATE TABLE sandbox_snapshots (
+                backend TEXT NOT NULL,
+                snapshot_id TEXT NOT NULL,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                kind TEXT,
+                created_at TEXT COLLATE "C" NOT NULL,
+                PRIMARY KEY(backend, snapshot_id)
+            )""",
+            "CREATE INDEX sandbox_snapshots_org_idx "
+            "ON sandbox_snapshots(organization_id, created_at)",
         ),
     ),
 )
@@ -994,6 +1011,69 @@ class PostgresSandboxRecordStore:
                 owner=owner,
                 reason="idle_timeout",
             )
+
+    def record_snapshot(
+        self,
+        organization_id: str,
+        *,
+        backend: str,
+        snapshot_id: str,
+        sandbox_id: str,
+        kind: str | None,
+        created_at: str,
+    ) -> dict:
+        """Record the organization that owns a snapshot; never reassign one."""
+        with transaction(self._connections) as cursor:
+            # A concurrent record of this snapshot blocks here, then inserts
+            # nothing; the read below sees whichever row was committed.
+            cursor.execute(
+                """INSERT INTO sandbox_snapshots(
+                       backend, snapshot_id, organization_id, sandbox_id,
+                       kind, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (backend, snapshot_id) DO NOTHING""",
+                (
+                    backend,
+                    snapshot_id,
+                    organization_id,
+                    sandbox_id,
+                    kind,
+                    created_at,
+                ),
+            )
+            cursor.execute(
+                """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                          kind, created_at
+                   FROM sandbox_snapshots WHERE backend=%s AND snapshot_id=%s""",
+                (backend, snapshot_id),
+            )
+            return snapshot_from_row(cursor.fetchone(), organization_id)
+
+    def snapshot_owner(self, backend: str, snapshot_id: str) -> str | None:
+        """Return the organization that owns a recorded snapshot, if any."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT organization_id FROM sandbox_snapshots
+                   WHERE backend=%s AND snapshot_id=%s""",
+                (backend, snapshot_id),
+            )
+            row = cursor.fetchone()
+        return row["organization_id"] if row else None
+
+    def list_snapshots(self, organization_id: str) -> list[dict]:
+        """List a tenant's recorded snapshots, newest first."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                          kind, created_at
+                   FROM sandbox_snapshots WHERE organization_id=%s
+                   ORDER BY created_at DESC, snapshot_id""",
+                (organization_id,),
+            )
+            return [
+                snapshot_from_row(row, organization_id)
+                for row in cursor.fetchall()
+            ]
 
     def list_organization_ids(self) -> list[str]:
         with transaction(self._connections) as cursor:

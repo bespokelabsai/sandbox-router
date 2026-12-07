@@ -31,6 +31,7 @@ Optional operational values are:
 | `BESPOKE_CUSTOMER_MARKUP` | `1` | Customer/provider cost multiplier |
 | `BESPOKE_SUPERVISION_INTERVAL_SECS` | `30` | TTL, idle, cleanup, orphan, and alert scan interval; `0` disables the loop |
 | `BESPOKE_IDLE_TIMEOUT_SECS` | `0` | Destroy a sandbox unused for this many seconds; `0` disables idle reaping. See [Idle sandbox reaping](#idle-sandbox-reaping) |
+| `BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS` | `0` | `1` lets any organization create from a snapshot ID the service never recorded. See [Snapshot ownership](#snapshot-ownership) |
 | `BESPOKE_SESSION_COOKIE_SECURE` | `1` | Keep `1` behind HTTPS |
 | `BESPOKE_DASHBOARD_SESSION_TTL_SECS` | `28800` | Browser session lifetime |
 | `BESPOKE_ENABLE_LOCAL_DASHBOARD_LOGIN` | `0` | Enables `/dashboard/local`; development only |
@@ -77,7 +78,7 @@ staging checklist above.
 ## Migrations and releases
 
 Schema migrations are ordered, transactional, and applied automatically when
-`SQLiteStore` opens. The current schema version is 13. Before upgrading:
+`SQLiteStore` opens. The current schema version is 14. Before upgrading:
 
 1. Stop the API cleanly and confirm no supervisor process still owns the DB.
 2. Checkpoint the WAL and take a consistent backup of the database.
@@ -170,6 +171,45 @@ once the service does run on a shared store:
   per process. Other instances see an operation only through its recorded
   activity, exactly as described under
   [Idle sandbox reaping](#idle-sandbox-reaping).
+
+## Snapshot ownership
+
+A create may name a `snapshot_id` only if the service recorded that snapshot
+for the caller's organization, which it does for every snapshot taken through
+`POST /v1/sandboxes/{id}/snapshots`. Without this, any organization that
+learned a snapshot ID could start a sandbox from another organization's data,
+because every organization shares the deployment's provider account.
+
+After upgrading, snapshot IDs created before the record existed, or made
+directly with the provider, are refused with `404`. There are two ways to keep
+using them:
+
+- **Record it for one organization** (preferred). From an operator shell on
+  the service's database:
+
+  ```python
+  store.record_snapshot(
+      organization_id,
+      backend="tensorlake",
+      snapshot_id="...",
+      sandbox_id=source_sandbox_id,  # any sandbox of that organization
+      kind=None,
+      created_at="2026-01-01T00:00:00+00:00",
+  )
+  ```
+
+  A snapshot already recorded for another organization is not reassigned;
+  the call raises a conflict.
+- **Accept every unrecorded ID**: set `BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS=1`
+  (`ControlPlane(allow_unrecorded_snapshots=True)`). Any organization can then
+  create from any snapshot the provider account can read that the service has
+  no record of. Recorded snapshots stay restricted to their owner. Use this
+  only when one organization uses the deployment, or while recording legacy
+  snapshots.
+
+This is a deployment setting rather than an organization policy on purpose: an
+organization can change its own policy, and this decision protects other
+organizations' data.
 
 ## Supervisor and reconciler operation
 
