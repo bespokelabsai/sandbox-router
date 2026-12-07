@@ -158,6 +158,12 @@ class RemoteJobStatus(_Response):
         default=None, pattern="^[a-zA-Z0-9_.:-]+$", max_length=255
     )
 
+    #: The provider's own name for the job, when the service is configured
+    #: to return it; use it to find the job in the provider's logs or bill.
+    provider_resource_id: str | None = Field(
+        default=None, pattern="^[A-Za-z0-9_.:/-]+$", max_length=1024
+    )
+
     @field_validator("id")
     @classmethod
     def _job_id(cls, value: str) -> str:
@@ -367,6 +373,23 @@ class RemoteJobClient:
             key=key,
             expected=202,
         )
+
+    def find(self, idempotency_key: str) -> RemoteJobStatus | None:
+        """Return the job submitted under this key, or None if there is none.
+
+        Recovers the job of an earlier attempt without resending its payload.
+        The key is scoped to the authenticated organization. It is a read: a
+        job still ``reserved`` is returned as such and only a replay of the
+        submission dispatches it. ``None`` means no submission with this key
+        reached the service's database, not that none is in flight.
+        """
+        key = _header(idempotency_key, "idempotency_key", 512)
+        try:
+            return self._request("GET", "/v1/jobs", RemoteJobStatus, key=key)
+        except RemoteJobError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
 
     def status(self, job_id: str) -> RemoteJobStatus:
         """Read/refresh a hosted observation; uncertainty is not completion."""

@@ -49,6 +49,7 @@ authoritative; this client does not add policy or discover provider credentials.
 | --- | --- | --- | --- |
 | `submit(spec, *, binding_id, idempotency_key)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202) |
 | `status(job_id)` | `GET /v1/jobs/{id}` | `jobs:read` | `RemoteJobStatus` |
+| `find(idempotency_key)` | `GET /v1/jobs` with the key as a header | `jobs:read` | `RemoteJobStatus`, or `None` on 404 |
 | `result(job_id)` | `GET /v1/jobs/{id}/result` | `jobs:result` | `RemoteJobResult` or `None` |
 | `logs(job_id, *, tail=1000)` | `GET /v1/jobs/{id}/logs` | `jobs:logs` | `str` |
 | `cancel(job_id)` | `POST /v1/jobs/{id}/cancel` | `jobs:cancel` | `RemoteJobStatus` |
@@ -69,6 +70,15 @@ server admission is evaluated again. Binding-version rotation can conflict with
 an old submission replay; the client cannot select an old version. Operators
 must preserve recovery access to existing reservations.
 
+`find(idempotency_key)` returns the job an earlier attempt created under a
+key, without resending the spec: use it when the process that submitted is
+gone and only the key was kept. It is scoped like the key itself, so the same
+key used by another organization is never returned. It is a read. A job found
+still `reserved` was never dispatched, and only a replay of `submit` with the
+same key and payload runs it. `None` means no submission with that key reached
+the service's database; it does not rule out one still on its way, so the safe
+next step is always `submit` with the **same** key, never a new one.
+
 A transport timeout or invalid response does not establish whether submission
 or cancellation took effect. `RemoteJobError.outcome` stays `"unknown"`.
 After diagnosing a lost submission response, replay with the **same key and
@@ -81,7 +91,9 @@ The client uses urllib's socket timeout, not an end-to-end workload deadline.
 `result`, plus `region`: the region the service chose for the job, or `None`
 when its binding has a single region. A client older than this field rejects
 a response that carries it, so upgrade clients before giving a binding
-candidate regions. State uses the existing `JobState` enum, but this is **not** a native
+candidate regions. The same holds for `provider_resource_id`, the provider's
+own name for the job (for Cloud Batch, its resource name), which is `None`
+unless the service was configured to return it. State uses the existing `JobState` enum, but this is **not** a native
 `JobStatus`: it deliberately has no `done` property. Preserve phase/confidence
 and nullable result fields. A missing/unavailable/ownership-conflicting
 observation, an uncertain submission, a last-known state, or cancellation intent

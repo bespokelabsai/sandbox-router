@@ -143,6 +143,28 @@ def test_typed_routes_payload_and_explicit_headers(transport):
     assert all(r.get_header("Idempotency-key") is None for r, _ in calls[1:])
 
 
+def test_find_sends_the_key_as_a_header_and_maps_404_to_none(transport):
+    client, calls, queued = transport
+    queued.extend([(200, status()), (404, {"detail": "Hosted job not found"})])
+    found = client.find("operation-1")
+    assert isinstance(found, RemoteJobStatus) and found.id == "hjob_synthetic"
+    assert client.find("operation-2") is None
+    keys = ("operation-1", "operation-2")
+    for (request, _), key in zip(calls, keys, strict=True):
+        assert request.method == "GET" and request.data is None
+        assert request.full_url == "https://jobs.example.test/gateway/v1/jobs"
+        assert request.get_header("Idempotency-key") == key
+    # Any other failure is an error, never "no such job".
+    queued.append((503, b"unavailable"))
+    with pytest.raises(RemoteJobError) as caught:
+        client.find("operation-1")
+    assert caught.value.status_code == 503
+    for key in ("", "two words", "k" * 513, None):
+        with pytest.raises(ValueError):
+            client.find(key)
+    assert len(calls) == 3
+
+
 @pytest.mark.parametrize(
     "failure",
     [
@@ -228,6 +250,9 @@ def test_http_errors_are_bounded_closed_and_not_reflected(transport):
         status(private="metadata-secret"),
         status(region="us-east1/secret"),
         status(region=7),
+        status(provider_resource_id="projects/p/jobs/a secret"),
+        status(provider_resource_id=""),
+        status(provider_resource_id="secret/" * 147),
         status(result=terminal(exit_code=True)),
         status(result=terminal(exit_code=2**31)),
         status(result=terminal(started_at="2026-01-01")),
@@ -290,6 +315,14 @@ def test_chosen_region_is_optional_in_a_status(transport):
     queued.extend([(200, status()), (200, status(region="us-east1"))])
     assert client.status("hjob_synthetic").region is None
     assert client.status("hjob_synthetic").region == "us-east1"
+
+
+def test_provider_resource_id_is_optional_in_a_status(transport):
+    client, _, queued = transport
+    name = "projects/example-project/locations/us-east1/jobs/hosted-1"
+    queued.extend([(200, status()), (200, status(provider_resource_id=name))])
+    assert client.status("hjob_synthetic").provider_resource_id is None
+    assert client.status("hjob_synthetic").provider_resource_id == name
 
 
 @pytest.mark.parametrize(
