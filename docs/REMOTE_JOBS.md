@@ -49,6 +49,7 @@ authoritative; this client does not add policy or discover provider credentials.
 | --- | --- | --- | --- |
 | `submit(spec, *, binding_id, idempotency_key)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202) |
 | `status(job_id)` | `GET /v1/jobs/{id}` | `jobs:read` | `RemoteJobStatus` |
+| `find(idempotency_key)` | `GET /v1/jobs` with the key as a header | `jobs:read` | `RemoteJobStatus`, or `None` on 404 |
 | `result(job_id)` | `GET /v1/jobs/{id}/result` | `jobs:result` | `RemoteJobResult` or `None` |
 | `logs(job_id, *, tail=1000)` | `GET /v1/jobs/{id}/logs` | `jobs:logs` | `str` |
 | `cancel(job_id)` | `POST /v1/jobs/{id}/cancel` | `jobs:cancel` | `RemoteJobStatus` |
@@ -68,6 +69,15 @@ payloads/bindings with 409. Replays must retain the original spec and binding;
 server admission is evaluated again. Binding-version rotation can conflict with
 an old submission replay; the client cannot select an old version. Operators
 must preserve recovery access to existing reservations.
+
+`find(idempotency_key)` returns the job an earlier attempt created under a
+key, without resending the spec: use it when the process that submitted is
+gone and only the key was kept. It is scoped like the key itself, so the same
+key used by another organization is never returned. It is a read. A job found
+still `reserved` was never dispatched, and only a replay of `submit` with the
+same key and payload runs it. `None` means no submission with that key reached
+the service's database; it does not rule out one still on its way, so the safe
+next step is always `submit` with the **same** key, never a new one.
 
 A transport timeout or invalid response does not establish whether submission
 or cancellation took effect. `RemoteJobError.outcome` stays `"unknown"`.

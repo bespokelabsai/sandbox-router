@@ -336,6 +336,17 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 raise NotFoundError("Hosted job not found")
             return self._decode(row)
 
+    def find(self, organization_id: str, key: str) -> HostedJob:
+        with self._transaction(write=False) as connection:
+            row = connection.execute(
+                "SELECT * FROM hosted_jobs WHERE organization_id=? "
+                "AND operation='submit' AND key_digest=?",
+                (organization_id, self.digest("submit-key", key)),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("Hosted job not found")
+            return self._decode(row)
+
     def reserve(
         self,
         organization_id: str,

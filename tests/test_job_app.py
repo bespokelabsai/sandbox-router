@@ -29,6 +29,7 @@ from tests.test_hosted_jobs import Harness
 ROOT = Path(__file__).resolve().parents[1]
 JOB_ROUTES = {
     ("POST", "/v1/jobs"),
+    ("GET", "/v1/jobs"),
     ("GET", "/v1/jobs/{job_id}"),
     ("GET", "/v1/jobs/{job_id}/result"),
     ("GET", "/v1/jobs/{job_id}/logs"),
@@ -238,6 +239,45 @@ def test_another_organization_cannot_see_or_cancel_a_job(h):
     ] is (False)
 
 
+def test_job_is_found_by_its_idempotency_key(h):
+    job = h.post(key="lookup-key-secret").json()
+
+    def find(key, headers=None):
+        return h.client.get(
+            "/v1/jobs",
+            headers={**(headers or h.bearer()), "Idempotency-Key": key},
+        )
+
+    found = find("lookup-key-secret")
+    assert found.status_code == 200 and found.json() == job
+    assert found.headers["cache-control"] == "no-store"
+    # Another organization's use of the same key is another job, or none.
+    assert find("lookup-key-secret", h.bearer(h.other_key)).status_code == 404
+    other = h.post(key="lookup-key-secret", headers=h.bearer(h.other_key))
+    theirs = find("lookup-key-secret", h.bearer(h.other_key))
+    assert theirs.json()["id"] == other.json()["id"] != job["id"]
+    missing = find("never-submitted")
+    assert missing.status_code == 404
+    assert missing.json() == {"detail": "Hosted job not found"}
+    assert find("lookup-key-secret", h.scoped("jobs:submit")).status_code == 403
+    # The key is a header only: absent, malformed or in the URL is refused.
+    for response in (
+        h.client.get("/v1/jobs", headers=h.bearer()),
+        find("k" * 513),
+        find("two words"),
+        h.client.get(
+            "/v1/jobs?idempotency_key=lookup-key-secret", headers=h.bearer()
+        ),
+    ):
+        assert response.status_code == 422
+        assert "lookup-key-secret" not in response.text
+    assert h.backend.submits == 2
+    actions = [(row[2], row[3]) for row in h.audit() if row[2] == "job.find"]
+    assert actions.count(("job.find", "success")) == 2
+    assert ("job.find", "denied") in actions
+    assert "lookup-key-secret" not in json.dumps(h.audit())
+
+
 def test_job_requests_are_audited_by_fixed_names(h):
     job_id = h.post(key="audited-operation-key").json()["id"]
     job_requests(h.client, job_id, h.bearer())
@@ -371,7 +411,6 @@ def test_only_job_and_health_routes_exist(h):
         ("GET", "/dashboard/assets/dashboard.js"),
         ("GET", "/docs"),
         ("GET", "/openapi.json"),
-        ("GET", "/v1/jobs"),
         ("POST", "/v1/organizations"),
         ("POST", "/v1/api-keys"),
         ("GET", "/v1/api-keys"),
@@ -382,7 +421,8 @@ def test_only_job_and_health_routes_exist(h):
     ):
         response = h.client.request(method, path, headers=admin, json={})
         assert response.status_code in {404, 405}, (method, path)
-    assert h.client.get("/v1/jobs", headers=admin).status_code == 405
+    # The one collection read is a lookup by key, never a listing.
+    assert h.client.get("/v1/jobs", headers=admin).status_code == 422
 
 
 def test_two_instances_share_one_database(h):

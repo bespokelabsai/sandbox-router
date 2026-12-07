@@ -259,6 +259,23 @@ class HostedJobService:
             principal, self.repository.get(principal.organization_id, job_id)
         )
 
+    def find(self, principal: Principal, idempotency_key: str) -> HostedJob:
+        """Return the job this organization submitted under a key.
+
+        A read like ``get``: it observes the job but never dispatches it, so
+        a job still ``reserved`` needs a replay of its submission to run.
+        """
+        self._authorize(principal, "read")
+        if (
+            not isinstance(idempotency_key, str)
+            or not 0 < len(idempotency_key) <= 512
+        ):
+            raise ValueError("A bounded nonempty idempotency key is required")
+        return self._refresh(
+            principal,
+            self.repository.find(principal.organization_id, idempotency_key),
+        )
+
     def cancel(self, principal: Principal, job_id: str) -> HostedJob:
         self._authorize(principal, "cancel")
         # Persist before any provider RPC, even if the binding is unavailable.

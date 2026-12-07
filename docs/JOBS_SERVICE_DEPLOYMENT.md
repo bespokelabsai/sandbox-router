@@ -1,7 +1,7 @@
 # Deploying the jobs-only service
 
 The jobs-only service is the [hosted-jobs HTTP API](HOSTED_JOBS.md) on its own:
-the five `/v1/jobs` routes, bearer API-key authentication, audit records, and
+the six `/v1/jobs` routes, bearer API-key authentication, audit records, and
 two health endpoints. It keeps no state in the process, so several instances
 can serve one PostgreSQL database behind a load balancer on any container
 platform.

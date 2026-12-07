@@ -323,6 +323,20 @@ def install_job_routes(
 
         return await run_in_threadpool(invoke, dispatch)
 
+    @app.get("/v1/jobs")
+    def find_job(request: Request):
+        principal = authenticate(
+            request.headers.get("authorization"), "jobs:read"
+        )
+        # The key travels as on submit, in a header: never in a URL, where
+        # access logs and proxies would record it.
+        key = request.headers.get("idempotency-key", "")
+        if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
+            raise HTTPException(
+                422, "A bounded Idempotency-Key header is required"
+            )
+        return invoke(lambda: _job_response(service.find(principal, key)))
+
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str, request: Request):
         principal = authenticate(

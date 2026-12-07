@@ -342,6 +342,44 @@ def test_idempotency_scope_is_org_operation_not_api_key(h):
     assert h.backend.submits == 2
 
 
+def test_find_returns_the_organizations_job_for_a_key(h):
+    record = h.submit(key="shared-key")
+    other = h.submit(key="shared-key", principal=h.other)
+    h.finish(record)
+    # A read like get: it observes, and any key of the organization works.
+    another_key = replace(h.principal, api_key_id="replacement-key")
+    found = h.service.find(another_key, "shared-key")
+    assert found.id == record.id and found.phase is JobPhase.TERMINAL
+    # The same key in another organization is that organization's job.
+    assert h.service.find(h.other, "shared-key").id == other.id
+    reads = h.backend.reads
+    for principal, key in (
+        (h.principal, "unused-key"),
+        (h.other, "example-operation"),
+    ):
+        with pytest.raises(NotFoundError):
+            h.service.find(principal, key)
+    for key in ("", "k" * 513, None):
+        with pytest.raises(ValueError):
+            h.service.find(h.principal, key)
+    with pytest.raises(AuthorizationError):
+        h.service.find(
+            replace(h.principal, scopes=frozenset({"jobs:submit"})),
+            "shared-key",
+        )
+    assert h.backend.reads == reads and h.backend.submits == 2
+
+
+def test_find_never_dispatches_a_reserved_job(h):
+    with patch.object(h.repository, "start_dispatch", return_value=False):
+        reserved = h.submit()
+    found = h.service.find(h.principal, "example-operation")
+    assert found.id == reserved.id and found.phase is JobPhase.RESERVED
+    assert h.backend.submits == 0 and h.backend.reads == 0
+    # Only a replay of the submission, with its payload, runs it.
+    assert h.submit().phase is JobPhase.ACTIVE and h.backend.submits == 1
+
+
 def test_tenant_lookup_before_provider_or_cached_result(h):
     record = h.submit()
     h.finish(record)

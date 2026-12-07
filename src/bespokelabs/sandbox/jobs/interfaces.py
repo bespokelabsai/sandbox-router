@@ -34,6 +34,14 @@ class JobRepository(Protocol):
     def get(self, organization_id: str, job_id: str) -> HostedJob:
         ...
 
+    def find(self, organization_id: str, key: str) -> HostedJob:
+        """Return the job this organization reserved under ``key``.
+
+        Raises ``NotFoundError`` when the organization has none, including
+        when another organization used the same key.
+        """
+        ...
+
     def reserve(
         self,
         organization_id: str,
