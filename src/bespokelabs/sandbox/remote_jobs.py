@@ -61,7 +61,10 @@ class _Response(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
 
 
-_Reason = Annotated[str, Field(pattern=r"^[a-z][a-z0-9_]{0,63}$")]
+# Matches ``bespokelabs.sandbox.jobs.models.FAILURE_REASON_PATTERN`` so every
+# server-accepted adapter failure reason is valid for the remote client SDK.
+_REASON_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+_Reason = Annotated[str, Field(pattern=_REASON_PATTERN)]
 
 
 class RemoteJobTaskFailure(_Response):
