@@ -147,6 +147,25 @@ class HostedJob:
     lease_token: str | None = None
     lease_until: float | None = None
     submit_deadline: float | None = None
+    #: Set at dispatch when the binding chose among regions; else ``None``
+    #: and the job is in ``binding.region``.
+    region: str | None = None
+
+
+@dataclass(frozen=True)
+class JobPlacement:
+    """Where a job about to be dispatched will run, chosen by its adapter.
+
+    ``probed`` counts the regions whose capacity was read and ``unreadable``
+    those whose read failed. ``has_capacity`` is false when no region
+    qualified and the job was sent to the first candidate to queue there.
+    """
+
+    region: str
+    resource_name: str
+    probed: int = 0
+    unreadable: int = 0
+    has_capacity: bool = True
 
 
 @dataclass(frozen=True)
@@ -182,6 +201,15 @@ class HostedJobAdapter(Protocol):
 
     def validate(self, spec: JobSpec, binding: JobBinding) -> None:
         """Pure local validation, with no client construction or network I/O."""
+        ...
+
+    def place(self, record: HostedJob, spec: JobSpec) -> JobPlacement | None:
+        """Choose where a reserved job runs, before dispatch is authorized.
+
+        May read provider capacity but must not create or change anything,
+        and must fall back to a default instead of raising when that read
+        fails. ``None`` keeps the reserved resource name.
+        """
         ...
 
     def submit(self, record: HostedJob, spec: JobSpec) -> str:

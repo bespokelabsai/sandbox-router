@@ -126,7 +126,12 @@ def create_job_app(
         return principal
 
     install_job_routes(
-        app, None, configuration, authenticate, repository=repository
+        app,
+        None,
+        configuration,
+        authenticate,
+        repository=repository,
+        audit=authority.record_audit,
     )
 
     @app.get("/healthz")
