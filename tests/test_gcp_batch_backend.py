@@ -918,6 +918,7 @@ class SubmitTests(GcpBatchTestCase):
         self.assertTrue(request.request_id)
 
     def _submitted_disk(self, disk_mb: int | None, **options: object) -> int:
+        self.service.create_job.reset_mock()
         self.service.create_job.return_value = batch_v1.Job()
         self.client.submit_job(
             JobSpec(
@@ -927,6 +928,8 @@ class SubmitTests(GcpBatchTestCase):
                 backend_options=options,
             )
         )
+        # This submission's own request, never an earlier call's.
+        self.service.create_job.assert_called_once()
         request = self.service.create_job.call_args.kwargs["request"]
         policy = request.job.allocation_policy.instances[0].policy
         return policy.boot_disk.size_gb
@@ -962,6 +965,34 @@ class SubmitTests(GcpBatchTestCase):
             ),
             60,
         )
+
+    def test_an_older_overlapping_image_read_does_not_replace_a_newer(
+        self,
+    ) -> None:
+        image = "projects/images-project/global/images/family/workers"
+        self.images.get_from_family.side_effect = None
+
+        def newer_read_finishes_first(**_: object) -> object:
+            # While this read is in flight, a later one stores its answer.
+            self.images.get_from_family.side_effect = None
+            self.images.get_from_family.return_value = compute_v1.Image(
+                disk_size_gb=200
+            )
+            self.assertEqual(
+                self._submitted_disk(10 * 1024, boot_disk_image=image), 200
+            )
+            return compute_v1.Image(disk_size_gb=80)
+
+        self.images.get_from_family.side_effect = newer_read_finishes_first
+        with mock.patch.object(
+            gcp_batch.time, "monotonic", side_effect=[100.0, 101.0, 102.0]
+        ):
+            self.backend._image_disk_gb(image, "proj")
+            # The cache holds the newer read's answer, not the older one's.
+            self.assertEqual(
+                self._submitted_disk(10 * 1024, boot_disk_image=image), 200
+            )
+        self.assertEqual(self.images.get_from_family.call_count, 2)
 
     def test_boot_disk_image_family_and_default_project(self) -> None:
         self.images.get_from_family.side_effect = None
@@ -999,6 +1030,7 @@ class SubmitTests(GcpBatchTestCase):
         )
         self.assertEqual(self._submitted_disk(60 * 1024), 60)
         self.images.get.assert_not_called()
+        self.images.get_from_family.assert_not_called()
         with self.assertRaises(SandboxConfigurationError):
             self._submitted_disk(60 * 1024, boot_disk_fit_image="no")
 

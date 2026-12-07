@@ -155,6 +155,7 @@ _IMAGE_RE = re.compile(
 # can move to a newer image, so an entry is read again after an hour.
 _IMAGE_DISK_TTL_SECS = 3600
 _IMAGE_DISK_GB: dict[str, tuple[int, float]] = {}
+_IMAGE_DISK_LOCK = threading.Lock()
 _GPU_MACHINE_TYPE_RE = re.compile(r"(a2|a3|a4|a4x|g2|g4)-[a-z0-9-]+")
 _RUNNABLES = ("container", "script")
 
@@ -928,8 +929,10 @@ class GcpBatchClient:
             return None
         project = match["project"] or project
         key = f"{project}/{match['family'] or ''}{match['name']}"
-        cached = _IMAGE_DISK_GB.get(key)
-        if cached is not None and cached[1] > time.monotonic():
+        started = time.monotonic()
+        with _IMAGE_DISK_LOCK:
+            cached = _IMAGE_DISK_GB.get(key)
+        if cached is not None and cached[1] > started:
             return cached[0]
         try:
             if match["family"]:
@@ -949,7 +952,14 @@ class GcpBatchClient:
             return None
         if size <= 0:
             return None
-        _IMAGE_DISK_GB[key] = (size, time.monotonic() + _IMAGE_DISK_TTL_SECS)
+        expires = started + _IMAGE_DISK_TTL_SECS
+        with _IMAGE_DISK_LOCK:
+            # Lookups of one image can overlap. The one that started last
+            # read the family most recently, so a slower, older read must
+            # not replace its answer.
+            cached = _IMAGE_DISK_GB.get(key)
+            if cached is None or cached[1] <= expires:
+                _IMAGE_DISK_GB[key] = (size, expires)
         return size
 
     def _fit_boot_disk(self, job: Any, options: dict, project: str) -> None:
