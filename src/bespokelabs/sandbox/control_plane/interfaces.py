@@ -161,6 +161,12 @@ class SandboxRecordStore(Protocol):
         """List a tenant's sandboxes, optionally only those with all *labels*."""
         ...
 
+    def list_accruable_sandboxes(
+        self, organization_id: str
+    ) -> list[SandboxRecord]:
+        """Return only sandboxes whose lifecycle cost still needs accrual."""
+        ...
+
     def update_sandbox_network(
         self, organization_id: str, sandbox_id: str, network: dict
     ) -> None:
@@ -308,6 +314,10 @@ class SandboxStore(SandboxRecordStore, Protocol):
     """
 
     attachment_repository: AttachmentStorage
+
+    def ping(self) -> None:
+        """Verify database readiness with a lightweight read query."""
+        ...
 
     def create_organization(self, name: str) -> dict[str, str]:
         ...

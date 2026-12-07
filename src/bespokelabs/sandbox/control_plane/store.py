@@ -50,7 +50,10 @@ from bespokelabs.sandbox.control_plane.policy import (
     spend_window_starts,
     sum_amounts,
 )
-from bespokelabs.sandbox.control_plane.security import redact_payload
+from bespokelabs.sandbox.control_plane.security import (
+    redact_payload,
+    sanitize_execution_response,
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS organizations (
@@ -606,6 +609,11 @@ class SQLiteStore(LifecycleAccounting):
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
         return connection
+
+    def ping(self) -> None:
+        """Verify database readiness with a lightweight read query."""
+        with self._connect() as connection:
+            connection.execute("SELECT 1").fetchone()
 
     def _initialize(self) -> None:
         Path(self._path).parent.mkdir(parents=True, exist_ok=True)
@@ -2408,6 +2416,32 @@ class SQLiteStore(LifecycleAccounting):
             record for record in records if labels_match(record.labels, labels)
         ]
 
+    def list_accruable_sandboxes(
+        self, organization_id: str
+    ) -> list[SandboxRecord]:
+        """Return only sandboxes whose lifecycle cost still needs accrual."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT s.*,
+                       (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                        WHERE a.sandbox_id = s.id) AS attempt_count,
+                       (SELECT name FROM api_keys k
+                        WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                       (SELECT name FROM api_keys k
+                        WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                FROM sandboxes s
+                WHERE s.organization_id = ?
+                  AND (
+                      s.status IN ('creating', 'running', 'stopping')
+                      OR s.resource_hold = 1
+                  )
+                ORDER BY s.created_at DESC
+                """,
+                (organization_id,),
+            ).fetchall()
+        return [self._sandbox_from_row(row) for row in rows]
+
     def get_sandbox_internal(self, sandbox_id: str) -> SandboxRecord:
         """Load a sandbox for trusted lifecycle workers without tenant input."""
         with self._connect() as connection:
@@ -2514,6 +2548,7 @@ class SQLiteStore(LifecycleAccounting):
         *,
         agent_usage: dict | None = None,
     ) -> None:
+        persisted_response = sanitize_execution_response(response)
         with self._connect() as connection:
             connection.execute(
                 """
@@ -2521,7 +2556,7 @@ class SQLiteStore(LifecycleAccounting):
                 SET status = 'completed', response_json = ?, completed_at = ?
                 WHERE id = ?
                 """,
-                (json.dumps(response), _now(), execution_id),
+                (json.dumps(persisted_response), _now(), execution_id),
             )
             if agent_usage is not None:
                 self._insert_agent_usage(connection, execution_id, agent_usage)

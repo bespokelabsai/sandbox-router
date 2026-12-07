@@ -40,6 +40,7 @@ class ProviderObservation:
     currency: str = "USD"
     organization_id: str | None = None
     backend: str | None = None
+    created_at: str | None = None
 
     def matches(self, organization_id: str, backend: str) -> bool:
         """Check explicit scope without breaking tenant-filtered legacy adapters."""
