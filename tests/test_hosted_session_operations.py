@@ -515,6 +515,8 @@ def test_an_unrecorded_snapshot_is_deleted_where_the_backend_can(hosted):
         blind = client.post(
             f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
         )
+    assert blind.status_code == 502
+    assert blind.json()["detail"]["outcome"] == "unknown"
     assert blind.json()["detail"]["context"]["cleanup_status"] == "unknown"
     runtime.delete_snapshot.assert_not_called()
 

@@ -920,7 +920,7 @@ class TensorlakeSession:
             )
         # A repeat cannot add a resource, so transient failures are resent
         # with the client's default attempts and backoff.
-        attempts = TensorlakeClient.retry_attempts
+        attempts = max(1, int(TensorlakeClient.retry_attempts))
         for attempt in range(attempts):
             try:
                 deleter(snapshot_id)

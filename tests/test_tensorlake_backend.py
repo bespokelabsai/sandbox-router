@@ -111,15 +111,18 @@ class TensorlakeSessionTests(unittest.TestCase):
             session.delete_snapshot("snap-1")
             self.assertEqual(client.delete_snapshot.call_count, 2)
             client.delete_snapshot.side_effect = _ApiError(503)
-            with self.assertRaises(
-                (SandboxConnectionError, SandboxExecutionError)
-            ):
+            with self.assertRaises(SandboxExecutionError):
                 session.delete_snapshot("snap-1")
         self.assertEqual(
             client.delete_snapshot.call_count,
             2 + TensorlakeClient.retry_attempts,
         )
         self.assertTrue(slept.called)
+        # A client configured for no retries still makes the one call.
+        client.delete_snapshot.reset_mock(side_effect=True)
+        with mock.patch.object(TensorlakeClient, "retry_attempts", 0):
+            session.delete_snapshot("snap-1")
+        client.delete_snapshot.assert_called_once_with("snap-1")
 
         # Already gone is a success; any other failure is reported.
         client.delete_snapshot.side_effect = _ApiError(404)
