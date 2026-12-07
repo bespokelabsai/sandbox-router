@@ -355,8 +355,8 @@ Novita's reattachment limitations are covered in the
 | `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
 | `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) |
 | `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected |
-| `expose_port` | No | No | Published port | No | Preview link + token | No | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token |
-| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk |
+| `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token |
+| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk |
 | `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes |
 | `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) |
 | `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata |
@@ -364,16 +364,25 @@ Novita's reattachment limitations are covered in the
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes |
 | Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM |
 | `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No |
-| `gpu=` reservation | No | No | No | No | No | No | Yes | Yes | No | No | No | No |
+| `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No |
 | Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key |
 
 Daytona applies CPU/RAM/disk overrides when creating from `image`; the snapshot
 creation path uses the snapshot's resources. RunPod CPU/RAM values are minimums
 per GPU, not exact allocations. Ray reserves CPU scheduling resources without
-requesting GPU or memory limits. Tensorlake currently does not forward the
-top-level `env_vars` option; inside-agent `AgentSpec.env` can supply per-command
-variables. Its `read_file` converts text stdout to bytes; use `download_file`
-for binary data. Tensorlake sandboxes have no labels, so `list_sandboxes`
+requesting GPU or memory limits. Tensorlake's create call takes no
+environment, so `env_vars` are passed to every `execute_code` and
+`execute_command` instead of being set on the sandbox: a process started by a
+custom entrypoint does not see them, and they travel in `session_state()` so
+a resumed session keeps them. Tensorlake `gpu=` is a GPU model, optionally
+followed by a count (`"A10"`, `"H100:2"`); the model names are the Tensorlake
+SDK's. There is no entrypoint keyword: pass
+`backend_options={"entrypoint": [...]}`. Tensorlake `expose_port` URLs require
+the returned `Authorization` header, which carries the Tensorlake API key
+(read from `TENSORLAKE_API_KEY`), unless the sandbox was created with
+`backend_options={"allow_unauthenticated_access": True}`; port 9501 is
+reserved and cannot be exposed. Its `read_file` converts text stdout to bytes;
+use `download_file` for binary data. Tensorlake sandboxes have no labels, so `list_sandboxes`
 accepts only `{"name": ...}`; see
 [Listing sandboxes by label](SDK_REFERENCE.md#listing-sandboxes-by-label). Modal is the
 only backend that groups sandboxes into apps; see

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import logging
+import os
 import pathlib
 import shlex
 import threading
@@ -17,6 +19,7 @@ from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
+    SandboxConfigurationError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
@@ -24,6 +27,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    ExposedPort,
     FileInfo,
     SandboxConfig,
     SandboxListing,
@@ -43,6 +47,10 @@ _ENDED_STATES = frozenset({"terminated", "timeout", "failed"})
 # Tensorlake sandboxes carry no labels or tags.  The one caller-chosen value a
 # listing reports is the sandbox name, exposed as this single label key.
 _NAME_LABEL = "name"
+# The sandbox proxy keeps this port for itself; it cannot be exposed.
+_MANAGEMENT_PORT = 9501
+# create_and_connect arguments that say which GPUs to attach.
+_GPU_OPTION_KEYS = ("gpu", "gpus", "gpu_model")
 
 
 def _http_status(exc: BaseException) -> int | None:
@@ -121,6 +129,48 @@ def _tensorlake_error(
         if isinstance(exc, TimeoutError):
             return SandboxTimeoutError(message, retryable=retryable, **common)
     return default(message, retryable=retryable, **common)
+
+
+def _gpu_request(gpu: str) -> tuple[str, int]:
+    """Split ``"MODEL"`` or ``"MODEL:COUNT"`` into a GPU model and a count."""
+    model, sep, count = gpu.partition(":")
+    model = model.strip()
+    number = 1
+    if sep:
+        try:
+            number = int(count)
+        except ValueError:
+            number = 0
+    if not model or number < 1:
+        raise SandboxConfigurationError(
+            f"gpu must be a model name, optionally followed by ':' and a "
+            f"positive count (e.g. 'A10' or 'H100:2'), got {gpu!r}",
+            backend="tensorlake",
+            op="create",
+        )
+    return model, number
+
+
+def _require_create_option(create: object, option: str, field: str) -> None:
+    """Raise unless the SDK's create call takes *option*.
+
+    An SDK too old to take it would otherwise fail with a bare TypeError, or,
+    were the option dropped, build a sandbox without what was asked for.
+    """
+    try:
+        params = inspect.signature(create).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return
+    if option in params or any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        return
+    raise FeatureNotSupportedError(
+        f"This Tensorlake SDK version cannot create a sandbox with {field}; "
+        "upgrade the tensorlake package",
+        backend="tensorlake",
+        op="create",
+    )
 
 
 def _aware_time(value: object) -> datetime | None:
@@ -292,11 +342,26 @@ class TensorlakeClient:
             kwargs["image"] = config.image
         if config.snapshot_id:
             kwargs["snapshot_id"] = config.snapshot_id
+        create = client.create_and_connect
+        if config.disk_mb is not None:
+            _require_create_option(create, "disk_mb", "disk_mb")
+            kwargs["disk_mb"] = config.disk_mb
+        if config.gpu is not None:
+            clash = sorted(set(config.backend_options) & set(_GPU_OPTION_KEYS))
+            if clash:
+                raise SandboxConfigurationError(
+                    "gpu= cannot be combined with backend_options "
+                    + ", ".join(clash),
+                    backend="tensorlake",
+                    op="create",
+                )
+            _require_create_option(create, "gpu_model", "a GPU")
+            kwargs["gpu_model"], kwargs["gpus"] = _gpu_request(config.gpu)
         if config.backend_options:
             kwargs.update(config.backend_options)
         try:
             # Sent once: see the class docstring.
-            sandbox = client.create_and_connect(**kwargs)
+            sandbox = create(**kwargs)
         except Exception as exc:
             raise self._create_error(exc, client, kwargs.get("name")) from exc
 
@@ -304,6 +369,7 @@ class TensorlakeClient:
             client=client,
             sandbox=sandbox,
             workdir=config.workdir or "/tmp",
+            env_vars=config.env_vars,
         )
 
     def resume(self, data: dict) -> TensorlakeSession:
@@ -325,6 +391,7 @@ class TensorlakeClient:
             client=client,
             sandbox=sandbox,
             workdir=data.get("workdir", "/tmp"),
+            env_vars=data.get("env_vars"),
         )
 
     def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
@@ -398,14 +465,30 @@ class TensorlakeClient:
 
 
 class TensorlakeSession:
-    """One live Tensorlake sandbox."""
+    """One live Tensorlake sandbox.
+
+    Tensorlake takes no environment at creation, so ``env_vars`` are passed
+    to every ``execute_code`` and ``execute_command`` instead.
+    """
 
     def __init__(
-        self, *, client: object, sandbox: object, workdir: str = "/tmp"
+        self,
+        *,
+        client: object,
+        sandbox: object,
+        workdir: str = "/tmp",
+        env_vars: dict[str, str] | None = None,
     ) -> None:
         self._client = client
         self._sandbox: object = sandbox
         self._workdir = workdir
+        self._env_vars = dict(env_vars or {})
+
+    def _run(self, command: str, args: list[str]) -> Any:
+        """Run a caller's command with the sandbox's environment variables."""
+        if self._env_vars:
+            return self._sandbox.run(command, args, env=dict(self._env_vars))
+        return self._sandbox.run(command, args)
 
     @property
     def provider_resource_id(self) -> str | None:
@@ -425,7 +508,7 @@ class TensorlakeSession:
         self, code: str, language: str = "python"
     ) -> SandboxResult:
         try:
-            result = self._sandbox.run(language, ["-c", code])
+            result = self._run(language, ["-c", code])
             return SandboxResult(
                 stdout=getattr(result, "stdout", "") or "",
                 stderr=getattr(result, "stderr", "") or "",
@@ -452,7 +535,7 @@ class TensorlakeSession:
                 f"{command_line}"
             )
             cmd_args = ["-c", script]
-            result = self._sandbox.run("bash", cmd_args)
+            result = self._run("bash", cmd_args)
             return SandboxResult(
                 stdout=getattr(result, "stdout", "") or "",
                 stderr=getattr(result, "stderr", "") or "",
@@ -550,6 +633,71 @@ class TensorlakeSession:
                 f"Tensorlake download_file failed: {exc}"
             ) from exc
 
+    def expose_port(self, port: int) -> ExposedPort:
+        """Open *port* on the sandbox proxy and return its URL.
+
+        The URL is authenticated unless the sandbox was created with
+        ``backend_options={"allow_unauthenticated_access": True}``: requests
+        must carry the returned ``Authorization`` header, which holds the
+        Tensorlake API key.  Ports already exposed stay exposed.
+        """
+        if port == _MANAGEMENT_PORT:
+            raise SandboxConfigurationError(
+                f"Tensorlake reserves port {_MANAGEMENT_PORT} for sandbox "
+                "management; it cannot be exposed",
+                backend="tensorlake",
+                op="expose_port",
+            )
+        expose = getattr(self._client, "expose_ports", None)
+        get_access = getattr(self._client, "get_port_access", None)
+        try:
+            from tensorlake.sandbox import (
+                sandbox_url_from_ingress_endpoint,  # type: ignore[import-untyped]
+            )
+        except ImportError:
+            sandbox_url_from_ingress_endpoint = None
+        if not (
+            callable(expose)
+            and callable(get_access)
+            and callable(sandbox_url_from_ingress_endpoint)
+        ):
+            raise FeatureNotSupportedError(
+                "This Tensorlake SDK version cannot expose ports; upgrade "
+                "the tensorlake package",
+                backend="tensorlake",
+                op="expose_port",
+            )
+        sandbox_id = self._sandbox.sandbox_id
+        try:
+            # Adds to the exposed ports and keeps the sandbox's access mode.
+            expose(sandbox_id, [port])
+            access = get_access(sandbox_id)
+        except Exception as exc:
+            raise _tensorlake_error(exc, op="expose_port") from exc
+        ingress = getattr(access, "ingress_endpoint", None)
+        if not ingress:
+            raise SandboxExecutionError(
+                "Tensorlake reported no ingress endpoint for the sandbox.",
+                backend="tensorlake",
+                op="expose_port",
+            )
+        url = sandbox_url_from_ingress_endpoint(ingress, sandbox_id, port=port)
+        if getattr(access, "allow_unauthenticated_access", False) is True:
+            return ExposedPort(port=port, url=url)
+        api_key = os.environ.get("TENSORLAKE_API_KEY")
+        if not api_key:
+            raise SandboxConfigurationError(
+                "The exposed port is authenticated with the Tensorlake API "
+                "key, and TENSORLAKE_API_KEY is not set; set it, or create "
+                "the sandbox with backend_options="
+                "{'allow_unauthenticated_access': True}",
+                backend="tensorlake",
+                op="expose_port",
+            )
+        return ExposedPort(
+            port=port, url=url, headers={"Authorization": f"Bearer {api_key}"}
+        )
+
     def snapshot(self) -> SnapshotInfo:
         try:
             result = self._client.snapshot_and_wait(self._sandbox.sandbox_id)
@@ -563,10 +711,14 @@ class TensorlakeSession:
             ) from exc
 
     def session_state(self) -> dict:
-        return {
+        state: dict = {
             "sandbox_id": str(self._sandbox.sandbox_id),
             "workdir": self._workdir,
         }
+        if self._env_vars:
+            # Carried across resume: the sandbox itself does not hold them.
+            state["env_vars"] = dict(self._env_vars)
+        return state
 
     def destroy(self) -> None:
         try:
