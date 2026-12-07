@@ -790,8 +790,12 @@ with a name that is in use (HTTP 409).
 
 A job runs one command to completion without the submitting process staying
 attached, like an AWS Batch job. Jobs run on the `gcp_batch` backend, as
-Google Cloud Batch jobs on GCP VMs; every other backend raises
+Google Cloud Batch jobs on GCP VMs, and on the `kubernetes` backend, as
+`batch/v1` Jobs on your own cluster; every other backend raises
 `FeatureNotSupportedError` ("does not support jobs") from the job methods.
+This section describes the shared API and Cloud Batch; the Kubernetes field
+mapping, options, states and reasons are in
+[Detached jobs on Kubernetes](BACKENDS.md#detached-jobs-on-kubernetes).
 Submit returns a job id at once; the job keeps running if your process exits,
 and any process holding the id can check on it, wait for it, read its logs,
 or cancel it. This is the reattach path for a worker that restarts mid-job.

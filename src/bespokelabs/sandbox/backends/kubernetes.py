@@ -45,12 +45,14 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from bespokelabs.sandbox.backends import _kubernetes_job as _job
 from bespokelabs.sandbox.backends import _kubernetes_pod as _pod
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
+    SandboxConfigurationError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
@@ -61,6 +63,9 @@ from bespokelabs.sandbox.exceptions import (
 from bespokelabs.sandbox.types import (
     ExposedPort,
     FileInfo,
+    JobSpec,
+    JobState,
+    JobStatus,
     SandboxConfig,
     SandboxListing,
     SandboxResult,
@@ -100,6 +105,7 @@ class _Cluster:
 
     core: Any
     networking: Any
+    batch: Any
     # stream() swaps the transport of the ApiClient it is given, so exec
     # calls get their own client and connect one at a time.
     exec_core: Any
@@ -121,6 +127,22 @@ class _Cluster:
         response = method(*args, _preload_content=False, **kwargs)
         data = getattr(response, "data", None)
         return json.loads(data) if data else {}
+
+    def list_all(
+        self, method: Callable[..., Any], namespace: str, **kwargs: Any
+    ) -> list[dict]:
+        """Return every item of a list call, across all of its pages."""
+        items: list[dict] = []
+        token: str | None = None
+        while True:
+            page_kwargs = {**kwargs, "limit": _LIST_PAGE_SIZE}
+            if token:
+                page_kwargs["_continue"] = token
+            page = self.call(method, namespace, **page_kwargs)
+            items.extend(page.get("items") or [])
+            token = (page.get("metadata") or {}).get("continue")
+            if not token:
+                return items
 
 
 def _status_of(exc: BaseException) -> int | None:
@@ -265,6 +287,7 @@ class KubernetesClient:
         return _Cluster(
             core=k8s.client.CoreV1Api(api_client),
             networking=k8s.client.NetworkingV1Api(api_client),
+            batch=k8s.client.BatchV1Api(api_client),
             exec_core=k8s.client.CoreV1Api(k8s.client.ApiClient(configuration)),
             stream=k8s.stream.stream,
             ws_timeout=self._websocket.WebSocketTimeoutException,
@@ -384,23 +407,12 @@ class KubernetesClient:
         selector = _pod.label_selector(labels)
         cluster = self._cluster(None, "list")
         namespace = self._namespace(cluster, None)
-        pods: list[dict] = []
-        token: str | None = None
         try:
-            while True:
-                kwargs: dict[str, Any] = {
-                    "label_selector": selector,
-                    "limit": _LIST_PAGE_SIZE,
-                }
-                if token:
-                    kwargs["_continue"] = token
-                page = cluster.call(
-                    cluster.core.list_namespaced_pod, namespace, **kwargs
-                )
-                pods.extend(page.get("items") or [])
-                token = (page.get("metadata") or {}).get("continue")
-                if not token:
-                    break
+            pods = cluster.list_all(
+                cluster.core.list_namespaced_pod,
+                namespace,
+                label_selector=selector,
+            )
         except Exception as exc:
             raise _classify(
                 exc, op="list", what=f"list pods in {namespace}"
@@ -430,6 +442,221 @@ class KubernetesClient:
                 )
             )
         return listings
+
+    # -- Jobs ---------------------------------------------------------------
+
+    def submit_job(self, spec: JobSpec) -> str:
+        """Create a ``batch/v1`` Job for *spec*; return ``<namespace>/<name>``.
+
+        With ``backend_options["job_id"]`` the submit is idempotent: when a
+        Job of that name already exists and was submitted with the same
+        spec, its id is returned and nothing new is created; a different
+        spec raises ``SandboxConfigurationError``.
+        """
+        name = _job.job_name(spec)
+        manifest = _job.job_manifest(name, spec)
+        options = spec.backend_options
+        cluster = self._cluster(options.get("context"), "submit_job")
+        namespace = self._namespace(cluster, options.get("namespace"))
+        job_id = f"{namespace}/{name}"
+        try:
+            if not spec.allow_internet:
+                self._ensure_deny_egress(cluster, namespace)
+            cluster.call(
+                cluster.batch.create_namespaced_job, namespace, manifest
+            )
+        except Exception as exc:
+            if _status_of(exc) != 409:
+                raise _classify(
+                    exc, op="submit_job", what=f"create job {job_id}"
+                ) from exc
+            self._check_same_job(cluster, namespace, name, manifest)
+        return job_id
+
+    @staticmethod
+    def _ensure_deny_egress(cluster: _Cluster, namespace: str) -> None:
+        """Create the namespace's deny-egress policy for jobs, once."""
+        try:
+            cluster.call(
+                cluster.networking.create_namespaced_network_policy,
+                namespace,
+                _job.deny_egress_policy(),
+            )
+        except Exception as exc:
+            if _status_of(exc) != 409:
+                raise
+
+    @staticmethod
+    def _check_same_job(
+        cluster: _Cluster, namespace: str, name: str, manifest: dict
+    ) -> None:
+        """Raise unless the existing Job was submitted with this spec."""
+        job_id = f"{namespace}/{name}"
+        try:
+            existing = cluster.call(
+                cluster.batch.read_namespaced_job, name, namespace
+            )
+        except Exception as exc:
+            raise _classify(
+                exc, op="submit_job", what=f"read job {job_id}"
+            ) from exc
+        key = _job.FINGERPRINT_ANNOTATION
+        stored = (
+            (existing.get("metadata") or {}).get("annotations") or {}
+        ).get(key)
+        if stored != manifest["metadata"]["annotations"][key]:
+            raise SandboxConfigurationError(
+                f"Kubernetes job {job_id} already exists with a different "
+                "spec; use another job_id, or submit the same spec to get "
+                "the existing job",
+                backend=_BACKEND,
+                op="submit_job",
+                context={"job_id": job_id},
+            )
+
+    def _job(self, job_id: str, op: str) -> tuple[_Cluster, str, str, Any]:
+        """Return the cluster, namespace, name and Job (``None`` if gone)."""
+        namespace, name = _job.parse_job_id(job_id)
+        cluster = self._cluster(None, op)
+        try:
+            job = cluster.call(
+                cluster.batch.read_namespaced_job, name, namespace
+            )
+        except Exception as exc:
+            if _status_of(exc) != 404:
+                raise _classify(exc, op=op, what=f"read job {job_id}") from exc
+            job = None
+        return cluster, namespace, name, job
+
+    @staticmethod
+    def _job_pods(cluster: _Cluster, namespace: str, name: str) -> list[dict]:
+        return cluster.list_all(
+            cluster.core.list_namespaced_pod,
+            namespace,
+            label_selector=(
+                f"{_pod.ID_LABEL}={name},{_pod.KIND_LABEL}={_job.JOB_KIND}"
+            ),
+        )
+
+    def _job_status(
+        self, cluster: _Cluster, namespace: str, name: str, job: dict, op: str
+    ) -> JobStatus:
+        job_id = f"{namespace}/{name}"
+        try:
+            pods = self._job_pods(cluster, namespace, name)
+            events: list[dict] = []
+            if not pods:
+                # No pod yet: the Job's own events say why (e.g. quota).
+                events = cluster.list_all(
+                    cluster.core.list_namespaced_event,
+                    namespace,
+                    field_selector=(
+                        f"involvedObject.kind=Job,"
+                        f"involvedObject.name={name},type=Warning"
+                    ),
+                )
+        except Exception as exc:
+            raise _classify(
+                exc, op=op, what=f"read the pods of job {job_id}"
+            ) from exc
+        return _job.job_status(job_id, job, pods, events)
+
+    @staticmethod
+    def _job_gone(job_id: str) -> JobStatus:
+        return JobStatus(
+            job_id=job_id,
+            state=JobState.UNKNOWN,
+            reason="job_not_found",
+            details={"backend": _BACKEND},
+        )
+
+    def job_status(self, job_id: str) -> JobStatus:
+        cluster, namespace, name, job = self._job(job_id, "job_status")
+        if job is None:
+            return self._job_gone(job_id)
+        return self._job_status(cluster, namespace, name, job, "job_status")
+
+    def job_logs(self, job_id: str, tail: int | None = None) -> str:
+        """Read the stdout/stderr of the job's pods, oldest task first.
+
+        The logs live with the pods: they are gone once the pods are (after
+        a cancel, or when ``ttl_seconds_after_finished`` removes the Job).
+        """
+        cluster, namespace, name, job = self._job(job_id, "job_logs")
+        if job is None:
+            raise SandboxNotFoundError(
+                f"Kubernetes job {job_id} no longer exists",
+                backend=_BACKEND,
+                op="job_logs",
+            )
+        if tail == 0:
+            return ""
+        kwargs: dict[str, Any] = {"container": _job.CONTAINER_NAME}
+        if tail:
+            kwargs["tail_lines"] = tail
+        lines: list[str] = []
+        try:
+            pods = _job.order_for_logs(self._job_pods(cluster, namespace, name))
+            for pod in pods:
+                try:
+                    response = cluster.core.read_namespaced_pod_log(
+                        pod["metadata"]["name"],
+                        namespace,
+                        _preload_content=False,
+                        **kwargs,
+                    )
+                except Exception as exc:
+                    # 400: the container has not started; 404: pod deleted.
+                    if _status_of(exc) in (400, 404):
+                        continue
+                    raise
+                text = (getattr(response, "data", b"") or b"").decode(
+                    errors="replace"
+                )
+                lines.extend(text.splitlines())
+        except Exception as exc:
+            raise _classify(
+                exc, op="job_logs", what=f"read the logs of job {job_id}"
+            ) from exc
+        if tail:
+            lines = lines[-tail:]
+        return "".join(f"{line}\n" for line in lines)
+
+    def cancel_job(self, job_id: str) -> JobStatus:
+        """Stop a pending or running job; a finished job is left as is.
+
+        The Job is suspended, which deletes its pods, and marked cancelled;
+        the Job object stays so the state remains readable.  The pods stop
+        asynchronously, so the returned status is ``running`` with
+        ``reason="cancelling"`` until they are gone; ``wait_job`` then
+        returns ``cancelled``.
+        """
+        cluster, namespace, name, job = self._job(job_id, "cancel_job")
+        if job is None:
+            return self._job_gone(job_id)
+        status = self._job_status(cluster, namespace, name, job, "cancel_job")
+        if status.done or status.reason in ("cancelling", "deleting"):
+            return status
+        try:
+            cluster.call(
+                cluster.batch.patch_namespaced_job,
+                name,
+                namespace,
+                _job.cancel_patch(),
+            )
+        except Exception as exc:
+            if _status_of(exc) == 404:
+                return self._job_gone(job_id)
+            raise _classify(
+                exc, op="cancel_job", what=f"cancel job {job_id}"
+            ) from exc
+        return JobStatus(
+            job_id=job_id,
+            state=JobState.RUNNING,
+            started_at=status.started_at,
+            reason="cancelling",
+            details=status.details,
+        )
 
 
 def _read_text(path: str) -> str | None:
