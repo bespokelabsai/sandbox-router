@@ -100,7 +100,6 @@ def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
             "us-east1": {"CPUS": 64},
             "us-west1": {"CPUS": 64},
         },
-        cancel_client_factory=lambda: rpc,
     )
     record = h.submit()
     assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"
@@ -110,10 +109,10 @@ def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
     [interface] = request.job.allocation_policy.network.network_interfaces
     assert interface.network == "global/networks/jobs"
     assert interface.subnetwork == "regions/us-east1/subnetworks/jobs"
-    # Observation and cancellation address the job in its recorded region.
+    # A later read addresses the job in its recorded region.
     jobs[record.resource_name].status.state = batch.JobStatus.State.RUNNING
-    h.service.cancel(h.principal, record.id)
-    assert rpc.cancel_job.call_args.kwargs["name"] == record.resource_name
+    rpc.get_job.reset_mock()
+    assert h.service.get(h.principal, record.id).state == "running"
     rpc.get_job.assert_called_with(name=record.resource_name)
 
 
