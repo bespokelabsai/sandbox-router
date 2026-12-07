@@ -457,7 +457,8 @@ calls take.
 | `events` | `list` | Optional: adds warning events to a create-timeout error |
 | `networkpolicies` (`networking.k8s.io`) | `create`, `delete` | Only for `network` modes `none` and `allowlist` |
 
-**Not supported.** Snapshots, `set_network()`, and domain allow-lists.
+**Not supported.** Snapshots (taking, listing or deleting them), `suspend()`
+and `wake()`, `set_network()`, and domain allow-lists.
 
 ### Building from a Dockerfile on Kubernetes
 
@@ -640,7 +641,7 @@ Novita's reattachment limitations are covered in the
 [Novita section](#novita-code-interpreter).
 
 | Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | boxd | Maritime | Kubernetes |
-|---|---|---|---|---|---|---|---|---|---|---|---| --- |---|
+|---|---|---|---|---|---|---|---|---|---|---|---| --- | --- |
 | `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter | Interpreter | Interpreter |
 | `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell | Shell | Shell |
 | `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | File API | `find` / `ls` |
@@ -649,6 +650,9 @@ Novita's reattachment limitations are covered in the
 | `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
 | `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
 | `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) | No |
+| `snapshot(kind=)` | No | No | No | No | No | filesystem, memory | No | No | No | No | No | No | No |
+| `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
+| `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | No | No | No |
 | `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | In-cluster BuildKit build |
 | `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
 | Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
@@ -677,7 +681,10 @@ the returned `Authorization` header, which carries the Tensorlake API key
 (read from `TENSORLAKE_API_KEY`), unless the sandbox was created with
 `backend_options={"allow_unauthenticated_access": True}`; port 9501 is
 reserved and cannot be exposed. Its `read_file` converts text stdout to bytes;
-use `download_file` for binary data. Tensorlake sandboxes have no labels, so `list_sandboxes`
+use `download_file` for binary data. Tensorlake `snapshot()` waits until the snapshot is durable
+and can be asked for a memory snapshot; see
+[Snapshots](SDK_REFERENCE.md#snapshots). Tensorlake suspends only sandboxes
+created with `backend_options={"name": ...}`. Tensorlake sandboxes have no labels, so `list_sandboxes`
 accepts only `{"name": ...}`; see
 [Listing sandboxes by label](SDK_REFERENCE.md#listing-sandboxes-by-label). Modal is the
 only backend that groups sandboxes into apps; see

@@ -18,6 +18,7 @@ from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 ExternalFunctions: TypeAlias = Mapping[str, Callable[..., Any]]
 
 NetworkMode = Literal["public", "none", "allowlist"]
+SnapshotKind = Literal["filesystem", "memory"]
 
 
 def _as_tuple(value: object) -> tuple[str, ...]:
@@ -242,11 +243,19 @@ class FileInfo:
 
 @dataclass
 class SnapshotInfo:
-    """Reference to a saved sandbox snapshot."""
+    """Reference to a saved sandbox snapshot.
+
+    ``kind`` is ``"filesystem"`` or ``"memory"`` and ``state`` the provider's
+    raw state string, where the provider reports them.  ``details`` carries
+    provider-specific facts such as the snapshot's size.
+    """
 
     snapshot_id: str
     backend: str
     created_at: str | None = None
+    kind: str | None = None
+    state: str | None = None
+    details: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass

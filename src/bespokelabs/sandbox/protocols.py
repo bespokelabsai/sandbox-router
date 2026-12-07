@@ -134,6 +134,24 @@ class SandboxListingBackend(Protocol):
 
 
 @runtime_checkable
+class SandboxSnapshotBackend(Protocol):
+    """A backend client that can list and delete its saved snapshots.
+
+    ``list_snapshots`` returns every snapshot the credentials can see, in
+    any state, or raises: a partial list is never returned.
+    ``delete_snapshot`` succeeds when the snapshot is already gone.
+    ``SandboxClient`` raises ``FeatureNotSupportedError`` for either on a
+    backend client without it.
+    """
+
+    def list_snapshots(self) -> list[SnapshotInfo]:
+        ...
+
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        ...
+
+
+@runtime_checkable
 class SandboxAppBackend(Protocol):
     """A backend client whose sandboxes are grouped into named apps (Modal).
 

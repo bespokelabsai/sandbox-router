@@ -961,6 +961,21 @@ class SandboxApiTests(_KubernetesTest):
             resumed.execute_command("echo again").stdout, "again\n"
         )
 
+    def test_snapshots_and_suspend_are_not_supported(self) -> None:
+        client = SandboxClient("kubernetes")
+        sb = client.create()
+
+        for call in (
+            sb.snapshot,
+            lambda: sb.snapshot(kind="filesystem"),
+            sb.suspend,
+            sb.wake,
+            client.list_snapshots,
+            lambda: client.delete_snapshot("snap-1"),
+        ):
+            with self.assertRaises(FeatureNotSupportedError):
+                call()
+
 
 if __name__ == "__main__":
     unittest.main()
