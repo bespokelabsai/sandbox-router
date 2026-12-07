@@ -20,7 +20,7 @@ from bespokelabs.sandbox.jobs.models import (
 )
 from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.types import JobState
-from tests.test_hosted_jobs import Harness
+from tests.test_hosted_jobs import Harness, regional
 
 batch = pytest.importorskip("google.cloud.batch_v1")
 
@@ -89,6 +89,32 @@ def test_real_public_client_receives_reserved_name_and_reports_actual_ownership(
     assert result["state"] == "succeeded" and result["exit_code"] == 0
     h.submit()
     rpc.create_job.assert_called_once()
+
+
+def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
+    h, rpc, jobs = sdk_harness
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+        cancel_client_factory=lambda: rpc,
+    )
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"
+    request = rpc.create_job.call_args.kwargs["request"]
+    assert request.parent == "projects/example-project/locations/us-east1"
+    assert f"{request.parent}/jobs/{request.job_id}" == record.resource_name
+    [interface] = request.job.allocation_policy.network.network_interfaces
+    assert interface.network == "global/networks/jobs"
+    assert interface.subnetwork == "regions/us-east1/subnetworks/jobs"
+    # Observation and cancellation address the job in its recorded region.
+    jobs[record.resource_name].status.state = batch.JobStatus.State.RUNNING
+    h.service.cancel(h.principal, record.id)
+    assert rpc.cancel_job.call_args.kwargs["name"] == record.resource_name
+    rpc.get_job.assert_called_with(name=record.resource_name)
 
 
 def test_real_batch_request_carries_the_new_options(sdk_harness):

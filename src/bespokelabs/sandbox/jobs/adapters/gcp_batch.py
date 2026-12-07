@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 import re
-from dataclasses import replace
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Callable
 
+from bespokelabs.sandbox.backends import gcp_batch_placement
 from bespokelabs.sandbox.backends.gcp_batch import (
     secret_env_vars,
     secret_project,
@@ -33,6 +36,7 @@ from ..models import (
     HostedJob,
     JobBinding,
     JobObservation,
+    JobPlacement,
     OwnershipConflict,
     ProviderMissing,
     bounded_log_text,
@@ -43,9 +47,46 @@ OWNERSHIP_LABEL = "hosted-job-owner"
 _RESERVED_OPTIONS = {"project", "region", "job_id", "job_id_prefix"}
 # Empty/partial pages may carry continuation tokens without making progress.
 _MAX_LOG_PAGES = 20
+_MAX_REGIONS = 32
+_REGION_RE = re.compile(r"[a-zA-Z0-9_.:-]+")
+
+
+@dataclass(frozen=True)
+class RegionCandidate:
+    """One region a binding may run jobs in, with its VM network if it has one."""
+
+    region: str
+    network: str | None = None
+    subnetwork: str | None = None
+
+
+def _quota(value: object) -> dict[str, float] | None:
+    """Copy a quota requirement, or return ``None`` when it is not one."""
+    if not isinstance(value, Mapping) or len(value) > _MAX_REGIONS:
+        return None
+    for metric, amount in value.items():
+        if (
+            not isinstance(metric, str)
+            or not re.fullmatch(r"[A-Za-z0-9_]{1,128}", metric)
+            or isinstance(amount, bool)
+            or not isinstance(amount, (int, float))
+            or not math.isfinite(amount)
+            or amount < 0
+        ):
+            return None
+    return dict(value)
 
 
 class GcpBatchHostedAdapter:
+    """Hosted adapter for one binding.
+
+    With ``regions`` the binding places each job in one of several regions:
+    the first, in order, with ``region_quota`` free according to the Compute
+    client from ``quota_client_factory``, else the first candidate. The first
+    candidate must be ``binding.region``. Like the binding itself, the
+    candidates of a binding version must not change while its jobs exist: a
+    job recorded in a region that is no longer listed fails closed.
+    """
 
     def __init__(
         self,
@@ -54,38 +95,102 @@ class GcpBatchHostedAdapter:
         *,
         cancel_client_factory: Callable[[], object] | None = None,
         logging_client_factory: Callable[[], object] | None = None,
+        regions: Sequence[RegionCandidate] = (),
+        region_quota: Mapping[str, float] | None = None,
+        quota_client_factory: Callable[[], object] | None = None,
     ) -> None:
         if binding.backend != "gcp_batch" or not all(
-            re.fullmatch(r"[a-zA-Z0-9_.:-]+", part)
+            _REGION_RE.fullmatch(part)
             for part in (binding.project, binding.region)
         ):
             raise ValueError("Invalid Cloud Batch binding")
         if not callable(client_factory):
             raise ValueError("An explicit bound client factory is required")
+        candidates = tuple(regions)
+        names = [c.region for c in candidates if isinstance(c, RegionCandidate)]
+        if (
+            len(names) != len(candidates)
+            or len(set(names)) != len(names)
+            or len(names) > _MAX_REGIONS
+            or (names and names[0] != binding.region)
+            or not all(
+                isinstance(c.region, str)
+                and _REGION_RE.fullmatch(c.region)
+                and all(
+                    value is None
+                    or (
+                        isinstance(value, str)
+                        and 0 < len(value) <= 1024
+                        and not re.search(r"\s", value)
+                    )
+                    for value in (c.network, c.subnetwork)
+                )
+                for c in candidates
+            )
+        ):
+            raise ValueError("Invalid Cloud Batch binding regions")
+        if region_quota is not None and (
+            _quota(region_quota) is None or not callable(quota_client_factory)
+        ):
+            raise ValueError(
+                "A region quota needs metric amounts and a bound quota factory"
+            )
         self.binding = binding
         self._factory = client_factory
         # Separate explicit public SDK handle: never inspect a native client's
         # private attributes or call its delete-capable cancel_job wrapper.
         self._cancel_factory = cancel_client_factory
         self._logging_factory = logging_client_factory
+        self._candidates = {c.region: c for c in candidates}
+        self._region_quota = _quota(region_quota) or {}
+        self._quota_factory = quota_client_factory
 
-    def resource_name(self, binding: JobBinding, token: str) -> str:
-        if binding != self.binding or not re.fullmatch(
-            r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?", token
+    def resource_name(
+        self, binding: JobBinding, token: str, region: str | None = None
+    ) -> str:
+        region = binding.region if region is None else region
+        if (
+            binding != self.binding
+            or (region != binding.region and region not in self._candidates)
+            or not re.fullmatch(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?", token)
         ):
             raise OwnershipConflict()
-        return f"projects/{binding.project}/locations/{binding.region}/jobs/{token}"
+        return f"projects/{binding.project}/locations/{region}/jobs/{token}"
 
     def _check_record(self, record: HostedJob) -> None:
         if (
             record.binding != self.binding
             or record.resource_name
             != self.resource_name(
-                self.binding, record.resource_name.rsplit("/", 1)[-1]
+                self.binding,
+                record.resource_name.rsplit("/", 1)[-1],
+                record.region,
             )
             or not re.fullmatch(r"[a-f0-9]{32}", record.ownership_marker)
         ):
             raise OwnershipConflict()
+
+    def _requested(self, spec: JobSpec) -> tuple[list[str], dict[str, float]]:
+        """Return the regions and quota a request asks for, within the binding's."""
+        allowed = list(self._candidates) or [self.binding.region]
+        regions = spec.backend_options.get("regions")
+        if regions is None:
+            regions = allowed
+        elif (
+            not isinstance(regions, list)
+            or not regions
+            or len(set(map(str, regions))) != len(regions)
+            or not all(region in allowed for region in regions)
+        ):
+            # A request narrows or reorders the candidates; it never adds one.
+            raise ValueError("Hosted regions are limited to the binding's")
+        quota = spec.backend_options.get("region_quota")
+        if quota is None:
+            return list(regions), dict(self._region_quota)
+        quota = _quota(quota)
+        if quota is None:
+            raise ValueError("Invalid Cloud Batch region quota")
+        return list(regions), quota
 
     def validate(self, spec: JobSpec, binding: JobBinding) -> None:
         """Validate hosted routing purely, before reserving an operation key."""
@@ -93,6 +198,7 @@ class GcpBatchHostedAdapter:
             raise OwnershipConflict()
         if _RESERVED_OPTIONS.intersection(spec.backend_options):
             raise ValueError("Hosted resource routing is server-controlled")
+        self._requested(spec)
         try:
             # Pure checks of the option values; never echo them to a caller.
             validate_options(spec)
@@ -118,15 +224,59 @@ class GcpBatchHostedAdapter:
                     "Hosted ownership labels are server-controlled"
                 )
 
+    def place(self, record: HostedJob, spec: JobSpec) -> JobPlacement | None:
+        self._check_record(record)
+        if not self._candidates:
+            return None
+        regions, quota = self._requested(spec)
+        region, probed, unreadable, has_capacity = regions[0], 0, 0, True
+        if quota and len(regions) > 1:
+            probed = len(regions)
+            try:
+                if self._quota_factory is None:
+                    raise RuntimeError("No bound quota factory")
+                quotas = gcp_batch_placement.probe_region_quotas(
+                    self.binding.project,
+                    regions,
+                    client_factory=self._quota_factory,
+                )
+                choice = gcp_batch_placement.select_region(quotas, quota)
+                region, has_capacity = choice.region, choice.has_capacity
+                unreadable = sum(q.available is None for q in quotas)
+            except Exception:
+                # A probe that cannot run must not fail the submit: the job
+                # queues in the first candidate, and the caller is told why.
+                unreadable, has_capacity = probed, False
+        return JobPlacement(
+            region,
+            self.resource_name(
+                self.binding, record.resource_name.rsplit("/", 1)[-1], region
+            ),
+            probed,
+            unreadable,
+            has_capacity,
+        )
+
     def submit(self, record: HostedJob, spec: JobSpec) -> str:
         self._check_record(record)
         # Revalidation after dispatch authorization fails closed if policy
         # changed. It must never reset the consumed authorization for retry.
         self.validate(spec, record.binding)
         options = copy.deepcopy(spec.backend_options)
+        # The region was chosen before dispatch; the native client must not
+        # choose again from the request's candidates.
+        options.pop("regions", None)
+        options.pop("region_quota", None)
+        region = record.region or self.binding.region
+        candidate = self._candidates.get(region)
+        for key in ("network", "subnetwork"):
+            # A subnetwork is regional, so the binding's value for the chosen
+            # region replaces whatever the request named.
+            if candidate is not None and getattr(candidate, key) is not None:
+                options[key] = getattr(candidate, key)
         options.update(
             project=self.binding.project,
-            region=self.binding.region,
+            region=region,
             job_id=record.resource_name.rsplit("/", 1)[-1],
         )
         runtime_spec = replace(
