@@ -1165,6 +1165,10 @@ class ControlPlane:
         self, principal: Principal, sandbox_id: str, kind: str | None = None
     ) -> dict:
         """Save the sandbox's state and return the provider's snapshot info."""
+        self.require(principal, "sandboxes:snapshot")
+        # Read before the provider call: nothing between the snapshot and its
+        # ownership record can then fail without naming the snapshot.
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
         snapshot = self._call_runtime(
             principal,
             sandbox_id,
@@ -1173,7 +1177,6 @@ class ControlPlane:
             method="snapshot",
             args=() if kind is None else (kind,),
         )
-        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
         # Ownership is what later lets this organization, and no other,
         # create a sandbox from the snapshot.
         try:

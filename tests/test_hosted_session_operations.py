@@ -426,6 +426,27 @@ def test_a_snapshot_that_cannot_be_recorded_is_named_in_the_error(hosted):
         "cleanup_status": "unknown",
     }
     assert "secret-detail" not in response.text
+    # A store that fails on every call after the snapshot still names it.
+    real_get = service.store.get_sandbox
+    runtime = hosted[3][0]
+    runtime.calls.clear()
+
+    def get_until_snapshot(*args):
+        if ("snapshot", None) in runtime.calls:
+            raise RuntimeError("database down")
+        return real_get(*args)
+
+    with (
+        mock.patch.object(service.store, "get_sandbox", get_until_snapshot),
+        mock.patch.object(
+            service.store, "record_snapshot", side_effect=RuntimeError("down")
+        ),
+    ):
+        again = client.post(
+            f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+        )
+    assert again.status_code == 502
+    assert again.json()["detail"]["context"]["provider_resource_id"] == "snap-1"
     # Unrecorded, so nobody can create from it until an operator records it.
     assert create_from(hosted, "snap-1").status_code == 404
     assert client.get("/v1/snapshots", headers=auth(key)).json() == {
