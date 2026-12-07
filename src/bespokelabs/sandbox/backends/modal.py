@@ -17,15 +17,22 @@ from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     ErrorOutcome,
     FeatureNotSupportedError,
+    SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
+    SandboxQuotaError,
+    SandboxRateLimitError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
     AppListing,
     AppStopResult,
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     NetworkPolicy,
@@ -46,19 +53,92 @@ DEFAULT_APP_TIMEOUT_SECS = 30.0
 _APP_ID_RE = re.compile(r"ap-[a-zA-Z0-9]{22}")
 
 
+def _classify_modal_error(
+    exc: Exception, *, op: str, default_msg: str
+) -> SandboxError:
+    """Translate Modal SDK exceptions into the public error taxonomy."""
+    if isinstance(exc, SandboxError):
+        return exc
+    name = type(exc).__name__
+    lower = str(exc).lower()
+    common: dict[str, Any] = {"backend": "modal", "op": op}
+    if (
+        name in {"AuthError", "PermissionDeniedError"}
+        or "unauthenticated" in lower
+        or "unauthorized" in lower
+        or "forbidden" in lower
+        or "permission denied" in lower
+        or "insufficient permission" in lower
+        or "insufficient privilege" in lower
+        or "token missing" in lower
+        or "invalid token" in lower
+    ):
+        return SandboxAuthenticationError(default_msg, **common)
+    if name == "NotFoundError" or "not found" in lower:
+        return SandboxNotFoundError(default_msg, **common)
+    if (
+        name in {"RateLimitError", "TooManyRequestsError"}
+        or "rate limit" in lower
+        or "too many requests" in lower
+        or "429" in lower
+    ):
+        return SandboxRateLimitError(default_msg, **common)
+    if (
+        name in {"QuotaExceededError", "BillingError"}
+        or "quota" in lower
+        or "billing" in lower
+        or "spending limit" in lower
+        or "account limit" in lower
+    ):
+        return SandboxQuotaError(default_msg, **common)
+    if (
+        name in {"ResourceExhaustedError", "CapacityError"}
+        or "capacity" in lower
+        or "no gpu" in lower
+        or "insufficient capacity" in lower
+        or "insufficient gpu" in lower
+        or "insufficient resources" in lower
+        or "resource exhausted" in lower
+    ):
+        return SandboxCapacityError(default_msg, **common)
+    if (
+        isinstance(exc, TimeoutError)
+        or name in {"TimeoutError", "DeadlineExceededError"}
+        or "timed out" in lower
+        or "deadline exceeded" in lower
+    ):
+        return SandboxTimeoutError(default_msg, **common)
+    if (
+        isinstance(exc, ConnectionError)
+        or name in {"ConnectionError", "ServiceError", "InternalError"}
+        or "connection" in lower
+        or "503" in lower
+        or "502" in lower
+    ):
+        return SandboxConnectionError(default_msg, **common)
+    if op in ("create", "resume"):
+        return SandboxCreationError(default_msg, **common)
+    return SandboxExecutionError(default_msg, **common)
+
+
 class ModalClient:
     """Factory for Modal sandboxes."""
 
-    supports_dockerfile = True
-    network_modes = frozenset({"public", "none", "allowlist"})
     # cidr_allowlist is the deprecated name of outbound_cidr_allowlist.
-    network_option_keys = frozenset(
-        {
-            "block_network",
-            "outbound_cidr_allowlist",
-            "outbound_domain_allowlist",
-            "cidr_allowlist",
-        }
+    capabilities = BackendCapabilities(
+        dockerfile=True,
+        network_modes=frozenset({"public", "none", "allowlist"}),
+        network_option_keys=frozenset(
+            {
+                "block_network",
+                "outbound_cidr_allowlist",
+                "outbound_domain_allowlist",
+                "cidr_allowlist",
+            }
+        ),
+        expose_port=True,
+        resource_usage=True,
+        image_based=True,
     )
 
     def __init__(self) -> None:
@@ -112,8 +192,10 @@ class ModalClient:
         except FeatureNotSupportedError:
             raise
         except Exception as exc:
-            raise SandboxCreationError(
-                f"Failed to create Modal sandbox: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="create",
+                default_msg=f"Failed to create Modal sandbox: {exc}",
             ) from exc
 
         return ModalSession(sandbox=sandbox)
@@ -166,8 +248,8 @@ class ModalClient:
         except SandboxExecutionError:
             raise
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal list failed: {exc}", backend="modal", op="list"
+            raise _classify_modal_error(
+                exc, op="list", default_msg=f"Modal list failed: {exc}"
             ) from exc
         return listings
 
@@ -249,8 +331,12 @@ class ModalClient:
         try:
             sandbox = self._modal.Sandbox.from_id(data["sandbox_id"])
         except Exception as exc:
-            raise SandboxCreationError(
-                f"Cannot resume Modal sandbox '{data.get('sandbox_id')}': {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="resume",
+                default_msg=(
+                    f"Cannot resume Modal sandbox '{data.get('sandbox_id')}': {exc}"
+                ),
             ) from exc
         return ModalSession(sandbox=sandbox)
 
@@ -570,8 +656,10 @@ class ModalSession:
                 exit_code=process.returncode or 0,
             )
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal code execution failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="execute_code",
+                default_msg=f"Modal code execution failed: {exc}",
             ) from exc
 
     def execute_command(
@@ -591,8 +679,10 @@ class ModalSession:
                 exit_code=process.returncode or 0,
             )
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal command execution failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="execute_command",
+                default_msg=f"Modal command execution failed: {exc}",
             ) from exc
 
     def list_files(self, path: str = "/") -> list[FileInfo]:
@@ -610,8 +700,10 @@ class ModalSession:
                 for e in entries
             ]
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal list_files failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="list_files",
+                default_msg=f"Modal list_files failed: {exc}",
             ) from exc
 
     def read_file(self, path: str) -> bytes:
@@ -619,8 +711,10 @@ class ModalSession:
             with self._sandbox.open(path, "rb") as f:
                 return f.read()
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal read_file failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="read_file",
+                default_msg=f"Modal read_file failed: {exc}",
             ) from exc
 
     def write_file(self, path: str, content: bytes | str) -> None:
@@ -629,8 +723,10 @@ class ModalSession:
             with self._sandbox.open(path, "wb") as f:
                 f.write(data)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal write_file failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="write_file",
+                default_msg=f"Modal write_file failed: {exc}",
             ) from exc
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
@@ -639,8 +735,10 @@ class ModalSession:
             with self._sandbox.open(remote_path, "wb") as f:
                 f.write(data)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal upload_file failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="upload_file",
+                default_msg=f"Modal upload_file failed: {exc}",
             ) from exc
 
     def download_file(self, remote_path: str, local_path: str) -> None:
@@ -649,8 +747,10 @@ class ModalSession:
                 data = f.read()
             pathlib.Path(local_path).write_bytes(data)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal download_file failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="download_file",
+                default_msg=f"Modal download_file failed: {exc}",
             ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:
@@ -658,8 +758,10 @@ class ModalSession:
         try:
             tunnels = self._sandbox.tunnels()
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal tunnel lookup failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="expose_port",
+                default_msg=f"Modal tunnel lookup failed: {exc}",
             ) from exc
         url = _tunnel_url(tunnels, port)
         if url is None:
@@ -699,8 +801,10 @@ class ModalSession:
         try:
             setter(**kwargs)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal set_network failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="set_network",
+                default_msg=f"Modal set_network failed: {exc}",
             ) from exc
 
     def snapshot(self) -> SnapshotInfo:
@@ -711,8 +815,10 @@ class ModalSession:
                 backend="modal",
             )
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Modal snapshot failed: {exc}"
+            raise _classify_modal_error(
+                exc,
+                op="snapshot",
+                default_msg=f"Modal snapshot failed: {exc}",
             ) from exc
 
     def session_state(self) -> dict:

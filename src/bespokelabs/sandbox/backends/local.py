@@ -21,6 +21,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     FileInfo,
     SandboxConfig,
     SandboxResult,
@@ -30,6 +31,8 @@ from bespokelabs.sandbox.types import (
 
 class LocalClient:
     """Factory for local subprocess sandboxes. Stateless — nothing to connect to."""
+
+    capabilities = BackendCapabilities(cpu_limits=False)
 
     def create(self, config: SandboxConfig) -> LocalSession:
         try:

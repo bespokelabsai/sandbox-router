@@ -88,14 +88,18 @@ from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
     SandboxConnectionError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxQuotaError,
+    SandboxRateLimitError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     JobSpec,
     JobState,
     JobStatus,
@@ -659,12 +663,32 @@ def _classify(exc: Exception, op: str) -> SandboxError:
         return SandboxTimeoutError(
             f"Google Cloud Batch {op} timed out: {exc}", **common
         )
+    if name == "TooManyRequests":
+        return SandboxRateLimitError(
+            f"Google Cloud Batch {op} was rate limited: {exc}", **common
+        )
+    if name == "ResourceExhausted":
+        lower = str(exc).lower()
+        if "rate" in lower or "too many" in lower:
+            return SandboxRateLimitError(
+                f"Google Cloud Batch {op} was rate limited: {exc}", **common
+            )
+        if (
+            "stockout" in lower
+            or "capacity" in lower
+            or "does not have enough resources" in lower
+        ):
+            return SandboxCapacityError(
+                f"Google Cloud Batch {op} has no available capacity: {exc}",
+                **common,
+            )
+        return SandboxQuotaError(
+            f"Google Cloud Batch {op} exceeded quota: {exc}", **common
+        )
     if name in {
         "ServiceUnavailable",
         "InternalServerError",
         "BadGateway",
-        "TooManyRequests",
-        "ResourceExhausted",
         "Aborted",
         "RetryError",
     } or isinstance(exc, ConnectionError):
@@ -713,6 +737,11 @@ class GcpBatchClient:
 
     #: Interactive sandboxes are not available on this backend.
     supports_sessions = False
+    capabilities = BackendCapabilities(
+        commands=False,
+        sessions=False,
+        directory_transfer=False,
+    )
 
     def __init__(self) -> None:
         try:

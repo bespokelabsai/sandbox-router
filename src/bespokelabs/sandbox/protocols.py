@@ -7,13 +7,17 @@ from typing import Any, Protocol, runtime_checkable
 from bespokelabs.sandbox.types import (
     AppListing,
     AppStopResult,
+    BackendCapabilities,
+    ExposedPort,
     FileInfo,
     JobSpec,
     JobStatus,
+    NetworkPolicy,
     SandboxConfig,
     SandboxListing,
     SandboxResult,
     SnapshotInfo,
+    SnapshotKind,
 )
 
 
@@ -59,7 +63,7 @@ class SandboxBackendSession(Protocol):
     def download_file(self, remote_path: str, local_path: str) -> None:
         ...
 
-    def snapshot(self) -> SnapshotInfo:
+    def snapshot(self, kind: SnapshotKind = "filesystem") -> SnapshotInfo:
         ...
 
     def session_state(self) -> dict:
@@ -83,10 +87,105 @@ class SandboxBackendClient(Protocol):
     raise FeatureNotSupportedError from both methods.
     """
 
+    capabilities: BackendCapabilities
+
     def create(self, config: SandboxConfig) -> SandboxBackendSession:
         ...
 
     def resume(self, data: dict) -> SandboxBackendSession:
+        ...
+
+
+def _bool_attr(obj: object, name: str, default: bool) -> bool:
+    val = getattr(obj, name, default)
+    if default:
+        return val is not False
+    return bool(val)
+
+
+def _set_attr(obj: object, name: str) -> frozenset[str]:
+    val = getattr(obj, name, None)
+    if isinstance(val, (frozenset, set, list, tuple)):
+        return frozenset(val)
+    return frozenset()
+
+
+_LEGACY_IMAGE_BACKENDS = frozenset(
+    {"docker", "daytona", "modal", "tensorlake", "kubernetes"}
+)
+_LEGACY_RESOURCE_USAGE_BACKENDS = frozenset(
+    {
+        "docker",
+        "daytona",
+        "e2b",
+        "modal",
+        "runpod",
+        "tensorlake",
+        "boxd",
+        "kubernetes",
+        "maritime",
+    }
+)
+
+
+def get_backend_capabilities(
+    client: object, *, backend: str | None = None
+) -> BackendCapabilities:
+    """Return the :class:`BackendCapabilities` for a backend client or class.
+
+    Reads ``client.capabilities`` when it is a :class:`BackendCapabilities`
+    instance, and falls back to legacy class/instance attributes
+    (``supports_commands``, ``supports_cpu_limits``, ``supports_dockerfile``,
+    ``supports_sessions``, ``supports_directory_transfer``,
+    ``network_modes``, ``network_option_keys``, ``snapshot_kinds``) for
+    third-party custom backends and test doubles.
+    """
+    if client is None:
+        return BackendCapabilities()
+    caps = getattr(client, "capabilities", None)
+    if isinstance(caps, BackendCapabilities):
+        return caps
+    normalized = backend.lower().strip() if isinstance(backend, str) else None
+    return BackendCapabilities(
+        commands=_bool_attr(client, "supports_commands", True),
+        cpu_limits=_bool_attr(client, "supports_cpu_limits", True),
+        dockerfile=_bool_attr(client, "supports_dockerfile", False),
+        sessions=_bool_attr(client, "supports_sessions", True),
+        directory_transfer=_bool_attr(
+            client, "supports_directory_transfer", True
+        ),
+        network_modes=_set_attr(client, "network_modes"),
+        network_option_keys=_set_attr(client, "network_option_keys"),
+        snapshot_kinds=_set_attr(client, "snapshot_kinds"),
+        resource_usage=normalized in _LEGACY_RESOURCE_USAGE_BACKENDS,
+        image_based=normalized in _LEGACY_IMAGE_BACKENDS,
+    )
+
+
+@runtime_checkable
+class SandboxPortBackend(Protocol):
+    """A live sandbox session that can expose a port to the outside."""
+
+    def expose_port(self, port: int) -> ExposedPort:
+        ...
+
+
+@runtime_checkable
+class SandboxNetworkBackend(Protocol):
+    """A live sandbox session whose outbound network policy can be updated."""
+
+    def set_network(self, policy: NetworkPolicy) -> None:
+        ...
+
+
+@runtime_checkable
+class SandboxSuspendBackend(Protocol):
+    """A live sandbox session that can be suspended and woken."""
+
+    def suspend(self) -> None:
+        ...
+
+    def wake(self) -> None:
         ...
 
 

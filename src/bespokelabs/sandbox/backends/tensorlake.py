@@ -27,6 +27,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     SandboxConfig,
@@ -275,8 +276,15 @@ class TensorlakeClient:
         self._connect_lock = threading.Lock()
 
     # "none" is enforced through the derived allow_internet flag.
-    network_modes = frozenset({"public", "none"})
-    network_option_keys = frozenset({"allow_internet_access"})
+    capabilities = BackendCapabilities(
+        network_modes=frozenset({"public", "none"}),
+        network_option_keys=frozenset({"allow_internet_access"}),
+        snapshot_kinds=frozenset({"filesystem", "memory"}),
+        expose_port=True,
+        suspend_wake=True,
+        resource_usage=True,
+        image_based=True,
+    )
 
     def _ensure_client(self) -> object:
         if self._client is None:
