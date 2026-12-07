@@ -35,6 +35,13 @@ from bespokelabs.sandbox.control_plane.models import (
     RetentionPolicy,
     SandboxRecord,
 )
+from bespokelabs.sandbox.control_plane.policy import (
+    normalized_policy_values,
+    policy_from_row,
+    policy_violation,
+    spend_window_starts,
+    sum_amounts,
+)
 from bespokelabs.sandbox.control_plane.reconciliation import (
     ProviderObservation,
     normalize_observation,
@@ -893,7 +900,7 @@ class SQLiteStore:
             ).fetchone()
         if row is None:
             return OrganizationPolicy(organization_id=organization_id)
-        return self._policy_from_row(row)
+        return policy_from_row(row)
 
     def set_policy(
         self,
@@ -909,16 +916,8 @@ class SQLiteStore:
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
         updated_at = timestamp or _now()
-        backend_values = (
-            tuple(sorted(set(allowed_backends)))
-            if allowed_backends is not None
-            else None
-        )
-        gpu_values = (
-            tuple(sorted(set(allowed_gpu_types)))
-            if allowed_gpu_types is not None
-            else None
-        )
+        backend_values = normalized_policy_values(allowed_backends)
+        gpu_values = normalized_policy_values(allowed_gpu_types)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             connection.execute(
@@ -962,12 +961,8 @@ class SQLiteStore:
     def policy_summary(
         self, organization_id: str, *, timestamp: str | None = None
     ) -> dict:
-        when = datetime.fromisoformat(timestamp or _now()).astimezone(
-            timezone.utc
-        )
+        when, hour_start, day_start = spend_window_starts(timestamp or _now())
         policy = self.get_policy(organization_id)
-        hour_start = when - timedelta(hours=1)
-        day_start = when.replace(hour=0, minute=0, second=0, microsecond=0)
         with self._connect() as connection:
             active = connection.execute(
                 """SELECT COUNT(*) FROM sandboxes WHERE organization_id=?
@@ -3423,29 +3418,6 @@ class SQLiteStore:
             labels=json.loads(row["labels_json"]),
         )
 
-    @staticmethod
-    def _policy_from_row(row: sqlite3.Row) -> OrganizationPolicy:
-        return OrganizationPolicy(
-            organization_id=row["organization_id"],
-            max_concurrent_sandboxes=row["max_concurrent_sandboxes"],
-            hourly_spend_limit_usd=row["hourly_spend_limit_usd"],
-            daily_spend_limit_usd=row["daily_spend_limit_usd"],
-            allowed_backends=(
-                tuple(json.loads(row["allowed_backends_json"]))
-                if row["allowed_backends_json"] is not None
-                else None
-            ),
-            allowed_gpu_types=(
-                tuple(json.loads(row["allowed_gpu_types_json"]))
-                if row["allowed_gpu_types_json"] is not None
-                else None
-            ),
-            max_sandbox_lifetime_secs=row["max_sandbox_lifetime_secs"],
-            version=row["version"],
-            updated_at=row["updated_at"],
-            updated_by_api_key_id=row["updated_by_api_key_id"],
-        )
-
     def _policy_violation(
         self,
         connection: sqlite3.Connection,
@@ -3462,84 +3434,21 @@ class SQLiteStore:
         ).fetchone()
         if row is None:
             return None
-        policy = self._policy_from_row(row)
-        if policy.allowed_backends is not None and backend not in set(
-            policy.allowed_backends
-        ):
-            return PolicyDeniedError(
-                f"Backend {backend} is not allowed by organization policy.",
-                policy="allowed_backends",
-                current=backend,
-                limit=",".join(policy.allowed_backends),
-            )
-        if (
-            gpu is not None
-            and policy.allowed_gpu_types is not None
-            and str(gpu) not in set(policy.allowed_gpu_types)
-        ):
-            return PolicyDeniedError(
-                f"GPU type {gpu} is not allowed by organization policy.",
-                policy="allowed_gpu_types",
-                current=str(gpu),
-                limit=",".join(policy.allowed_gpu_types),
-            )
-        if policy.max_sandbox_lifetime_secs is not None:
-            if requested_timeout_secs is None:
-                return PolicyDeniedError(
-                    "A sandbox lifetime is required by organization policy.",
-                    policy="max_sandbox_lifetime_secs",
-                    limit=policy.max_sandbox_lifetime_secs,
-                )
-            if int(requested_timeout_secs) > policy.max_sandbox_lifetime_secs:
-                return PolicyDeniedError(
-                    "Requested sandbox lifetime exceeds organization policy.",
-                    policy="max_sandbox_lifetime_secs",
-                    current=int(requested_timeout_secs),
-                    limit=policy.max_sandbox_lifetime_secs,
-                )
-        if policy.max_concurrent_sandboxes is not None:
-            active = connection.execute(
+        return policy_violation(
+            policy_from_row(row),
+            backend=backend,
+            gpu=gpu,
+            requested_timeout_secs=requested_timeout_secs,
+            timestamp=timestamp,
+            count_active=lambda: connection.execute(
                 """SELECT COUNT(*) FROM sandboxes WHERE organization_id=?
                    AND (status IN ('creating', 'running', 'stopping') OR resource_hold=1)""",
                 (organization_id,),
-            ).fetchone()[0]
-            if active >= policy.max_concurrent_sandboxes:
-                return PolicyDeniedError(
-                    "Concurrent sandbox limit has been reached.",
-                    policy="max_concurrent_sandboxes",
-                    current=active,
-                    limit=policy.max_concurrent_sandboxes,
-                )
-        when = datetime.fromisoformat(timestamp).astimezone(timezone.utc)
-        spend_windows = (
-            (
-                "hourly_spend_limit_usd",
-                policy.hourly_spend_limit_usd,
-                when - timedelta(hours=1),
-            ),
-            (
-                "daily_spend_limit_usd",
-                policy.daily_spend_limit_usd,
-                when.replace(hour=0, minute=0, second=0, microsecond=0),
+            ).fetchone()[0],
+            spend_between=lambda start, end: self._spend_between(
+                connection, organization_id, start, end
             ),
         )
-        for name, limit_value, start in spend_windows:
-            if limit_value is None:
-                continue
-            current = self._spend_between(
-                connection,
-                organization_id,
-                start.isoformat(),
-                when.isoformat(),
-            )
-            if current >= Decimal(limit_value):
-                return PolicyDeniedError(
-                    f"{name.replace('_', ' ').capitalize()} has been reached.",
-                    policy=name,
-                    current=str(current),
-                    limit=limit_value,
-                )
-        return None
 
     @staticmethod
     def _spend_between(
@@ -3560,6 +3469,4 @@ class SQLiteStore:
                                WHERE lc.sandbox_id=u.sandbox_id)""",
             (organization_id, start, end),
         ).fetchall()
-        return sum(
-            (Decimal(row[0]) for row in [*lifecycle, *legacy]), Decimal(0)
-        )
+        return sum_amounts(row[0] for row in [*lifecycle, *legacy])
