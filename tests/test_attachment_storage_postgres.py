@@ -273,10 +273,18 @@ def test_simultaneous_binding_versions_never_go_backwards(pg):
 
 def _blocked_until_commit(pg, read, write) -> None:
     """Assert ``write`` cannot finish while a transaction that ``read`` is open."""
+    reached = threading.Event()
+
+    def writer():
+        reached.set()
+        return write()
+
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg.attachments.transaction() as handle:
             read(handle)
-            pending = executor.submit(write)
+            pending = executor.submit(writer)
+            # Only start the clock once the writer is running its statement.
+            assert reached.wait(10)
             with pytest.raises(FutureTimeout):
                 pending.result(1)
         pending.result(10)
