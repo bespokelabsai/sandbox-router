@@ -115,7 +115,8 @@ class NetworkPolicyRequest(BaseModel):
 
 
 class SandboxCreate(BaseModel):
-    backend: str
+    backend: str | None = None
+    placement: dict[str, Any] | None = None
     preset: str | None = None
     cpu: float | None = Field(default=None, gt=0)
     memory_mb: int | None = Field(default=None, gt=0)
@@ -821,7 +822,7 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
         values = body.model_dump(
-            exclude={"backend", "labels"}, exclude_none=True
+            exclude={"backend", "labels", "placement"}, exclude_none=True
         )
         if body.network is not None:
             values["network"] = body.network.to_policy()
@@ -832,6 +833,7 @@ def create_app(
                 values,
                 idempotency_key=idempotency_key,
                 labels=body.labels,
+                placement=body.placement,
             )
         )
 

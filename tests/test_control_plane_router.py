@@ -351,7 +351,12 @@ class TestFiltering:
             "healthy_pricy": "healthy",
         }
 
-        for strategy in ("cost", "preference", "balanced"):
+        expected_orders = {
+            "cost": ("unchecked_mid", "healthy_pricy", "degraded_cheap"),
+            "preference": ("healthy_pricy", "unchecked_mid", "degraded_cheap"),
+            "balanced": ("healthy_pricy", "unchecked_mid", "degraded_cheap"),
+        }
+        for strategy, expected in expected_orders.items():
             decision = router.select(
                 PlacementRequest(
                     preferred_backends=("degraded_cheap", "healthy_pricy"),
@@ -361,7 +366,7 @@ class TestFiltering:
                 health_by_backend=health,
             )
             # Degraded is ALWAYS last, behind both healthy and unchecked.
-            assert decision.ordered_backends[-1] == "degraded_cheap"
+            assert decision.ordered_backends == expected
             assert decision.rejected == {
                 "static_bad": "unhealthy",
                 "runtime_unhealthy": "unhealthy",
@@ -725,3 +730,80 @@ class TestFailover:
             is_failover_error=lambda exc: isinstance(exc, RuntimeError),
         )
         assert (chosen, result) == ("b", "ok")
+
+
+class TestRouterServiceIntegration:
+
+    def test_disk_mb_rejects_monty_and_selects_disk_capable_backend(
+        self,
+    ) -> None:
+        router = BackendRouter()
+        decision = router.select(
+            PlacementRequest(
+                network_mode="none",
+                disk_mb=512,
+                strategy="cost",
+            ),
+            allowed_backends=("monty", "docker"),
+        )
+        assert decision.selected_backend == "docker"
+        assert decision.rejected["monty"] == "missing_capability:disk"
+
+    def test_control_plane_create_sandbox_auto_routes_and_fails_over(
+        self, tmp_path
+    ) -> None:
+        from bespokelabs.sandbox.control_plane.service import ControlPlane
+        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+        from bespokelabs.sandbox.exceptions import SandboxCapacityError
+        from bespokelabs.sandbox.types import SandboxResult
+
+        class _FakeRuntime:
+
+            def __init__(self, backend: str) -> None:
+                self.provider_resource_id = f"{backend}-1"
+
+            def execute_command(self, *args, **kwargs) -> SandboxResult:
+                return SandboxResult(stdout="", stderr="", exit_code=0)
+
+            def estimate_compute_cost(self, seconds: float) -> float:
+                return 0.0
+
+            def destroy(self) -> None:
+                return None
+
+        attempts: list[str] = []
+
+        def factory(backend: str, **kwargs):
+            attempts.append(backend)
+            if backend == "daytona":
+                raise SandboxCapacityError(
+                    "out of capacity", backend="daytona", op="create"
+                )
+            return _FakeRuntime(backend)
+
+        store = SQLiteStore(tmp_path / "router.db", key_pepper="test-pepper")
+        cp = ControlPlane(
+            store=store,
+            sandbox_factory=factory,
+            allowed_backends=("daytona", "modal"),
+            supervision_interval_secs=0,
+            resource_sampling_interval_secs=0,
+        )
+        try:
+            _, key = cp.bootstrap_organization("acme")
+            principal = cp.authenticate(key.secret, "sandboxes:create")
+            assert principal is not None
+            record = cp.create_sandbox(
+                principal,
+                None,
+                {"cpu": 2.0, "memory_mb": 2048},
+                placement={
+                    "preferred_backends": ("daytona", "modal"),
+                    "strategy": "preference",
+                },
+            )
+            assert attempts == ["daytona", "modal"]
+            assert record.backend == "modal"
+            assert record.status == "running"
+        finally:
+            cp.close()

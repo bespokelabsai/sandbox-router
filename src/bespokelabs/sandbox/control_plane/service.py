@@ -61,6 +61,11 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
     STALE_SECONDS,
     ResourceMonitor,
 )
+from bespokelabs.sandbox.control_plane.router import (
+    BackendRouter,
+    PlacementDecision,
+    PlacementRequest,
+)
 from bespokelabs.sandbox.control_plane.security import redact_payload
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
@@ -165,9 +170,11 @@ class ControlPlane:
         resource_sampling_interval_secs: float = 15,
         idle_timeout_secs: float | None = None,
         allow_unrecorded_snapshots: bool = False,
+        router: BackendRouter | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
+        self._router = router if router is not None else BackendRouter()
         # Off: a create may only name a snapshot this service recorded for
         # the caller's organization.
         self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
@@ -299,7 +306,122 @@ class ControlPlane:
             expires_at=expires_at,
         )
 
+    def resolve_placement(
+        self,
+        principal: Principal,
+        *,
+        config: dict[str, Any],
+        placement: dict[str, Any] | None = None,
+    ) -> PlacementDecision:
+        """Select a backend and ordered fallbacks from workload requirements."""
+        opts = dict(placement or {})
+        network = config.get("network")
+        if isinstance(network, NetworkPolicy):
+            network_mode = network.mode
+        elif config.get("allow_internet") is False:
+            network_mode = "none"
+        else:
+            network_mode = str(opts.get("network_mode", "public"))
+        gpu = config.get("gpu")
+        gpu_class: str | None = opts.get("gpu_class")
+        gpu_count = int(opts.get("gpu_count", 0))
+        if gpu_class is None and isinstance(gpu, str) and gpu.strip():
+            parts = gpu.strip().split(":", 1)
+            gpu_class = parts[0].strip()
+            if len(parts) == 2 and parts[1].strip().isdigit():
+                gpu_count = max(gpu_count, int(parts[1].strip()))
+            else:
+                gpu_count = max(gpu_count, 1)
+        request = PlacementRequest(
+            cpu=float(config.get("cpu", 1.0)),
+            memory_mb=int(config.get("memory_mb", 1024)),
+            disk_mb=config.get("disk_mb"),
+            gpu_class=gpu_class,
+            gpu_count=gpu_count,
+            network_mode=network_mode,
+            requires_dockerfile=bool(
+                opts.get("requires_dockerfile")
+                or config.get("dockerfile") is not None
+            ),
+            requires_expose_port=bool(opts.get("requires_expose_port", False)),
+            requires_suspend_wake=bool(
+                opts.get("requires_suspend_wake", False)
+            ),
+            requires_snapshots=bool(
+                opts.get("requires_snapshots")
+                or config.get("snapshot_id") is not None
+            ),
+            requires_commands=bool(
+                opts.get("requires_commands")
+                or config.get("preset") is not None
+                or config.get("git_repo") is not None
+            ),
+            preferred_backends=tuple(opts.get("preferred_backends") or ()),
+            excluded_backends=tuple(opts.get("excluded_backends") or ()),
+            strategy=opts.get("strategy", "balanced"),
+        )
+        policy = self.store.get_policy(principal.organization_id)
+        org_allowed = policy.allowed_backends if policy is not None else None
+        stored_health = self.store.list_provider_health()
+        health_by_backend = {
+            name: row["status"]
+            for name, row in stored_health.items()
+            if isinstance(name, str)
+            and isinstance(row, dict)
+            and isinstance(row.get("status"), str)
+        }
+        return self._router.select(
+            request,
+            allowed_backends=self._allowed_backends,
+            org_allowed_backends=org_allowed,
+            health_by_backend=health_by_backend or None,
+        )
+
     def create_sandbox(
+        self,
+        principal: Principal,
+        backend: str | None,
+        config: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        placement: dict[str, Any] | None = None,
+    ) -> SandboxRecord:
+        self.require(principal, "sandboxes:create")
+        # Opaque to the service and never passed to the provider.
+        labels = validate_labels(labels)
+        if backend is None or backend.lower().strip() == "auto":
+            decision = self.resolve_placement(
+                principal, config=config, placement=placement
+            )
+            attempt_index = 0
+
+            def _provision(chosen: str) -> SandboxRecord:
+                nonlocal attempt_index
+                key = idempotency_key
+                if key is not None and attempt_index > 0:
+                    suffix = f":failover:{attempt_index}"
+                    key = f"{key[: 255 - len(suffix)]}{suffix}"
+                attempt_index += 1
+                return self._create_sandbox_on_backend(
+                    principal,
+                    chosen,
+                    config,
+                    idempotency_key=key,
+                    labels=labels,
+                )
+
+            _, record = self._router.execute_with_failover(decision, _provision)
+            return record
+        return self._create_sandbox_on_backend(
+            principal,
+            backend,
+            config,
+            idempotency_key=idempotency_key,
+            labels=labels,
+        )
+
+    def _create_sandbox_on_backend(
         self,
         principal: Principal,
         backend: str,
@@ -308,9 +430,6 @@ class ControlPlane:
         idempotency_key: str | None = None,
         labels: dict[str, str] | None = None,
     ) -> SandboxRecord:
-        self.require(principal, "sandboxes:create")
-        # Opaque to the service and never passed to the provider.
-        labels = validate_labels(labels)
         backend = backend.lower().strip()
         if backend not in self._allowed_backends:
             raise ValueError(f"backend is not enabled: {backend}")

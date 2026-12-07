@@ -20,6 +20,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxError,
 )
 from bespokelabs.sandbox.pricing import get_backend_pricing
+from bespokelabs.sandbox.protocols import get_backend_capabilities
 
 from .errors import ControlPlaneError
 
@@ -421,7 +422,13 @@ def is_retryable_placement_error(exc: Exception) -> bool:
         return False
     if exc.code in _NON_FAILOVER_ERROR_CODES:
         return False
-    if exc.code in {ErrorCode.TIMEOUT, ErrorCode.CONNECTION}:
+    if exc.code in {
+        ErrorCode.TIMEOUT,
+        ErrorCode.CONNECTION,
+        ErrorCode.QUOTA_EXCEEDED,
+        ErrorCode.RATE_LIMITED,
+        ErrorCode.CAPACITY_UNAVAILABLE,
+    }:
         return True
     if exc.code is ErrorCode.CREATION_FAILED:
         if exc.retryable:
@@ -455,20 +462,22 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
         ram_rate = Decimal(str(pricing.get("ram_gib_per_hour_usd", 0.0)))
         base_hourly = vcpu_rate + ram_rate
 
-        raw_modes = getattr(client_cls, "network_modes", None)
+        backend_caps = get_backend_capabilities(client_cls, backend=normalized)
         network_modes = (
-            frozenset(_normalize_name(m) for m in raw_modes)
-            if raw_modes is not None
+            frozenset(_normalize_name(m) for m in backend_caps.network_modes)
+            if backend_caps.network_modes
             else frozenset({"public"})
         )
         static_caps = _BACKEND_CAPABILITIES.get(normalized, {})
         capabilities: dict[str, Any] = {
-            "sessions": bool(getattr(client_cls, "supports_sessions", True)),
-            "commands": bool(static_caps.get("commands", True)),
-            "dockerfile": bool(static_caps.get("dockerfile", False)),
-            "expose_port": bool(static_caps.get("expose_port", False)),
-            "suspend_wake": bool(static_caps.get("suspend_wake", False)),
-            "snapshots": bool(static_caps.get("snapshots", False)),
+            "sessions": backend_caps.sessions,
+            "commands": backend_caps.commands,
+            "dockerfile": backend_caps.dockerfile,
+            "expose_port": backend_caps.expose_port,
+            "suspend_wake": backend_caps.suspend_wake,
+            "snapshots": bool(backend_caps.snapshot_kinds)
+            or bool(static_caps.get("snapshots", False)),
+            "disk": bool(static_caps.get("disk", normalized != "monty")),
             "network_modes": network_modes,
         }
         profiles[normalized] = BackendCandidate(
@@ -552,6 +561,8 @@ def _rejection_reason(
         return "missing_capability:suspend_wake", 2
     if request.requires_snapshots and not caps.get("snapshots", False):
         return "missing_capability:snapshots", 2
+    if request.disk_mb is not None and not caps.get("disk", True):
+        return "missing_capability:disk", 2
 
     raw_modes = caps.get("network_modes")
     supported_modes = (
