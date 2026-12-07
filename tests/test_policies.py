@@ -640,7 +640,7 @@ class SupervisorTest(unittest.TestCase):
                     "orphan-crash",
                     "resource-after-crash",
                     "running",
-                    clock.value.isoformat(),
+                    (clock.value - timedelta(hours=2)).isoformat(),
                 )
             ]
 

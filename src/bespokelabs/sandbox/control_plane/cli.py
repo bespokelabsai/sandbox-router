@@ -30,6 +30,20 @@ def _provider_settings_from_environment(
     }
 
 
+def _allowed_backends_from_environment(
+    environ: Mapping[str, str],
+) -> list[str]:
+    """Parse ``BESPOKE_ALLOWED_BACKENDS`` and fail closed when unset or empty."""
+    raw = environ.get("BESPOKE_ALLOWED_BACKENDS", "")
+    backends = [item.strip() for item in raw.split(",") if item.strip()]
+    if not backends:
+        raise SystemExit(
+            "BESPOKE_ALLOWED_BACKENDS is required "
+            "(comma-separated list of enabled backends)"
+        )
+    return backends
+
+
 def main() -> None:
     """Run the HTTP server using environment-based configuration."""
     try:
@@ -52,12 +66,8 @@ def main() -> None:
     database_path = os.environ.get(
         "BESPOKE_CONTROL_PLANE_DB", "./bespoke-control-plane.db"
     )
-    allowed_backends_env = os.environ.get("BESPOKE_ALLOWED_BACKENDS")
-    allowed_backends = (
-        [item.strip() for item in allowed_backends_env.split(",")]
-        if allowed_backends_env
-        else None
-    )
+    allowed_backends = _allowed_backends_from_environment(os.environ)
+    destroy_on_close = os.environ.get("BESPOKE_DESTROY_ON_CLOSE", "1") != "0"
     provider_settings = _provider_settings_from_environment(os.environ)
     database_url = os.environ.get("BESPOKE_CONTROL_PLANE_DATABASE_URL")
     on_shutdown = None
@@ -97,6 +107,7 @@ def main() -> None:
             "BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS", "0"
         )
         == "1",
+        destroy_on_close=destroy_on_close,
     )
     app = create_app(
         control_plane,

@@ -68,7 +68,7 @@ from .policy import (
     spend_window_starts,
     sum_amounts,
 )
-from .security import redact_payload
+from .security import redact_payload, sanitize_execution_response
 from .store import (
     SQLiteStore,
     _id,
@@ -138,6 +138,12 @@ class PostgresAuthorityStore:
         self._connections = connections
         self._pepper = key_pepper.encode()
         apply_migrations(connections, _JOURNAL, _MIGRATIONS)
+
+    def ping(self) -> None:
+        """Verify database readiness with a lightweight read query."""
+        with transaction(self._connections) as cursor:
+            cursor.execute("SELECT 1")
+            cursor.fetchone()
 
     def create_organization(self, name: str) -> dict[str, str]:
         name = name.strip()
@@ -737,6 +743,23 @@ _SANDBOXES_BY_TENANT = """
     WHERE s.organization_id=%s ORDER BY s.created_at DESC
 """
 
+_ACCRUABLE_SANDBOXES_BY_TENANT = """
+    SELECT s.*,
+           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+            WHERE a.sandbox_id = s.id) AS attempt_count,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+    FROM sandboxes s
+    WHERE s.organization_id=%s
+      AND (
+          s.status IN ('creating', 'running', 'stopping')
+          OR s.resource_hold = 1
+      )
+    ORDER BY s.created_at DESC
+"""
+
 _UNSUPPORTED = (
     "{} not stored in PostgreSQL yet; see docs/CONTROL_PLANE_OPERATIONS.md"
 )
@@ -1113,6 +1136,15 @@ class PostgresSandboxRecordStore:
         return [
             record for record in records if labels_match(record.labels, labels)
         ]
+
+    def list_accruable_sandboxes(
+        self, organization_id: str
+    ) -> list[SandboxRecord]:
+        """Return only sandboxes whose lifecycle cost still needs accrual."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(_ACCRUABLE_SANDBOXES_BY_TENANT, (organization_id,))
+            rows = cursor.fetchall()
+        return [SQLiteStore._sandbox_from_row(row) for row in rows]
 
     def update_sandbox_network(
         self, organization_id: str, sandbox_id: str, network: dict
@@ -2128,12 +2160,13 @@ class PostgresStore(
         *,
         agent_usage: dict | None = None,
     ) -> None:
+        persisted_response = sanitize_execution_response(response)
         with transaction(self._connections) as cursor:
             cursor.execute(
                 """UPDATE executions
                    SET status='completed', response_json=%s, completed_at=%s
                    WHERE id=%s""",
-                (json.dumps(response), _now(), execution_id),
+                (json.dumps(persisted_response), _now(), execution_id),
             )
             if agent_usage is not None:
                 self._insert_agent_usage(cursor, execution_id, agent_usage)
