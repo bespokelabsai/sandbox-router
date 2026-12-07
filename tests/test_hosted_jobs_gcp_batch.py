@@ -61,6 +61,11 @@ def sdk_harness(tmp_path):
     h.backend = GcpBatchClient()
     # Test-only injection at the existing direct client's transport boundary.
     h.backend._client = rpc
+    compute = pytest.importorskip("google.cloud.compute_v1")
+    h.backend._images_client = create_autospec(
+        compute.ImagesClient, instance=True, spec_set=True
+    )
+    h.backend._images_client.get.return_value = compute.Image(disk_size_gb=50)
     adapter = GcpBatchHostedAdapter(
         h.binding,
         lambda: h.backend,
@@ -169,6 +174,33 @@ def test_real_batch_request_carries_the_new_options(sdk_harness):
     }
 
 
+def test_real_batch_request_fits_the_boot_disk_to_its_image(sdk_harness):
+    h, rpc, _ = sdk_harness
+    image = "projects/example-project/global/images/fit-check"
+    h.backend._images_client.get.return_value.disk_size_gb = 150
+    h.spec = replace(
+        h.spec, disk_mb=60 * 1024, backend_options={"boot_disk_image": image}
+    )
+    assert h.submit().phase is JobPhase.ACTIVE
+    request = rpc.create_job.call_args.kwargs["request"]
+    assert request.job.allocation_policy.instances[0].policy.boot_disk == (
+        batch.AllocationPolicy.Disk(size_gb=150, image=image)
+    )
+    h.spec = replace(
+        h.spec,
+        backend_options={
+            "boot_disk_image": image,
+            "boot_disk_fit_image": False,
+        },
+    )
+    assert h.submit(key="strict").phase is JobPhase.ACTIVE
+    request = rpc.create_job.call_args.kwargs["request"]
+    assert (
+        request.job.allocation_policy.instances[0].policy.boot_disk.size_gb
+        == 60
+    )
+
+
 def test_real_batch_request_retries_only_the_listed_exit_codes(sdk_harness):
     h, rpc, _ = sdk_harness
     h.spec.backend_options = {
@@ -181,6 +213,39 @@ def test_real_batch_request_retries_only_the_listed_exit_codes(sdk_harness):
     [policy] = task.task_spec.lifecycle_policies
     assert policy.action == batch.LifecyclePolicy.Action.RETRY_TASK
     assert list(policy.action_condition.exit_codes) == [50001, 50002, 50003]
+
+
+def test_real_batch_request_can_keep_job_labels_off_the_vms(sdk_harness):
+    h, rpc, _ = sdk_harness
+    h.spec = replace(
+        h.spec,
+        labels={"team": "a"},
+        backend_options={
+            "instance_labels": {"pool": "gpu"},
+            "job_labels_on_instances": False,
+        },
+    )
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE
+    job = rpc.create_job.call_args.kwargs["request"].job
+    # The ownership marker is a job label: still on the job, where it is
+    # verified, and no longer copied to the VMs.
+    assert dict(job.labels) == {
+        "team": "a",
+        OWNERSHIP_LABEL: record.ownership_marker,
+    }
+    assert dict(job.allocation_policy.labels) == {"pool": "gpu"}
+    # An instance label may still not be spelled like the ownership label.
+    h.spec = replace(
+        h.spec,
+        backend_options={
+            "instance_labels": {OWNERSHIP_LABEL: "mine"},
+            "job_labels_on_instances": False,
+        },
+    )
+    with pytest.raises(ValueError):
+        h.submit(key="spoofed")
+    rpc.create_job.assert_called_once()
 
 
 def test_real_batch_request_blocks_project_ssh_keys(sdk_harness):

@@ -352,8 +352,10 @@ reserved (422, with a fixed message that never repeats the input).
 | `secret_env_vars` | Which Secret Manager secret versions become environment variables: `{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}` | `<project>` must be exactly the binding's `project` string; other projects (and the project number in place of its ID, or the reverse) are rejected |
 | `runnable: "script"` | Runs `spec.command` (a string) as a shell script on the VM instead of in a container; `spec.image` must then be absent | Nothing more: admission must decide whether tenants may run scripts |
 | `boot_disk_image`, `boot_disk_type` | The VM's boot image and disk type | Nothing more: restrict images in admission |
+| `boot_disk_fit_image` | `false` submits `spec.disk_mb` as given. By default a disk smaller than the boot image is raised to the image's minimum, so the job can get a larger disk than `disk_mb` asked for | Nothing more: `admit` sees the requested `disk_mb`, not the raised size, so bound the images a tenant may name |
 | `install_gpu_drivers` | Driver install for `spec.gpu` or an accelerator-optimized `machine_type` | - |
 | `block_project_ssh_keys` | Keeps project-wide SSH keys off the VMs | - |
+| `job_labels_on_instances` | `false` keeps `spec.labels` on the job only, so the VMs carry exactly `instance_labels` | The ownership label is a job label, so it then stays on the job, where it is verified, and is **not** copied to the VMs. A host that finds or bills VMs by that label must deny this option in `admit` |
 | `instance_labels` | Extra labels on the VMs only | The `hosted-job-owner` label, in any spelling that normalizes to it, is rejected; the server's ownership label is still applied to the job and its VMs as before |
 | `max_retry_count`, `retry_exit_codes` | How often a failed task is rerun, and on which exit codes (without the list, on any failure). The list needs `max_retry_count` of at least 1 | Nothing more: each retry is another run of the task, so admission must bound `max_retry_count` |
 | `regions`, `region_quota` | Which of the binding's candidate regions the job may use, in the caller's order, and the free quota it needs | The candidates: a region the binding does not list is rejected (see "Choosing a region within a binding") |
@@ -453,7 +455,9 @@ replay may resume a **previously committed, authorized cancellation intent**.
 They cannot create fresh intent without `jobs:cancel`; they continue the durable
 operation already authorized by a canceller, even if that API key is no longer
 present. Hosts must document this behavior rather than promising that read-only
-scopes never trigger mutation RPCs. No background reconciler is included.
+scopes never trigger mutation RPCs. The optional sweeper resumes such intent
+as well, and creates intent of its own only for a job past a deadline the host
+configured.
 
 `HostedJob` separates durable orchestration `phase`, last verified provider
 `state`, and `confidence`. It is not a raw provider response and contains no
@@ -657,8 +661,9 @@ Cancellation intent commits before any cancellation RPC. A reserved job can be
 cancelled locally without dispatch. A submitted job is observed and its UID
 pinned before cancellation; a late submission acceptance triggers the pending
 intent when it is observed. If another observer currently holds a lease, the
-next authorized read/cancel/result operation resumes that intent. There is no
-second provider reaper or background redispatch mechanism in this module.
+next authorized read/cancel/result operation resumes that intent, and so does
+the optional sweeper. There is no background redispatch mechanism in this
+module.
 
 Only CancelJob is allowed: the hosted adapter never invokes DeleteJob, even
 when the SDK or service lacks CancelJob. Missing configuration, a missing SDK
@@ -687,7 +692,11 @@ against external name replacement is required, this public API is an exact
 blocker; a preflight check must not be represented as an atomic provider UID
 precondition. The module does not claim that stronger guarantee.
 
-Observation is demand-driven. Configure RPC timeouts appropriate to the lease
+Observation is demand-driven unless the host runs the sweeper
+(`HostedJobService.sweep_once`, described under
+[The sweeper](JOBS_SERVICE_DEPLOYMENT.md#the-sweeper)), which observes jobs
+nobody polled, enforces a host-configured job deadline by cancelling, and
+never dispatches. Configure RPC timeouts appropriate to the lease
 window; an overlong RPC loses its ability to publish a stale observation.
 Provider retention, log availability, task retries configured in the native
 spec, and application-level side effects remain provider/application concerns.
