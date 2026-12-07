@@ -11,9 +11,10 @@ a database driver.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from contextlib import AbstractContextManager
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from .models import (
     AlertConfiguration,
@@ -25,6 +26,80 @@ from .models import (
     SandboxRecord,
 )
 from .reconciliation import ProviderObservation
+
+if TYPE_CHECKING:
+    from .attachments import (
+        AttachmentDescriptor,
+        AttachmentRecord,
+        SandboxAuthority,
+    )
+
+
+@runtime_checkable
+class AttachmentStorage(Protocol):
+    """Durable runtime-attachment descriptors and binding versions.
+
+    ``transaction()`` yields an opaque handle. Callers pass it back as
+    ``connection`` and never run statements on it themselves; only the
+    storage knows what it is. Given a handle, ``transaction(handle)`` joins
+    the caller's open transaction instead of starting one, and leaves commit
+    and rollback to the caller. Within one transaction the sandbox authority,
+    the attachment row and the binding version read are consistent with each
+    other and cannot be changed by another writer before it ends. A
+    transaction that lost a race for that raises ``AttachmentConflict``.
+    """
+
+    def initialize(self) -> None:
+        ...
+
+    def transaction(self, connection: Any = None) -> AbstractContextManager:
+        ...
+
+    def load_authority(
+        self, organization_id: str, sandbox_id: str, *, connection: Any
+    ) -> SandboxAuthority:
+        """Load the tenant-scoped sandbox row; raise if it is not visible."""
+        ...
+
+    def load(
+        self, organization_id: str, sandbox_id: str, *, connection: Any
+    ) -> AttachmentRecord:
+        ...
+
+    def publish(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        descriptor: AttachmentDescriptor,
+        *,
+        expected_generation: int,
+        connection: Any = None,
+    ) -> AttachmentRecord:
+        ...
+
+    def invalidate(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        expected_generation: int | None = None,
+        connection: Any = None,
+    ) -> bool:
+        """Tombstone in the lifecycle transaction, optionally generation-CAS."""
+        ...
+
+    def load_binding(self, binding_id: str, *, connection: Any) -> tuple | None:
+        """Return ``(version, backend, account_scope, digest, state)``."""
+        ...
+
+    def save_binding(
+        self, binding_id: str, metadata: tuple, *, connection: Any
+    ) -> None:
+        """Record a binding as active; never accept an older or altered one."""
+        ...
+
+    def revoke_binding(self, binding_id: str, *, connection: Any) -> None:
+        ...
 
 
 @runtime_checkable
@@ -232,7 +307,7 @@ class SandboxStore(SandboxRecordStore, Protocol):
     executions and their usage, lifecycle cost, resource samples, and exports.
     """
 
-    attachment_repository: Any
+    attachment_repository: AttachmentStorage
 
     def create_organization(self, name: str) -> dict[str, str]:
         ...

@@ -131,9 +131,6 @@ environment variable selects it: `bespokelabs-sandbox-api` always opens
 
 - organization policies and policy denials (so `claim_sandbox_creation`
   refuses `enforce_policy=True` instead of skipping the check);
-- runtime-attachment descriptors and provider-binding versions (so
-  `complete_sandbox_creation` refuses `publish_attachment`, and lifecycle
-  transitions do not yet invalidate a descriptor);
 - executions and their idempotent replay, usage events and ledgers, lifecycle
   cost, agent usage, and resource samples;
 - provider observations, reconciliation, and provider health;
@@ -162,8 +159,10 @@ once the service does run on a shared store:
   provider handles exist only in the process that created or attached them.
   For backends configured for [runtime attachment](RUNTIME_ATTACHMENTS.md)
   (the SDK adapters for Daytona, E2B, Modal, and Tensorlake), an instance
-  reconnects from the stored descriptor, which needs the descriptor tables in
-  the shared database. Every other backend returns the existing `409`
+  reconnects from the stored descriptor, which the record store keeps in the
+  same database (see
+  [PostgreSQL storage](RUNTIME_ATTACHMENTS.md#postgresql-storage)). Every
+  other backend returns the existing `409`
   "sandbox runtime is unavailable after a control-plane restart" from any
   instance but the creator, so those backends need requests for a sandbox
   routed to the instance that created it.
