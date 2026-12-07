@@ -63,6 +63,7 @@ from bespokelabs.sandbox.types import (
     SandboxResult,
     SandboxSessionState,
     SnapshotInfo,
+    SnapshotKind,
     Usage,
 )
 
@@ -642,10 +643,60 @@ class Sandbox:
 
     # -- Lifecycle ---------------------------------------------------------
 
-    def snapshot(self) -> SnapshotInfo:
-        """Save the current sandbox state. Not all backends support this."""
+    def snapshot(self, kind: SnapshotKind | None = None) -> SnapshotInfo:
+        """Save the current sandbox state. Not all backends support this.
+
+        *kind* asks for a ``"filesystem"`` snapshot (disk only) or a
+        ``"memory"`` one (disk, memory and running processes).  Omitted, the
+        backend takes the one kind it has, or the provider's default.  Only
+        Tensorlake lets the caller choose; a kind the backend cannot take
+        raises FeatureNotSupportedError, never a different kind of snapshot.
+        """
         self._check_alive()
-        return self._session.snapshot()
+        if kind is None:
+            return self._session.snapshot()
+        if kind not in ("filesystem", "memory"):
+            raise SandboxConfigurationError(
+                f"kind must be 'filesystem' or 'memory', got {kind!r}",
+                backend=self._config.backend,
+                op="snapshot",
+            )
+        if kind not in getattr(self._session, "snapshot_kinds", ()):
+            raise FeatureNotSupportedError(
+                f"Backend '{self._config.backend}' cannot take a {kind} "
+                "snapshot on request",
+                backend=self._config.backend,
+                op="snapshot",
+            )
+        return self._session.snapshot(kind)
+
+    def suspend(self) -> None:
+        """Pause the sandbox, keeping its memory and disk, until :meth:`wake`.
+
+        A suspended sandbox runs nothing and cannot execute commands.  Only
+        Tensorlake supports this; other backends raise
+        FeatureNotSupportedError.
+        """
+        self._lifecycle_call("suspend", "be suspended")
+
+    def wake(self) -> None:
+        """Start a suspended sandbox running again (see :meth:`suspend`).
+
+        Named ``wake`` because :meth:`resume` already means reattaching to a
+        sandbox from its session state.
+        """
+        self._lifecycle_call("wake", "be woken")
+
+    def _lifecycle_call(self, name: str, phrase: str) -> None:
+        self._check_alive()
+        call = getattr(self._session, name, None)
+        if call is None:
+            raise FeatureNotSupportedError(
+                f"Backend '{self._config.backend}' sandboxes cannot {phrase}",
+                backend=self._config.backend,
+                op=name,
+            )
+        call()
 
     def session_state(self) -> SandboxSessionState:
         """Serialize a reattachable handle to this *running* sandbox.
@@ -1116,6 +1167,44 @@ class SandboxClient:
                 op="list",
             )
         return self._backend_client.list_sandboxes(wanted)
+
+    def list_snapshots(self) -> list[SnapshotInfo]:
+        """List the snapshots saved on this backend, in any state.
+
+        Only ``tensorlake`` supports this; every other backend raises
+        :class:`FeatureNotSupportedError`.  The listing covers every
+        snapshot the credentials can see, not only ones this SDK took.
+        Provider failures raise; a partial list is never returned.
+        """
+        lister = getattr(type(self._backend_client), "list_snapshots", None)
+        if not callable(lister):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend cannot list snapshots",
+                backend=self._backend_name,
+                op="list_snapshots",
+            )
+        return self._backend_client.list_snapshots()
+
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete one saved snapshot; one that is already gone is a success.
+
+        Only ``tensorlake`` supports this; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            raise SandboxConfigurationError(
+                "delete_snapshot needs a snapshot id",
+                backend=self._backend_name,
+                op="delete_snapshot",
+            )
+        deleter = getattr(type(self._backend_client), "delete_snapshot", None)
+        if not callable(deleter):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend cannot delete snapshots",
+                backend=self._backend_name,
+                op="delete_snapshot",
+            )
+        self._backend_client.delete_snapshot(snapshot_id)
 
     def stop_app(
         self,

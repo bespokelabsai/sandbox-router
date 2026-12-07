@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import inspect
 import logging
 import pathlib
 import shlex
@@ -43,6 +44,10 @@ _ENDED_STATES = frozenset({"terminated", "timeout", "failed"})
 # Tensorlake sandboxes carry no labels or tags.  The one caller-chosen value a
 # listing reports is the sandbox name, exposed as this single label key.
 _NAME_LABEL = "name"
+# How long snapshot() waits for a snapshot to become durable, and how often
+# it asks.
+_DEFAULT_SNAPSHOT_TIMEOUT_SECS = 300.0
+_SNAPSHOT_POLL_SECS = 1.0
 
 
 def _http_status(exc: BaseException) -> int | None:
@@ -121,6 +126,59 @@ def _tensorlake_error(
         if isinstance(exc, TimeoutError):
             return SandboxTimeoutError(message, retryable=retryable, **common)
     return default(message, retryable=retryable, **common)
+
+
+def _enum_text(value: object) -> str | None:
+    """Return a provider enum (or plain string) as lower-case text, or None."""
+    value = getattr(value, "value", value)
+    return None if value is None else str(value).lower()
+
+
+def _snapshot_info(info: object, snapshot_id: str) -> SnapshotInfo:
+    created = _aware_time(getattr(info, "created_at", None))
+    details = {
+        key: value
+        for key in ("sandbox_id", "size_bytes", "snapshot_uri", "base_image")
+        if (value := getattr(info, key, None)) is not None
+    }
+    return SnapshotInfo(
+        snapshot_id=snapshot_id,
+        backend="tensorlake",
+        created_at=created.isoformat() if created else None,
+        kind=_enum_text(getattr(info, "snapshot_type", None)),
+        state=_enum_text(getattr(info, "status", None)),
+        details=details,
+    )
+
+
+def _snapshot_type(kind: str, start: object) -> object:
+    """Return the SDK's snapshot type for *kind*, or raise if it has none.
+
+    Sending the request without a type would take the provider's default
+    kind, so an SDK that cannot name the kind is refused instead.
+    """
+    try:
+        from tensorlake.sandbox import (
+            SnapshotType,  # type: ignore[import-untyped]
+        )
+    except ImportError:
+        SnapshotType = None
+    member = getattr(SnapshotType, kind.upper(), None)
+    try:
+        params = inspect.signature(start).parameters  # type: ignore[arg-type]
+        accepted = "snapshot_type" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        accepted = True
+    if member is None or not accepted:
+        raise FeatureNotSupportedError(
+            f"This Tensorlake SDK version cannot request a {kind} snapshot; "
+            "upgrade the tensorlake package",
+            backend="tensorlake",
+            op="snapshot",
+        )
+    return member
 
 
 def _aware_time(value: object) -> datetime | None:
@@ -294,6 +352,10 @@ class TensorlakeClient:
             kwargs["snapshot_id"] = config.snapshot_id
         if config.backend_options:
             kwargs.update(config.backend_options)
+        # Read by snapshot(), not a create argument.
+        snapshot_timeout_secs = float(
+            kwargs.pop("snapshot_timeout_secs", _DEFAULT_SNAPSHOT_TIMEOUT_SECS)
+        )
         try:
             # Sent once: see the class docstring.
             sandbox = client.create_and_connect(**kwargs)
@@ -304,6 +366,7 @@ class TensorlakeClient:
             client=client,
             sandbox=sandbox,
             workdir=config.workdir or "/tmp",
+            snapshot_timeout_secs=snapshot_timeout_secs,
         )
 
     def resume(self, data: dict) -> TensorlakeSession:
@@ -325,7 +388,67 @@ class TensorlakeClient:
             client=client,
             sandbox=sandbox,
             workdir=data.get("workdir", "/tmp"),
+            snapshot_timeout_secs=float(
+                data.get(
+                    "snapshot_timeout_secs", _DEFAULT_SNAPSHOT_TIMEOUT_SECS
+                )
+            ),
         )
+
+    def list_snapshots(self) -> list[SnapshotInfo]:
+        """Every snapshot in the project, in any state.
+
+        The SDK's ``list_snapshots()`` takes no filter, so this includes
+        snapshots that are still being written, have failed, or were taken
+        outside this library; ``state`` tells them apart.  Any failure raises
+        instead of returning part of the list.
+        """
+        try:
+            lister = getattr(self._ensure_client(), "list_snapshots", None)
+        except Exception as exc:
+            raise _tensorlake_error(exc, op="list_snapshots") from exc
+        if not callable(lister):
+            raise FeatureNotSupportedError(
+                "This Tensorlake SDK version has no list_snapshots()",
+                backend="tensorlake",
+                op="list_snapshots",
+            )
+        try:
+            found = self._retry("list_snapshots", lambda: list(lister()))
+        except Exception as exc:
+            raise _tensorlake_error(exc, op="list_snapshots") from exc
+        snapshots: list[SnapshotInfo] = []
+        for info in found:
+            snapshot_id = getattr(info, "snapshot_id", None)
+            if not snapshot_id:
+                raise SandboxExecutionError(
+                    "Tensorlake listed a snapshot without an id.",
+                    backend="tensorlake",
+                    op="list_snapshots",
+                )
+            snapshots.append(_snapshot_info(info, str(snapshot_id)))
+        return snapshots
+
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete a snapshot; one that is already gone counts as deleted."""
+        try:
+            deleter = getattr(self._ensure_client(), "delete_snapshot", None)
+        except Exception as exc:
+            raise _tensorlake_error(exc, op="delete_snapshot") from exc
+        if not callable(deleter):
+            raise FeatureNotSupportedError(
+                "This Tensorlake SDK version has no delete_snapshot()",
+                backend="tensorlake",
+                op="delete_snapshot",
+            )
+        try:
+            self._retry("delete_snapshot", lambda: deleter(snapshot_id))
+        except Exception as exc:
+            if _is_not_found(exc):
+                return
+            raise _tensorlake_error(
+                exc, op="delete_snapshot", context={"snapshot_id": snapshot_id}
+            ) from exc
 
     def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
         """Every sandbox that has not ended and is named ``labels["name"]``.
@@ -400,12 +523,21 @@ class TensorlakeClient:
 class TensorlakeSession:
     """One live Tensorlake sandbox."""
 
+    # The kinds snapshot() can be asked for by name.
+    snapshot_kinds = frozenset({"filesystem", "memory"})
+
     def __init__(
-        self, *, client: object, sandbox: object, workdir: str = "/tmp"
+        self,
+        *,
+        client: object,
+        sandbox: object,
+        workdir: str = "/tmp",
+        snapshot_timeout_secs: float = _DEFAULT_SNAPSHOT_TIMEOUT_SECS,
     ) -> None:
         self._client = client
         self._sandbox: object = sandbox
         self._workdir = workdir
+        self._snapshot_timeout_secs = snapshot_timeout_secs
 
     @property
     def provider_resource_id(self) -> str | None:
@@ -550,23 +682,124 @@ class TensorlakeSession:
                 f"Tensorlake download_file failed: {exc}"
             ) from exc
 
-    def snapshot(self) -> SnapshotInfo:
-        try:
-            result = self._client.snapshot_and_wait(self._sandbox.sandbox_id)
-            return SnapshotInfo(
-                snapshot_id=getattr(result, "snapshot_id", str(result)),
+    def snapshot(self, kind: str | None = None) -> SnapshotInfo:
+        """Take a snapshot and return once Tensorlake reports it completed.
+
+        *kind* is ``"filesystem"`` or ``"memory"``; omitted, Tensorlake picks
+        its default.  A snapshot is durable only when completed: before that
+        it may exist only on the machine that took it.  The wait is bounded
+        by ``backend_options={"snapshot_timeout_secs": ...}`` (default 300);
+        on timeout the snapshot may still complete later, and the error
+        carries its id.
+        """
+        start = getattr(self._client, "snapshot", None)
+        get = getattr(self._client, "get_snapshot", None)
+        if not (callable(start) and callable(get)):
+            raise FeatureNotSupportedError(
+                "This Tensorlake SDK version cannot take a snapshot and wait "
+                "for it; upgrade the tensorlake package",
                 backend="tensorlake",
+                op="snapshot",
             )
+        options: dict = {}
+        if kind is not None:
+            options["snapshot_type"] = _snapshot_type(kind, start)
+        try:
+            created = start(self._sandbox.sandbox_id, **options)
         except Exception as exc:
+            raise _tensorlake_error(exc, op="snapshot") from exc
+        snapshot_id = getattr(created, "snapshot_id", None)
+        if not snapshot_id:
             raise SandboxExecutionError(
-                f"Tensorlake snapshot failed: {exc}"
-            ) from exc
+                "Tensorlake started a snapshot without returning its id.",
+                backend="tensorlake",
+                op="snapshot",
+                outcome=ErrorOutcome.UNKNOWN,
+            )
+        snapshot_id = str(snapshot_id)
+        # From here a snapshot exists or is being written: errors name it.
+        context = {"snapshot_id": snapshot_id}
+        deadline = time.monotonic() + self._snapshot_timeout_secs
+        while True:
+            info = None
+            try:
+                info = get(snapshot_id)
+            except Exception as exc:
+                if not _is_transient(exc):
+                    raise _tensorlake_error(
+                        exc,
+                        op="snapshot",
+                        outcome=ErrorOutcome.UNKNOWN,
+                        context=context,
+                    ) from exc
+            state = _enum_text(getattr(info, "status", None))
+            if state == "completed":
+                break
+            if state in ("failed", "deleting"):
+                reason = getattr(info, "error", None)
+                raise SandboxExecutionError(
+                    f"Tensorlake snapshot {snapshot_id} is {state}"
+                    + (f": {reason}" if reason else ""),
+                    backend="tensorlake",
+                    op="snapshot",
+                    context=context,
+                )
+            if time.monotonic() >= deadline:
+                raise SandboxTimeoutError(
+                    f"Tensorlake snapshot {snapshot_id} was not completed "
+                    f"within {self._snapshot_timeout_secs} seconds (last "
+                    f"state: {state or 'unknown'}); it may still complete",
+                    backend="tensorlake",
+                    op="snapshot",
+                    context=context,
+                    outcome=ErrorOutcome.UNKNOWN,
+                )
+            time.sleep(_SNAPSHOT_POLL_SECS)
+        result = _snapshot_info(info, snapshot_id)
+        if kind is not None and result.kind not in (None, kind):
+            raise SandboxExecutionError(
+                f"Tensorlake took a {result.kind} snapshot ({snapshot_id}) "
+                f"where a {kind} one was requested",
+                backend="tensorlake",
+                op="snapshot",
+                context=context,
+            )
+        return result
+
+    def suspend(self) -> None:
+        """Suspend the sandbox and wait until it is suspended.
+
+        Tensorlake suspends only sandboxes created with a name
+        (``backend_options={"name": ...}``).
+        """
+        self._change_state("suspend", "suspend")
+
+    def wake(self) -> None:
+        """Resume the suspended sandbox and wait until it runs again."""
+        self._change_state("wake", "resume")
+
+    def _change_state(self, op: str, method: str) -> None:
+        call = getattr(self._sandbox, method, None)
+        if not callable(call):
+            raise FeatureNotSupportedError(
+                f"This Tensorlake SDK version has no {method}() on a sandbox; "
+                "upgrade the tensorlake package",
+                backend="tensorlake",
+                op=op,
+            )
+        try:
+            call()
+        except Exception as exc:
+            raise _tensorlake_error(exc, op=op) from exc
 
     def session_state(self) -> dict:
-        return {
+        state: dict = {
             "sandbox_id": str(self._sandbox.sandbox_id),
             "workdir": self._workdir,
         }
+        if self._snapshot_timeout_secs != _DEFAULT_SNAPSHOT_TIMEOUT_SECS:
+            state["snapshot_timeout_secs"] = self._snapshot_timeout_secs
+        return state
 
     def destroy(self) -> None:
         try:
