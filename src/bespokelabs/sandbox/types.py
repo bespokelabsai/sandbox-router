@@ -72,14 +72,16 @@ class SandboxConfig:
     """Normalized configuration passed to every backend adapter.
 
     Not all backends honour every field:
-      - cpu / memory_mb: Daytona, Tensorlake, Modal, Docker, RunPod, boxd
-        (rounded up to the smallest boxd machine size)
+      - cpu / memory_mb: Daytona, Tensorlake, Modal, Docker, RunPod,
+        Kubernetes, boxd (rounded up to the smallest boxd machine size)
       - gpu: Modal (e.g. ``"L4"`` or ``"H100:2"``), RunPod (exact GPU
         type ID, optionally followed by a count, e.g.
         ``"NVIDIA H100 80GB HBM3:2"``), Tensorlake (GPU model, optionally
-        followed by a count, e.g. ``"A10"`` or ``"H100:2"``)
-      - disk_mb: Daytona and RunPod (container disk), Tensorlake (root disk)
-      - image: Modal, Daytona, RunPod (OCI image), Docker
+        followed by a count, e.g. ``"A10"`` or ``"H100:2"``), Kubernetes (a
+        count, e.g. ``"1"``)
+      - disk_mb: Daytona and RunPod (container disk), Tensorlake (root disk),
+        Kubernetes (ephemeral storage)
+      - image: Modal, Daytona, RunPod (OCI image), Docker, Kubernetes
                (e.g. "python:3.12-slim"),
                Tensorlake (project-scoped image name, e.g. "tensorlake/ubuntu-minimal")
       - dockerfile / context_dir: Docker (local build), Daytona (declarative
@@ -94,16 +96,17 @@ class SandboxConfig:
         derived from it.
       - network: enforced egress policy (``NetworkPolicy``). Daytona,
         Modal and boxd support every mode, Docker and Tensorlake ``public``
-        and ``none``; anything a backend cannot enforce raises.
+        and ``none``, Kubernetes those plus CIDR allow-lists; anything a
+        backend cannot enforce raises.
       - snapshot_id: Tensorlake, Modal, boxd
       - env_vars: all backends (Monty exposes only the supplied mapping;
         Tensorlake and boxd pass them to each command)
       - timeout_secs: all backends (local and ray use subprocess timeout)
       - timeout_secs_explicit: whether ``timeout_secs`` was supplied by the
         caller rather than inherited from a preset or from the default above.
-        Set by ``Sandbox(...)``; only Daytona and boxd read it, because
-        there timeout_secs becomes a hard wall-clock destroy (ttl_minutes,
-        delete_after) and a value nobody asked for must not silently cap a
+        Set by ``Sandbox(...)``; only Daytona, boxd and Kubernetes read it,
+        because there timeout_secs becomes a hard wall-clock destroy
+        (ttl_minutes, delete_after, activeDeadlineSeconds) and a value nobody asked for must not silently cap a
         sandbox's lifetime.
       - workdir: Local, Safehouse (host directory used as the sandbox root),
                  Tensorlake, Daytona, RunPod, boxd (command working directory;
@@ -115,7 +118,8 @@ class SandboxConfig:
         Tensorlake create_and_connect,
         Daytona create params, RunPod REST create payload, boxd
         machines.create). Monty accepts only its documented resource/output
-        options and binary_path. Ignored by local/safehouse/ray.
+        options and binary_path, and Kubernetes only its documented pod
+        options. Ignored by local/safehouse/ray.
 
     Monty uses memory_mb as an interpreter allocation budget, not an RSS
     ceiling. timeout_secs configures execution, worker-turn and sleep budgets,

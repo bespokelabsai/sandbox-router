@@ -77,7 +77,7 @@ class Sandbox:
     """A live sandbox session with a unified interface across backends.
 
     Supported backends are Local, Safehouse, Docker, Ray, Daytona, Tensorlake,
-    Modal, RunPod, E2B, boxd, and Maritime.
+    Modal, RunPod, E2B, boxd, Maritime, and Kubernetes.
 
     Usage:
         with Sandbox("safehouse", timeout_secs=300) as sb:
@@ -276,7 +276,13 @@ class Sandbox:
         # Skip setup commands if the preset image was used (everything
         # is already baked into the image).  Fall back to setup_commands
         # for backends that don't support images (local, ray, etc.).
-        image_backends = {"docker", "daytona", "modal", "tensorlake"}
+        image_backends = {
+            "docker",
+            "daytona",
+            "modal",
+            "tensorlake",
+            "kubernetes",
+        }
         using_preset_image = (
             preset_image_for_backend is not None
             and self._config.image == preset_image_for_backend
@@ -1145,7 +1151,8 @@ class SandboxClient:
         """List this backend's running sandboxes that carry all of *labels*.
 
         Supported on ``daytona`` (resource labels), ``modal`` (sandbox
-        tags), ``maritime`` (sandbox metadata), and ``tensorlake`` (which has
+        tags), ``maritime`` (sandbox metadata), ``kubernetes`` (pod labels),
+        and ``tensorlake`` (which has
         no labels: the sandbox name is the only key, ``{"name": ...}``);
         every other backend raises :class:`FeatureNotSupportedError`.
         *labels* must name at least one non-empty label: an unfiltered

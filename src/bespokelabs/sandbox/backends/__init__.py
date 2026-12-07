@@ -7,6 +7,7 @@ from bespokelabs.sandbox.backends.daytona import DaytonaClient
 from bespokelabs.sandbox.backends.docker import DockerClient
 from bespokelabs.sandbox.backends.e2b import E2BClient
 from bespokelabs.sandbox.backends.gcp_batch import GcpBatchClient
+from bespokelabs.sandbox.backends.kubernetes import KubernetesClient
 from bespokelabs.sandbox.backends.local import LocalClient
 from bespokelabs.sandbox.backends.maritime import MaritimeClient
 from bespokelabs.sandbox.backends.modal import ModalClient
@@ -36,4 +37,5 @@ BACKENDS: dict[str, type] = {
     "boxd": BoxdClient,
     "maritime": MaritimeClient,
     "gcp_batch": GcpBatchClient,
+    "kubernetes": KubernetesClient,
 }
