@@ -27,6 +27,7 @@ from bespokelabs.sandbox.exceptions import SandboxNotFoundError
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
+    RegionCandidate,
 )
 from bespokelabs.sandbox.jobs.models import (
     ConfiguredJobBinding,
@@ -749,7 +750,7 @@ def test_namespaced_schema_and_same_authority_database(h, tmp_path):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations"
-        ).fetchall() == [(1,), (2,), (3,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,)]
         versions = connection.execute(
             "SELECT * FROM schema_migrations"
         ).fetchall()
@@ -1184,7 +1185,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
             "ALTER TABLE hosted_jobs DROP COLUMN submit_deadline"
         )
         connection.execute("DROP INDEX hosted_jobs_unfinished")
-        for column in ("deadline", "checked_at"):
+        for column in ("region", "deadline", "checked_at"):
             connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(
             "DELETE FROM hosted_jobs_schema_migrations WHERE version>=2"
@@ -1201,7 +1202,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,), (3,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,)]
 
 
 def test_update_rejects_a_change_key_that_is_not_a_column_name():
@@ -1335,6 +1336,265 @@ def test_malformed_task_summary_is_dropped_whole(h, summary):
     h.finish(record, JobState.FAILED)
     h.backend.jobs[record.resource_name].details["tasks"] = summary
     assert set(h.service.result(h.principal, record.id)) == _FIVE_KEYS
+
+
+class QuotaClient:
+    """SDK-free stand-in for the Compute regions client the probe reads."""
+
+    def __init__(self, free):
+        self.free = free
+        self.calls = []
+
+    def get(self, *, project, region):
+        self.calls.append((project, region))
+        free = self.free[region]
+        if isinstance(free, Exception):
+            raise free
+        return SimpleNamespace(
+            quotas=[
+                SimpleNamespace(metric=metric, limit=amount, usage=0)
+                for metric, amount in free.items()
+            ]
+        )
+
+
+_REGIONS = (
+    RegionCandidate(
+        "us-central1", subnetwork="regions/us-central1/subnetworks/jobs"
+    ),
+    RegionCandidate(
+        "us-east1",
+        network="global/networks/jobs",
+        subnetwork="regions/us-east1/subnetworks/jobs",
+    ),
+    RegionCandidate("us-west1"),
+)
+
+
+def regional(h, free, **adapter_options):
+    """Give the harness binding three candidate regions and a quota probe."""
+    h.quota = QuotaClient(free)
+    h.audits = []
+    options = {
+        "cancel_client_factory": lambda: h.cancel_rpc(),
+        "logging_client_factory": lambda: h.logging,
+        "regions": _REGIONS,
+        "region_quota": {"CPUS": 8},
+        "quota_client_factory": lambda: h.quota,
+        **adapter_options,
+    }
+    adapter = GcpBatchHostedAdapter(h.binding, lambda: h.backend, **options)
+    h.service = HostedJobService(
+        h.repository,
+        [replace(h.configured(), adapter_factory=lambda: adapter)],
+        clock=lambda: h.now,
+        observation_lease_secs=10,
+        audit=lambda organization_id, **event: h.audits.append(
+            (organization_id, event)
+        ),
+    )
+    return adapter
+
+
+def test_binding_places_a_job_in_the_first_region_with_quota_free(h):
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 4},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    spec = JobSpec(
+        "true", backend_options={"subnetwork": "regions/x/subnetworks/mine"}
+    )
+    record = h.submit(spec)
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"
+    assert "/locations/us-east1/jobs/" in record.resource_name
+    options = h.backend.runtime_spec.backend_options
+    assert options["region"] == "us-east1"
+    # The chosen region's network replaces the request's; nothing else moves.
+    assert options["network"] == "global/networks/jobs"
+    assert options["subnetwork"] == "regions/us-east1/subnetworks/jobs"
+    assert sorted(h.quota.calls) == [
+        ("example-project", region)
+        for region in ("us-central1", "us-east1", "us-west1")
+    ]
+    [(organization, event)] = h.audits
+    assert organization == h.org and event["action"] == "job.place"
+    assert event["outcome"] == "success" and event["resource_id"] == record.id
+    assert event["details"] == {
+        "region": "us-east1",
+        "probed": 3,
+        "unreadable": 0,
+        "has_capacity": True,
+    }
+    # Status, logs and cancel find the job from the row alone, and a replay
+    # neither probes nor dispatches again.
+    assert h.submit(spec).id == record.id
+    assert h.service.get(h.principal, record.id).region == "us-east1"
+    assert h.service.logs(h.principal, record.id) == "runtime output\n"
+    cancelled = h.service.cancel(h.principal, record.id)
+    assert cancelled.cancel_requested and h.backend.cancels == 1
+    assert h.backend.submits == 1 and len(h.quota.calls) == 3
+    assert len(h.audits) == 1
+
+
+def test_no_region_with_quota_free_queues_in_the_first_candidate(h):
+    regional(h, {region.region: {"CPUS": 1} for region in _REGIONS})
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-central1"
+    options = h.backend.runtime_spec.backend_options
+    assert options["subnetwork"] == "regions/us-central1/subnetworks/jobs"
+    assert "network" not in options
+    [(_, event)] = h.audits
+    assert event["outcome"] == "success"
+    assert event["details"]["has_capacity"] is False
+
+
+@pytest.mark.parametrize("broken", ["region", "client", "audit"])
+def test_quota_probe_failure_degrades_to_the_first_candidate(h, broken):
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-east1": RuntimeError("probe-detail"),
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    if broken == "client":
+        h.quota = SimpleNamespace(get=None)
+    if broken == "audit":
+        # A failing audit sink must not fail or repeat the dispatch either.
+        h.service._audit = lambda *args, **kwargs: 1 / 0
+    record = h.submit(
+        JobSpec(
+            "true", backend_options={"regions": ["us-central1", "us-east1"]}
+        )
+    )
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-central1"
+    assert h.backend.submits == 1
+    if broken != "audit":
+        [(_, event)] = h.audits
+        assert event["outcome"] == "failure"
+        assert event["details"] == {
+            "region": "us-central1",
+            "probed": 2,
+            "unreadable": 2 if broken == "client" else 1,
+            "has_capacity": False,
+        }
+        assert "probe-detail" not in str(event)
+
+
+def test_request_narrows_candidates_and_never_widens_them(h):
+    regional(h, {region.region: {"CPUS": 64} for region in _REGIONS})
+    narrowed = JobSpec(
+        "true",
+        backend_options={
+            "regions": ["us-west1", "us-east1"],
+            "region_quota": {"CPUS": 16},
+        },
+    )
+    record = h.submit(narrowed)
+    assert record.region == "us-west1"
+    assert sorted(region for _, region in h.quota.calls) == [
+        "us-east1",
+        "us-west1",
+    ]
+    options = h.backend.runtime_spec.backend_options
+    assert "regions" not in options and "region_quota" not in options
+    # One requested region needs no probe at all.
+    pinned = h.submit(
+        JobSpec("true", backend_options={"regions": ["us-east1"]}),
+        key="pinned",
+    )
+    assert pinned.region == "us-east1" and len(h.quota.calls) == 2
+    for options in (
+        {"regions": ["us-east1", "europe-west1"]},
+        {"regions": ["europe-west1"]},
+        {"regions": []},
+        {"regions": "us-east1"},
+        {"regions": ["us-east1", "us-east1"]},
+        {"region_quota": {"CPUS": "many"}},
+        {"region_quota": {"CPUS": -1}},
+        {"region_quota": {"CPUS": 10**400}},
+        {"region_quota": {"CPUS": float("inf")}},
+        {"region_quota": ["CPUS"]},
+    ):
+        with pytest.raises(ValueError):
+            h.submit(JobSpec("true", backend_options=options), key="refused")
+    assert h.backend.submits == 2 and len(h.quota.calls) == 2
+
+
+def test_single_region_binding_records_no_region_and_probes_nothing(h):
+    record = h.submit(
+        JobSpec("true", backend_options={"regions": ["us-central1"]})
+    )
+    assert record.phase is JobPhase.ACTIVE and record.region is None
+    assert "/locations/us-central1/jobs/" in record.resource_name
+    assert "regions" not in h.backend.runtime_spec.backend_options
+    with pytest.raises(ValueError):
+        h.submit(
+            JobSpec("true", backend_options={"regions": ["us-east1"]}),
+            key="other-region",
+        )
+    assert h.backend.submits == 1
+
+
+def test_one_candidate_binding_applies_its_network_and_records_no_region(h):
+    regional(h, {}, regions=_REGIONS[:1])
+    record = h.submit(
+        JobSpec("true", backend_options={"region_quota": {"CPUS": 8}})
+    )
+    # No choice was made, so nothing is probed, recorded or audited.
+    assert record.phase is JobPhase.ACTIVE and record.region is None
+    assert h.quota.calls == [] and h.audits == []
+    options = h.backend.runtime_spec.backend_options
+    assert options["region"] == "us-central1"
+    assert options["subnetwork"] == "regions/us-central1/subnetworks/jobs"
+
+
+def test_region_is_fixed_by_the_dispatch_authorization(h):
+    adapter = regional(
+        h,
+        {
+            "us-central1": {"CPUS": 0},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    h.backend.submit_error = RuntimeError("Rejected")
+    record = h.submit()
+    # The one attempt named us-east1; later reads look there, never elsewhere.
+    assert record.phase is JobPhase.UNCERTAIN and record.region == "us-east1"
+    h.quota.free["us-central1"] = {"CPUS": 64}
+    h.backend.submit_error = None
+    assert h.submit().resource_name == record.resource_name
+    assert h.backend.submits == 1 and len(h.quota.calls) == 3
+    # A job recorded outside the binding's candidates fails closed.
+    with pytest.raises(OwnershipConflict):
+        adapter.observe(replace(record, region="europe-west1"))
+    single = GcpBatchHostedAdapter(h.binding, lambda: h.backend)
+    with pytest.raises(OwnershipConflict):
+        single.observe(record)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"regions": [RegionCandidate("us-east1")]},
+        {"regions": [_REGIONS[0], _REGIONS[0]]},
+        {"regions": ["us-central1"]},
+        {"regions": [RegionCandidate("us-central1", subnetwork="a b")]},
+        {"regions": [RegionCandidate("us-central1", network="")]},
+        {"region_quota": {"CPUS": 8}, "quota_client_factory": None},
+        {"region_quota": {"CPUS": True}},
+        {"region_quota": {"CPUS": float("nan")}},
+    ],
+)
+def test_invalid_region_configuration_is_rejected_at_construction(h, options):
+    with pytest.raises(ValueError):
+        regional(h, {}, **options)
 
 
 def sweeping(h, **options):
@@ -1623,3 +1883,27 @@ def test_sweeper_starts_once_and_stops_between_jobs(h):
     assert [p["claimed"] for p in passes] == [1]
     # The same call from any other thread is not cut short.
     assert sweep_once()["claimed"] == 2
+
+
+def test_a_placed_job_is_swept_in_the_region_it_was_dispatched_to(h):
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    h.service._job_lifetime = lambda spec: 120
+    record = h.submit()
+    # One dispatch authorization commits both the region and the deadline.
+    assert record.region == "us-east1" and record.deadline == h.now + 120
+    h.now += 120
+    swept = h.service.sweep_once()
+    assert swept["deadline_cancellations"] == 1 and swept["failed"] == 0
+    assert h.backend.cancels == 1 and len(h.quota.calls) == 3
+    h.finish(record, JobState.CANCELLED)
+    h.now += 61
+    assert h.service.sweep_once()["terminal"] == 1
+    stored = h.repository.get(h.org, record.id)
+    assert stored.state == "cancelled" and stored.region == "us-east1"

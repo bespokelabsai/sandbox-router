@@ -194,7 +194,7 @@ def _result_response(result: dict | None) -> dict | None:
 def _job_response(record: HostedJob) -> dict:
     # Deliberately not asdict/model_dump: provider identity and metadata never
     # cross this boundary, even if a future adapter adds fields to its snapshot.
-    return {
+    response = {
         "id": record.id,
         "backend": record.binding.backend,
         "phase": record.phase.value,
@@ -210,6 +210,13 @@ def _job_response(record: HostedJob) -> dict:
         if record.phase is JobPhase.TERMINAL
         else None,
     }
+    # Only a job whose binding chose among regions: the key is absent from
+    # every other job, so its response is exactly the eight keys above.
+    if isinstance(record.region, str) and re.fullmatch(
+        r"[a-zA-Z0-9_.:-]{1,255}", record.region
+    ):
+        response["region"] = record.region
+    return response
 
 
 def install_job_routes(
@@ -228,7 +235,8 @@ def install_job_routes(
     must have been built with ``hosted_job_hmac(configuration.hmac_secret)`` on
     the database that owns the organizations ``authenticate`` resolves.
     ``audit`` is the authority's ``record_audit`` for events that are not an
-    HTTP request, such as a sweep; it defaults to ``store``'s.
+    HTTP request, such as a region choice or a sweep; it defaults to
+    ``store``'s.
 
     Returns the service behind the routes, also set as
     ``app.state.hosted_jobs``, so the host can run its sweeper.

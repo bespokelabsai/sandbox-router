@@ -27,6 +27,7 @@ from .models import (
     HostedJob,
     JobBinding,
     JobPhase,
+    JobPlacement,
     ObservationConfidence,
 )
 
@@ -59,6 +60,7 @@ _SCHEMA = (
         lease_token TEXT,
         lease_until REAL,
         submit_deadline REAL,
+        region TEXT,
         deadline REAL,
         checked_at REAL,
         UNIQUE(organization_id, operation, key_digest),
@@ -148,6 +150,7 @@ class HostedJobRepositoryBase:
             lease_token=row["lease_token"],
             lease_until=row["lease_until"],
             submit_deadline=row["submit_deadline"],
+            region=row["region"],
             deadline=row["deadline"],
             checked_at=row["checked_at"],
         )
@@ -157,21 +160,26 @@ class HostedJobRepositoryBase:
         record: HostedJob,
         now: float,
         duration: float,
+        placement: JobPlacement | None = None,
         deadline: float | None = None,
     ) -> bool:
         if record.phase is not JobPhase.RESERVED or record.cancel_requested:
             return False
-        return self._update(
-            record,
-            {
-                "phase": JobPhase.SUBMITTING.value,
-                "submit_deadline": now + duration,
-                "deadline": deadline,
-                # The dispatching request watches the job first; the sweeper
-                # takes over once nothing has checked it for a while.
-                "checked_at": now,
-            },
-        )
+        changes: dict = {
+            "phase": JobPhase.SUBMITTING.value,
+            "submit_deadline": now + duration,
+            "deadline": deadline,
+            # The dispatching request watches the job first; the sweeper
+            # takes over once nothing has checked it for a while.
+            "checked_at": now,
+        }
+        if placement is not None:
+            # The same statement that consumes the dispatch authorization, so
+            # a dispatched job is never observed under another name.
+            changes.update(
+                resource_name=placement.resource_name, region=placement.region
+            )
+        return self._update(record, changes)
 
     def request_cancel(self, organization_id: str, job_id: str) -> HostedJob:
         while True:
@@ -322,6 +330,13 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (2, CURRENT_TIMESTAMP)"
             )
+            if "region" not in columns:
+                connection.execute(
+                    "ALTER TABLE hosted_jobs ADD COLUMN region TEXT"
+                )
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (3, CURRENT_TIMESTAMP)"
+            )
             for column in ("deadline", "checked_at"):
                 if column not in columns:
                     connection.execute(
@@ -329,7 +344,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     )
             connection.execute(_SWEEP_INDEX)
             connection.execute(
-                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (3, CURRENT_TIMESTAMP)"
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (4, CURRENT_TIMESTAMP)"
             )
 
     @contextmanager

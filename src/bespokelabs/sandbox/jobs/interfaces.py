@@ -12,7 +12,12 @@ from typing import Protocol, runtime_checkable
 
 from bespokelabs.sandbox.control_plane.models import IssuedAPIKey, Principal
 
-from .models import HostedJob, JobBinding, ObservationConfidence
+from .models import (
+    HostedJob,
+    JobBinding,
+    JobPlacement,
+    ObservationConfidence,
+)
 
 
 @runtime_checkable
@@ -46,8 +51,10 @@ class JobRepository(Protocol):
         record: HostedJob,
         now: float,
         duration: float,
+        placement: JobPlacement | None = None,
         deadline: float | None = None,
     ) -> bool:
+        """Authorize the one dispatch, moving the job to ``placement`` if given."""
         ...
 
     def request_cancel(self, organization_id: str, job_id: str) -> HostedJob:

@@ -65,8 +65,9 @@ _MIGRATIONS = (
             )""",
         ),
     ),
+    (2, ("ALTER TABLE hosted_jobs ADD COLUMN region TEXT",)),
     (
-        2,
+        3,
         (
             "ALTER TABLE hosted_jobs ADD COLUMN deadline DOUBLE PRECISION",
             "ALTER TABLE hosted_jobs ADD COLUMN checked_at DOUBLE PRECISION",

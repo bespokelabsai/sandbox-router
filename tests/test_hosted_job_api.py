@@ -17,7 +17,7 @@ from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
 from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.types import JobState
-from tests.test_hosted_jobs import Harness, logging_response
+from tests.test_hosted_jobs import Harness, logging_response, regional
 
 
 class HTTPHarness(Harness):
@@ -1075,3 +1075,79 @@ def test_multi_task_result_dto_is_bounded_and_allowlisted(h):
     assert len(tasks["failures"]) == 20 and tasks["truncated"] is True
     assert tasks["failures"][0] == {"index": 0, "exit_code": 1, "reason": None}
     assert "secret" not in response.text
+
+
+def test_chosen_region_is_returned_and_the_choice_is_audited(h):
+    adapter = regional(
+        h,
+        {
+            "us-central1": {"CPUS": 64},
+            "us-east1": RuntimeError("probe-secret"),
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    binding = replace(h.configured(), adapter_factory=lambda: adapter)
+    client = h.restart(h.config(bindings=(binding,)))
+    response = h.post(
+        client=client,
+        body={
+            "binding_id": h.binding.id,
+            "spec": {
+                "command": "true",
+                "backend_options": {"regions": ["us-east1", "us-west1"]},
+            },
+        },
+    )
+    assert response.status_code == 202, response.text
+    job = response.json()
+    # One more key than a single-region job, and only the region's name.
+    assert job["region"] == "us-west1" and len(job) == 9
+    read = client.get(f"/v1/jobs/{job['id']}", headers=h.headers).json()
+    assert read["region"] == "us-west1" and read["phase"] == "active"
+    widened = h.post(
+        client=client,
+        key="widened",
+        body={
+            "binding_id": h.binding.id,
+            "spec": {
+                "command": "true",
+                "backend_options": {"regions": ["europe-west1"]},
+            },
+        },
+    )
+    assert widened.status_code == 422 and h.backend.submits == 1
+    # The refused request reserved nothing: its key still works.
+    retried = h.post(
+        client=client,
+        key="widened",
+        body={"binding_id": h.binding.id, "spec": {"command": "true"}},
+    )
+    assert retried.status_code == 202 and h.backend.submits == 2
+    assert retried.json()["region"] == "us-central1"
+    with h.store.connect() as connection:
+        audit, second = connection.execute(
+            "SELECT * FROM audit_log WHERE action='job.place' "
+            "ORDER BY created_at"
+        ).fetchall()
+    # The retry chose among all three candidates; one could not be read.
+    assert second["resource_id"] == retried.json()["id"]
+    assert second["outcome"] == "failure"
+    assert json.loads(second["details_json"]) == {
+        "region": "us-central1",
+        "probed": 3,
+        "unreadable": 1,
+        "has_capacity": True,
+    }
+    assert audit["organization_id"] == h.org
+    assert audit["outcome"] == "failure" and audit["resource_id"] == job["id"]
+    assert json.loads(audit["details_json"]) == {
+        "region": "us-west1",
+        "probed": 2,
+        "unreadable": 1,
+        "has_capacity": True,
+    }
+    # A stored value that is not a region name never reaches a response.
+    with h.store.connect() as connection:
+        connection.execute("UPDATE hosted_jobs SET region='a/b secret'")
+    read = client.get(f"/v1/jobs/{job['id']}", headers=h.headers)
+    assert "region" not in read.json() and "secret" not in read.text

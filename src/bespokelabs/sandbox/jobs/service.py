@@ -28,6 +28,7 @@ from .models import (
     HostedJobAdapter,
     JobObservation,
     JobPhase,
+    JobPlacement,
     ObservationConfidence,
     OwnershipConflict,
     ProviderMissing,
@@ -121,6 +122,30 @@ class HostedJobService:
                 type(exc).__name__,
             )
 
+    def _report_placement(
+        self, record: HostedJob, placement: JobPlacement
+    ) -> None:
+        if not placement.probed:
+            return
+        details = {
+            "region": placement.region,
+            "probed": placement.probed,
+            "unreadable": placement.unreadable,
+            "has_capacity": placement.has_capacity,
+        }
+        if placement.unreadable or not placement.has_capacity:
+            logger.warning(
+                "hosted job %s region choice degraded: %s",
+                record.id,
+                details,
+            )
+        self._record_audit(
+            record,
+            "job.place",
+            "failure" if placement.unreadable else "success",
+            details,
+        )
+
     @staticmethod
     def _authorize(principal: Principal, operation: str) -> None:
         # Explicit job scopes only; no expansion from sandbox legacy scopes.
@@ -203,6 +228,16 @@ class HostedJobService:
             resource_name,
             uuid.uuid4().hex,
         )
+        placement = None
+        if record.phase is JobPhase.RESERVED and not record.cancel_requested:
+            # Reads capacity only. A replay racing this one may read it too,
+            # but only the winner of the compare-and-swap below is dispatched.
+            try:
+                placement = adapter.place(record, runtime_spec)
+            except Exception:
+                raise ControlPlaneError(
+                    "Hosted-job provider is unavailable"
+                ) from None
         deadline = None
         if record.phase is JobPhase.RESERVED and self._job_lifetime is not None:
             try:
@@ -218,9 +253,15 @@ class HostedJobService:
         if (
             record.phase is JobPhase.RESERVED
             and self.repository.start_dispatch(
-                record, self._clock(), self._submit_timeout_secs, deadline
+                record,
+                self._clock(),
+                self._submit_timeout_secs,
+                placement,
+                deadline,
             )
         ):
+            if placement is not None:
+                self._report_placement(record, placement)
             # No code path ever changes a dispatched job back to reserved. A
             # process death even immediately before this RPC requires observation,
             # not a second attempt. A pre-dispatch reservation needs client replay.
