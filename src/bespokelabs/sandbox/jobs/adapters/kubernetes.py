@@ -218,27 +218,41 @@ class KubernetesHostedJobAdapter:
         cluster_fn = getattr(client, "_cluster", None)
         if self._context is not None and callable(cluster_fn):
             cluster = cluster_fn(self._context, "job_logs")
-            pods = cluster.call(
+            pods_resp = cluster.call(
                 cluster.core.list_namespaced_pod,
                 namespace,
                 label_selector=f"job-name={name}",
             )
-            items = (pods.get("items") if isinstance(pods, dict) else []) or []
+            items = (
+                pods_resp.get("items") if isinstance(pods_resp, dict) else []
+            ) or []
+            pods = _job.order_for_logs(items)
+            kwargs: dict[str, Any] = {"container": _job.CONTAINER_NAME}
+            if tail:
+                kwargs["tail_lines"] = tail
             lines: list[str] = []
-            for pod in items:
+            for pod in pods:
                 pod_name = (pod.get("metadata") or {}).get("name")
                 if not isinstance(pod_name, str) or not pod_name:
                     continue
-                raw = cluster.call(
-                    cluster.core.read_namespaced_pod_log,
-                    pod_name,
-                    namespace,
-                    tail_lines=tail or None,
+                try:
+                    response = cluster.core.read_namespaced_pod_log(
+                        pod_name,
+                        namespace,
+                        _preload_content=False,
+                        **kwargs,
+                    )
+                except Exception as exc:
+                    if getattr(exc, "status", None) in (400, 404):
+                        continue
+                    raise
+                raw = getattr(response, "data", b"") or b""
+                text = (
+                    raw.decode(errors="replace")
+                    if isinstance(raw, (bytes, bytearray))
+                    else str(raw)
                 )
-                if isinstance(raw, bytes):
-                    raw = raw.decode("utf-8", errors="replace")
-                if isinstance(raw, str):
-                    lines.extend(raw.splitlines())
+                lines.extend(text.splitlines())
             if tail:
                 lines = lines[-tail:]
             return "".join(f"{line}\n" for line in lines)
