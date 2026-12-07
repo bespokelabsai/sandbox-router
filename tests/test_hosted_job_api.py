@@ -9,6 +9,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from unittest.mock import patch
 
 import pytest
 
@@ -16,6 +17,7 @@ from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
 from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.store import HostedJobRepository
 from bespokelabs.sandbox.types import JobState
 from tests.test_hosted_jobs import Harness, logging_response, regional
 
@@ -1151,3 +1153,67 @@ def test_chosen_region_is_returned_and_the_choice_is_audited(h):
         connection.execute("UPDATE hosted_jobs SET region='a/b secret'")
     read = client.get(f"/v1/jobs/{job['id']}", headers=h.headers)
     assert "region" not in read.json() and "secret" not in read.text
+
+
+def test_provider_resource_id_is_returned_only_when_enabled(h):
+    # Off by default: the response is the same as before for this job.
+    hidden = h.post(key="hidden").json()
+    assert "provider_resource_id" not in hidden and len(hidden) == 8
+    adapter = regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    binding = replace(h.configured(), adapter_factory=lambda: adapter)
+    client = h.restart(
+        h.config(bindings=(binding,), expose_provider_resource_id=True)
+    )
+    job = h.post(client=client, key="exposed").json()
+    name = job["provider_resource_id"]
+    # The name the provider knows the job by, in the region that was chosen.
+    assert name in h.backend.jobs and job["region"] == "us-east1"
+    assert name.startswith("projects/example-project/locations/us-east1/jobs/")
+    for path in ("", "/cancel"):
+        method = client.post if path else client.get
+        response = method(f"/v1/jobs/{job['id']}{path}", headers=h.headers)
+        assert response.json()["provider_resource_id"] == name
+    # Tenant-scoped like the job itself: another organization gets nothing.
+    other = {"Authorization": f"Bearer {h.other_key.secret}"}
+    foreign = client.get(f"/v1/jobs/{job['id']}", headers=other)
+    assert foreign.status_code == 404 and name not in foreign.text
+    # Nothing else about the provider resource comes with it.
+    row = (
+        h.store.connect()
+        .execute("SELECT * FROM hosted_jobs WHERE id=?", (job["id"],))
+        .fetchone()
+    )
+    text = client.get(f"/v1/jobs/{job['id']}", headers=h.headers).text
+    assert row["uid"] not in text and row["ownership_marker"] not in text
+    # A job that never left the service has no provider resource to name.
+    with patch.object(
+        HostedJobRepository, "start_dispatch", return_value=False
+    ):
+        reserved = h.post(client=client, key="reserved").json()
+    assert reserved["phase"] == "reserved"
+    assert "provider_resource_id" not in reserved
+    cancelled = client.post(
+        f"/v1/jobs/{reserved['id']}/cancel", headers=h.headers
+    ).json()
+    assert cancelled["result"]["reason"] == "cancelled_before_dispatch"
+    assert "provider_resource_id" not in cancelled
+    # A stored value that is not a resource name never reaches a response.
+    with h.store.connect() as connection:
+        connection.execute(
+            "UPDATE hosted_jobs SET resource_name='bad name secret' WHERE id=?",
+            (job["id"],),
+        )
+    read = client.get(f"/v1/jobs/{job['id']}", headers=h.headers)
+    assert "secret" not in read.text
+
+
+def test_provider_resource_id_setting_must_be_a_boolean(h):
+    with pytest.raises(ValueError):
+        h.config(expose_provider_resource_id="yes")

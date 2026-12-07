@@ -402,7 +402,23 @@ ISO timestamps, plus, for a multi-task job only, the bounded task summary
 described under "Result reasons and multi-task results". Provider names,
 UIDs, ownership markers, binding account/project,
 credentials, fingerprints, raw messages, labels, metadata and leases are never
-included, even from an overpopulated stored snapshot. Unexpected adapter/policy
+included, even from an overpopulated stored snapshot, with one exception the
+host must turn on:
+
+**`provider_resource_id`.** With
+`HostedJobConfiguration(expose_provider_resource_id=True)`, the job DTO of a
+dispatched job also carries the provider's own name for it; for Cloud Batch
+that is the job's resource name,
+`projects/<project>/locations/<region>/jobs/<id>`. A caller uses it to find
+the job in the provider's logs and billing. It is returned only on that
+organization's own job routes, under the same scopes as the job itself; a
+`reserved` job, or one cancelled before dispatch, has none, because the name
+was never given to the provider. It is off by default for two reasons: the
+name discloses the binding's project and region to the tenant, and a client
+released before the field rejects a response that carries it. The name grants
+nothing by itself. Whether the tenant can read the provider resource is
+decided by the provider's own access control. UIDs and ownership markers
+stay withheld either way. Unexpected adapter/policy
 errors use fixed messages. Host bindings must use non-secret backend identifiers.
 
 The routes reuse the existing principal authentication and exact scope checks

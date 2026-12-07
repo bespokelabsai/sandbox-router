@@ -228,6 +228,9 @@ def test_http_errors_are_bounded_closed_and_not_reflected(transport):
         status(private="metadata-secret"),
         status(region="us-east1/secret"),
         status(region=7),
+        status(provider_resource_id="projects/p/jobs/a b"),
+        status(provider_resource_id=""),
+        status(provider_resource_id="x" * 1025),
         status(result=terminal(exit_code=True)),
         status(result=terminal(exit_code=2**31)),
         status(result=terminal(started_at="2026-01-01")),
@@ -290,6 +293,14 @@ def test_chosen_region_is_optional_in_a_status(transport):
     queued.extend([(200, status()), (200, status(region="us-east1"))])
     assert client.status("hjob_synthetic").region is None
     assert client.status("hjob_synthetic").region == "us-east1"
+
+
+def test_provider_resource_id_is_optional_in_a_status(transport):
+    client, _, queued = transport
+    name = "projects/example-project/locations/us-east1/jobs/hosted-1"
+    queued.extend([(200, status()), (200, status(provider_resource_id=name))])
+    assert client.status("hjob_synthetic").provider_resource_id is None
+    assert client.status("hjob_synthetic").provider_resource_id == name
 
 
 @pytest.mark.parametrize(
