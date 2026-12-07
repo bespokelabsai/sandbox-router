@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import sqlite3
 import threading
 import time
@@ -37,6 +38,7 @@ from bespokelabs.sandbox.control_plane.attachments import (
 from bespokelabs.sandbox.control_plane.errors import (
     AuthorizationError,
     ConflictError,
+    FileTooLargeError,
     normalize_provider_error,
     provider_error_payload,
 )
@@ -66,6 +68,7 @@ from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
+    SandboxError,
 )
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
@@ -1084,9 +1087,45 @@ class ControlPlane:
         )
         return [asdict(item) for item in files]
 
-    def read_file(
+    def _listed_file_size(
         self, principal: Principal, sandbox_id: str, path: str
+    ) -> int | None:
+        """Return the size the backend lists for a file, when it lists one."""
+        try:
+            entries = self.list_files(
+                principal, sandbox_id, posixpath.dirname(path) or "."
+            )
+        except SandboxError:
+            return None
+        name = posixpath.basename(path)
+        for entry in entries:
+            if (
+                not entry["is_dir"]
+                and posixpath.basename(entry["path"]) == name
+                and isinstance(entry["size"], int)
+            ):
+                return entry["size"]
+        return None
+
+    def read_file(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        path: str,
+        *,
+        max_bytes: int | None = None,
     ) -> bytes:
+        """Read a whole file, refusing one larger than *max_bytes*.
+
+        Sessions return a file in one piece, so the size is checked from a
+        directory listing first and the file is not fetched when the backend
+        reports it as too large. A backend that lists no size is only caught
+        after the read.
+        """
+        if max_bytes is not None:
+            size = self._listed_file_size(principal, sandbox_id, path)
+            if size is not None and size > max_bytes:
+                raise FileTooLargeError(path)
         content = self._call_runtime(
             principal,
             sandbox_id,
@@ -1095,7 +1134,10 @@ class ControlPlane:
             method="read_file",
             args=(path,),
         )
-        return content if isinstance(content, bytes) else content.encode()
+        content = content if isinstance(content, bytes) else content.encode()
+        if max_bytes is not None and len(content) > max_bytes:
+            raise FileTooLargeError(path)
+        return content
 
     def write_file(
         self, principal: Principal, sandbox_id: str, path: str, content: bytes

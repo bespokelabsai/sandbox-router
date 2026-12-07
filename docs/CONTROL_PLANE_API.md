@@ -206,8 +206,11 @@ service buffers a file whole, so this bounds its memory per request; there is
 no other body limit on the sandboxes API to align with. A larger write is
 refused with `413` before any byte reaches the sandbox, whether or not
 `Content-Length` was sent, and a larger read returns `413` instead of a
-truncated file (the service has still read the file from the provider). Move
-larger data in pieces, or have the sandbox fetch or push it itself.
+truncated file. Before a read the service lists the file's directory and
+refuses without fetching when the backend reports a size above the limit; on
+a backend that lists no size the file is fetched first and then refused, so
+there the limit does not bound the service's memory. Move larger data in
+pieces, or have the sandbox fetch or push it itself.
 
 **Snapshots.** The optional body is `{"kind": "filesystem"}` or
 `{"kind": "memory"}`; without it the backend takes its one kind or its default.
@@ -227,7 +230,7 @@ counts against concurrency limits, accrues estimated cost at its creation rate,
 and is still destroyed by `timeout_secs` and by the idle timeout. Executing in a
 suspended sandbox fails with the provider's error.
 
-**Ports.** The body is `{"port": 1-65535}`. The response is
+**Ports.** The body is `{"port": 1-65535}`, a JSON integer. The response is
 `{"port": int, "url": string, "headers": {...}}` with `Cache-Control: no-store`.
 Send `headers` with every request to `url` and treat them, and the URL, as
 secrets: where the provider authenticates the URL they carry an access token

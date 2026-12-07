@@ -235,10 +235,23 @@ def test_files_above_the_limit_are_refused_not_truncated(hosted):
     assert streamed.status_code == 413
     assert "/big" not in runtimes[0].files
 
+    # The listing reports the size, so the file itself is never fetched.
     runtimes[0].files["/big"] = too_big
     read = client.get(url, headers=auth(key))
     assert read.status_code == 413
     assert str(MAX_FILE_BYTES) in read.json()["detail"]
+    assert ("read_file", "/big") not in runtimes[0].calls
+
+    # A backend that lists no size, or cannot list, is caught after the read.
+    for list_files in (
+        lambda path: [FileInfo(path="/big")],
+        mock.Mock(side_effect=SandboxExecutionError("no listing")),
+    ):
+        runtimes[0].list_files = list_files
+        runtimes[0].calls.clear()
+        read = client.get(url, headers=auth(key))
+        assert read.status_code == 413
+        assert runtimes[0].calls == [("read_file", "/big")]
 
 
 def test_missing_path_is_a_validation_error_and_read_failure_is_sanitized(
@@ -311,7 +324,15 @@ def test_expose_port_returns_url_and_per_port_headers(hosted):
         "headers": {"X-Preview-Token": "per-port-token"},
     }
     assert response.headers["cache-control"] == "no-store"
-    for body in ({"port": 0}, {"port": 65536}, {"port": "http"}, {}):
+    for body in (
+        {"port": 0},
+        {"port": 65536},
+        {"port": "http"},
+        {"port": "8080"},
+        {"port": True},
+        {"port": 8080.0},
+        {},
+    ):
         assert client.post(url, json=body, headers=auth(key)).status_code == 422
 
 
@@ -328,15 +349,33 @@ def test_expose_port_never_returns_a_provider_account_credential(hosted):
     assert refused.json()["detail"]["op"] == "expose_port"
     assert ("expose_port", 8080) not in runtimes[0].calls
 
-    # Any other backend that answers with an account-credential header.
-    other = create(hosted)
-    runtimes[1].port_headers = {"Authorization": "Bearer provider-api-key"}
+
+@pytest.mark.parametrize(
+    "header",
+    [
+        "Authorization",
+        "proxy-authorization",
+        "Cookie",
+        "X-API-Key",
+        "x-api-key",
+    ],
+)
+def test_expose_port_refuses_any_account_credential_header(hosted, header):
+    _, client, key, runtimes = hosted
+    sandbox_id = create(hosted)
+    runtimes[0].port_headers = {
+        "X-Preview-Token": "per-port-token",
+        header: "provider-api-key",
+    }
     leaked = client.post(
-        f"/v1/sandboxes/{other}/ports", json={"port": 8080}, headers=auth(key)
+        f"/v1/sandboxes/{sandbox_id}/ports",
+        json={"port": 8080},
+        headers=auth(key),
     )
     assert leaked.status_code == 422
     assert leaked.json()["detail"]["code"] == "feature_not_supported"
     assert "provider-api-key" not in leaked.text
+    assert "per-port-token" not in leaked.text
 
 
 @pytest.mark.parametrize(("method", "suffix", "body", "scope"), OPERATIONS)
@@ -409,8 +448,12 @@ def test_operations_count_as_activity_are_metered_and_audited(
     columns, rows, _ = service.store.export_rows(
         principal.organization_id, kind="usage", offset=0, limit=10
     )
-    assert [row["sandbox_id"] for row in rows] == [sandbox_id]
-    assert rows[0]["metric"] == "runtime_seconds"
+    # One usage event per provider call: a read also lists the directory.
+    assert len(rows) == (
+        2 if "files/content" in suffix and method == "GET" else 1
+    )
+    assert {row["sandbox_id"] for row in rows} == {sandbox_id}
+    assert {row["metric"] for row in rows} == {"runtime_seconds"}
     audit, _ = service.audit_history(principal, offset=0, limit=10)
     assert audit[0]["action"].startswith("sandbox.")
     assert audit[0]["action"] != "sandbox.create"

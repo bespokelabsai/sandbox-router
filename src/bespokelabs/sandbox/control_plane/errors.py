@@ -109,6 +109,10 @@ class NotFoundError(ControlPlaneError):
     """A tenant-owned resource could not be found."""
 
 
+class FileTooLargeError(Exception):
+    """A file exceeds what one hosted file request may carry."""
+
+
 class ConflictError(ControlPlaneError):
     """The requested operation conflicts with current state."""
 

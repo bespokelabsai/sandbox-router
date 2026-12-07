@@ -36,7 +36,10 @@ from bespokelabs.sandbox.common.http import (
     job_route_action,
     path_job_mutation_action,
 )
-from bespokelabs.sandbox.control_plane.errors import AuthenticationError
+from bespokelabs.sandbox.control_plane.errors import (
+    AuthenticationError,
+    FileTooLargeError,
+)
 from bespokelabs.sandbox.control_plane.labels import (
     MAX_LABELS,
     parse_label_selector,
@@ -210,7 +213,7 @@ class SnapshotCreate(BaseModel):
 class PortExpose(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    port: int = Field(ge=1, le=65535)
+    port: int = Field(ge=1, le=65535, strict=True)
 
 
 def _sandbox_response(record: SandboxRecord) -> dict[str, Any]:
@@ -945,10 +948,13 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> Response:
         principal = authenticate(authorization, "sandboxes:execute")
-        content = control_plane.read_file(principal, sandbox_id, path)
-        if len(content) > max_file_bytes:
+        try:
+            content = control_plane.read_file(
+                principal, sandbox_id, path, max_bytes=max_file_bytes
+            )
+        except FileTooLargeError:
             # Never a truncated file: the caller must fetch it another way.
-            raise file_too_large()
+            raise file_too_large() from None
         return Response(
             content,
             media_type="application/octet-stream",
