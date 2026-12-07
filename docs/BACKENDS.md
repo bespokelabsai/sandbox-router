@@ -458,8 +458,76 @@ calls take.
 | `networkpolicies` (`networking.k8s.io`) | `create`, `delete` | Only for `network` modes `none` and `allowlist` |
 
 **Not supported.** Snapshots (taking, listing or deleting them), `suspend()`
-and `wake()`, `set_network()`, domain allow-lists, and building from a
-Dockerfile.
+and `wake()`, `set_network()`, and domain allow-lists.
+
+### Building from a Dockerfile on Kubernetes
+
+`Sandbox("kubernetes", dockerfile=...)` builds the image inside the cluster
+and starts the sandbox from it. You name a repository the cluster can push to
+and pull from:
+
+```python
+with Sandbox(
+    "kubernetes",
+    dockerfile="env/Dockerfile",
+    backend_options={
+        "build_registry": "registry.example.com/team/sandboxes",
+        "build_push_secret": "registry-push",       # dockerconfigjson Secret
+        "image_pull_secrets": ["registry-pull"],    # for the sandbox pod
+    },
+) as sb:
+    sb.execute_command("python -V")
+```
+
+The build is a `batch/v1` Job that runs [BuildKit](https://github.com/moby/buildkit)
+in rootless mode (`moby/buildkit:v0.35.1-rootless` by default) and pushes the
+image. There is no standalone "build an image" call: the build happens as
+part of creating a sandbox, as on the other backends.
+
+| Key | Effect |
+|---|---|
+| `build_registry` | Repository to push to and pull from, e.g. `registry.example.com/team/sandboxes` (no tag). Required with `dockerfile=` |
+| `build_push_secret` | Name of a `kubernetes.io/dockerconfigjson` Secret with push credentials, mounted as the builder's Docker config |
+| `build_service_account` | Service account for the build pod, for registries that authenticate the workload itself. Its API token is not mounted |
+| `build_cache_repo` | Repository for BuildKit's registry cache (`mode=max`), so a changed Dockerfile reuses unchanged layers |
+| `build_timeout` | Seconds one build may take (default 1800) |
+| `builder_image` | Another rootless BuildKit image, e.g. a mirror of the default |
+
+**Unchanged builds are skipped.** The image is pushed as
+`<build_registry>:<tag>`, where the tag is a digest of the Dockerfile, every
+file in the context (contents, names, executable bit; not times or owners)
+and the builder image. The build Job's name is derived from that reference,
+and a finished build Job is kept as the record that the image exists. Creating
+another sandbox from the same inputs finds the Job and builds nothing; a
+build that another process already started is waited for instead of being run
+twice. Delete the Job (`sandbox-build-...`) to force a rebuild, for example
+after removing the image from the registry. A failed build is deleted, so the
+next create tries again, and its error carries the end of the build output.
+
+**The build context travels in a ConfigMap**, so no shared volume or object
+store is needed. A ConfigMap holds at most 1 MiB, so the context is limited to
+700 KiB after gzip compression; a larger one is rejected before anything is
+created, with its size in the error. Use a smaller `context_dir`, or build and
+push the image yourself and pass `image=`. `.dockerignore` is honored by the
+build but does not shrink what is uploaded. The ConfigMap is owned by the
+build Job and removed as soon as the build finishes.
+
+**Security.** The builder runs as a non-root user and is not privileged, but
+rootless BuildKit needs `seccompProfile: Unconfined` and an unconfined
+AppArmor profile to set up its user namespace. A namespace that enforces the
+`baseline` or `restricted` Pod Security Standard rejects such a pod: run
+builds in a namespace that allows it, or build elsewhere and use `image=`.
+The build pod does not use the sandbox's `service_account`, `node_selector`,
+`tolerations` or `runtime_class`.
+
+**RBAC for builds**, in addition to the sandbox verbs:
+
+| Resource | Verbs | Used for |
+|---|---|---|
+| `jobs` (`batch`) | `create`, `get`, `delete` | The build Job; `delete` removes a failed build |
+| `configmaps` | `create`, `delete` | The build context |
+| `pods` | `list` | Finding the build pod after a failure |
+| `pods/log` | `get` | The build output in a failed build's error |
 
 ### Detached jobs on Kubernetes
 
@@ -585,7 +653,7 @@ Novita's reattachment limitations are covered in the
 | `snapshot(kind=)` | No | No | No | No | No | filesystem, memory | No | No | No | No | No | No | No |
 | `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
 | `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | No | No | No |
-| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected |
+| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | In-cluster BuildKit build |
 | `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
 | Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
 | `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes | Yes (NetworkPolicy) |

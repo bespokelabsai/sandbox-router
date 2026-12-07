@@ -85,7 +85,9 @@ class SandboxConfig:
                (e.g. "python:3.12-slim"),
                Tensorlake (project-scoped image name, e.g. "tensorlake/ubuntu-minimal")
       - dockerfile / context_dir: Docker (local build), Daytona (declarative
-        build), Modal (``Image.from_dockerfile``).  Local paths; the context
+        build), Modal (``Image.from_dockerfile``), Kubernetes (in-cluster
+        build pushed to ``backend_options["build_registry"]``).  Local
+        paths; the context
         defaults to the Dockerfile's directory.  Mutually exclusive with
         ``image`` and ``snapshot_id``.
       - template: E2B, Novita (Code Interpreter compatible), and RunPod

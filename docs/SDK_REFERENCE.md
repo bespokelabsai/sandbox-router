@@ -45,7 +45,7 @@ sb = Sandbox(
     gpu=None,             # GPU type/count (Modal, RunPod, Tensorlake)
     timeout_secs=None,    # Omitted: preset default, otherwise 600 seconds
     image=None,           # OCI image, or Tensorlake project image name
-    dockerfile=None,      # Local Dockerfile to build instead of image (Docker, Daytona, Modal)
+    dockerfile=None,      # Local Dockerfile to build instead of image (Docker, Daytona, Modal, Kubernetes)
     context_dir=None,     # Build context for dockerfile (default: its directory)
     template=None,        # Template ID (E2B, RunPod)
     env_vars=None,        # dict of environment variables
@@ -165,7 +165,10 @@ Docker builds the image with the local daemon and leaves it untagged. Daytona
 builds it declaratively (`Image.from_dockerfile`) as part of the create call,
 so raise `backend_options={"create_timeout": ...}` for slow builds; it uses the
 Dockerfile's directory as the context and rejects any other `context_dir`.
-Modal uses `Image.from_dockerfile`. `dockerfile` cannot be combined with
+Modal uses `Image.from_dockerfile`. Kubernetes builds it inside the cluster
+with rootless BuildKit and pushes it to `backend_options["build_registry"]`;
+see [Building from a Dockerfile on Kubernetes](BACKENDS.md#building-from-a-dockerfile-on-kubernetes).
+`dockerfile` cannot be combined with
 `image` or `snapshot_id`, and with a preset it replaces the preset image, so
 the preset's setup commands run. Other backends raise
 `FeatureNotSupportedError`.
