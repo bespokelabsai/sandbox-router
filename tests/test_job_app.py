@@ -255,6 +255,7 @@ def test_job_is_found_by_its_idempotency_key(h):
     assert find("lookup-key-secret", h.bearer(h.other_key)).status_code == 404
     other = h.post(key="lookup-key-secret", headers=h.bearer(h.other_key))
     theirs = find("lookup-key-secret", h.bearer(h.other_key))
+    assert theirs.status_code == 200
     assert theirs.json()["id"] == other.json()["id"] != job["id"]
     missing = find("never-submitted")
     assert missing.status_code == 404
