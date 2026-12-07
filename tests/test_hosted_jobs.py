@@ -673,6 +673,7 @@ _SECRET = "projects/example-project/secrets/api-key/versions/latest"
         {"retry_exit_codes": [50001]},
         {"retry_exit_codes": [0], "max_retry_count": 1},
         {"retry_exit_codes": "50001", "max_retry_count": 1},
+        {"retry_exit_codes": [[1]], "max_retry_count": 1},
     ],
 )
 def test_invalid_batch_options_fail_before_reservation(h, options):

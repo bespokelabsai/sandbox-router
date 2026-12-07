@@ -606,6 +606,8 @@ class BuildJobTests(GcpBatchTestCase):
             {"retry_exit_codes": [True], "max_retry_count": 1},
             {"retry_exit_codes": ["1"], "max_retry_count": 1},
             {"retry_exit_codes": [1.0], "max_retry_count": 1},
+            {"retry_exit_codes": [[1]], "max_retry_count": 1},
+            {"retry_exit_codes": [{}, 1], "max_retry_count": 1},
             {"retry_exit_codes": [7, 7], "max_retry_count": 1},
             {"retry_exit_codes": [2**31], "max_retry_count": 1},
             {

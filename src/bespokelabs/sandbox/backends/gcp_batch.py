@@ -490,13 +490,14 @@ def retry_exit_codes(spec: JobSpec) -> list[int]:
     if (
         not isinstance(codes, (list, tuple))
         or not 0 < len(codes) <= MAX_RETRY_EXIT_CODES
-        or len(set(codes)) != len(codes)
         or not all(
             isinstance(code, int)
             and not isinstance(code, bool)
             and 0 < code < 2**31
             for code in codes
         )
+        # Last: only integers are known to be hashable.
+        or len(set(codes)) != len(codes)
     ):
         raise _invalid(
             "backend_options['retry_exit_codes'] must be a list of up to "
