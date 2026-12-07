@@ -665,6 +665,7 @@ _SECRET = "projects/example-project/secrets/api-key/versions/latest"
         {"install_gpu_drivers": True},
         {"block_project_ssh_keys": "yes"},
         {"job_labels_on_instances": "no"},
+        {"boot_disk_fit_image": "no"},
         {"task_count": 0},
         {"task_count": True},
         {"task_count": "4"},

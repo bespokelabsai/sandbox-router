@@ -1022,6 +1022,18 @@ client.submit_job(JobSpec(
   `projects/<project>/global/images/<image>`) and type (`pd-standard`,
   `pd-balanced`, `pd-ssd`, ...); `disk_mb` stays its size, and either works
   without it.
+- Batch rejects a job whose boot disk is smaller than its image. When a job
+  names both a Compute Engine `boot_disk_image`
+  (`projects/<project>/global/images/<image>` or `.../images/family/<family>`,
+  with or without the project) and a `disk_mb`, `submit_job` reads the image's
+  `diskSizeGb` and **raises a smaller disk to that minimum**; a disk that
+  already fits is not changed, and nothing is added on top. The size the job
+  was created with is in `JobStatus.details["boot_disk_gb"]`. The lookup needs
+  `compute.images.get` (or `compute.images.getFromFamily`) on the image's
+  project and is cached per process for an hour. If it fails, or the image is
+  one of Batch's own names such as `batch-debian`, the size is submitted as
+  requested and Batch decides. `boot_disk_fit_image=False` turns the lookup
+  off for callers that want the requested size or a rejection.
 - `max_retry_count` is how many times Batch retries a failed task (0 to 10
   on Batch's side). On its own it retries **any** failure, including a
   command that simply exits non-zero. `retry_exit_codes` narrows that to a
@@ -1063,6 +1075,7 @@ client.submit_job(JobSpec(
 | `runnable` | `container` (default) or `script`: run `command` as a script on the VM, with no `image` |
 | `secret_env_vars` | `{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`: environment variables Batch reads from Secret Manager |
 | `boot_disk_image`, `boot_disk_type` | Boot disk image and type, e.g. a custom VM image and `pd-balanced` |
+| `boot_disk_fit_image` | `False` submits `disk_mb` as given; by default a disk smaller than a Compute Engine `boot_disk_image` is raised to the image's minimum |
 | `install_gpu_drivers` | Whether Batch installs GPU drivers (default: whether `gpu` is set); `True` without `gpu` needs an accelerator-optimized `machine_type` |
 | `block_project_ssh_keys` | `True` keeps project-wide SSH keys off the VMs |
 | `instance_labels` | Labels for the VMs only, on top of `labels` |

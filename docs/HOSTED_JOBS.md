@@ -351,6 +351,7 @@ reserved (422, with a fixed message that never repeats the input).
 | `secret_env_vars` | Which Secret Manager secret versions become environment variables: `{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}` | `<project>` must be exactly the binding's `project` string; other projects (and the project number in place of its ID, or the reverse) are rejected |
 | `runnable: "script"` | Runs `spec.command` (a string) as a shell script on the VM instead of in a container; `spec.image` must then be absent | Nothing more: admission must decide whether tenants may run scripts |
 | `boot_disk_image`, `boot_disk_type` | The VM's boot image and disk type | Nothing more: restrict images in admission |
+| `boot_disk_fit_image` | `false` submits `spec.disk_mb` as given. By default a disk smaller than the boot image is raised to the image's minimum, so the job can get a larger disk than `disk_mb` asked for | Nothing more: `admit` sees the requested `disk_mb`, not the raised size, so bound the images a tenant may name |
 | `install_gpu_drivers` | Driver install for `spec.gpu` or an accelerator-optimized `machine_type` | - |
 | `block_project_ssh_keys` | Keeps project-wide SSH keys off the VMs | - |
 | `job_labels_on_instances` | `false` keeps `spec.labels` on the job only, so the VMs carry exactly `instance_labels` | The ownership label is a job label, so it then stays on the job, where it is verified, and is **not** copied to the VMs. A host that finds or bills VMs by that label must deny this option in `admit` |
