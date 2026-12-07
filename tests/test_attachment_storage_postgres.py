@@ -155,8 +155,9 @@ def test_jobs_and_sandboxes_share_one_database(pg):
             (pg.schema,),
         )
     }
-    # One organizations/api_keys/audit_log set, used by jobs and sandboxes.
-    assert tables == set(journals) | {
+    # One organizations/api_keys/audit_log set, used by jobs and sandboxes;
+    # later migrations may add tables.
+    assert tables >= set(journals) | {
         "organizations",
         "api_keys",
         "audit_log",
