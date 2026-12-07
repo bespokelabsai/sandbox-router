@@ -11,6 +11,7 @@ inject fake clients without network I/O.
 
 from __future__ import annotations
 
+import concurrent.futures
 import inspect
 import os
 import re
@@ -18,7 +19,7 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from bespokelabs.sandbox.control_plane.errors import normalize_provider_error
 from bespokelabs.sandbox.control_plane.reconciliation import (
@@ -41,8 +42,15 @@ from bespokelabs.sandbox.exceptions import (
 )
 
 TENANT_ORG_LABEL = "bespokelabs.sandbox/organization-id"
+TENANT_ORG_LABEL_ALIASES: tuple[str, ...] = (
+    TENANT_ORG_LABEL,
+    "bespokelabs.ai/organization-id",
+    "organization_id",
+)
 DEFAULT_PROBE_TIMEOUT_SECS = 10.0
 DEFAULT_KUBERNETES_NAMESPACE = "default"
+
+_T = TypeVar("_T")
 
 SUPPORTED_PROVIDERS = frozenset(
     {"kubernetes", "modal", "daytona", "e2b", "tensorlake"}
@@ -342,6 +350,80 @@ def _require_non_empty(value: str, name: str) -> str:
     return value.strip()
 
 
+def _tenant_label_keys(tenant_label: str = TENANT_ORG_LABEL) -> tuple[str, ...]:
+    """Return canonical organization ownership label keys for *tenant_label*.
+
+    When using the default ``TENANT_ORG_LABEL``, all canonical ControlPlane
+    ownership labels (``bespokelabs.sandbox/organization-id``,
+    ``bespokelabs.ai/organization-id``, and ``organization_id``) are accepted.
+    Custom ``tenant_label`` values match strictly on that key alone.
+    """
+    if tenant_label == TENANT_ORG_LABEL:
+        return TENANT_ORG_LABEL_ALIASES
+    return (tenant_label,)
+
+
+def _extract_tenant_org(
+    labels: Mapping[str, str] | None,
+    tenant_label: str = TENANT_ORG_LABEL,
+) -> str | None:
+    """Extract the owning organization ID from resource labels/tags/metadata.
+
+    Fails closed (returns ``None``) if no canonical ownership label is present
+    or if multiple ownership labels are present with conflicting values.
+    """
+    if not labels:
+        return None
+    found: set[str] = set()
+    for key in _tenant_label_keys(tenant_label):
+        if key in labels:
+            value = labels.get(key)
+            if not isinstance(value, str) or not value.strip():
+                return None
+            found.add(value.strip())
+    if len(found) != 1:
+        return None
+    return next(iter(found))
+
+
+def _run_with_timeout(
+    fn: Callable[[], _T],
+    timeout_secs: float,
+    *,
+    backend: str,
+    op: str = "health_check",
+) -> _T:
+    """Execute *fn* on a worker thread with a hard wall-clock timeout.
+
+    On timeout, shuts down the executor without waiting for the stuck worker
+    thread so callers never hang indefinitely.
+    """
+    if timeout_secs <= 0:
+        raise ValueError("timeout_secs must be positive")
+    executor = concurrent.futures.ThreadPoolExecutor(
+        max_workers=1,
+        thread_name_prefix=f"provider-ops-{backend}",
+    )
+    future = executor.submit(fn)
+    try:
+        return future.result(timeout=timeout_secs)
+    except concurrent.futures.TimeoutError as exc:
+        future.cancel()
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise SandboxTimeoutError(
+            f"{backend} {op} timed out after {timeout_secs:g}s.",
+            backend=backend,
+            op=op,
+            retryable=True,
+            outcome=ErrorOutcome.UNKNOWN,
+        ) from exc
+    except BaseException:
+        executor.shutdown(wait=False, cancel_futures=True)
+        raise
+    else:
+        executor.shutdown(wait=True)
+
+
 # ---------------------------------------------------------------------------
 # Base adapter abstractions
 # ---------------------------------------------------------------------------
@@ -364,6 +446,8 @@ class ProviderHealthCheck:
         now: Callable[[], datetime] = _utc_now,
         monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
+        if timeout_secs <= 0:
+            raise ValueError("timeout_secs must be positive")
         self.backend = backend
         self._client_factory = client_factory
         self._probe = probe
@@ -376,9 +460,22 @@ class ProviderHealthCheck:
     ) -> HealthCheckResult:
         started = self._monotonic()
         checked_at = self._now().astimezone(timezone.utc).isoformat()
-        try:
+
+        def _execute_probe() -> None:
             client = self._client_factory(settings)
-            self._probe(client, self._timeout_secs)
+            try:
+                self._probe(client, self._timeout_secs)
+            finally:
+                if isinstance(client, _ModalClientAdapter):
+                    client.close()
+
+        try:
+            _run_with_timeout(
+                _execute_probe,
+                self._timeout_secs,
+                backend=self.backend,
+                op="health_check",
+            )
         except Exception as exc:
             elapsed_ms = round(
                 max(0.0, (self._monotonic() - started) * 1000), 3
@@ -409,7 +506,15 @@ class ProviderHealthCheck:
 
 
 class ProviderReconcilerAdapter(ProviderReconciler, ProviderResourceLookup):
-    """Base reconciler implementing listing and direct lookup with fail-closed semantics."""
+    """Base reconciler implementing listing and direct lookup with fail-closed semantics.
+
+    ControlPlane label visibility contract: provider resources must carry a
+    canonical organization ownership label (``bespokelabs.sandbox/organization-id``,
+    ``bespokelabs.ai/organization-id``, or ``organization_id``) — or the custom
+    ``tenant_label`` when configured — for reconciliation and tenant-scoped
+    termination to observe them. Unlabeled or conflictingly-labeled resources
+    fail closed and are never exposed across tenants.
+    """
 
     backend: str
 
@@ -444,22 +549,40 @@ class ProviderReconcilerAdapter(ProviderReconciler, ProviderResourceLookup):
 class ProviderTerminator:
     """Out-of-process terminator for one cloud provider.
 
-    Supports both ``terminator(organization_id, provider_resource_id)``
-    (tenant-verified) and ``terminator(provider_resource_id)`` (as called by
-    ``ControlPlane``). Already-deleted (404 / NotFound) resources succeed
-    idempotently; real failures raise a normalized ``SandboxError``.
+    Requires a non-empty tenant ``organization_id`` — either passed explicitly
+    as ``terminator(organization_id, provider_resource_id)`` or bound via
+    ``default_organization_id`` / :meth:`for_organization` for single-arg
+    callers such as ``ControlPlane``. Calling an unbound terminator without an
+    ``organization_id`` fails closed with ``SandboxConfigurationError``.
+    Already-deleted (404 / NotFound) resources succeed idempotently; real
+    failures raise a normalized ``SandboxError``.
     """
 
     def __init__(
         self,
         backend: str,
         *,
-        terminate_fn: Callable[[str | None, str], None],
+        terminate_fn: Callable[[str, str], None],
         default_organization_id: str | None = None,
     ) -> None:
         self.backend = backend
         self._terminate_fn = terminate_fn
-        self._default_organization_id = default_organization_id
+        self._default_organization_id = (
+            _require_non_empty(
+                default_organization_id, "default_organization_id"
+            )
+            if default_organization_id is not None
+            else None
+        )
+
+    def for_organization(self, organization_id: str) -> ProviderTerminator:
+        """Return a tenant-bound terminator for single-arg callers."""
+        org_id = _require_non_empty(organization_id, "organization_id")
+        return ProviderTerminator(
+            self.backend,
+            terminate_fn=self._terminate_fn,
+            default_organization_id=org_id,
+        )
 
     def terminate(
         self,
@@ -475,6 +598,15 @@ class ProviderTerminator:
             if organization_id is not None
             else self._default_organization_id
         )
+        if not org_id:
+            raise SandboxConfigurationError(
+                f"{self.backend} termination requires a non-empty "
+                "organization_id to verify tenant ownership.",
+                backend=self.backend,
+                op="destroy",
+                context={"provider_resource_id": resource_id},
+                outcome=ErrorOutcome.FAILED,
+            )
         try:
             self._terminate_fn(org_id, resource_id)
         except Exception as exc:
@@ -563,6 +695,39 @@ def _default_kubernetes_client(
     return kubernetes.client.CoreV1Api()
 
 
+class _ModalSandboxProxy:
+    """Forwards ``modal.Sandbox`` operations with an explicit ``modal.Client``."""
+
+    def __init__(self, sandbox_cls: Any, client: Any) -> None:
+        self._sandbox_cls = sandbox_cls
+        self._client = client
+
+    def list(self, **kwargs: Any) -> Any:
+        kwargs.setdefault("client", self._client)
+        return self._sandbox_cls.list(**kwargs)
+
+    def from_id(self, sandbox_id: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("client", self._client)
+        return self._sandbox_cls.from_id(sandbox_id, **kwargs)
+
+
+class _ModalClientAdapter:
+    """Wraps the Modal SDK module with an explicit credential-bound client."""
+
+    def __init__(self, modal_module: Any, client: Any) -> None:
+        self._modal = modal_module
+        self.client = client
+        self.Sandbox = _ModalSandboxProxy(modal_module.Sandbox, client)
+
+    def close(self) -> None:
+        exit_fn = getattr(self.client, "__exit__", None)
+        if callable(exit_fn):
+            try:
+                exit_fn(None, None, None)
+            except Exception:
+                pass
+
+
 def _default_modal_client(settings: Mapping[str, str] | None = None) -> Any:
     try:
         import modal  # type: ignore[import-untyped]
@@ -579,12 +744,20 @@ def _default_modal_client(settings: Mapping[str, str] | None = None) -> Any:
     token_secret = settings.get("MODAL_TOKEN_SECRET") or os.environ.get(
         "MODAL_TOKEN_SECRET"
     )
-    if settings and (not token_id or not token_secret):
+    if (settings or token_id or token_secret) and (
+        not token_id or not token_secret
+    ):
         raise SandboxAuthenticationError(
             "MODAL_TOKEN_ID and MODAL_TOKEN_SECRET must be configured.",
             backend="modal",
             op="connect",
         )
+    if token_id and token_secret:
+        client = modal.Client.from_credentials(
+            token_id=token_id,
+            token_secret=token_secret,
+        )
+        return _ModalClientAdapter(modal, client)
     return modal
 
 
@@ -792,30 +965,38 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
         org_id = _require_non_empty(organization_id, "organization_id")
         observed_at = self._observed_at()
         core = self._get_client()
-        selector = f"{self._tenant_label}={org_id}"
+        pods: list[Any] = []
         try:
-            pods = _k8s_list_pods(
-                core,
-                self._namespace,
-                label_selector=selector,
-                timeout_secs=self._timeout_secs,
-            )
+            for label_key in _tenant_label_keys(self._tenant_label):
+                selector = f"{label_key}={org_id}"
+                pods.extend(
+                    _k8s_list_pods(
+                        core,
+                        self._namespace,
+                        label_selector=selector,
+                        timeout_secs=self._timeout_secs,
+                    )
+                )
         except Exception as exc:
             raise _classify_provider_error(
                 exc, backend=self.backend, op="list"
             ) from exc
 
         observations: list[ProviderObservation] = []
+        seen: set[str] = set()
         for pod in pods:
             meta = _k8s_pod_metadata(pod)
             labels = _extract_mapping(meta.get("labels")) or {}
-            if labels.get(self._tenant_label) != org_id:
+            if _extract_tenant_org(labels, self._tenant_label) != org_id:
                 continue
             name = meta.get("name")
             if not name:
                 continue
             ns = meta.get("namespace") or self._namespace
             resource_id = f"{ns}/{name}"
+            if resource_id in seen:
+                continue
+            seen.add(resource_id)
             observations.append(
                 _make_observation(
                     backend=self.backend,
@@ -858,7 +1039,7 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
 
         meta = _k8s_pod_metadata(pod)
         labels = _extract_mapping(meta.get("labels")) or {}
-        if labels.get(self._tenant_label) != org_id:
+        if _extract_tenant_org(labels, self._tenant_label) != org_id:
             return _make_observation(
                 backend=self.backend,
                 op="lookup",
@@ -909,31 +1090,35 @@ def _make_kubernetes_terminator(
     namespace: str = DEFAULT_KUBERNETES_NAMESPACE,
     tenant_label: str = TENANT_ORG_LABEL,
     timeout_secs: float = DEFAULT_PROBE_TIMEOUT_SECS,
+    default_organization_id: str | None = None,
 ) -> ProviderTerminator:
-    def terminate(organization_id: str | None, resource_id: str) -> None:
+    def terminate(organization_id: str, resource_id: str) -> None:
         core = client_factory()
         ns, name = _k8s_split_resource_id(resource_id, namespace)
-        if organization_id is not None:
-            try:
-                pod = core.read_namespaced_pod(
-                    name, ns, _request_timeout=timeout_secs
-                )
-            except TypeError:
-                pod = core.read_namespaced_pod(name, ns)
-            meta = _k8s_pod_metadata(pod)
-            labels = _extract_mapping(meta.get("labels")) or {}
-            _assert_tenant_ownership(
-                backend="kubernetes",
-                organization_id=organization_id,
-                provider_resource_id=resource_id,
-                actual_org=labels.get(tenant_label),
+        try:
+            pod = core.read_namespaced_pod(
+                name, ns, _request_timeout=timeout_secs
             )
+        except TypeError:
+            pod = core.read_namespaced_pod(name, ns)
+        meta = _k8s_pod_metadata(pod)
+        labels = _extract_mapping(meta.get("labels")) or {}
+        _assert_tenant_ownership(
+            backend="kubernetes",
+            organization_id=organization_id,
+            provider_resource_id=resource_id,
+            actual_org=_extract_tenant_org(labels, tenant_label),
+        )
         try:
             core.delete_namespaced_pod(name, ns, _request_timeout=timeout_secs)
         except TypeError:
             core.delete_namespaced_pod(name, ns)
 
-    return ProviderTerminator("kubernetes", terminate_fn=terminate)
+    return ProviderTerminator(
+        "kubernetes",
+        terminate_fn=terminate,
+        default_organization_id=default_organization_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -974,37 +1159,54 @@ class ModalReconciler(ProviderReconcilerAdapter):
         observed_at = self._observed_at()
         modal = self._get_client()
         try:
-            found = list(modal.Sandbox.list(tags={self._tenant_label: org_id}))
-        except Exception as exc:
-            raise _classify_provider_error(
-                exc, backend=self.backend, op="list"
-            ) from exc
+            found: list[Any] = []
+            try:
+                for label_key in _tenant_label_keys(self._tenant_label):
+                    found.extend(modal.Sandbox.list(tags={label_key: org_id}))
+            except Exception as exc:
+                raise _classify_provider_error(
+                    exc, backend=self.backend, op="list"
+                ) from exc
 
-        observations: list[ProviderObservation] = []
-        for sandbox in found:
-            sandbox_id = getattr(sandbox, "object_id", None) or getattr(
-                sandbox, "id", None
-            )
-            if not sandbox_id:
-                continue
-            tags = _modal_tags(sandbox)
-            if tags is not None and tags.get(self._tenant_label) != org_id:
-                continue
-            status = _modal_status(sandbox)
-            if status == "unknown" and getattr(sandbox, "poll", None) is None:
-                # Modal Sandbox.list() returns active sandboxes only.
-                status = "running"
-            observations.append(
-                _make_observation(
-                    backend=self.backend,
-                    op="list",
-                    organization_id=org_id,
-                    provider_resource_id=str(sandbox_id),
-                    status=status,
-                    observed_at=observed_at,
+            observations: list[ProviderObservation] = []
+            seen: set[str] = set()
+            for sandbox in found:
+                sandbox_id = getattr(sandbox, "object_id", None) or getattr(
+                    sandbox, "id", None
                 )
-            )
-        return observations
+                if not sandbox_id:
+                    continue
+                sid = str(sandbox_id)
+                if sid in seen:
+                    continue
+                tags = _modal_tags(sandbox)
+                if (
+                    tags is not None
+                    and _extract_tenant_org(tags, self._tenant_label) != org_id
+                ):
+                    continue
+                seen.add(sid)
+                status = _modal_status(sandbox)
+                if (
+                    status == "unknown"
+                    and getattr(sandbox, "poll", None) is None
+                ):
+                    # Modal Sandbox.list() returns active sandboxes only.
+                    status = "running"
+                observations.append(
+                    _make_observation(
+                        backend=self.backend,
+                        op="list",
+                        organization_id=org_id,
+                        provider_resource_id=sid,
+                        status=status,
+                        observed_at=observed_at,
+                    )
+                )
+            return observations
+        finally:
+            if isinstance(modal, _ModalClientAdapter):
+                modal.close()
 
     def get_resource(
         self, organization_id: str, provider_resource_id: str
@@ -1014,6 +1216,7 @@ class ModalReconciler(ProviderReconcilerAdapter):
             provider_resource_id, "provider_resource_id"
         )
         observed_at = self._observed_at()
+        modal: Any = None
         try:
             modal = self._get_client()
             sandbox = modal.Sandbox.from_id(res_id)
@@ -1029,8 +1232,14 @@ class ModalReconciler(ProviderReconcilerAdapter):
                 status=err_status,
                 observed_at=observed_at,
             )
+        finally:
+            if isinstance(modal, _ModalClientAdapter):
+                modal.close()
 
-        if tags is None or tags.get(self._tenant_label) != org_id:
+        if (
+            tags is None
+            or _extract_tenant_org(tags, self._tenant_label) != org_id
+        ):
             return _make_observation(
                 backend=self.backend,
                 op="lookup",
@@ -1077,21 +1286,29 @@ def _make_modal_terminator(
     *,
     client_factory: Callable[[], Any],
     tenant_label: str = TENANT_ORG_LABEL,
+    default_organization_id: str | None = None,
 ) -> ProviderTerminator:
-    def terminate(organization_id: str | None, resource_id: str) -> None:
+    def terminate(organization_id: str, resource_id: str) -> None:
         modal = client_factory()
-        sandbox = modal.Sandbox.from_id(resource_id)
-        if organization_id is not None:
+        try:
+            sandbox = modal.Sandbox.from_id(resource_id)
             tags = _modal_tags(sandbox)
             _assert_tenant_ownership(
                 backend="modal",
                 organization_id=organization_id,
                 provider_resource_id=resource_id,
-                actual_org=None if tags is None else tags.get(tenant_label),
+                actual_org=_extract_tenant_org(tags, tenant_label),
             )
-        sandbox.terminate()
+            sandbox.terminate()
+        finally:
+            if isinstance(modal, _ModalClientAdapter):
+                modal.close()
 
-    return ProviderTerminator("modal", terminate_fn=terminate)
+    return ProviderTerminator(
+        "modal",
+        terminate_fn=terminate,
+        default_organization_id=default_organization_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1145,27 +1362,34 @@ class DaytonaReconciler(ProviderReconcilerAdapter):
         org_id = _require_non_empty(organization_id, "organization_id")
         observed_at = self._observed_at()
         client = self._get_client()
+        found: list[Any] = []
         try:
-            found = _daytona_list(client, {self._tenant_label: org_id})
+            for label_key in _tenant_label_keys(self._tenant_label):
+                found.extend(_daytona_list(client, {label_key: org_id}))
         except Exception as exc:
             raise _classify_provider_error(
                 exc, backend=self.backend, op="list"
             ) from exc
 
         observations: list[ProviderObservation] = []
+        seen: set[str] = set()
         for sandbox in found:
             sandbox_id = getattr(sandbox, "id", None)
             if not sandbox_id:
                 continue
-            labels = _daytona_labels(sandbox)
-            if labels.get(self._tenant_label) != org_id:
+            sid = str(sandbox_id)
+            if sid in seen:
                 continue
+            labels = _daytona_labels(sandbox)
+            if _extract_tenant_org(labels, self._tenant_label) != org_id:
+                continue
+            seen.add(sid)
             observations.append(
                 _make_observation(
                     backend=self.backend,
                     op="list",
                     organization_id=org_id,
-                    provider_resource_id=str(sandbox_id),
+                    provider_resource_id=sid,
                     status=_daytona_status(sandbox),
                     observed_at=observed_at,
                 )
@@ -1195,7 +1419,7 @@ class DaytonaReconciler(ProviderReconcilerAdapter):
             )
 
         labels = _daytona_labels(sandbox)
-        if labels.get(self._tenant_label) != org_id:
+        if _extract_tenant_org(labels, self._tenant_label) != org_id:
             return _make_observation(
                 backend=self.backend,
                 op="lookup",
@@ -1239,18 +1463,18 @@ def _make_daytona_terminator(
     *,
     client_factory: Callable[[], Any],
     tenant_label: str = TENANT_ORG_LABEL,
+    default_organization_id: str | None = None,
 ) -> ProviderTerminator:
-    def terminate(organization_id: str | None, resource_id: str) -> None:
+    def terminate(organization_id: str, resource_id: str) -> None:
         client = client_factory()
         sandbox = _daytona_get(client, resource_id)
-        if organization_id is not None:
-            labels = _daytona_labels(sandbox)
-            _assert_tenant_ownership(
-                backend="daytona",
-                organization_id=organization_id,
-                provider_resource_id=resource_id,
-                actual_org=labels.get(tenant_label),
-            )
+        labels = _daytona_labels(sandbox)
+        _assert_tenant_ownership(
+            backend="daytona",
+            organization_id=organization_id,
+            provider_resource_id=resource_id,
+            actual_org=_extract_tenant_org(labels, tenant_label),
+        )
         delete_fn = getattr(client, "delete", None)
         if callable(delete_fn):
             delete_fn(sandbox)
@@ -1265,7 +1489,11 @@ def _make_daytona_terminator(
             op="destroy",
         )
 
-    return ProviderTerminator("daytona", terminate_fn=terminate)
+    return ProviderTerminator(
+        "daytona",
+        terminate_fn=terminate,
+        default_organization_id=default_organization_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1273,14 +1501,25 @@ def _make_daytona_terminator(
 # ---------------------------------------------------------------------------
 
 
-def _e2b_list_all(client: Any, *, limit: int | None = None) -> list[Any]:
+def _e2b_list_all(
+    client: Any,
+    *,
+    limit: int | None = None,
+    timeout_secs: float | None = None,
+) -> list[Any]:
     kwargs: dict[str, Any] = {}
     if limit is not None:
         kwargs["limit"] = limit
+    if timeout_secs is not None:
+        kwargs["request_timeout"] = timeout_secs
     try:
         result = client.list(**kwargs)
     except TypeError:
-        result = client.list()
+        kwargs.pop("request_timeout", None)
+        try:
+            result = client.list(**kwargs)
+        except TypeError:
+            result = client.list()
 
     next_items = getattr(result, "next_items", None)
     if callable(next_items):
@@ -1347,7 +1586,7 @@ class E2BReconciler(ProviderReconcilerAdapter):
             if not sandbox_id:
                 continue
             metadata = _e2b_metadata(info)
-            if metadata.get(self._tenant_label) != org_id:
+            if _extract_tenant_org(metadata, self._tenant_label) != org_id:
                 continue
             observations.append(
                 _make_observation(
@@ -1384,7 +1623,7 @@ class E2BReconciler(ProviderReconcilerAdapter):
             )
 
         metadata = _e2b_metadata(info)
-        if metadata.get(self._tenant_label) != org_id:
+        if _extract_tenant_org(metadata, self._tenant_label) != org_id:
             return _make_observation(
                 backend=self.backend,
                 op="lookup",
@@ -1411,8 +1650,7 @@ def _make_e2b_health_check(
     monotonic: Callable[[], float] = time.monotonic,
 ) -> ProviderHealthCheck:
     def probe(client: Any, timeout: float) -> None:
-        del timeout
-        _e2b_list_all(client, limit=1)
+        _e2b_list_all(client, limit=1, timeout_secs=timeout)
 
     return ProviderHealthCheck(
         "e2b",
@@ -1428,23 +1666,35 @@ def _make_e2b_terminator(
     *,
     client_factory: Callable[[], Any],
     tenant_label: str = TENANT_ORG_LABEL,
+    default_organization_id: str | None = None,
 ) -> ProviderTerminator:
-    def terminate(organization_id: str | None, resource_id: str) -> None:
+    def terminate(organization_id: str, resource_id: str) -> None:
         client = client_factory()
-        if organization_id is not None:
-            get_info = getattr(client, "get_info", None)
-            if callable(get_info):
-                info = get_info(resource_id)
-                metadata = _e2b_metadata(info)
-                _assert_tenant_ownership(
-                    backend="e2b",
-                    organization_id=organization_id,
-                    provider_resource_id=resource_id,
-                    actual_org=metadata.get(tenant_label),
-                )
+        get_info = getattr(client, "get_info", None)
+        if not callable(get_info):
+            raise SandboxConfigurationError(
+                "E2B client does not expose get_info() for tenant ownership "
+                "verification.",
+                backend="e2b",
+                op="destroy",
+                context={"provider_resource_id": resource_id},
+                outcome=ErrorOutcome.FAILED,
+            )
+        info = get_info(resource_id)
+        metadata = _e2b_metadata(info)
+        _assert_tenant_ownership(
+            backend="e2b",
+            organization_id=organization_id,
+            provider_resource_id=resource_id,
+            actual_org=_extract_tenant_org(metadata, tenant_label),
+        )
         client.kill(resource_id)
 
-    return ProviderTerminator("e2b", terminate_fn=terminate)
+    return ProviderTerminator(
+        "e2b",
+        terminate_fn=terminate,
+        default_organization_id=default_organization_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1455,10 +1705,11 @@ def _make_e2b_terminator(
 def _tensorlake_org_matches(
     info: object, organization_id: str, tenant_label: str
 ) -> bool:
+    label_keys = _tenant_label_keys(tenant_label)
     for attr in ("labels", "metadata"):
         mapping = _extract_mapping(getattr(info, attr, None))
-        if mapping is not None and tenant_label in mapping:
-            return mapping.get(tenant_label) == organization_id
+        if mapping is not None and any(key in mapping for key in label_keys):
+            return _extract_tenant_org(mapping, tenant_label) == organization_id
     name = getattr(info, "name", None)
     if not isinstance(name, str) or not name:
         return False
@@ -1583,26 +1834,36 @@ def _make_tensorlake_terminator(
     *,
     client_factory: Callable[[], Any],
     tenant_label: str = TENANT_ORG_LABEL,
+    default_organization_id: str | None = None,
 ) -> ProviderTerminator:
-    def terminate(organization_id: str | None, resource_id: str) -> None:
+    def terminate(organization_id: str, resource_id: str) -> None:
         client = client_factory()
-        if organization_id is not None:
-            getter = getattr(client, "get", None)
-            if callable(getter):
-                info = getter(resource_id)
-                if not _tensorlake_org_matches(
-                    info, organization_id, tenant_label
-                ):
-                    raise SandboxAuthenticationError(
-                        "tensorlake resource does not belong to organization.",
-                        backend="tensorlake",
-                        op="destroy",
-                        context={"provider_resource_id": resource_id},
-                        outcome=ErrorOutcome.FAILED,
-                    )
+        getter = getattr(client, "get", None)
+        if not callable(getter):
+            raise SandboxConfigurationError(
+                "Tensorlake client does not expose get() for tenant ownership "
+                "verification.",
+                backend="tensorlake",
+                op="destroy",
+                context={"provider_resource_id": resource_id},
+                outcome=ErrorOutcome.FAILED,
+            )
+        info = getter(resource_id)
+        if not _tensorlake_org_matches(info, organization_id, tenant_label):
+            raise SandboxAuthenticationError(
+                "tensorlake resource does not belong to organization.",
+                backend="tensorlake",
+                op="destroy",
+                context={"provider_resource_id": resource_id},
+                outcome=ErrorOutcome.FAILED,
+            )
         client.delete(resource_id)
 
-    return ProviderTerminator("tensorlake", terminate_fn=terminate)
+    return ProviderTerminator(
+        "tensorlake",
+        terminate_fn=terminate,
+        default_organization_id=default_organization_id,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1623,12 +1884,27 @@ class ProviderOpsBundle:
         yield self.reconcilers
         yield self.terminators
 
-    def as_control_plane_kwargs(self) -> dict[str, Any]:
-        """Return keyword arguments suitable for ``ControlPlane(...)``."""
+    def as_control_plane_kwargs(
+        self, *, organization_id: str | None = None
+    ) -> dict[str, Any]:
+        """Return keyword arguments suitable for ``ControlPlane(...)``.
+
+        When *organization_id* is provided, each terminator is bound to that
+        tenant via :meth:`ProviderTerminator.for_organization` so single-arg
+        ``ControlPlane`` termination calls still verify tenant ownership.
+        """
+        terminators = (
+            {
+                backend: term.for_organization(organization_id)
+                for backend, term in self.terminators.items()
+            }
+            if organization_id is not None
+            else dict(self.terminators)
+        )
         return {
             "provider_health_checks": dict(self.health_checks),
             "provider_reconcilers": dict(self.reconcilers),
-            "provider_terminators": dict(self.terminators),
+            "provider_terminators": terminators,
         }
 
 
@@ -1671,6 +1947,7 @@ def build_provider_ops(
     *,
     client_factories: Mapping[str, Callable[..., Any]] | None = None,
     tenant_label: str = TENANT_ORG_LABEL,
+    default_organization_id: str | None = None,
     timeout_secs: float = DEFAULT_PROBE_TIMEOUT_SECS,
     namespace: str = DEFAULT_KUBERNETES_NAMESPACE,
     now: Callable[[], datetime] = _utc_now,
@@ -1717,6 +1994,7 @@ def build_provider_ops(
                 namespace=namespace,
                 tenant_label=tenant_label,
                 timeout_secs=timeout_secs,
+                default_organization_id=default_organization_id,
             )
         elif backend == "modal":
             hc_factory, ops_factory = _wrap_client_factory(
@@ -1737,6 +2015,7 @@ def build_provider_ops(
             terminators[backend] = _make_modal_terminator(
                 client_factory=ops_factory,
                 tenant_label=tenant_label,
+                default_organization_id=default_organization_id,
             )
         elif backend == "daytona":
             hc_factory, ops_factory = _wrap_client_factory(
@@ -1757,6 +2036,7 @@ def build_provider_ops(
             terminators[backend] = _make_daytona_terminator(
                 client_factory=ops_factory,
                 tenant_label=tenant_label,
+                default_organization_id=default_organization_id,
             )
         elif backend == "e2b":
             hc_factory, ops_factory = _wrap_client_factory(
@@ -1777,6 +2057,7 @@ def build_provider_ops(
             terminators[backend] = _make_e2b_terminator(
                 client_factory=ops_factory,
                 tenant_label=tenant_label,
+                default_organization_id=default_organization_id,
             )
         elif backend == "tensorlake":
             hc_factory, ops_factory = _wrap_client_factory(
@@ -1797,6 +2078,7 @@ def build_provider_ops(
             terminators[backend] = _make_tensorlake_terminator(
                 client_factory=ops_factory,
                 tenant_label=tenant_label,
+                default_organization_id=default_organization_id,
             )
 
     return ProviderOpsBundle(

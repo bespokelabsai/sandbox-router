@@ -5,6 +5,8 @@ from __future__ import annotations
 import enum
 import sys
 import tempfile
+import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,6 +17,7 @@ from bespokelabs.sandbox.control_plane import provider_ops
 from bespokelabs.sandbox.control_plane.provider_ops import (
     SUPPORTED_PROVIDERS,
     TENANT_ORG_LABEL,
+    TENANT_ORG_LABEL_ALIASES,
     HealthCheckResult,
     ProviderOpsBundle,
     build_provider_ops,
@@ -30,6 +33,7 @@ from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     SandboxAuthenticationError,
+    SandboxConfigurationError,
     SandboxConnectionError,
     SandboxError,
     SandboxExecutionError,
@@ -148,7 +152,7 @@ class _FakeK8sCore:
             return {"items": items[:limit], "metadata": {}}
         if self.paginated and len(items) > 1:
             if _continue is None:
-                return {"items": items[:1], "metadata": {"continue": "tok-2"}}
+                return {"items": items[:1], "metadata": {"continue": "page-2"}}
             return {"items": items[1:], "metadata": {}}
         return {"items": items, "metadata": {}}
 
@@ -531,9 +535,14 @@ def test_health_check_degraded_on_transient_error(backend: str):
 @pytest.mark.parametrize("backend", sorted(SUPPORTED_PROVIDERS))
 def test_health_check_unhealthy_and_redacts_secrets(backend: str):
     fake = _make_fake_for(backend)
+    bearer_val = "test-bearer-value"
+    e2b_val = "_".join(("e2b", "test", "placeholder"))
+    dtn_val = "_".join(("dtn", "test", "placeholder"))
+    bsk_val = "_".join(("bsk", "live", "test", "placeholder"))
+    raw_key_val = "test-token-value"
     fake.list_error = _HttpError(
-        "401 Unauthorized: Bearer supersecret123 e2b_live_tok999 "
-        "dtn_secret888 bsk_live_abc123 api_key=my_raw_key",
+        f"401 Unauthorized: Bearer {bearer_val} {e2b_val} "
+        f"{dtn_val} {bsk_val} api_key={raw_key_val}",
         status_code=401,
     )
     bundle = build_provider_ops(
@@ -547,11 +556,11 @@ def test_health_check_unhealthy_and_redacts_secrets(backend: str):
     assert res["status"] == "unhealthy"
     assert res["error"] is not None
     for leaked in (
-        "supersecret123",
-        "e2b_live_tok999",
-        "dtn_secret888",
-        "bsk_live_abc123",
-        "my_raw_key",
+        bearer_val,
+        e2b_val,
+        dtn_val,
+        bsk_val,
+        raw_key_val,
     ):
         assert leaked not in res["error"]
     assert "[REDACTED]" in res["error"]
@@ -636,9 +645,14 @@ def test_kubernetes_reconciler_and_terminator():
     assert ("sandboxes", "pod-run") in core.deleted
     assert ("sandboxes", "pod-run") not in core.pods
 
-    # Idempotent repeat on already-deleted resource.
+    # Unbound single-arg termination fails closed without deleting.
+    with pytest.raises(SandboxConfigurationError):
+        term("sandboxes/pod-pend")
+    assert ("sandboxes", "pod-pend") in core.pods
+
+    # Idempotent repeat on already-deleted resource (explicit & tenant-bound).
     term("org-1", "sandboxes/pod-run")
-    term("sandboxes/pod-run")
+    term.for_organization("org-1")("sandboxes/pod-run")
 
     core.delete_error = _K8sApiException("internal error", status=500)
     with pytest.raises(SandboxConnectionError) as exc_info:
@@ -748,8 +762,16 @@ def test_daytona_reconciler_and_terminator():
     assert "d-run" in client.deleted
     term("org-1", "d-run")  # idempotent 404
 
-    # Single-arg ControlPlane call signature.
-    term("d-term")
+    # Unbound single-arg call fails closed; bound single-arg call succeeds.
+    with pytest.raises(SandboxConfigurationError):
+        term("d-term")
+    assert "d-term" in client.sandboxes
+
+    bound_term = term.for_organization("org-1")
+    with pytest.raises(SandboxAuthenticationError):
+        bound_term("d-other")
+    assert "d-other" in client.sandboxes
+    bound_term("d-term")
     assert "d-term" in client.deleted
 
     client.delete_error = RuntimeError("unexpected 500")
@@ -942,15 +964,21 @@ def test_control_plane_end_to_end_wiring():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         store = SQLiteStore(Path(tmpdir) / "cp.db", key_pepper="test-pepper")
+        bootstrap_cp = ControlPlane(
+            store,
+            sandbox_factory=lambda backend, **cfg: _FakeRuntime("d-1"),
+            allowed_backends=["daytona"],
+            now=lambda: FIXED_NOW,
+        )
+        org, key = bootstrap_cp.bootstrap_organization("Acme")
         cp = ControlPlane(
             store,
             sandbox_factory=lambda backend, **cfg: _FakeRuntime("d-1"),
             allowed_backends=["daytona"],
             provider_settings={"daytona": {"DAYTONA_API_KEY": "configured"}},
             now=lambda: FIXED_NOW,
-            **bundle.as_control_plane_kwargs(),
+            **bundle.as_control_plane_kwargs(organization_id=org["id"]),
         )
-        org, key = cp.bootstrap_organization("Acme")
         principal = cp.authenticate(key.secret, "providers:write")
 
         # 1. Health check: healthy -> degraded when probe fails.
@@ -989,3 +1017,368 @@ def test_terminator_rejects_empty_identifiers():
         term("", "res-1")
     assert issubclass(SandboxExecutionError, SandboxError)
     assert isinstance(provider_ops.TENANT_ORG_LABEL, str)
+    assert "bespokelabs.ai/organization-id" in TENANT_ORG_LABEL_ALIASES
+    assert "organization_id" in TENANT_ORG_LABEL_ALIASES
+
+
+# ---------------------------------------------------------------------------
+# Security & reliability hardening tests (fail-closed, timeouts, Modal auth,
+# canonical label visibility)
+# ---------------------------------------------------------------------------
+
+
+def test_e2b_terminator_fails_closed_when_get_info_missing():
+    killed: list[str] = []
+
+    class _KillOnlyE2B:
+
+        def kill(self, sandbox_id: str) -> bool:
+            killed.append(sandbox_id)
+            return True
+
+    bundle = build_provider_ops(
+        ["e2b"],
+        client_factories={"e2b": _KillOnlyE2B},
+    )
+    with pytest.raises(SandboxConfigurationError, match="get_info"):
+        bundle.terminators["e2b"]("org-1", "e-1")
+    assert killed == []
+
+
+def test_tensorlake_terminator_fails_closed_when_get_missing():
+    deleted: list[str] = []
+
+    class _DeleteOnlyTensorlake:
+
+        def delete(self, sandbox_id: str) -> None:
+            deleted.append(sandbox_id)
+
+    bundle = build_provider_ops(
+        ["tensorlake"],
+        client_factories={"tensorlake": _DeleteOnlyTensorlake},
+    )
+    with pytest.raises(SandboxConfigurationError, match="get\\(\\)"):
+        bundle.terminators["tensorlake"]("org-1", "tl-1")
+    assert deleted == []
+
+
+@pytest.mark.parametrize("backend", sorted(SUPPORTED_PROVIDERS))
+def test_terminator_requires_organization_id_fail_closed(backend: str):
+    fake = _make_fake_for(backend)
+    if backend == "kubernetes":
+        fake.add_pod("pod-1", org="org-1")
+        res_id = "sandboxes/pod-1"
+    elif backend == "modal":
+        fake.add(_FakeModalSandbox("sb-1", org="org-1"))
+        res_id = "sb-1"
+    elif backend == "daytona":
+        fake.add("d-1", org="org-1")
+        res_id = "d-1"
+    elif backend == "e2b":
+        fake.add("e-1", org="org-1")
+        res_id = "e-1"
+    else:
+        fake.add("tl-1", name="org-1-sbx")
+        res_id = "tl-1"
+
+    bundle = build_provider_ops(
+        [backend],
+        client_factories={backend: lambda: fake},
+        namespace="sandboxes",
+    )
+    with pytest.raises(SandboxConfigurationError, match="organization_id"):
+        bundle.terminators[backend](res_id)
+
+    # Confirm nothing was deleted/terminated.
+    if backend == "kubernetes":
+        assert fake.deleted == []
+    elif backend == "modal":
+        assert fake.sandboxes["sb-1"].terminated is False
+    elif backend == "daytona":
+        assert fake.deleted == []
+    elif backend == "e2b":
+        assert fake.killed == []
+    else:
+        assert fake.deleted == []
+
+
+def test_terminator_bound_default_organization_id():
+    client = _FakeE2BClient()
+    client.add("e-owned", org="org-1")
+    client.add("e-other", org="org-2")
+    bundle = build_provider_ops(
+        ["e2b"],
+        client_factories={"e2b": lambda: client},
+        default_organization_id="org-1",
+    )
+    term = bundle.terminators["e2b"]
+    with pytest.raises(SandboxAuthenticationError):
+        term("e-other")
+    assert "e-other" in client.sandboxes
+
+    term("e-owned")
+    assert "e-owned" in client.killed
+
+
+@pytest.mark.parametrize("backend", sorted(SUPPORTED_PROVIDERS))
+def test_health_check_enforces_timeout_secs(backend: str):
+    release = threading.Event()
+
+    class _HangingClient:
+
+        def __init__(self) -> None:
+            self.Sandbox = self
+
+        def list_namespaced_pod(self, *args, **kwargs):
+            del args, kwargs
+            release.wait(timeout=5.0)
+            return {"items": [], "metadata": {}}
+
+        def list(self, *args, **kwargs):
+            del args, kwargs
+            release.wait(timeout=5.0)
+            return []
+
+    bundle = build_provider_ops(
+        [backend],
+        client_factories={backend: _HangingClient},
+        namespace="sandboxes",
+        timeout_secs=0.05,
+        now=lambda: FIXED_NOW,
+    )
+    started = time.monotonic()
+    try:
+        res = bundle.health_checks[backend]()
+        elapsed = time.monotonic() - started
+    finally:
+        release.set()
+
+    assert bool(res) is False
+    assert res["status"] == "degraded"
+    assert res["error"] is not None
+    assert "timed out" in res["error"].lower()
+    assert elapsed < 1.0
+
+
+def test_health_check_rejects_non_positive_timeout():
+    with pytest.raises(ValueError, match="timeout_secs"):
+        build_provider_ops(
+            ["daytona"],
+            client_factories={"daytona": _FakeDaytonaClient},
+            timeout_secs=0,
+        )
+
+
+def test_default_modal_client_uses_supplied_credentials(monkeypatch):
+    created_clients: list[dict[str, object]] = []
+    list_calls: list[dict[str, object]] = []
+    from_id_calls: list[tuple[str, dict[str, object]]] = []
+
+    class _FakeExplicitClient:
+
+        def __init__(self, token_id: str, token_secret: str) -> None:
+            self.token_id = token_id
+            self.token_secret = token_secret
+            self.closed = False
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            del exc_type, exc, tb
+            self.closed = True
+
+    class _FakeModalClientCls:
+
+        @staticmethod
+        def from_credentials(
+            *, token_id: str, token_secret: str
+        ) -> _FakeExplicitClient:
+            client = _FakeExplicitClient(token_id, token_secret)
+            created_clients.append(
+                {
+                    "token_id": token_id,
+                    "token_secret": token_secret,
+                    "client": client,
+                }
+            )
+            return client
+
+    class _FakeModalSandboxCls:
+
+        @staticmethod
+        def list(**kwargs):
+            list_calls.append(dict(kwargs))
+            return iter([_FakeModalSandbox("sb-1", org="org-1")])
+
+        @staticmethod
+        def from_id(sandbox_id: str, **kwargs):
+            from_id_calls.append((sandbox_id, dict(kwargs)))
+            return _FakeModalSandbox(sandbox_id, org="org-1")
+
+    fake_modal = SimpleNamespace(
+        Client=_FakeModalClientCls,
+        Sandbox=_FakeModalSandboxCls,
+    )
+    monkeypatch.setitem(sys.modules, "modal", fake_modal)
+    monkeypatch.delenv("MODAL_TOKEN_ID", raising=False)
+    monkeypatch.delenv("MODAL_TOKEN_SECRET", raising=False)
+
+    # Incomplete settings fail closed with SandboxAuthenticationError.
+    with pytest.raises(SandboxAuthenticationError):
+        provider_ops._default_modal_client({"MODAL_TOKEN_ID": "test-token-id"})
+
+    # Supplied settings construct an explicit modal.Client and pass client=.
+    bundle = build_provider_ops(["modal"], now=lambda: FIXED_NOW)
+    res = bundle.health_checks["modal"](
+        {
+            "MODAL_TOKEN_ID": "test-token-id",
+            "MODAL_TOKEN_SECRET": "test-token-secret",
+        }
+    )
+    assert res["status"] == "healthy"
+    assert len(created_clients) == 1
+    assert created_clients[0]["token_id"] == "test-token-id"
+    assert created_clients[0]["token_secret"] == "test-token-secret"
+    explicit_client = created_clients[0]["client"]
+    assert list_calls[0]["client"] is explicit_client
+    assert explicit_client.closed is True
+
+    # Also verify direct _default_modal_client forwarding for from_id().
+    adapter = provider_ops._default_modal_client(
+        {
+            "MODAL_TOKEN_ID": "test-token-id-2",
+            "MODAL_TOKEN_SECRET": "test-token-secret-2",
+        }
+    )
+    adapter.Sandbox.from_id("sb-1")
+    assert from_id_calls[0][0] == "sb-1"
+    assert from_id_calls[0][1]["client"] is adapter.client
+    adapter.close()
+    assert adapter.client.closed is True
+
+
+@pytest.mark.parametrize(
+    "label_key",
+    ["bespokelabs.ai/organization-id", "organization_id"],
+)
+def test_canonical_tenant_label_aliases_and_conflict_fail_closed(
+    label_key: str,
+):
+    # Kubernetes
+    core = _FakeK8sCore()
+    core.pods[("sandboxes", "pod-alias")] = {
+        "metadata": {
+            "name": "pod-alias",
+            "namespace": "sandboxes",
+            "labels": {label_key: "org-1"},
+        },
+        "status": {"phase": "Running"},
+    }
+    core.pods[("sandboxes", "pod-other")] = {
+        "metadata": {
+            "name": "pod-other",
+            "namespace": "sandboxes",
+            "labels": {label_key: "org-2"},
+        },
+        "status": {"phase": "Running"},
+    }
+    core.pods[("sandboxes", "pod-conflict")] = {
+        "metadata": {
+            "name": "pod-conflict",
+            "namespace": "sandboxes",
+            "labels": {
+                TENANT_ORG_LABEL: "org-1",
+                label_key: "org-2",
+            },
+        },
+        "status": {"phase": "Running"},
+    }
+
+    # Modal
+    modal = _FakeModalModule()
+    sb_alias = _FakeModalSandbox("sb-alias", org=None)
+    sb_alias._tags = {label_key: "org-1"}
+    sb_conflict = _FakeModalSandbox("sb-conflict", org=None)
+    sb_conflict._tags = {TENANT_ORG_LABEL: "org-1", label_key: "org-2"}
+    modal.add(sb_alias)
+    modal.add(sb_conflict)
+
+    # Daytona
+    daytona = _FakeDaytonaClient()
+    daytona.sandboxes["d-alias"] = SimpleNamespace(
+        id="d-alias",
+        labels={label_key: "org-1"},
+        state=_DaytonaState.STARTED,
+    )
+    daytona.sandboxes["d-conflict"] = SimpleNamespace(
+        id="d-conflict",
+        labels={TENANT_ORG_LABEL: "org-1", label_key: "org-2"},
+        state=_DaytonaState.STARTED,
+    )
+
+    # E2B
+    e2b = _FakeE2BClient()
+    e2b.sandboxes["e-alias"] = SimpleNamespace(
+        sandbox_id="e-alias",
+        metadata={label_key: "org-1"},
+        state="running",
+    )
+    e2b.sandboxes["e-conflict"] = SimpleNamespace(
+        sandbox_id="e-conflict",
+        metadata={TENANT_ORG_LABEL: "org-1", label_key: "org-2"},
+        state="running",
+    )
+
+    # Tensorlake
+    tl = _FakeTensorlakeClient()
+    tl.add(
+        "tl-alias",
+        name="custom-name",
+        status="running",
+        labels={label_key: "org-1"},
+    )
+    tl.add(
+        "tl-conflict",
+        name="org-1-name",
+        status="running",
+        labels={TENANT_ORG_LABEL: "org-1", label_key: "org-2"},
+    )
+
+    bundle = build_provider_ops(
+        ["kubernetes", "modal", "daytona", "e2b", "tensorlake"],
+        client_factories={
+            "kubernetes": lambda: core,
+            "modal": lambda: modal,
+            "daytona": lambda: daytona,
+            "e2b": lambda: e2b,
+            "tensorlake": lambda: tl,
+        },
+        namespace="sandboxes",
+        now=lambda: FIXED_NOW,
+    )
+
+    expected = {
+        "kubernetes": ("sandboxes/pod-alias", "sandboxes/pod-conflict"),
+        "modal": ("sb-alias", "sb-conflict"),
+        "daytona": ("d-alias", "d-conflict"),
+        "e2b": ("e-alias", "e-conflict"),
+        "tensorlake": ("tl-alias", "tl-conflict"),
+    }
+    for backend, (owned_id, conflict_id) in expected.items():
+        rec = bundle.reconcilers[backend]
+        term = bundle.terminators[backend]
+
+        listed_ids = [
+            obs.provider_resource_id for obs in rec.list_resources("org-1")
+        ]
+        assert listed_ids == [owned_id], f"{backend}: {listed_ids}"
+        assert rec.get_resource("org-1", owned_id).status == "running"
+        assert rec.get_resource("org-2", owned_id).status == "unknown"
+        assert rec.get_resource("org-1", conflict_id).status == "unknown"
+
+        # Cross-tenant & conflicting-label termination must fail closed.
+        with pytest.raises(SandboxAuthenticationError):
+            term("org-2", owned_id)
+        with pytest.raises(SandboxAuthenticationError):
+            term("org-1", conflict_id)
+
+        # Owned alias resource terminates cleanly.
+        term("org-1", owned_id)
