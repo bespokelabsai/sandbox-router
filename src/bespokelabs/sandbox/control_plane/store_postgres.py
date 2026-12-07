@@ -365,7 +365,8 @@ _SANDBOX_MIGRATIONS = (
     ),
 )
 
-_SELECT_SANDBOX = """
+# Complete statements, repeated rather than assembled from parts.
+_SANDBOX_BY_ID = """
     SELECT s.*,
            (SELECT COUNT(*) FROM sandbox_creation_attempts a
             WHERE a.sandbox_id = s.id) AS attempt_count,
@@ -374,6 +375,31 @@ _SELECT_SANDBOX = """
            (SELECT name FROM api_keys k
             WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
     FROM sandboxes s
+    WHERE s.id=%s
+"""
+
+_SANDBOX_BY_TENANT_AND_ID = """
+    SELECT s.*,
+           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+            WHERE a.sandbox_id = s.id) AS attempt_count,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+    FROM sandboxes s
+    WHERE s.id=%s AND s.organization_id=%s
+"""
+
+_SANDBOXES_BY_TENANT = """
+    SELECT s.*,
+           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+            WHERE a.sandbox_id = s.id) AS attempt_count,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+    FROM sandboxes s
+    WHERE s.organization_id=%s ORDER BY s.created_at DESC
 """
 
 _UNSUPPORTED = (
@@ -414,8 +440,16 @@ class PostgresSandboxRecordStore:
         )
 
     @staticmethod
-    def _load(cursor: Any, where: str, parameters: tuple) -> SandboxRecord:
-        cursor.execute(_SELECT_SANDBOX + where, parameters)
+    def _load(
+        cursor: Any, sandbox_id: str, organization_id: str | None = None
+    ) -> SandboxRecord:
+        """Load one record, tenant-scoped when an organization is given."""
+        if organization_id is None:
+            cursor.execute(_SANDBOX_BY_ID, (sandbox_id,))
+        else:
+            cursor.execute(
+                _SANDBOX_BY_TENANT_AND_ID, (sandbox_id, organization_id)
+            )
         row = cursor.fetchone()
         if row is None:
             raise NotFoundError("sandbox not found")
@@ -531,11 +565,7 @@ class PostgresSandboxRecordStore:
                         "idempotency key was already used with a different request"
                     )
                 sandbox_id = existing["id"]
-            record = self._load(
-                cursor,
-                "WHERE s.id=%s AND s.organization_id=%s",
-                (sandbox_id, organization_id),
-            )
+            record = self._load(cursor, sandbox_id, organization_id)
         return record, claimed
 
     def complete_sandbox_creation(
@@ -651,27 +681,19 @@ class PostgresSandboxRecordStore:
         self, organization_id: str, sandbox_id: str
     ) -> SandboxRecord:
         with transaction(self._connections) as cursor:
-            return self._load(
-                cursor,
-                "WHERE s.id=%s AND s.organization_id=%s",
-                (sandbox_id, organization_id),
-            )
+            return self._load(cursor, sandbox_id, organization_id)
 
     def get_sandbox_internal(self, sandbox_id: str) -> SandboxRecord:
         """Load a sandbox for trusted lifecycle workers without tenant input."""
         with transaction(self._connections) as cursor:
-            return self._load(cursor, "WHERE s.id=%s", (sandbox_id,))
+            return self._load(cursor, sandbox_id)
 
     def list_sandboxes(
         self, organization_id: str, *, labels: dict[str, str] | None = None
     ) -> list[SandboxRecord]:
         """List a tenant's sandboxes, optionally only those with all *labels*."""
         with transaction(self._connections) as cursor:
-            cursor.execute(
-                _SELECT_SANDBOX
-                + "WHERE s.organization_id=%s ORDER BY s.created_at DESC",
-                (organization_id,),
-            )
+            cursor.execute(_SANDBOXES_BY_TENANT, (organization_id,))
             rows = cursor.fetchall()
         records = [SQLiteStore._sandbox_from_row(row) for row in rows]
         if not labels:
@@ -765,11 +787,7 @@ class PostgresSandboxRecordStore:
                 "version=version+1 WHERE id=%s AND organization_id=%s",
                 (timestamp, sandbox_id, organization_id),
             )
-            return self._load(
-                cursor,
-                "WHERE s.id=%s AND s.organization_id=%s",
-                (sandbox_id, organization_id),
-            )
+            return self._load(cursor, sandbox_id, organization_id)
 
     def fail_termination(
         self,
@@ -880,10 +898,7 @@ class PostgresSandboxRecordStore:
                WHERE id = ANY(%s)""",
             (timestamp, owner, timestamp, reason, sandbox_ids),
         )
-        return [
-            self._load(cursor, "WHERE s.id=%s", (sandbox_id,))
-            for sandbox_id in sandbox_ids
-        ]
+        return [self._load(cursor, sandbox_id) for sandbox_id in sandbox_ids]
 
     def claim_expired_sandboxes(
         self,
