@@ -82,6 +82,8 @@ def test_lifecycle_idempotency_audit_and_cached_terminal(http_jobs):
     assert client.logs(job.id, tail=0) == ""
     # Distributed callers reconnect with the same explicit key, not a local map.
     another = RemoteJobClient(origin, h.key.secret, trust_env=False)
+    assert another.find("synthetic-operation") == client.status(job.id)
+    assert another.find("never-submitted") is None
     assert submit(another).id == job.id and h.backend.submits == 1
     cancelled = another.cancel(job.id)
     assert cancelled.cancel_requested and cancelled.phase != "terminal"
@@ -100,6 +102,7 @@ def test_lifecycle_idempotency_audit_and_cached_terminal(http_jobs):
     audit, _ = h.store.list_audit(h.org, offset=0, limit=100)
     assert {r["action"] for r in audit} == {
         "job.submit",
+        "job.find",
         "job.read",
         "job.result",
         "job.logs",

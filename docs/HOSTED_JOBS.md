@@ -310,6 +310,7 @@ The registered routes are:
 | --- | --- | --- |
 | `POST /v1/jobs` | `jobs:submit` | 202 job DTO |
 | `GET /v1/jobs/{id}` | `jobs:read` | 200 job DTO |
+| `GET /v1/jobs` with an `Idempotency-Key` header | `jobs:read` | 200 job DTO of the job this organization submitted under that key, or 404 |
 | `GET /v1/jobs/{id}/result` | `jobs:result` | 200 `{"result": null}` or terminal result |
 | `GET /v1/jobs/{id}/logs?tail=1000` | `jobs:logs` | 200 `{"logs": "..."}` |
 | `POST /v1/jobs/{id}/cancel` | `jobs:cancel` | 200 job DTO; durable intent, not proof of completion |
@@ -411,7 +412,7 @@ The routes reuse the existing principal authentication and exact scope checks
 (`*` grants administration; sandbox legacy scopes do not grant job access),
 cookie CSRF middleware and audit path. Cross-tenant lookups return 404 before
 provider access. Job reads and writes are audited by fixed action names
-`job.submit/read/result/logs/cancel` with outcome/status only, not request bodies,
+`job.submit/find/read/result/logs/cancel` with outcome/status only, not request bodies,
 headers, query values, log contents or untrusted path identifiers. Responses use
 `Cache-Control: no-store`. Infrastructure access logs, proxies and APM must also
 be configured not to capture sensitive headers, bodies or query strings.
@@ -516,6 +517,23 @@ not submit again. This intentionally trades availability for duplicate avoidance
 some jobs can remain uncertain indefinitely. An operator must not reset their
 phase to enable another attempt. A genuinely new execution is a new client
 operation with a new idempotency key.
+
+### Finding a job by its idempotency key
+
+`GET /v1/jobs` with the `Idempotency-Key` header returns the job the calling
+organization submitted under that key, or 404. It lets a caller that kept
+only the key recover the job of an earlier attempt without replaying the
+submit body. The lookup hashes the key exactly as submission does and matches
+it within the organization, so a key used by another organization is a 404
+like any other unknown key, and the raw key is still never stored. The key is
+accepted in the header only, never in the path or query string, so it does
+not reach URLs that access logs record.
+
+It needs `jobs:read` and behaves like the read by ID: the job is observed and
+a previously authorized cancellation may be resumed, but nothing is
+dispatched. A `reserved` job stays `reserved`; the payload it needs exists
+only in a submit request, so a replay of that request is still what runs it.
+There is no listing: without a key the route answers 422.
 
 ## Ownership, observation, and results
 
