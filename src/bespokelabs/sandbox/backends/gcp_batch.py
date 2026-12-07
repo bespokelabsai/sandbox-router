@@ -34,6 +34,10 @@ Configuration (``JobSpec.backend_options`` wins over the environment):
   boot_disk_image /   Boot disk image (e.g. ``batch-debian`` or
   boot_disk_type      ``projects/<p>/global/images/<image>``) and disk type
                    (e.g. ``pd-balanced``); ``JobSpec.disk_mb`` is its size.
+  boot_disk_fit_image  Batch rejects a job whose disk is smaller than its
+                   image.  By default a ``disk_mb`` below the minimum of a
+                   ``boot_disk_image`` in Compute Engine is raised to that
+                   minimum; ``False`` submits the size as given.
   install_gpu_drivers  Whether Batch installs GPU drivers.  Defaults to
                    whether ``JobSpec.gpu`` is set; ``True`` without it needs
                    an accelerator-optimized ``machine_type``.
@@ -69,10 +73,12 @@ application-default login`` locally, the attached service account on GCP).
 from __future__ import annotations
 
 import datetime
+import logging
 import math
 import os
 import re
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -93,6 +99,8 @@ from bespokelabs.sandbox.types import (
     JobStatus,
     SandboxConfig,
 )
+
+logger = logging.getLogger(__name__)
 
 _INSTALL_HINT = (
     "Google Cloud Batch SDK not installed. Run: "
@@ -123,6 +131,7 @@ _OPTION_KEYS = frozenset(
         "secret_env_vars",
         "boot_disk_image",
         "boot_disk_type",
+        "boot_disk_fit_image",
         "install_gpu_drivers",
         "block_project_ssh_keys",
         "instance_labels",
@@ -143,6 +152,17 @@ _SECRET_VERSION_RE = re.compile(
     r"/secrets/[A-Za-z0-9_-]{1,255}/versions/[A-Za-z0-9_-]{1,255}"
 )
 # Accelerator-optimized machine families: every such VM carries GPUs.
+# A Compute Engine image or image family, with or without its project.  Batch's
+# own image names (``batch-debian``, ...) are not Compute paths and do not match.
+_IMAGE_RE = re.compile(
+    r"(?:^|/)(?:projects/(?P<project>[^/]+)/)?global/images/"
+    r"(?P<family>family/)?(?P<name>[^/]+)$"
+)
+# Minimum disk size by image, shared by every client in the process.  A family
+# can move to a newer image, so an entry is read again after an hour.
+_IMAGE_DISK_TTL_SECS = 3600
+_IMAGE_DISK_GB: dict[str, tuple[int, float]] = {}
+_IMAGE_DISK_LOCK = threading.Lock()
 _GPU_MACHINE_TYPE_RE = re.compile(r"(a2|a3|a4|a4x|g2|g4)-[a-z0-9-]+")
 _RUNNABLES = ("container", "script")
 
@@ -599,6 +619,7 @@ def validate_options(spec: JobSpec) -> None:
                 "without whitespace"
             )
     _flag(options, "block_project_ssh_keys")
+    _flag(options, "boot_disk_fit_image")
     if _flag(options, "install_gpu_drivers") and not spec.gpu:
         machine_type = options.get("machine_type")
         if not isinstance(
@@ -694,6 +715,7 @@ class GcpBatchClient:
         self._batch = batch_v1
         self._client: Any = None
         self._logging_clients: dict[str, Any] = {}
+        self._images_client: Any = None
         self._lock = threading.Lock()
 
     # -- Interactive API (unsupported) -----------------------------------
@@ -742,6 +764,19 @@ class GcpBatchClient:
                     client = logging_v2.Client(project=project)
                     self._logging_clients[project] = client
         return client
+
+    def _images(self) -> Any:
+        if self._images_client is None:
+            try:
+                from google.cloud import (
+                    compute_v1,  # type: ignore[import-untyped]
+                )
+            except ImportError as exc:
+                raise BackendNotInstalledError(_INSTALL_HINT) from exc
+            with self._lock:
+                if self._images_client is None:
+                    self._images_client = compute_v1.ImagesClient()
+        return self._images_client
 
     # -- Submit ----------------------------------------------------------
 
@@ -936,10 +971,71 @@ class GcpBatchClient:
             container.options = " ".join(container_options)
         return container
 
+    def _image_disk_gb(self, image: str, project: str) -> int | None:
+        """Return the smallest disk ``image`` fits on, or ``None`` if unknown."""
+        match = _IMAGE_RE.search(image)
+        if match is None:
+            return None
+        project = match["project"] or project
+        key = f"{project}/{match['family'] or ''}{match['name']}"
+        started = time.monotonic()
+        with _IMAGE_DISK_LOCK:
+            cached = _IMAGE_DISK_GB.get(key)
+        if cached is not None and cached[1] > started:
+            return cached[0]
+        try:
+            if match["family"]:
+                found = self._images().get_from_family(
+                    project=project, family=match["name"], timeout=10
+                )
+            else:
+                found = self._images().get(
+                    project=project, image=match["name"], timeout=10
+                )
+            size = int(getattr(found, "disk_size_gb", 0) or 0)
+        except Exception as exc:  # noqa: BLE001 - the lookup is best effort
+            logger.warning(
+                "could not read the disk size of a boot image: %s",
+                type(exc).__name__,
+            )
+            return None
+        if size <= 0:
+            return None
+        expires = started + _IMAGE_DISK_TTL_SECS
+        with _IMAGE_DISK_LOCK:
+            # Lookups of one image can overlap. The one that started last
+            # read the family most recently, so a slower, older read neither
+            # replaces its answer nor is used in its place.
+            cached = _IMAGE_DISK_GB.get(key)
+            if cached is None or cached[1] <= expires:
+                cached = _IMAGE_DISK_GB[key] = (size, expires)
+            return cached[0]
+
+    def _fit_boot_disk(self, job: Any, options: dict, project: str) -> None:
+        """Raise a boot disk smaller than its image to the image's minimum.
+
+        Left as requested when the image cannot be looked up, so Batch
+        decides, and when ``boot_disk_fit_image`` is ``False``.
+        """
+        if options.get("boot_disk_fit_image") is False:
+            return
+        disk = job.allocation_policy.instances[0].policy.boot_disk
+        if not disk.image or not disk.size_gb:
+            return
+        minimum = self._image_disk_gb(disk.image, project)
+        if minimum is not None and disk.size_gb < minimum:
+            logger.info(
+                "raising the boot disk from %d GB to its image's %d GB",
+                disk.size_gb,
+                minimum,
+            )
+            disk.size_gb = minimum
+
     def submit_job(self, spec: JobSpec) -> str:
         options = spec.backend_options
         job = self.build_job(spec)
         project = self._project(options)
+        self._fit_boot_disk(job, options, project)
         region = self._region(options, project)
         job_id = options.get("job_id") or (
             f"{options.get('job_id_prefix', 'job')}-{uuid.uuid4().hex[:16]}"
@@ -1151,6 +1247,11 @@ class GcpBatchClient:
             # a job is one it started before it cancels it.
             "labels": dict(getattr(job, "labels", None) or {}),
         }
+        allocation = getattr(job, "allocation_policy", None)
+        for instances in getattr(allocation, "instances", None) or ():
+            # The size the job was created with, after any raise at submit.
+            if instances.policy.boot_disk.size_gb:
+                details["boot_disk_gb"] = instances.policy.boot_disk.size_gb
         events = list(getattr(job.status, "status_events", None) or [])
         if events:
             details["last_event"] = getattr(events[-1], "description", None)
