@@ -87,6 +87,7 @@ jobs:
           tests/test_operations_store_postgres.py
           tests/test_policy_store_postgres.py
           tests/test_execution_store_postgres.py
+          tests/test_accounting_store_postgres.py
           -ra
 
   lint:
