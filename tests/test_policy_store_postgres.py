@@ -13,7 +13,6 @@ import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from decimal import Decimal
 
 import pytest
 
@@ -108,21 +107,6 @@ def test_a_denial_is_recorded_even_though_the_claim_is_refused(pg):
         )
     ]
     assert pg.rows("SELECT count(*) FROM sandboxes") == [(0,)]
-
-
-@pytest.mark.parametrize(
-    "field", ["hourly_spend_limit_usd", "daily_spend_limit_usd"]
-)
-def test_a_spend_limit_that_cannot_be_checked_refuses_creation(pg, field):
-    pg.policy(**{field: Decimal("5")})
-    with pytest.raises(NotImplementedError, match="Spend limits"):
-        pg.claim()
-    assert pg.rows("SELECT count(*) FROM sandboxes") == [(0,)]
-    # Rules that come first are still decided, and their denial recorded.
-    pg.policy(**{field: Decimal("5"), "allowed_backends": ["docker"]})
-    with pytest.raises(PolicyDeniedError):
-        pg.claim()
-    assert pg.rows("SELECT count(*) FROM policy_denials") == [(1,)]
 
 
 def _race(count, call):

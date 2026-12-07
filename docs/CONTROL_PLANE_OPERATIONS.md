@@ -134,11 +134,7 @@ environment variable selects it: `bespokelabs-sandbox-api` always opens
 `BESPOKE_CONTROL_PLANE_DB` as SQLite. `ControlPlane` needs the whole
 `SandboxStore`, and these parts exist only in SQLite:
 
-- lifecycle cost. Spend limits are computed from it, so until it is stored a
-  creation under a policy that sets an hourly or daily spend limit is refused
-  rather than left unchecked, and the policy summary is unavailable;
-- provider observations and reconciliation;
-- cost summaries and CSV exports.
+- sandbox detail, cost summaries and CSV exports.
 
 Policies are enforced with the same rules as SQLite
 (`control_plane/policy.py`). A creation that enforces policy takes a
@@ -153,6 +149,15 @@ samples are stored with the same replay rules as SQLite
 (`control_plane/executions.py`). A request ID sent to several instances at
 once starts one execution; the others get a conflict while it runs and its
 saved response once it completes. Usage for a request is metered once.
+
+Lifecycle cost and provider reconciliation run the same rules as SQLite
+(`control_plane/accounting.py`); the store supplies only the reads and writes.
+Every accounting transaction first locks the sandbox's row, as every
+lifecycle transition does, so an estimate, a provider observation and a stop
+of one sandbox are applied one after another on whichever instances they
+arrive, while different sandboxes do not wait for each other. An observation
+or estimate identity is applied once. Spend limits and the policy summary
+read the resulting ledger.
 
 Alerts are recorded once per dedupe key whichever instance raises them, and
 concurrent updates of the alert configuration or retention policy each advance
