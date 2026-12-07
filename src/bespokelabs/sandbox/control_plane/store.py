@@ -9,11 +9,12 @@ import secrets
 import sqlite3
 import uuid
 from collections.abc import Callable, Iterable
-from contextlib import nullcontext
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from bespokelabs.sandbox.control_plane.accounting import LifecycleAccounting
 from bespokelabs.sandbox.control_plane.attachments import AttachmentRepository
 from bespokelabs.sandbox.control_plane.errors import (
     AuthenticationError,
@@ -44,11 +45,6 @@ from bespokelabs.sandbox.control_plane.policy import (
     policy_violation,
     spend_window_starts,
     sum_amounts,
-)
-from bespokelabs.sandbox.control_plane.reconciliation import (
-    ProviderObservation,
-    normalize_observation,
-    provider_timestamp,
 )
 from bespokelabs.sandbox.control_plane.security import redact_payload
 
@@ -565,7 +561,7 @@ def _parse_time_bound(value: str | None, name: str) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-class SQLiteStore:
+class SQLiteStore(LifecycleAccounting):
     """Small durable store suitable for a single control-plane deployment.
 
     A separate connection is opened per operation, which keeps this safe for
@@ -2039,603 +2035,175 @@ class SQLiteStore:
             if cursor.rowcount:
                 self._invalidate_attachment(connection, sandbox_id)
 
-    def record_lifecycle_cost(
-        self,
-        *,
-        organization_id: str,
-        sandbox_id: str,
-        observation_id: str,
-        billable_seconds: Decimal,
-        estimated_cost_usd: Decimal,
-        provider_reported_cost_usd: Decimal | None,
-        customer_markup: Decimal,
-        currency: str,
-        pricing_source: str,
-        timestamp: str,
-        _connection: sqlite3.Connection | None = None,
-    ) -> bool:
-        with (
-            nullcontext(_connection)
-            if _connection is not None
-            else self._connect()
-        ) as connection:
-            if _connection is None:
-                connection.execute("BEGIN IMMEDIATE")
-            owner = connection.execute(
-                "SELECT * FROM sandboxes WHERE id=? AND organization_id=?",
-                (sandbox_id, organization_id),
-            ).fetchone()
-            if owner is None:
-                raise NotFoundError("sandbox not found")
-            # The caller may have read an active row before another connection
-            # closed it. Fence elapsed time AND the estimated provider tail under
-            # the billing write lock; finalization must still fill the closed
-            # window, and a real provider adjustment may still increase cost.
-            if (
-                owner["status"] in {"destroyed", "failed"}
-                and not owner["resource_hold"]
-            ):
-                closed_at = (
-                    owner["failed_at"]
-                    if owner["status"] == "failed"
-                    else owner["terminated_at"] or owner["destroyed_at"]
-                )
-                if closed_at is not None:
-                    end = min(
-                        datetime.fromisoformat(timestamp),
-                        datetime.fromisoformat(closed_at),
-                    )
-                    timestamp = end.isoformat()
-                    started = owner["provisioning_at"] or owner["created_at"]
-                    billable_seconds = max(
-                        Decimal(0),
-                        Decimal(
-                            str(
-                                (
-                                    end - datetime.fromisoformat(started)
-                                ).total_seconds()
-                            )
-                        ),
-                    )
-                    estimated_cost_usd = (
-                        billable_seconds
-                        * Decimal(owner["hourly_rate_usd"])
-                        / Decimal(3600)
-                    )
-            existing = connection.execute(
-                """
-                SELECT billable_seconds, estimated_cost_usd,
-                       provider_reported_cost_usd, effective_cost_usd,
-                       customer_cost_usd, currency, pricing_source, cost_state,
-                       updated_at
-                FROM lifecycle_costs WHERE sandbox_id = ? AND organization_id = ?
-                """,
-                (sandbox_id, organization_id),
-            ).fetchone()
-            cost_updated_at = timestamp
-            if existing and datetime.fromisoformat(
-                timestamp
-            ) < datetime.fromisoformat(existing[8]):
-                if provider_reported_cost_usd is None:
-                    return False
-                # Local estimates may already extend beyond a delayed provider
-                # total. Replace its covered window, retaining the live tail.
-                cost_updated_at = existing[8]
-            reported_tail = (
-                max(Decimal(0), Decimal(existing[1]) - estimated_cost_usd)
-                if existing and provider_reported_cost_usd is not None
-                else Decimal(0)
-            )
-            old_seconds = Decimal(existing[0]) if existing else Decimal(0)
-            old_effective = Decimal(existing[3]) if existing else Decimal(0)
-            old_customer = Decimal(existing[4]) if existing else Decimal(0)
-            if (
-                existing
-                and provider_reported_cost_usd is None
-                and billable_seconds <= old_seconds
-            ):
-                return False
-            billable_seconds = max(billable_seconds, old_seconds)
-            estimated_cost_usd = max(
-                estimated_cost_usd,
-                Decimal(existing[1]) if existing else Decimal(0),
-            )
-            estimated_tail = provider_reported_cost_usd is None
-            if (
-                estimated_tail
-                and existing
-                and existing[7] in {"provider_reported", "reconciled"}
-            ):
-                provider_reported_cost_usd = Decimal(existing[2])
-                # A provider total covers only its observed billable window.
-                # Keep that baseline and estimate the subsequent live tail;
-                # the next cumulative provider total replaces both atomically.
-                tail = estimated_cost_usd - Decimal(existing[1])
-                effective = old_effective + tail
-                customer = old_customer + tail * customer_markup
-                currency = existing[5]
-                pricing_source = existing[6]
-                state = existing[7]
-            else:
-                state = (
-                    "reconciled"
-                    if provider_reported_cost_usd is not None
-                    else "estimated"
-                )
-                # Cumulative billing is not a refund protocol. Compare the new
-                # total PLUS the already accrued uncovered tail with the entire
-                # old effective total, not old total plus tail (double billing).
-                # A lower/equal-time report must never reduce posted charges;
-                # legitimate refunds require a separate explicit adjustment.
-                effective = max(
-                    old_effective,
-                    provider_reported_cost_usd + reported_tail
-                    if provider_reported_cost_usd is not None
-                    else estimated_cost_usd,
-                )
-                customer = max(old_customer, effective * customer_markup)
-            try:
-                connection.execute(
-                    "INSERT INTO lifecycle_observations VALUES (?, ?)",
-                    (sandbox_id, observation_id),
-                )
-            except sqlite3.IntegrityError:
-                return False
+    # -- LifecycleAccounting storage primitives -----------------------------
 
-            seconds_delta = billable_seconds - old_seconds
-            provider_delta = effective - old_effective
-            customer_delta = customer - old_customer
-            entries: list[tuple] = []
-            allocated_provider = Decimal(0)
-            allocated_customer = Decimal(0)
-            if seconds_delta > 0:
-                interval_end = datetime.fromisoformat(timestamp)
-                interval_start = interval_end - timedelta(
-                    microseconds=int(seconds_delta * Decimal(1_000_000))
-                )
-                cursor = interval_start
-                index = 0
-                while cursor < interval_end:
-                    midnight = cursor.replace(
-                        hour=0, minute=0, second=0, microsecond=0
-                    ) + timedelta(days=1)
-                    segment_end = min(midnight, interval_end)
-                    segment_seconds = Decimal(
-                        str((segment_end - cursor).total_seconds())
-                    )
-                    if estimated_tail:
-                        segment_provider = (
-                            provider_delta * segment_seconds / seconds_delta
-                        )
-                        segment_customer = (
-                            customer_delta * segment_seconds / seconds_delta
-                        )
-                    else:
-                        segment_provider = Decimal(0)
-                        segment_customer = Decimal(0)
-                    allocated_provider += segment_provider
-                    allocated_customer += segment_customer
-                    entries.append(
-                        (
-                            _id("lcl"),
-                            organization_id,
-                            sandbox_id,
-                            f"{observation_id}:time:{index}",
-                            str(segment_provider),
-                            str(segment_customer),
-                            state,
-                            cursor.isoformat(),
-                            str(segment_seconds),
-                        )
-                    )
-                    cursor = segment_end
-                    index += 1
-            remaining_provider = provider_delta - allocated_provider
-            remaining_customer = customer_delta - allocated_customer
-            if (
-                remaining_provider != 0
-                or remaining_customer != 0
-                or not entries
-            ):
-                entries.append(
-                    (
-                        _id("lcl"),
-                        organization_id,
-                        sandbox_id,
-                        f"{observation_id}:adjustment",
-                        str(remaining_provider),
-                        str(remaining_customer),
-                        state,
-                        timestamp,
-                        "0",
-                    )
-                )
-            connection.executemany(
-                """
-                    INSERT INTO lifecycle_ledger_entries(
-                        id, organization_id, sandbox_id, observation_id,
-                        provider_delta_usd, customer_delta_usd, cost_state,
-                        created_at, billable_seconds_delta
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                entries,
-            )
-            connection.execute(
-                """
-                INSERT INTO lifecycle_costs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(sandbox_id) DO UPDATE SET
-                    billable_seconds=excluded.billable_seconds,
-                    estimated_cost_usd=excluded.estimated_cost_usd,
-                    provider_reported_cost_usd=excluded.provider_reported_cost_usd,
-                    effective_cost_usd=excluded.effective_cost_usd,
-                    customer_cost_usd=excluded.customer_cost_usd,
-                    currency=excluded.currency, pricing_source=excluded.pricing_source,
-                    cost_state=excluded.cost_state, updated_at=excluded.updated_at
-                """,
-                (
-                    sandbox_id,
-                    organization_id,
-                    str(billable_seconds),
-                    str(estimated_cost_usd),
-                    str(provider_reported_cost_usd)
-                    if provider_reported_cost_usd is not None
-                    else None,
-                    str(effective),
-                    str(customer),
-                    currency,
-                    pricing_source,
-                    state,
-                    cost_updated_at,
-                ),
-            )
-            connection.execute(
-                """UPDATE sandboxes SET cost_state = ?, currency = ?,
-                   pricing_source = ? WHERE id = ?""",
-                (state, currency, pricing_source, sandbox_id),
-            )
-            return True
+    @contextmanager
+    def _accounting_transaction(
+        self, connection: sqlite3.Connection | None = None, *, immediate=True
+    ):
+        if connection is not None:
+            yield connection
+            return
+        with self._connect() as owned:
+            if immediate:
+                owned.execute("BEGIN IMMEDIATE")
+            yield owned
 
-    def record_provider_observation(
-        self,
-        organization_id: str,
-        sandbox_id: str,
-        *,
-        observation_id: str,
-        provider_resource_id: str | None,
-        status: str,
-        observed_at: str,
-        provider_cost_usd: Decimal | None = None,
-        currency: str | None = None,
-        missing: bool = False,
-        _connection: sqlite3.Connection | None = None,
+    def _tx_sandbox_row(self, tx, organization_id: str, sandbox_id: str):
+        return tx.execute(
+            "SELECT * FROM sandboxes WHERE id=? AND organization_id=?",
+            (sandbox_id, organization_id),
+        ).fetchone()
+
+    def _tx_provider_observations(self, tx, sandbox_id: str):
+        return [
+            (row[0], row[1])
+            for row in tx.execute(
+                "SELECT status, observed_at FROM provider_observations WHERE sandbox_id=?",
+                (sandbox_id,),
+            )
+        ]
+
+    def _tx_observation_identity_used(
+        self, tx, sandbox_id: str, observation_id: str
     ) -> bool:
+        return bool(
+            tx.execute(
+                "SELECT 1 FROM provider_observations WHERE sandbox_id=? AND observation_id=?",
+                (sandbox_id, observation_id),
+            ).fetchone()
+            or tx.execute(
+                "SELECT 1 FROM lifecycle_observations WHERE sandbox_id=? AND observation_id=?",
+                (sandbox_id, observation_id),
+            ).fetchone()
+        )
+
+    def _tx_insert_provider_observation(self, tx, values: tuple) -> bool:
         try:
-            with (
-                nullcontext(_connection)
-                if _connection is not None
-                else self._connect()
-            ) as connection:
-                owner = connection.execute(
-                    "SELECT provider_resource_id FROM sandboxes WHERE id=? AND organization_id=?",
-                    (sandbox_id, organization_id),
-                ).fetchone()
-                if owner is None or owner[0] != provider_resource_id:
-                    return False
-                connection.execute(
-                    """INSERT INTO provider_observations(
-                       id, organization_id, sandbox_id, observation_id,
-                       provider_resource_id, status, observed_at,
-                       provider_cost_usd, currency, missing
-                       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                    (
-                        _id("obs"),
-                        organization_id,
-                        sandbox_id,
-                        observation_id,
-                        provider_resource_id,
-                        status,
-                        observed_at,
-                        str(provider_cost_usd)
-                        if provider_cost_usd is not None
-                        else None,
-                        currency,
-                        int(missing),
-                    ),
-                )
-            return True
+            tx.execute(
+                """INSERT INTO provider_observations(
+                   id, organization_id, sandbox_id, observation_id,
+                   provider_resource_id, status, observed_at,
+                   provider_cost_usd, currency, missing
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (_id("obs"), *values),
+            )
         except sqlite3.IntegrityError:
             return False
+        return True
 
-    def reconcile_provider_observation(
+    def _tx_update_observed_lifecycle(
         self,
+        tx,
         organization_id: str,
         sandbox_id: str,
         *,
-        backend: str,
-        observation: ProviderObservation,
-        customer_markup: Decimal,
-        now: datetime | None = None,
-        diagnostics: dict[str, bool] | None = None,
-    ) -> bool:
-        """Atomically fence identity/order, persist evidence, and meter its window.
-
-        False means no lifecycle/cost update: stale evidence, reused identity
-        (including exact replay), or a terminal record. Later terminal evidence
-        is retained for investigation but never revives capacity or billing.
-        When supplied, diagnostics reports equal-time lifecycle contradictions
-        as unknown even when immutable identity replay prevents another insert.
-        """
-        observation = normalize_observation(
-            observation, now=now or datetime.now(timezone.utc)
-        )
-        if observation is None:
-            return False
-        status = observation.status
-        with self._connect() as connection:
-            connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute(
-                "SELECT * FROM sandboxes WHERE id=? AND organization_id=?",
-                (sandbox_id, organization_id),
-            ).fetchone()
-            if (
-                current is None
-                or current["backend"] != backend
-                or current["provider_resource_id"]
-                != observation.provider_resource_id
-                or not observation.matches(organization_id, backend)
-            ):
-                return False
-            # Compare against committed evidence, not just this listing. A
-            # terminal snapshot cannot win a tie against a prior live snapshot
-            # from another run. In the opposite order retain the closed state,
-            # but surface the contradiction without posting any hidden charges.
-            live = {"running", "provisioning", "stopping"}
-            terminal = {"terminated", "failed", "missing"}
-            opposing = (
-                terminal
-                if status in live
-                else live
-                if status in terminal
-                else set()
-            )
-            conflict = any(
-                row[0] in opposing
-                and provider_timestamp(row[1])
-                == provider_timestamp(observation.observed_at)
-                for row in connection.execute(
-                    "SELECT status, observed_at FROM provider_observations WHERE sandbox_id=?",
-                    (sandbox_id,),
-                )
-            )
-            if conflict and diagnostics is not None:
-                diagnostics["unknown"] = True
-            # Reserve one immutable identity for the entire atomic observation.
-            # Check BEFORE touching lifecycle/watermarks. Exact replay is a
-            # no-op; different payload under the same identity is rejected too.
-            if (
-                connection.execute(
-                    "SELECT 1 FROM provider_observations WHERE sandbox_id=? AND observation_id=?",
-                    (sandbox_id, observation.observation_id),
-                ).fetchone()
-                or connection.execute(
-                    "SELECT 1 FROM lifecycle_observations WHERE sandbox_id=? AND observation_id=?",
-                    (sandbox_id, observation.observation_id),
-                ).fetchone()
-            ):
-                return False
-            if conflict:
-                if not self.record_provider_observation(
-                    organization_id,
-                    sandbox_id,
-                    observation_id=observation.observation_id,
-                    provider_resource_id=observation.provider_resource_id,
-                    status=status,
-                    observed_at=observation.observed_at,
-                    provider_cost_usd=observation.provider_cost_usd,
-                    currency=observation.currency,
-                    missing=status == "missing",
-                    _connection=connection,
-                ):
-                    raise ConflictError(
-                        "provider observation identity conflict"
-                    )
-                return False
-            if (
-                current["status"] not in {"creating", "running", "stopping"}
-                and not current["resource_hold"]
-            ):
-                watermark = provider_timestamp(
-                    current["last_provider_observed_at"]
-                    or current["provisioning_at"]
-                    or current["created_at"]
-                )
-                if (
-                    watermark is not None
-                    and datetime.fromisoformat(observation.observed_at)
-                    >= watermark
-                ):
-                    # Authoritative absence is irreversible here. Contradictory
-                    # later positives need operator investigation, not blind
-                    # resurrection or a second billable lifetime.
-                    self.record_provider_observation(
-                        organization_id,
-                        sandbox_id,
-                        observation_id=observation.observation_id,
-                        provider_resource_id=observation.provider_resource_id,
-                        status=status,
-                        observed_at=observation.observed_at,
-                        provider_cost_usd=observation.provider_cost_usd,
-                        currency=observation.currency,
-                        missing=status == "missing",
-                        _connection=connection,
-                    )
-                return False
-            if not self.apply_provider_observation(
-                organization_id,
-                sandbox_id,
-                status=status,
-                observed_at=observation.observed_at,
-                missing=status == "missing",
-                _connection=connection,
-            ):
-                return False
-            recorded = self.record_provider_observation(
-                organization_id,
-                sandbox_id,
-                observation_id=observation.observation_id,
-                provider_resource_id=observation.provider_resource_id,
-                status=status,
-                observed_at=observation.observed_at,
-                provider_cost_usd=(
-                    observation.provider_cost_usd
-                    if status != "unknown"
-                    else None
-                ),
-                currency=observation.currency,
-                missing=status == "missing",
-                _connection=connection,
-            )
-            if not recorded:
-                # Unexpected uniqueness/identity failures roll back lifecycle
-                # state too; never commit a watermark without its evidence.
-                raise ConflictError("provider observation identity conflict")
-            if status == "unknown":
-                return True
-            started = current["provisioning_at"] or current["created_at"]
-            seconds = max(
-                Decimal(0),
-                Decimal(
-                    str(
-                        (
-                            datetime.fromisoformat(observation.observed_at)
-                            - datetime.fromisoformat(started)
-                        ).total_seconds()
-                    )
-                ),
-            )
-            rate = Decimal(current["hourly_rate_usd"])
-            if rate != 0 or observation.provider_cost_usd is not None:
-                self.record_lifecycle_cost(
-                    organization_id=organization_id,
-                    sandbox_id=sandbox_id,
-                    observation_id=observation.observation_id,
-                    billable_seconds=seconds,
-                    estimated_cost_usd=seconds * rate / Decimal(3600),
-                    provider_reported_cost_usd=observation.provider_cost_usd,
-                    customer_markup=customer_markup,
-                    currency=observation.currency,
-                    pricing_source=(
-                        "provider"
-                        if observation.provider_cost_usd is not None
-                        else current["pricing_source"]
-                    ),
-                    timestamp=observation.observed_at,
-                    _connection=connection,
-                )
-            return True
-
-    def apply_provider_observation(
-        self,
-        organization_id: str,
-        sandbox_id: str,
-        *,
-        status: str,
         observed_at: str,
-        missing: bool = False,
-        _connection: sqlite3.Connection | None = None,
+        missing: bool,
+        normalized: str | None,
+    ) -> int:
+        return tx.execute(
+            """UPDATE sandboxes SET last_provider_observed_at=?,
+               provider_missing=?, status=COALESCE(?, status),
+               resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
+               provisioning_at=CASE WHEN ? = 'creating' THEN COALESCE(provisioning_at, ?) ELSE provisioning_at END,
+               running_at=CASE WHEN ? = 'running' THEN COALESCE(running_at, ?) ELSE running_at END,
+               stopping_at=CASE WHEN ? = 'stopping' THEN COALESCE(stopping_at, ?) ELSE stopping_at END,
+               failed_at=CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
+               terminated_at=CASE WHEN ? = 'destroyed' THEN ? ELSE terminated_at END,
+               version=version+1
+               WHERE id=? AND organization_id=?""",
+            (
+                observed_at,
+                int(missing),
+                normalized,
+                normalized,
+                normalized,
+                observed_at,
+                normalized,
+                observed_at,
+                normalized,
+                observed_at,
+                normalized,
+                observed_at,
+                normalized,
+                observed_at,
+                sandbox_id,
+                organization_id,
+            ),
+        ).rowcount
+
+    def _tx_invalidate_attachment(self, tx, sandbox_id: str) -> None:
+        self._invalidate_attachment(tx, sandbox_id)
+
+    def _tx_lifecycle_cost_row(self, tx, organization_id: str, sandbox_id: str):
+        return tx.execute(
+            """
+            SELECT billable_seconds, estimated_cost_usd,
+                   provider_reported_cost_usd, effective_cost_usd,
+                   customer_cost_usd, currency, pricing_source, cost_state,
+                   updated_at
+            FROM lifecycle_costs WHERE sandbox_id = ? AND organization_id = ?
+            """,
+            (sandbox_id, organization_id),
+        ).fetchone()
+
+    def _tx_claim_lifecycle_observation(
+        self, tx, sandbox_id: str, observation_id: str
     ) -> bool:
-        lifecycle_status = status.lower().strip()
-        normalized = {
-            "running": "running",
-            "provisioning": "creating",
-            "stopping": "stopping",
-            "terminated": "destroyed",
-            "failed": "failed",
-        }.get(lifecycle_status)
-        if missing:
-            normalized = "failed"
-        if normalized is None and lifecycle_status != "unknown":
-            raise ValueError(f"unsupported provider lifecycle status: {status}")
-        with (
-            nullcontext(_connection)
-            if _connection is not None
-            else self._connect()
-        ) as connection:
-            if _connection is None:
-                connection.execute("BEGIN IMMEDIATE")
-            current = connection.execute(
-                """SELECT status, last_provider_observed_at, provider_missing,
-                          provisioning_at, created_at, resource_hold
-                   FROM sandboxes WHERE id=? AND organization_id=?""",
-                (sandbox_id, organization_id),
-            ).fetchone()
-            if current is None:
-                raise NotFoundError("sandbox not found")
-            observed = provider_timestamp(observed_at)
-            watermark = provider_timestamp(
-                current[1] or current[3] or current[4]
+        try:
+            tx.execute(
+                "INSERT INTO lifecycle_observations VALUES (?, ?)",
+                (sandbox_id, observation_id),
             )
-            if observed is None or watermark is None or observed < watermark:
-                return False
-            # A same-time positive is safer than any terminal evidence, not
-            # only direct absence. This guard also protects direct store callers.
-            if (
-                normalized in {"destroyed", "failed"}
-                and observed == watermark
-                and (
-                    current[0] in {"creating", "running", "stopping"}
-                    or current[5]
-                )
-                and not current[2]
-            ):
-                return False
-            if current[0] in {"destroyed", "failed"} and not current[5]:
-                return False
-            if lifecycle_status == "unknown":
-                # Local lookup attempts are not provider evidence. Persist the
-                # attempt separately, without poisoning the provider watermark.
-                return True
-            # Positive evidence may extend accounting, never restore an
-            # executable failed handle or clear its uncertainty hold.
-            if current[5] and normalized in {"running", "creating", "stopping"}:
-                normalized = current[0]
-                if normalized == "failed":
-                    normalized = None
-            cursor = connection.execute(
-                """UPDATE sandboxes SET last_provider_observed_at=?,
-                   provider_missing=?, status=COALESCE(?, status),
-                   resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
-                   provisioning_at=CASE WHEN ? = 'creating' THEN COALESCE(provisioning_at, ?) ELSE provisioning_at END,
-                   running_at=CASE WHEN ? = 'running' THEN COALESCE(running_at, ?) ELSE running_at END,
-                   stopping_at=CASE WHEN ? = 'stopping' THEN COALESCE(stopping_at, ?) ELSE stopping_at END,
-                   failed_at=CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
-                   terminated_at=CASE WHEN ? = 'destroyed' THEN ? ELSE terminated_at END,
-                   version=version+1
-                   WHERE id=? AND organization_id=?""",
-                (
-                    observed_at,
-                    int(missing),
-                    normalized,
-                    normalized,
-                    normalized,
-                    observed_at,
-                    normalized,
-                    observed_at,
-                    normalized,
-                    observed_at,
-                    normalized,
-                    observed_at,
-                    normalized,
-                    observed_at,
-                    sandbox_id,
-                    organization_id,
-                ),
-            )
-            if cursor.rowcount != 1:
-                raise NotFoundError("sandbox not found")
-            if normalized in {"stopping", "destroyed", "failed"}:
-                self._invalidate_attachment(connection, sandbox_id)
-            return True
+        except sqlite3.IntegrityError:
+            return False
+        return True
+
+    def _tx_write_lifecycle_cost(
+        self,
+        tx,
+        *,
+        organization_id: str,
+        sandbox_id: str,
+        entries: list[tuple],
+        cost: tuple,
+        state: str,
+        currency: str,
+        pricing_source: str,
+    ) -> None:
+        tx.executemany(
+            """
+                INSERT INTO lifecycle_ledger_entries(
+                    id, organization_id, sandbox_id, observation_id,
+                    provider_delta_usd, customer_delta_usd, cost_state,
+                    created_at, billable_seconds_delta
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+            [
+                (_id("lcl"), organization_id, sandbox_id, *entry)
+                for entry in entries
+            ],
+        )
+        tx.execute(
+            """
+            INSERT INTO lifecycle_costs VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(sandbox_id) DO UPDATE SET
+                billable_seconds=excluded.billable_seconds,
+                estimated_cost_usd=excluded.estimated_cost_usd,
+                provider_reported_cost_usd=excluded.provider_reported_cost_usd,
+                effective_cost_usd=excluded.effective_cost_usd,
+                customer_cost_usd=excluded.customer_cost_usd,
+                currency=excluded.currency, pricing_source=excluded.pricing_source,
+                cost_state=excluded.cost_state, updated_at=excluded.updated_at
+            """,
+            (sandbox_id, organization_id, *cost),
+        )
+        tx.execute(
+            """UPDATE sandboxes SET cost_state = ?, currency = ?,
+               pricing_source = ? WHERE id = ?""",
+            (state, currency, pricing_source, sandbox_id),
+        )
 
     def update_sandbox_status(
         self, sandbox_id: str, status: str, *, error: str | None = None
