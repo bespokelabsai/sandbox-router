@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from bespokelabs.sandbox.backends import _kubernetes_build as _build
 from bespokelabs.sandbox.backends import _kubernetes_job as _job
 from bespokelabs.sandbox.backends import _kubernetes_pod as _pod
 from bespokelabs.sandbox.exceptions import (
@@ -82,6 +83,10 @@ _POLL_SECS = 1.0
 # NetworkPolicy that was blocking its egress.
 _DELETE_WAIT_SECS = 60.0
 _LIST_PAGE_SIZE = 500
+_BUILD_POLL_SECS = 2.0
+# How long past its own deadline a build Job is given to report failure.
+_BUILD_GRACE_SECS = 60.0
+_BUILD_LOG_LINES = 40
 _STDIN_CHUNK = 32 * 1024
 # Channels of the exec stream, and the websocket opcodes that carry them.
 _STDIN, _STDOUT, _STDERR, _STATUS = 0, 1, 2, 3
@@ -217,6 +222,8 @@ class KubernetesClient:
     reused for every session created through this client.
     """
 
+    # Built in the cluster and pushed to backend_options["build_registry"].
+    supports_dockerfile = True
     # "allowlist" covers CIDRs only; domains raise in create().
     network_modes = frozenset({"public", "none", "allowlist"})
 
@@ -307,7 +314,8 @@ class KubernetesClient:
     # -- Sessions -----------------------------------------------------------
 
     def create(self, config: SandboxConfig) -> KubernetesSession:
-        options = _pod.parse_options(config.backend_options)
+        build, pod_options = _build.split_options(config.backend_options)
+        options = _pod.parse_options(pod_options)
         name = f"sandbox-{uuid.uuid4().hex[:16]}"
         policy = _pod.network_policy_manifest(
             name, config.network, _pod.network_mode(config)
@@ -316,8 +324,18 @@ class KubernetesClient:
         manifest = _pod.pod_manifest(
             name, config, options, policy_name=policy_name
         )
+        archive = image = None
+        if config.dockerfile:
+            archive, digest = _build.pack_context(
+                config.dockerfile,
+                config.context_dir or os.path.dirname(config.dockerfile),
+            )
+            image = _build.image_ref(build, digest)
+            manifest["spec"]["containers"][0]["image"] = image
         cluster = self._cluster(options.context, "create")
         namespace = self._namespace(cluster, options.namespace)
+        if archive is not None and image is not None:
+            self._build_image(cluster, namespace, archive, image, build)
         session = KubernetesSession(
             cluster=cluster,
             namespace=namespace,
@@ -361,6 +379,154 @@ class KubernetesClient:
             session.cleanup_after_failed_create()
             raise
         return session
+
+    # -- Image builds -------------------------------------------------------
+
+    def _build_image(
+        self,
+        cluster: _Cluster,
+        namespace: str,
+        archive: bytes,
+        image: str,
+        build: _build.BuildOptions,
+    ) -> None:
+        """Make sure *image* has been built and pushed by a build Job.
+
+        The Job's name is fixed by the image, so a Job that already finished
+        means there is nothing to build, and one that is still running
+        (started by another create) is waited for rather than duplicated.
+        A failed Job is deleted, so the next create builds again.
+        """
+        name = _build.job_name(image)
+        batch = cluster.batch
+        try:
+            job = self._read_build(cluster, namespace, name)
+            if job is not None and _build.job_state(job) == "complete":
+                return
+            if job is not None and _build.job_state(job) == "failed":
+                self._delete_build(cluster, namespace, name, wait=True)
+                job = None
+            if job is None:
+                try:
+                    job = cluster.call(
+                        batch.create_namespaced_job,
+                        namespace,
+                        _build.job_manifest(name, image, build),
+                    )
+                except Exception as exc:
+                    if _status_of(exc) != 409:
+                        raise
+                    job = cluster.call(
+                        batch.read_namespaced_job, name, namespace
+                    )
+            try:
+                cluster.call(
+                    cluster.core.create_namespaced_config_map,
+                    namespace,
+                    _build.context_configmap(name, archive, job),
+                )
+            except Exception as exc:
+                # Already there: the context of the same build.
+                if _status_of(exc) != 409:
+                    raise
+            deadline = time.monotonic() + build.timeout + _BUILD_GRACE_SECS
+            while _build.job_state(job) != "complete":
+                if _build.job_state(job) == "failed":
+                    output = self._build_output(cluster, namespace, name)
+                    self._delete_build(cluster, namespace, name, wait=False)
+                    raise SandboxCreationError(
+                        f"Image build for {image} failed "
+                        f"({_build.failure_message(job)}){output}",
+                        backend=_BACKEND,
+                        op="create",
+                        context={"image": image},
+                    )
+                if time.monotonic() >= deadline:
+                    self._delete_build(cluster, namespace, name, wait=False)
+                    raise SandboxTimeoutError(
+                        f"Image build for {image} did not finish within "
+                        f"{build.timeout:g}s",
+                        backend=_BACKEND,
+                        op="create",
+                        context={"image": image},
+                    )
+                time.sleep(_BUILD_POLL_SECS)
+                job = cluster.call(batch.read_namespaced_job, name, namespace)
+            # The finished Job stays, as the record that the image exists;
+            # its context is no longer needed.
+            try:
+                cluster.call(
+                    cluster.core.delete_namespaced_config_map, name, namespace
+                )
+            except Exception as exc:
+                if _status_of(exc) != 404:
+                    raise
+        except SandboxError:
+            raise
+        except Exception as exc:
+            raise _classify(
+                exc, op="create", what=f"build image {image}"
+            ) from exc
+
+    @staticmethod
+    def _read_build(cluster: _Cluster, namespace: str, name: str) -> Any:
+        try:
+            return cluster.call(
+                cluster.batch.read_namespaced_job, name, namespace
+            )
+        except Exception as exc:
+            if _status_of(exc) != 404:
+                raise
+            return None
+
+    def _delete_build(
+        self, cluster: _Cluster, namespace: str, name: str, *, wait: bool
+    ) -> None:
+        """Delete a build Job with its pods and context; optionally wait."""
+        try:
+            cluster.call(
+                cluster.batch.delete_namespaced_job,
+                name,
+                namespace,
+                # The API's default for a Job would orphan its pods.
+                propagation_policy="Background",
+            )
+        except Exception as exc:
+            if _status_of(exc) != 404:
+                raise
+        deadline = time.monotonic() + _DELETE_WAIT_SECS
+        while wait and self._read_build(cluster, namespace, name) is not None:
+            if time.monotonic() >= deadline:
+                raise SandboxTimeoutError(
+                    f"Failed build job {namespace}/{name} is still being "
+                    f"deleted after {_DELETE_WAIT_SECS:g}s",
+                    backend=_BACKEND,
+                    op="create",
+                )
+            time.sleep(_POLL_SECS)
+
+    @staticmethod
+    def _build_output(cluster: _Cluster, namespace: str, name: str) -> str:
+        """Return the end of a build's output, for an error; best effort."""
+        try:
+            pods = cluster.list_all(
+                cluster.core.list_namespaced_pod,
+                namespace,
+                label_selector=_build.pod_selector(name),
+            )
+            response = cluster.core.read_namespaced_pod_log(
+                pods[-1]["metadata"]["name"],
+                namespace,
+                container=_build.CONTAINER_NAME,
+                tail_lines=_BUILD_LOG_LINES,
+                _preload_content=False,
+            )
+            text = (getattr(response, "data", b"") or b"").decode(
+                errors="replace"
+            )
+        except Exception:
+            return ""
+        return f"; last output:\n{text.strip()}" if text.strip() else ""
 
     def resume(self, data: dict) -> KubernetesSession:
         """Reattach to the pod named by a session's ``session_state()``.

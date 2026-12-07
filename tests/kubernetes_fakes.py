@@ -180,6 +180,10 @@ class FakeCluster:
         self.pods: dict[tuple[str, str], dict] = {}
         self.policies: dict[tuple[str, str], dict] = {}
         self.jobs: dict[tuple[str, str], dict] = {}
+        self.configmaps: dict[tuple[str, str], dict] = {}
+        # Given a stored Job, the status a read of it reports (default: the
+        # status stored on the Job).
+        self.job_status_for: Callable[[dict], dict] | None = None
         # Pod name -> the log text its container wrote.
         self.logs: dict[str, str] = {}
         self.calls: list[tuple] = []
@@ -298,6 +302,26 @@ class _CoreV1Api:
         self._cluster.record("list_events", namespace, kwargs)
         return _raw(_preload_content, {"items": list(self._cluster.events)})
 
+    def create_namespaced_config_map(
+        self, namespace: str, body: dict, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("create_configmap", namespace, body)
+        name = body["metadata"]["name"]
+        if (namespace, name) in cluster.configmaps:
+            raise conflict("configmaps", name)
+        cluster.configmaps[(namespace, name)] = body
+        return _raw(_preload_content, body)
+
+    def delete_namespaced_config_map(
+        self, name: str, namespace: str, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("delete_configmap", namespace, name)
+        if cluster.configmaps.pop((namespace, name), None) is None:
+            raise not_found("configmaps", name)
+        return _raw(_preload_content, {"kind": "Status", "status": "Success"})
+
     def read_namespaced_pod_log(
         self,
         name: str,
@@ -371,7 +395,26 @@ class _BatchV1Api:
         job = self._cluster.jobs.get((namespace, name))
         if job is None:
             raise not_found("jobs.batch", name)
+        if self._cluster.job_status_for is not None:
+            job = {**job, "status": self._cluster.job_status_for(job)}
         return _raw(_preload_content, job)
+
+    def delete_namespaced_job(
+        self,
+        name: str,
+        namespace: str,
+        _preload_content: object = True,
+        **kwargs: object,
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("delete_job", namespace, name, kwargs)
+        if cluster.jobs.pop((namespace, name), None) is None:
+            raise not_found("jobs.batch", name)
+        # Background propagation: the garbage collector removes what the
+        # Job owned.
+        if kwargs.get("propagation_policy") == "Background":
+            cluster.configmaps.pop((namespace, name), None)
+        return _raw(_preload_content, {"kind": "Status", "status": "Success"})
 
     def patch_namespaced_job(
         self,

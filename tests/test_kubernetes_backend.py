@@ -961,15 +961,6 @@ class SandboxApiTests(_KubernetesTest):
             resumed.execute_command("echo again").stdout, "again\n"
         )
 
-    def test_dockerfile_builds_are_not_supported(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        dockerfile = pathlib.Path(tmp.name) / "Dockerfile"
-        dockerfile.write_text("FROM python:3.12-slim\n")
-
-        with self.assertRaises(FeatureNotSupportedError):
-            Sandbox("kubernetes", dockerfile=dockerfile)
-
 
 if __name__ == "__main__":
     unittest.main()
