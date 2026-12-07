@@ -42,6 +42,13 @@ from .errors import (
     NotFoundError,
     PolicyDeniedError,
 )
+from .executions import (
+    agent_run_from_row,
+    replay_cached_execution,
+    replay_claimed_execution,
+    summarize_agent_runs,
+    validate_agent_grouping,
+)
 from .labels import labels_match
 from .models import (
     AlertConfiguration,
@@ -58,6 +65,7 @@ from .store import (
     _id,
     _normalize_expiration,
     _now,
+    _parse_time_bound,
     api_key_digest,
     request_fingerprint,
     session_csrf_value,
@@ -1682,6 +1690,73 @@ _CONTROL_PLANE_MIGRATIONS = (
             )""",
         ),
     ),
+    (
+        3,
+        (
+            """CREATE TABLE executions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                request_id TEXT NOT NULL,
+                status TEXT NOT NULL,
+                response_json TEXT,
+                error TEXT,
+                created_at TEXT COLLATE "C" NOT NULL,
+                completed_at TEXT COLLATE "C",
+                request_fingerprint TEXT,
+                UNIQUE(organization_id, sandbox_id, request_id)
+            )""",
+            """CREATE TABLE usage_events (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                execution_id TEXT REFERENCES executions(id),
+                request_id TEXT NOT NULL,
+                metric TEXT NOT NULL,
+                quantity TEXT NOT NULL,
+                unit TEXT NOT NULL,
+                provider_cost_usd TEXT NOT NULL,
+                customer_cost_usd TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                UNIQUE(organization_id, sandbox_id, request_id, metric)
+            )""",
+            "CREATE INDEX usage_events_org_idx "
+            "ON usage_events(organization_id, created_at)",
+            """CREATE TABLE ledger_entries (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                usage_event_id TEXT NOT NULL REFERENCES usage_events(id),
+                kind TEXT NOT NULL,
+                amount_usd TEXT NOT NULL,
+                price_version TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                UNIQUE(usage_event_id, kind)
+            )""",
+            "CREATE INDEX ledger_entries_org_created_idx "
+            "ON ledger_entries(organization_id, created_at)",
+            """CREATE TABLE agent_usage (
+                execution_id TEXT PRIMARY KEY REFERENCES executions(id),
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                usage_json TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL
+            )""",
+            "CREATE INDEX agent_usage_org_created_idx "
+            "ON agent_usage(organization_id, created_at)",
+            """CREATE TABLE resource_samples (
+                id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                collected_at TEXT COLLATE "C" NOT NULL,
+                sample_json TEXT NOT NULL
+            )""",
+            "CREATE INDEX resource_samples_sandbox_idx "
+            "ON resource_samples(organization_id, sandbox_id, id)",
+            "CREATE INDEX resource_samples_time_idx "
+            "ON resource_samples(collected_at)",
+        ),
+    ),
 )
 
 
@@ -1852,6 +1927,304 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
                 ),
             )
         return denied
+
+    def fingerprint_execution_request(self, payload: dict) -> str:
+        """Key an ordinary execution's canonical request digest with the store pepper."""
+        return request_fingerprint(self._pepper, payload)
+
+    def begin_execution(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        request_id: str,
+        *,
+        request_fingerprint: str | None = None,
+    ) -> tuple[str, dict | None]:
+        """Claim a request ID once, whichever instances receive it.
+
+        The first caller gets a new running execution. Anyone repeating the
+        key gets the saved response if that execution completed with the
+        same request, and a conflict otherwise.
+        """
+        execution_id = _id("exe")
+        with transaction(self._connections) as cursor:
+            # A concurrent claim of this key blocks here until the other
+            # transaction ends, then inserts nothing.
+            cursor.execute(
+                """INSERT INTO executions(
+                       id, organization_id, sandbox_id, request_id, status,
+                       created_at, request_fingerprint
+                   ) VALUES (%s, %s, %s, %s, 'running', %s, %s)
+                   ON CONFLICT (organization_id, sandbox_id, request_id)
+                   DO NOTHING""",
+                (
+                    execution_id,
+                    organization_id,
+                    sandbox_id,
+                    request_id,
+                    _now(),
+                    request_fingerprint,
+                ),
+            )
+            if cursor.rowcount == 1:
+                return execution_id, None
+            cursor.execute(
+                """SELECT id, status, response_json, error,
+                          request_fingerprint FROM executions
+                   WHERE organization_id=%s AND sandbox_id=%s
+                         AND request_id=%s""",
+                (organization_id, sandbox_id, request_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            # Only reachable above READ COMMITTED; never invent a result.
+            raise ConflictError("execution claim is not visible")
+        return row["id"], replay_claimed_execution(row, request_fingerprint)
+
+    def _insert_agent_usage(
+        self, cursor: Any, execution_id: str, usage: dict
+    ) -> None:
+        # Atomic with execution completion; one usage row per execution.
+        cursor.execute(
+            """INSERT INTO agent_usage(
+                   execution_id, organization_id, sandbox_id, usage_json,
+                   created_at)
+               SELECT id, organization_id, sandbox_id, %s, %s
+               FROM executions WHERE id=%s
+               ON CONFLICT (execution_id) DO NOTHING""",
+            (json.dumps(usage), _now(), execution_id),
+        )
+
+    def finish_execution(
+        self,
+        execution_id: str,
+        response: dict,
+        *,
+        agent_usage: dict | None = None,
+    ) -> None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE executions
+                   SET status='completed', response_json=%s, completed_at=%s
+                   WHERE id=%s""",
+                (json.dumps(response), _now(), execution_id),
+            )
+            if agent_usage is not None:
+                self._insert_agent_usage(cursor, execution_id, agent_usage)
+
+    def fail_execution(
+        self, execution_id: str, error: str, *, agent_usage: dict | None = None
+    ) -> None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE executions
+                   SET status='failed', error=%s, completed_at=%s
+                   WHERE id=%s""",
+                (error, _now(), execution_id),
+            )
+            if agent_usage is not None:
+                self._insert_agent_usage(cursor, execution_id, agent_usage)
+
+    def _stored_execution(
+        self, organization_id: str, sandbox_id: str, request_id: str
+    ) -> dict | None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT status, response_json, error, request_fingerprint
+                   FROM executions
+                   WHERE organization_id=%s AND sandbox_id=%s
+                         AND request_id=%s""",
+                (organization_id, sandbox_id, request_id),
+            )
+            return cursor.fetchone()
+
+    def cached_execution(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        request_id: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """Replay a verified result without needing a live sandbox runtime."""
+        return replay_cached_execution(
+            self._stored_execution(organization_id, sandbox_id, request_id),
+            fingerprint,
+            agent=False,
+        )
+
+    def cached_agent_execution(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        request_id: str,
+        fingerprint: str,
+    ) -> dict | None:
+        """Replay completed agent requests even after runtime shutdown/restart."""
+        return replay_cached_execution(
+            self._stored_execution(organization_id, sandbox_id, request_id),
+            fingerprint,
+            agent=True,
+        )
+
+    def record_runtime_usage(
+        self,
+        *,
+        organization_id: str,
+        sandbox_id: str,
+        execution_id: str | None,
+        request_id: str,
+        runtime_seconds: Decimal,
+        provider_cost_usd: Decimal,
+        customer_cost_usd: Decimal,
+        price_version: str,
+    ) -> bool:
+        """Meter a request once: one usage event and its two ledger entries."""
+        from psycopg import IntegrityError
+
+        event_id = _id("use")
+        created_at = _now()
+        try:
+            with transaction(self._connections) as cursor:
+                cursor.execute(
+                    """INSERT INTO usage_events(
+                           id, organization_id, sandbox_id, execution_id,
+                           request_id, metric, quantity, unit,
+                           provider_cost_usd, customer_cost_usd, created_at
+                       ) VALUES (%s, %s, %s, %s, %s, 'runtime_seconds', %s,
+                                 'second', %s, %s, %s)
+                       ON CONFLICT (organization_id, sandbox_id, request_id,
+                                    metric) DO NOTHING""",
+                    (
+                        event_id,
+                        organization_id,
+                        sandbox_id,
+                        execution_id,
+                        request_id,
+                        str(runtime_seconds),
+                        str(provider_cost_usd),
+                        str(customer_cost_usd),
+                        created_at,
+                    ),
+                )
+                if cursor.rowcount != 1:
+                    return False
+                for kind, amount in (
+                    ("provider_cost", provider_cost_usd),
+                    ("customer_cost", customer_cost_usd),
+                ):
+                    cursor.execute(
+                        """INSERT INTO ledger_entries(
+                               id, organization_id, sandbox_id,
+                               usage_event_id, kind, amount_usd,
+                               price_version, created_at
+                           ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                        (
+                            _id("led"),
+                            organization_id,
+                            sandbox_id,
+                            event_id,
+                            kind,
+                            str(amount),
+                            price_version,
+                            created_at,
+                        ),
+                    )
+            return True
+        except IntegrityError:
+            # As in SQLite: usage that cannot be attached is not recorded.
+            return False
+
+    def record_resource_sample(
+        self, organization_id: str, sandbox_id: str, sample: dict
+    ) -> None:
+        """Keep the latest 240 observations, excluding terminated sandboxes."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO resource_samples(
+                       organization_id, sandbox_id, collected_at, sample_json)
+                   SELECT organization_id, id, %s, %s FROM sandboxes
+                   WHERE organization_id=%s AND id=%s AND status='running'""",
+                (
+                    sample["collected_at"],
+                    json.dumps(sample, allow_nan=False),
+                    organization_id,
+                    sandbox_id,
+                ),
+            )
+            cursor.execute(
+                """DELETE FROM resource_samples
+                   WHERE organization_id=%s AND sandbox_id=%s
+                   AND id NOT IN (
+                       SELECT id FROM resource_samples
+                       WHERE organization_id=%s AND sandbox_id=%s
+                       ORDER BY id DESC LIMIT 240)""",
+                (organization_id, sandbox_id, organization_id, sandbox_id),
+            )
+
+    def resource_samples(
+        self, organization_id: str, sandbox_id: str
+    ) -> list[dict]:
+        """Return bounded, tenant-scoped history in chronological order."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT sample_json FROM resource_samples
+                   WHERE organization_id=%s AND sandbox_id=%s
+                   ORDER BY id DESC LIMIT 240""",
+                (organization_id, sandbox_id),
+            )
+            rows = cursor.fetchall()
+        return [json.loads(row["sample_json"]) for row in reversed(rows)]
+
+    def prune_resource_samples(self, before: str) -> None:
+        """Expire telemetry independently of billing/audit retention."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "DELETE FROM resource_samples WHERE collected_at < %s",
+                (before,),
+            )
+
+    def agent_runs(
+        self,
+        organization_id: str,
+        *,
+        sandbox_id: str | None = None,
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[dict]:
+        """Read durable, tenant-scoped run usage; timestamps use [start, end)."""
+        start_at = _parse_time_bound(start, "start")
+        end_at = _parse_time_bound(end, "end")
+        if start_at is not None and end_at is not None and start_at >= end_at:
+            raise ValueError("start must be before end")
+        sandbox = sandbox_id
+        lower = start_at.isoformat() if start_at else None
+        upper = end_at.isoformat() if end_at else None
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT a.*, s.backend FROM agent_usage a
+                   JOIN sandboxes s ON s.id=a.sandbox_id
+                   WHERE a.organization_id=%s
+                   AND (%s::text IS NULL OR a.sandbox_id=%s)
+                   AND (%s::text IS NULL OR a.created_at>=%s)
+                   AND (%s::text IS NULL OR a.created_at<%s)
+                   ORDER BY a.created_at DESC, a.execution_id""",
+                (organization_id, sandbox, sandbox, lower, lower, upper, upper),
+            )
+            return [agent_run_from_row(row) for row in cursor.fetchall()]
+
+    def summarize_agent_usage(
+        self,
+        organization_id: str,
+        *,
+        group_by: str = "sandbox",
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict[str, dict]:
+        # Before the read, so an invalid grouping is reported first.
+        validate_agent_grouping(group_by)
+        return summarize_agent_runs(
+            self.agent_runs(organization_id, start=start, end=end), group_by
+        )
 
     def revoke_api_key(self, organization_id: str, key_id: str) -> None:
         with transaction(self._connections) as cursor:
