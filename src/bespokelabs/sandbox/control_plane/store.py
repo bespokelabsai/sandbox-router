@@ -1451,6 +1451,107 @@ class SQLiteStore(LifecycleAccounting):
             raise denied
         return self.get_sandbox(organization_id, record.id), True
 
+    def find_idempotent_sandbox(
+        self,
+        organization_id: str,
+        idempotency_key: str,
+        request_payload: dict,
+    ) -> SandboxRecord | None:
+        """Return an existing sandbox for *idempotency_key* if one exists.
+
+        Raises :class:`ConflictError` if the key was previously used with a
+        different request payload.
+        """
+        fingerprint = self._request_fingerprint(request_payload)
+        with self._connect() as connection:
+            existing = connection.execute(
+                """SELECT id, request_fingerprint FROM sandboxes
+                   WHERE organization_id=? AND idempotency_key=?""",
+                (organization_id, idempotency_key),
+            ).fetchone()
+        if existing is None:
+            return None
+        if not hmac.compare_digest(
+            existing["request_fingerprint"], fingerprint
+        ):
+            raise ConflictError(
+                "idempotency key was already used with a different request"
+            )
+        return self.get_sandbox(organization_id, existing["id"])
+
+    def advance_sandbox_creation_failover(
+        self,
+        sandbox_id: str,
+        *,
+        next_backend: str,
+        next_hourly_rate_usd: Decimal,
+        error: dict | None = None,
+        retry_status: str = "safe_to_retry",
+        cleanup_status: str | None = None,
+        timestamp: str | None = None,
+    ) -> None:
+        """Record a failed attempt and switch the sandbox to *next_backend*.
+
+        Updates the sandbox row and attempt history in a single transaction,
+        preserving the original sandbox ID and idempotency key.
+        """
+        now = timestamp or _now()
+        error_json = json.dumps(error, sort_keys=True) if error else None
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT status FROM sandboxes WHERE id=?", (sandbox_id,)
+            ).fetchone()
+            if current is None or current[0] != "creating":
+                raise ConflictError("sandbox creation is no longer active")
+            latest = connection.execute(
+                """SELECT COALESCE(MAX(attempt_number), 0)
+                   FROM sandbox_creation_attempts WHERE sandbox_id=?""",
+                (sandbox_id,),
+            ).fetchone()[0]
+            connection.execute(
+                """
+                UPDATE sandbox_creation_attempts
+                SET status = 'failed', error_json = ?, retry_status = ?,
+                    cleanup_status = ?, completed_at = ?
+                WHERE sandbox_id = ? AND attempt_number = ?
+                """,
+                (
+                    error_json,
+                    retry_status,
+                    cleanup_status,
+                    now,
+                    sandbox_id,
+                    latest,
+                ),
+            )
+            connection.execute(
+                """
+                INSERT INTO sandbox_creation_attempts(
+                    id, sandbox_id, attempt_number, status,
+                    retry_status, started_at
+                ) VALUES (?, ?, ?, 'creating', 'not_applicable', ?)
+                """,
+                (_id("att"), sandbox_id, latest + 1, now),
+            )
+            connection.execute(
+                """
+                UPDATE sandboxes
+                SET backend = ?, hourly_rate_usd = ?,
+                    latest_error_json = ?, retry_status = ?,
+                    cleanup_status = ?, version = version + 1
+                WHERE id = ?
+                """,
+                (
+                    next_backend,
+                    str(next_hourly_rate_usd),
+                    error_json,
+                    retry_status,
+                    cleanup_status,
+                    sandbox_id,
+                ),
+            )
+
     def complete_sandbox_creation(
         self,
         sandbox_id: str,
@@ -1490,7 +1591,12 @@ class SQLiteStore(LifecycleAccounting):
                 SET status = ?, error_json = ?, retry_status = ?,
                     cleanup_status = ?, provider_resource_id = ?,
                     completed_at = ?
-                WHERE sandbox_id = ? AND attempt_number = 1
+                WHERE sandbox_id = ?
+                  AND attempt_number = (
+                      SELECT MAX(attempt_number)
+                      FROM sandbox_creation_attempts
+                      WHERE sandbox_id = ?
+                  )
                 """,
                 (
                     attempt_status,
@@ -1499,6 +1605,7 @@ class SQLiteStore(LifecycleAccounting):
                     cleanup_status,
                     provider_resource_id,
                     completed_at,
+                    sandbox_id,
                     sandbox_id,
                 ),
             )

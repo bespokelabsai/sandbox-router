@@ -8,6 +8,7 @@ execution that retries only on proven non-mutating transient/capacity errors.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from decimal import Decimal
@@ -34,6 +35,28 @@ _VALID_STRATEGIES: frozenset[str] = frozenset(
 _VALID_NETWORK_MODES: frozenset[str] = frozenset(
     {"public", "none", "allowlist"}
 )
+_DISK_BACKENDS: frozenset[str] = frozenset(
+    {"daytona", "runpod", "tensorlake", "kubernetes"}
+)
+_CANONICAL_GPU_TOKENS: tuple[str, ...] = (
+    "B200",
+    "H200",
+    "H100",
+    "A100",
+    "L40S",
+    "L40",
+    "A40",
+    "A10G",
+    "A10",
+    "L4",
+    "T4",
+    "V100",
+    "P100",
+    "K80",
+    "RTX4090",
+    "RTX3090",
+)
+_GPU_SPLIT_RE = re.compile(r"[\s/_-]+")
 _UNHEALTHY_STATUSES: frozenset[str] = frozenset(
     {"unhealthy", "unconfigured", "down"}
 )
@@ -237,6 +260,46 @@ def _normalize_backend_tuple(values: Collection[str]) -> tuple[str, ...]:
     return tuple(seen)
 
 
+def _normalize_string_tuple(values: Collection[str]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for value in values:
+        cleaned = value.strip()
+        if cleaned and cleaned not in seen:
+            seen.append(cleaned)
+    return tuple(seen)
+
+
+def _normalize_gpu_class(gpu: str) -> str:
+    """Normalize provider-specific GPU identifiers to canonical model names.
+
+    Examples:
+        ``"NVIDIA H100 80GB HBM3:2"`` -> ``"H100"``
+        ``"nvidia-tesla-t4"`` -> ``"T4"``
+        ``"NVIDIA A100 80GB PCIe"`` -> ``"A100-80GB"``
+        ``"NVIDIA GeForce RTX 4090"`` -> ``"RTX4090"``
+
+    """
+    base = gpu.strip().split(":", 1)[0].strip().upper()
+    if not base:
+        return ""
+    tokens = [tok for tok in _GPU_SPLIT_RE.split(base) if tok]
+    token_set = set(tokens)
+    if "RTX" in token_set and "4090" in token_set:
+        return "RTX4090"
+    if "RTX" in token_set and "3090" in token_set:
+        return "RTX3090"
+    if "A100" in token_set:
+        if "80GB" in token_set:
+            return "A100-80GB"
+        if "40GB" in token_set:
+            return "A100-40GB"
+        return "A100"
+    for canonical in _CANONICAL_GPU_TOKENS:
+        if canonical in token_set:
+            return canonical
+    return base
+
+
 @dataclass(frozen=True)
 class PlacementRequest:
     """Workload requirements and preferences for backend placement."""
@@ -247,6 +310,8 @@ class PlacementRequest:
     gpu_class: str | None = None
     gpu_count: int = 0
     network_mode: str = "public"
+    network_domains: tuple[str, ...] = ()
+    network_cidrs: tuple[str, ...] = ()
     requires_dockerfile: bool = False
     requires_expose_port: bool = False
     requires_suspend_wake: bool = False
@@ -278,6 +343,16 @@ class PlacementRequest:
                 "expected 'cost', 'preference', or 'balanced'"
             )
         object.__setattr__(self, "network_mode", network_mode)
+        object.__setattr__(
+            self,
+            "network_domains",
+            _normalize_string_tuple(self.network_domains),
+        )
+        object.__setattr__(
+            self,
+            "network_cidrs",
+            _normalize_string_tuple(self.network_cidrs),
+        )
         object.__setattr__(self, "strategy", strategy)
         object.__setattr__(
             self,
@@ -477,8 +552,12 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             "suspend_wake": backend_caps.suspend_wake,
             "snapshots": bool(backend_caps.snapshot_kinds)
             or bool(static_caps.get("snapshots", False)),
-            "disk": bool(static_caps.get("disk", normalized != "monty")),
+            "disk": bool(static_caps.get("disk", normalized in _DISK_BACKENDS)),
             "network_modes": network_modes,
+            "network_allowlist_domains": (
+                "allowlist" in network_modes and normalized != "kubernetes"
+            ),
+            "network_allowlist_cidrs": "allowlist" in network_modes,
         }
         profiles[normalized] = BackendCandidate(
             backend=normalized,
@@ -496,14 +575,22 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
 def _gpu_supported(candidate: BackendCandidate, gpu_class: str) -> bool:
     if not candidate.supported_gpus:
         return False
-    normalized_supported = {g.strip().upper() for g in candidate.supported_gpus}
-    if "*" in normalized_supported:
+    raw_supported = {g.strip().upper() for g in candidate.supported_gpus}
+    if "*" in raw_supported:
         return True
     requested = gpu_class.strip().upper()
-    if requested in normalized_supported:
+    if requested in raw_supported:
         return True
     base_gpu = requested.split(":", 1)[0].strip()
-    return base_gpu in normalized_supported
+    if base_gpu in raw_supported:
+        return True
+    canonical_requested = _normalize_gpu_class(gpu_class)
+    if not canonical_requested:
+        return False
+    canonical_supported = {
+        _normalize_gpu_class(g) for g in candidate.supported_gpus
+    }
+    return canonical_requested in canonical_supported
 
 
 def _health_tier(
@@ -572,6 +659,15 @@ def _rejection_reason(
     )
     if request.network_mode not in supported_modes:
         return f"unsupported_network_mode:{request.network_mode}", 2
+    if request.network_mode == "allowlist":
+        if request.network_domains and not caps.get(
+            "network_allowlist_domains", name != "kubernetes"
+        ):
+            return "unsupported_network_allowlist:domains", 2
+        if request.network_cidrs and not caps.get(
+            "network_allowlist_cidrs", True
+        ):
+            return "unsupported_network_allowlist:cidrs", 2
 
     if request.gpu_class is not None:
         if not _gpu_supported(candidate, request.gpu_class):

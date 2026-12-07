@@ -65,6 +65,7 @@ from bespokelabs.sandbox.control_plane.router import (
     BackendRouter,
     PlacementDecision,
     PlacementRequest,
+    is_retryable_placement_error,
 )
 from bespokelabs.sandbox.control_plane.security import redact_payload
 from bespokelabs.sandbox.exceptions import (
@@ -314,14 +315,22 @@ class ControlPlane:
         placement: dict[str, Any] | None = None,
     ) -> PlacementDecision:
         """Select a backend and ordered fallbacks from workload requirements."""
+        if config.get("snapshot_id") is not None:
+            raise ValueError("snapshot_id requires an explicit backend")
         opts = dict(placement or {})
         network = config.get("network")
+        network_domains: tuple[str, ...] = ()
+        network_cidrs: tuple[str, ...] = ()
         if isinstance(network, NetworkPolicy):
             network_mode = network.mode
+            network_domains = tuple(network.domains)
+            network_cidrs = tuple(network.cidrs)
         elif config.get("allow_internet") is False:
             network_mode = "none"
         else:
             network_mode = str(opts.get("network_mode", "public"))
+            network_domains = tuple(opts.get("network_domains") or ())
+            network_cidrs = tuple(opts.get("network_cidrs") or ())
         gpu = config.get("gpu")
         gpu_class: str | None = opts.get("gpu_class")
         gpu_count = int(opts.get("gpu_count", 0))
@@ -339,6 +348,8 @@ class ControlPlane:
             gpu_class=gpu_class,
             gpu_count=gpu_count,
             network_mode=network_mode,
+            network_domains=network_domains,
+            network_cidrs=network_cidrs,
             requires_dockerfile=bool(
                 opts.get("requires_dockerfile")
                 or config.get("dockerfile") is not None
@@ -347,10 +358,7 @@ class ControlPlane:
             requires_suspend_wake=bool(
                 opts.get("requires_suspend_wake", False)
             ),
-            requires_snapshots=bool(
-                opts.get("requires_snapshots")
-                or config.get("snapshot_id") is not None
-            ),
+            requires_snapshots=bool(opts.get("requires_snapshots", False)),
             requires_commands=bool(
                 opts.get("requires_commands")
                 or config.get("preset") is not None
@@ -377,6 +385,15 @@ class ControlPlane:
             health_by_backend=health_by_backend or None,
         )
 
+    @staticmethod
+    def _estimate_hourly_rate(backend: str, config: dict[str, Any]) -> Decimal:
+        price = pricing.get_backend_pricing(backend) or {}
+        return Decimal(str(price.get("vcpu_per_hour_usd", 0))) * Decimal(
+            str(config.get("cpu", 1))
+        ) + Decimal(str(price.get("ram_gib_per_hour_usd", 0))) * (
+            Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
+        )
+
     def create_sandbox(
         self,
         principal: Principal,
@@ -390,49 +407,12 @@ class ControlPlane:
         self.require(principal, "sandboxes:create")
         # Opaque to the service and never passed to the provider.
         labels = validate_labels(labels)
-        if backend is None or backend.lower().strip() == "auto":
-            decision = self.resolve_placement(
-                principal, config=config, placement=placement
-            )
-            attempt_index = 0
-
-            def _provision(chosen: str) -> SandboxRecord:
-                nonlocal attempt_index
-                key = idempotency_key
-                if key is not None and attempt_index > 0:
-                    suffix = f":failover:{attempt_index}"
-                    key = f"{key[: 255 - len(suffix)]}{suffix}"
-                attempt_index += 1
-                return self._create_sandbox_on_backend(
-                    principal,
-                    chosen,
-                    config,
-                    idempotency_key=key,
-                    labels=labels,
-                )
-
-            _, record = self._router.execute_with_failover(decision, _provision)
-            return record
-        return self._create_sandbox_on_backend(
-            principal,
-            backend,
-            config,
-            idempotency_key=idempotency_key,
-            labels=labels,
+        auto_route = backend is None or backend.lower().strip() == "auto"
+        normalized_backend = (
+            "auto" if auto_route else backend.lower().strip()  # type: ignore[union-attr]
         )
-
-    def _create_sandbox_on_backend(
-        self,
-        principal: Principal,
-        backend: str,
-        config: dict[str, Any],
-        *,
-        idempotency_key: str | None = None,
-        labels: dict[str, str] | None = None,
-    ) -> SandboxRecord:
-        backend = backend.lower().strip()
-        if backend not in self._allowed_backends:
-            raise ValueError(f"backend is not enabled: {backend}")
+        if not auto_route and normalized_backend not in self._allowed_backends:
+            raise ValueError(f"backend is not enabled: {normalized_backend}")
         unknown_fields = set(config) - _SANDBOX_CONFIG_FIELDS
         if unknown_fields:
             names = ", ".join(sorted(unknown_fields))
@@ -444,21 +424,23 @@ class ControlPlane:
 
         config = dict(config)
         if config.get("snapshot_id") is not None:
+            if auto_route:
+                raise ValueError("snapshot_id requires an explicit backend")
             self._require_snapshot_access(
-                principal, backend, config["snapshot_id"]
+                principal, normalized_backend, config["snapshot_id"]
             )
         network = config.get("network")
         if network is not None:
             if not isinstance(network, NetworkPolicy):
                 raise SandboxConfigurationError(
                     "network must be a NetworkPolicy",
-                    backend=backend,
+                    backend=normalized_backend,
                     op="create",
                 )
             if config.get("allow_internet") is not None:
                 raise SandboxConfigurationError(
                     "Pass either network or allow_internet, not both",
-                    backend=backend,
+                    backend=normalized_backend,
                     op="create",
                 )
         request_config = dict(config)
@@ -480,24 +462,43 @@ class ControlPlane:
         env_vars = persisted_config.pop("env_vars", None)
         if env_vars:
             persisted_config["env_var_names"] = sorted(env_vars)
+
+        request_payload: dict[str, Any] = {
+            "backend": normalized_backend,
+            **request_config,
+            **({"labels": labels} if labels else {}),
+            **({"placement": placement} if auto_route and placement else {}),
+        }
+        if auto_route and idempotency_key is not None:
+            existing = self.store.find_idempotent_sandbox(
+                principal.organization_id, idempotency_key, request_payload
+            )
+            if existing is not None:
+                return existing
+
+        if auto_route:
+            decision = self.resolve_placement(
+                principal, config=config, placement=placement
+            )
+        else:
+            decision = PlacementDecision(
+                selected_backend=normalized_backend,
+                fallback_backends=(),
+                rejected={},
+                strategy="preference",
+            )
+
         timestamp = self._now().isoformat()
         self._accrue_active(principal, timestamp=timestamp)
-        price = pricing.get_backend_pricing(backend) or {}
-        hourly_rate = Decimal(str(price.get("vcpu_per_hour_usd", 0))) * Decimal(
-            str(config.get("cpu", 1))
-        ) + Decimal(str(price.get("ram_gib_per_hour_usd", 0))) * (
-            Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
+        hourly_rate = self._estimate_hourly_rate(
+            decision.selected_backend, config
         )
         record, claimed = self.store.claim_sandbox_creation(
             principal.organization_id,
-            backend,
+            decision.selected_backend,
             persisted_config,
             idempotency_key=idempotency_key,
-            request_payload={
-                "backend": backend,
-                **request_config,
-                **({"labels": labels} if labels else {}),
-            },
+            request_payload=request_payload,
             timestamp=timestamp,
             hourly_rate_usd=hourly_rate,
             pricing_source=pricing.get_pricing()["last_updated"],
@@ -507,141 +508,183 @@ class ControlPlane:
         )
         if not claimed:
             return record
-        runtime = None
-        runtime_verified = False
-        binding = None
-        publication: list[AttachmentRecord] = []
-        try:
-            if backend in self._attachment_backends:
-                binding = self._creation_binding(principal, backend)
-                adapter = self._attachment_adapters.get(backend)
-                create = getattr(adapter, "create", None)
-                if create is None:
-                    raise FeatureNotSupportedError(
-                        "Bound runtime creation is not configured.",
-                        backend=backend,
-                        op="create",
-                    )
-                try:
-                    runtime = create(binding, **config)
-                    adapter.verify_created(runtime, binding)
-                except Exception:
-                    # Neither an unverified handle nor a create error's claimed
-                    # identity grants cleanup authority. Discard opaque errors.
-                    pass
+
+        candidates = decision.ordered_backends
+        last_index = len(candidates) - 1
+        attempt_index = 0
+
+        def _provision_on_backend(chosen: str) -> SandboxRecord:
+            nonlocal attempt_index
+            current_index = attempt_index
+            attempt_index += 1
+            runtime = None
+            runtime_verified = False
+            binding = None
+            publication: list[AttachmentRecord] = []
+            try:
+                if chosen in self._attachment_backends:
+                    binding = self._creation_binding(principal, chosen)
+                    adapter = self._attachment_adapters.get(chosen)
+                    create = getattr(adapter, "create", None)
+                    if create is None:
+                        raise FeatureNotSupportedError(
+                            "Bound runtime creation is not configured.",
+                            backend=chosen,
+                            op="create",
+                        )
+                    try:
+                        runtime = create(binding, **config)
+                        adapter.verify_created(runtime, binding)
+                    except Exception:
+                        # Neither an unverified handle nor a create error's
+                        # claimed identity grants cleanup authority. Discard
+                        # opaque errors.
+                        pass
+                    else:
+                        runtime_verified = True
+                    if not runtime_verified:
+                        release_owned_transport(runtime, unclaimed_only=True)
+                        # Outside the verifier's handler: do not retain its
+                        # error (which may contain credentials) in exception
+                        # chaining.
+                        raise SandboxCreationError(
+                            "Runtime creation provenance could not be verified.",
+                            backend=chosen,
+                            op="create",
+                            outcome=ErrorOutcome.UNKNOWN,
+                            context={"cleanup_status": "unknown"},
+                        )
                 else:
+                    runtime = self._sandbox_factory(chosen, **config)
                     runtime_verified = True
-                if not runtime_verified:
-                    release_owned_transport(runtime, unclaimed_only=True)
-                    # Outside the verifier's handler: do not retain its error
-                    # (which may contain credentials) in exception chaining.
-                    raise SandboxCreationError(
-                        "Runtime creation provenance could not be verified.",
-                        backend=backend,
+                dynamic_rate = None
+                if chosen not in {
+                    "docker",
+                    "local",
+                    "ray",
+                    "safehouse",
+                    "monty",
+                }:
+                    candidate_rate = Decimal(
+                        str(runtime.estimate_compute_cost(3600))
+                    )
+                    if candidate_rate > 0:
+                        dynamic_rate = candidate_rate
+
+                def publish(connection):
+                    assert binding is not None
+                    publication.append(
+                        self._attachment_coordinators[chosen].publish_created(
+                            principal,
+                            record.id,
+                            runtime,
+                            binding.id,
+                            expected_generation=0,
+                            remote_workdir=config.get("workdir")
+                            if chosen in {"daytona", "tensorlake"}
+                            else None,
+                            scope="sandboxes:create",
+                            connection=connection,
+                        )
+                    )
+
+                self.store.complete_sandbox_creation(
+                    record.id,
+                    status="running",
+                    provider_resource_id=self._provider_resource_id(runtime),
+                    timestamp=self._now().isoformat(),
+                    hourly_rate_usd=dynamic_rate,
+                    publish_attachment=publish if binding is not None else None,
+                )
+            except Exception as exc:
+                failure = exc
+                if runtime is not None and runtime_verified:
+                    # Provenance succeeded but publication did not. Keep the
+                    # known owned identity and ambiguous cleanup outcome, never
+                    # an unverified handle or its claimed provider identity.
+                    with self._runtime_lock:
+                        self._runtimes[record.id] = runtime
+                    failure = SandboxCreationError(
+                        "Runtime publication failed.",
+                        backend=chosen,
                         op="create",
                         outcome=ErrorOutcome.UNKNOWN,
-                        context={"cleanup_status": "unknown"},
+                        context={
+                            "provider_resource_id": self._provider_resource_id(
+                                runtime
+                            ),
+                            "cleanup_status": "unknown",
+                        },
                     )
-            else:
-                runtime = self._sandbox_factory(backend, **config)
-                runtime_verified = True
-            dynamic_rate = None
-            if backend not in {"docker", "local", "ray", "safehouse", "monty"}:
-                candidate_rate = Decimal(
-                    str(runtime.estimate_compute_cost(3600))
+                completed_at = self._now().isoformat()
+                provider_error = normalize_provider_error(
+                    failure, backend=chosen, op="create"
                 )
-                if candidate_rate > 0:
-                    dynamic_rate = candidate_rate
-
-            def publish(connection):
-                assert binding is not None
-                publication.append(
-                    self._attachment_coordinators[backend].publish_created(
-                        principal,
+                payload = provider_error_payload(provider_error)
+                cleanup_status = payload["context"].get("cleanup_status")
+                provider_resource_id = payload["context"].get(
+                    "provider_resource_id"
+                )
+                retry_status = self._retry_status(
+                    provider_error, cleanup_status
+                )
+                if current_index < last_index and is_retryable_placement_error(
+                    provider_error
+                ):
+                    next_backend = candidates[current_index + 1]
+                    self.store.advance_sandbox_creation_failover(
                         record.id,
-                        runtime,
-                        binding.id,
-                        expected_generation=0,
-                        remote_workdir=config.get("workdir")
-                        if backend in {"daytona", "tensorlake"}
-                        else None,
-                        scope="sandboxes:create",
-                        connection=connection,
+                        next_backend=next_backend,
+                        next_hourly_rate_usd=self._estimate_hourly_rate(
+                            next_backend, config
+                        ),
+                        error=payload,
+                        retry_status=retry_status,
+                        cleanup_status=cleanup_status,
+                        timestamp=completed_at,
                     )
+                else:
+                    self.store.complete_sandbox_creation(
+                        record.id,
+                        status="failed",
+                        error=payload,
+                        retry_status=retry_status,
+                        cleanup_status=cleanup_status,
+                        provider_resource_id=provider_resource_id,
+                        timestamp=completed_at,
+                    )
+                    failed = self.store.get_sandbox(
+                        principal.organization_id, record.id
+                    )
+                    self._record_lifecycle_estimate(
+                        failed,
+                        completed_at,
+                        observation_id=f"create:{record.id}",
+                    )
+                if runtime is not None and not runtime_verified:
+                    raise provider_error from None
+                if provider_error is exc:
+                    raise
+                raise provider_error from exc
+            with self.store.attachment_repository.transaction() as connection:
+                authority = self.store.attachment_repository.load_authority(
+                    principal.organization_id, record.id, connection=connection
                 )
-
-            self.store.complete_sandbox_creation(
-                record.id,
-                status="running",
-                provider_resource_id=self._provider_resource_id(runtime),
-                timestamp=self._now().isoformat(),
-                hourly_rate_usd=dynamic_rate,
-                publish_attachment=publish if binding is not None else None,
-            )
-        except Exception as exc:
-            failure = exc
-            if runtime is not None and runtime_verified:
-                # Provenance succeeded but publication did not. Keep the known
-                # owned identity and ambiguous cleanup outcome, never an
-                # unverified handle or its claimed provider identity.
+                if authority.status != "running":
+                    raise ConflictError("sandbox stopped during creation")
                 with self._runtime_lock:
                     self._runtimes[record.id] = runtime
-                failure = SandboxCreationError(
-                    "Runtime publication failed.",
-                    backend=backend,
-                    op="create",
-                    outcome=ErrorOutcome.UNKNOWN,
-                    context={
-                        "provider_resource_id": self._provider_resource_id(
-                            runtime
-                        ),
-                        "cleanup_status": "unknown",
-                    },
-                )
-            completed_at = self._now().isoformat()
-            provider_error = normalize_provider_error(
-                failure, backend=backend, op="create"
-            )
-            payload = provider_error_payload(provider_error)
-            cleanup_status = payload["context"].get("cleanup_status")
-            provider_resource_id = payload["context"].get(
-                "provider_resource_id"
-            )
-            retry_status = self._retry_status(provider_error, cleanup_status)
-            self.store.complete_sandbox_creation(
-                record.id,
-                status="failed",
-                error=payload,
-                retry_status=retry_status,
-                cleanup_status=cleanup_status,
-                provider_resource_id=provider_resource_id,
-                timestamp=completed_at,
-            )
-            failed = self.store.get_sandbox(
-                principal.organization_id, record.id
-            )
-            self._record_lifecycle_estimate(
-                failed, completed_at, observation_id=f"create:{record.id}"
-            )
-            if runtime is not None and not runtime_verified:
-                raise provider_error from None
-            if provider_error is exc:
-                raise
-            raise provider_error from exc
-        with self.store.attachment_repository.transaction() as connection:
-            authority = self.store.attachment_repository.load_authority(
-                principal.organization_id, record.id, connection=connection
-            )
-            if authority.status != "running":
-                raise ConflictError("sandbox stopped during creation")
-            with self._runtime_lock:
-                self._runtimes[record.id] = runtime
-                if binding is not None:
-                    self._runtime_attachment_records[record.id] = (
-                        publication[0],
-                        binding,
-                    )
-        return self.store.get_sandbox(principal.organization_id, record.id)
+                    if binding is not None:
+                        self._runtime_attachment_records[record.id] = (
+                            publication[0],
+                            binding,
+                        )
+            return self.store.get_sandbox(principal.organization_id, record.id)
+
+        _, created = self._router.execute_with_failover(
+            decision, _provision_on_backend
+        )
+        return created
 
     def list_sandboxes(
         self, principal: Principal, *, labels: dict[str, str] | None = None

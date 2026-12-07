@@ -734,9 +734,17 @@ class TestFailover:
 
 class TestRouterServiceIntegration:
 
-    def test_disk_mb_rejects_monty_and_selects_disk_capable_backend(
+    def test_disk_mb_only_allows_disk_honoring_backends(
         self,
     ) -> None:
+        profiles = default_backend_profiles()
+        disk_capable = {
+            name
+            for name, candidate in profiles.items()
+            if candidate.capabilities.get("disk") is True
+        }
+        assert disk_capable == {"daytona", "runpod", "tensorlake", "kubernetes"}
+
         router = BackendRouter()
         decision = router.select(
             PlacementRequest(
@@ -744,14 +752,160 @@ class TestRouterServiceIntegration:
                 disk_mb=512,
                 strategy="cost",
             ),
-            allowed_backends=("monty", "docker"),
+            allowed_backends=("monty", "docker", "modal", "daytona"),
         )
-        assert decision.selected_backend == "docker"
+        assert decision.selected_backend == "daytona"
         assert decision.rejected["monty"] == "missing_capability:disk"
+        assert decision.rejected["docker"] == "missing_capability:disk"
+        assert decision.rejected["modal"] == "missing_capability:disk"
 
-    def test_control_plane_create_sandbox_auto_routes_and_fails_over(
+    @pytest.mark.parametrize(
+        ("gpu_id", "allowed", "expected"),
+        [
+            ("NVIDIA H100 80GB HBM3", ("modal", "docker"), "modal"),
+            ("NVIDIA H100 80GB HBM3:2", ("runpod", "docker"), "runpod"),
+            ("nvidia-tesla-t4", ("tensorlake", "docker"), "tensorlake"),
+            ("NVIDIA A100 80GB PCIe", ("runpod", "docker"), "runpod"),
+            (
+                "NVIDIA A100-SXM4-40GB",
+                ("modal", "runpod", "tensorlake"),
+                "modal",
+            ),
+            ("NVIDIA GeForce RTX 4090", ("runpod", "modal"), "runpod"),
+            ("nvidia-l4", ("modal", "docker"), "modal"),
+            ("NVIDIA A10", ("tensorlake", "modal"), "tensorlake"),
+        ],
+    )
+    def test_provider_specific_gpu_id_normalization(
+        self, gpu_id: str, allowed: tuple[str, ...], expected: str
+    ) -> None:
+        router = BackendRouter()
+        decision = router.select(
+            PlacementRequest(gpu_class=gpu_id, gpu_count=1, strategy="cost"),
+            allowed_backends=allowed,
+        )
+        assert decision.selected_backend == expected
+
+    def test_allowlist_domains_rejects_kubernetes_while_cidrs_allow_it(
+        self,
+    ) -> None:
+        router = BackendRouter()
+        domain_decision = router.select(
+            PlacementRequest(
+                network_mode="allowlist",
+                network_domains=("api.openai.com",),
+                strategy="preference",
+                preferred_backends=("kubernetes", "modal"),
+            ),
+            allowed_backends=("kubernetes", "modal"),
+        )
+        assert domain_decision.selected_backend == "modal"
+        assert (
+            domain_decision.rejected["kubernetes"]
+            == "unsupported_network_allowlist:domains"
+        )
+
+        cidr_decision = router.select(
+            PlacementRequest(
+                network_mode="allowlist",
+                network_cidrs=("10.0.0.0/8",),
+                strategy="preference",
+                preferred_backends=("kubernetes", "modal"),
+            ),
+            allowed_backends=("kubernetes", "modal"),
+        )
+        assert cidr_decision.selected_backend == "kubernetes"
+
+    def test_resolve_placement_passes_network_policy_domains_and_cidrs(
         self, tmp_path
     ) -> None:
+        from bespokelabs.sandbox.control_plane.service import ControlPlane
+        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+        from bespokelabs.sandbox.types import NetworkPolicy
+
+        store = SQLiteStore(tmp_path / "net.db", key_pepper="test-pepper")
+        cp = ControlPlane(
+            store=store,
+            allowed_backends=("kubernetes", "modal"),
+            supervision_interval_secs=0,
+            resource_sampling_interval_secs=0,
+        )
+        try:
+            _, key = cp.bootstrap_organization("acme")
+            principal = cp.authenticate(key.secret, "sandboxes:create")
+            assert principal is not None
+            domain_decision = cp.resolve_placement(
+                principal,
+                config={
+                    "network": NetworkPolicy(
+                        mode="allowlist", domains=("pypi.org",)
+                    )
+                },
+                placement={
+                    "preferred_backends": ("kubernetes", "modal"),
+                    "strategy": "preference",
+                },
+            )
+            assert domain_decision.selected_backend == "modal"
+            assert (
+                domain_decision.rejected["kubernetes"]
+                == "unsupported_network_allowlist:domains"
+            )
+
+            cidr_decision = cp.resolve_placement(
+                principal,
+                config={
+                    "network": NetworkPolicy(
+                        mode="allowlist", cidrs=("10.0.0.0/8",)
+                    )
+                },
+                placement={
+                    "preferred_backends": ("kubernetes", "modal"),
+                    "strategy": "preference",
+                },
+            )
+            assert cidr_decision.selected_backend == "kubernetes"
+        finally:
+            cp.close()
+
+    def test_snapshot_restore_rejects_auto_routing(self, tmp_path) -> None:
+        from bespokelabs.sandbox.control_plane.service import ControlPlane
+        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+
+        store = SQLiteStore(tmp_path / "snap.db", key_pepper="test-pepper")
+        cp = ControlPlane(
+            store=store,
+            allowed_backends=("modal", "tensorlake"),
+            supervision_interval_secs=0,
+            resource_sampling_interval_secs=0,
+        )
+        try:
+            _, key = cp.bootstrap_organization("acme")
+            principal = cp.authenticate(key.secret, "sandboxes:create")
+            assert principal is not None
+            with pytest.raises(
+                ValueError, match="snapshot_id requires an explicit backend"
+            ):
+                cp.create_sandbox(principal, None, {"snapshot_id": "snap-123"})
+            with pytest.raises(
+                ValueError, match="snapshot_id requires an explicit backend"
+            ):
+                cp.create_sandbox(
+                    principal, "auto", {"snapshot_id": "snap-123"}
+                )
+            with pytest.raises(
+                ValueError, match="snapshot_id requires an explicit backend"
+            ):
+                cp.resolve_placement(
+                    principal, config={"snapshot_id": "snap-123"}
+                )
+        finally:
+            cp.close()
+
+    def test_control_plane_create_sandbox_auto_routes_and_fails_over_with_idempotency(
+        self, tmp_path
+    ) -> None:
+        from bespokelabs.sandbox.control_plane.errors import ConflictError
         from bespokelabs.sandbox.control_plane.service import ControlPlane
         from bespokelabs.sandbox.control_plane.store import SQLiteStore
         from bespokelabs.sandbox.exceptions import SandboxCapacityError
@@ -793,17 +947,127 @@ class TestRouterServiceIntegration:
             _, key = cp.bootstrap_organization("acme")
             principal = cp.authenticate(key.secret, "sandboxes:create")
             assert principal is not None
+            placement = {
+                "preferred_backends": ("daytona", "modal"),
+                "strategy": "preference",
+            }
             record = cp.create_sandbox(
                 principal,
                 None,
                 {"cpu": 2.0, "memory_mb": 2048},
-                placement={
-                    "preferred_backends": ("daytona", "modal"),
-                    "strategy": "preference",
-                },
+                idempotency_key="idem-auto-1",
+                placement=placement,
             )
             assert attempts == ["daytona", "modal"]
             assert record.backend == "modal"
             assert record.status == "running"
+
+            # Only one sandbox record exists (no orphaned failed row).
+            sandboxes = store.list_sandboxes(principal.organization_id)
+            assert len(sandboxes) == 1
+            assert sandboxes[0].id == record.id
+
+            # Replay with the same key (even with backend="auto" and even if
+            # all backends become unhealthy) returns the running fallback
+            # sandbox without re-routing or calling the factory again.
+            store.record_provider_health(
+                "daytona",
+                status="unconfigured",
+                checked_at="2026-01-01T00:00:00+00:00",
+                message="down",
+                actor_api_key_id=principal.api_key_id,
+            )
+            store.record_provider_health(
+                "modal",
+                status="unconfigured",
+                checked_at="2026-01-01T00:00:00+00:00",
+                message="down",
+                actor_api_key_id=principal.api_key_id,
+            )
+            replayed = cp.create_sandbox(
+                principal,
+                "auto",
+                {"cpu": 2.0, "memory_mb": 2048},
+                idempotency_key="idem-auto-1",
+                placement=placement,
+            )
+            assert replayed.id == record.id
+            assert replayed.backend == "modal"
+            assert replayed.status == "running"
+            assert attempts == ["daytona", "modal"]
+
+            # Reusing the key with different config raises ConflictError.
+            with pytest.raises(ConflictError):
+                cp.create_sandbox(
+                    principal,
+                    None,
+                    {"cpu": 4.0, "memory_mb": 2048},
+                    idempotency_key="idem-auto-1",
+                    placement=placement,
+                )
+
+            # A caller-supplied key resembling the old synthetic failover suffix
+            # does not collide.
+            store.record_provider_health(
+                "modal",
+                status="healthy",
+                checked_at="2026-01-01T00:01:00+00:00",
+                message="ok",
+                actor_api_key_id=principal.api_key_id,
+            )
+            other = cp.create_sandbox(
+                principal,
+                "modal",
+                {"cpu": 2.0, "memory_mb": 2048},
+                idempotency_key="idem-auto-1:failover:1",
+            )
+            assert other.id != record.id
+            assert other.backend == "modal"
+        finally:
+            cp.close()
+
+    def test_api_maps_no_eligible_backend_and_auto_snapshot_to_422(
+        self, tmp_path
+    ) -> None:
+        from fastapi.testclient import TestClient
+
+        from bespokelabs.sandbox.control_plane.api import create_app
+        from bespokelabs.sandbox.control_plane.service import ControlPlane
+        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+
+        store = SQLiteStore(tmp_path / "api.db", key_pepper="test-pepper")
+        cp = ControlPlane(
+            store=store,
+            allowed_backends=("docker",),
+            supervision_interval_secs=0,
+            resource_sampling_interval_secs=0,
+        )
+        try:
+            _, key = cp.bootstrap_organization("acme")
+            headers = {"Authorization": f"Bearer {key.secret}"}
+            with TestClient(create_app(cp)) as client:
+                resp = client.post(
+                    "/v1/sandboxes",
+                    headers=headers,
+                    json={"gpu": "NVIDIA H100 80GB HBM3"},
+                )
+                assert resp.status_code == 422
+                detail = resp.json()["detail"]
+                assert detail["code"] == "no_eligible_backend"
+                assert detail["retryable"] is False
+                assert (
+                    detail["rejected"]["docker"]
+                    == "unsupported_gpu:NVIDIA H100 80GB HBM3"
+                )
+
+                snap_resp = client.post(
+                    "/v1/sandboxes",
+                    headers=headers,
+                    json={"snapshot_id": "snap-123"},
+                )
+                assert snap_resp.status_code == 422
+                assert "snapshot_id requires an explicit backend" in str(
+                    snap_resp.json()["detail"]
+                )
         finally:
             cp.close()

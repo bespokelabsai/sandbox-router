@@ -46,6 +46,7 @@ from bespokelabs.sandbox.control_plane.labels import (
     validate_labels,
 )
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
+from bespokelabs.sandbox.control_plane.router import NoEligibleBackendError
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
     encode_cursor,
@@ -441,6 +442,12 @@ def create_app(
             request_auth.reset(context_token)
 
     install_exception_handlers(app)
+
+    @app.exception_handler(NoEligibleBackendError)
+    async def no_eligible_backend_error(
+        _: Request, exc: NoEligibleBackendError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": exc.payload()})
 
     def current_principal(authorization: str | None) -> Principal:
         state = request_auth.get({})
