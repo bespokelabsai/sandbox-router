@@ -34,16 +34,28 @@ Configuration (``JobSpec.backend_options`` wins over the environment):
   boot_disk_image /   Boot disk image (e.g. ``batch-debian`` or
   boot_disk_type      ``projects/<p>/global/images/<image>``) and disk type
                    (e.g. ``pd-balanced``); ``JobSpec.disk_mb`` is its size.
+  boot_disk_fit_image  Batch rejects a job whose disk is smaller than its
+                   image.  By default a ``disk_mb`` below the minimum of a
+                   ``boot_disk_image`` in Compute Engine is raised to that
+                   minimum; ``False`` submits the size as given.
   install_gpu_drivers  Whether Batch installs GPU drivers.  Defaults to
                    whether ``JobSpec.gpu`` is set; ``True`` without it needs
                    an accelerator-optimized ``machine_type``.
   block_project_ssh_keys  ``True`` keeps project-wide SSH keys off the VMs.
   instance_labels  Labels for the VMs only, on top of ``JobSpec.labels``
                    (which go on the job and the VMs).
+  job_labels_on_instances  ``False`` keeps ``JobSpec.labels`` on the job
+                   only, so the VMs carry exactly ``instance_labels``.
   provisioning_model  ``STANDARD`` (default), ``SPOT``, ``PREEMPTIBLE`` or
                    ``FLEX_START``.
   allowed_locations   List such as ``["zones/us-central1-a"]``.
-  max_retry_count  Task retries (default 0).
+  max_retry_count  Task retries (default 0).  Any failure is retried,
+                   unless ``retry_exit_codes`` is given.
+  retry_exit_codes    Exit codes worth retrying, e.g. ``[50001]`` (Batch's
+                   code for a preempted Spot VM).  A task that fails with
+                   one of them is retried, up to ``max_retry_count`` times;
+                   any other failure fails the task at once.  Needs
+                   ``max_retry_count`` of at least 1.
   task_count       Number of tasks (default 1, at most ``MAX_TASK_COUNT``).
                    Every task runs the same command; Batch gives each one
                    its index in ``BATCH_TASK_INDEX`` (0-based) and the total
@@ -63,10 +75,12 @@ application-default login`` locally, the attached service account on GCP).
 from __future__ import annotations
 
 import datetime
+import logging
 import math
 import os
 import re
 import threading
+import time
 import uuid
 from typing import Any
 
@@ -88,6 +102,8 @@ from bespokelabs.sandbox.types import (
     SandboxConfig,
 )
 
+logger = logging.getLogger(__name__)
+
 _INSTALL_HINT = (
     "Google Cloud Batch SDK not installed. Run: "
     "pip install 'bespokelabs-sandbox[gcp-batch]'"
@@ -108,6 +124,7 @@ _OPTION_KEYS = frozenset(
         "provisioning_model",
         "allowed_locations",
         "max_retry_count",
+        "retry_exit_codes",
         "task_count",
         "parallelism",
         "container_options",
@@ -116,9 +133,11 @@ _OPTION_KEYS = frozenset(
         "secret_env_vars",
         "boot_disk_image",
         "boot_disk_type",
+        "boot_disk_fit_image",
         "install_gpu_drivers",
         "block_project_ssh_keys",
         "instance_labels",
+        "job_labels_on_instances",
         "job_id",
         "job_id_prefix",
     }
@@ -136,6 +155,17 @@ _SECRET_VERSION_RE = re.compile(
     r"/secrets/[A-Za-z0-9_-]{1,255}/versions/[A-Za-z0-9_-]{1,255}"
 )
 # Accelerator-optimized machine families: every such VM carries GPUs.
+# A Compute Engine image or image family, with or without its project.  Batch's
+# own image names (``batch-debian``, ...) are not Compute paths and do not match.
+_IMAGE_RE = re.compile(
+    r"(?:^|/)(?:projects/(?P<project>[^/]+)/)?global/images/"
+    r"(?P<family>family/)?(?P<name>[^/]+)$"
+)
+# Minimum disk size by image, shared by every client in the process.  A family
+# can move to a newer image, so an entry is read again after an hour.
+_IMAGE_DISK_TTL_SECS = 3600
+_IMAGE_DISK_GB: dict[str, tuple[int, float]] = {}
+_IMAGE_DISK_LOCK = threading.Lock()
 _GPU_MACHINE_TYPE_RE = re.compile(r"(a2|a3|a4|a4x|g2|g4)-[a-z0-9-]+")
 _RUNNABLES = ("container", "script")
 
@@ -144,6 +174,8 @@ _RUNNABLES = ("container", "script")
 MAX_TASK_COUNT = 10_000
 #: Most tasks one job may run at once (Batch's own per-job limit).
 MAX_PARALLELISM = 5_000
+#: Most exit codes ``retry_exit_codes`` may list.
+MAX_RETRY_EXIT_CODES = 16
 #: Most failed tasks described in ``JobStatus.details["tasks"]["failures"]``.
 MAX_TASK_FAILURES = 20
 _TASK_PAGE_SIZE = 1000
@@ -429,6 +461,9 @@ def instance_labels(spec: JobSpec) -> dict[str, str]:
             "strings"
         )
     labels = _labels(extra)
+    if spec.backend_options.get("job_labels_on_instances") is False:
+        # The job's labels stay off the VMs, so there is nothing to repeat.
+        return labels
     repeated = sorted(set(labels) & set(_labels(spec.labels)))
     if repeated:
         raise _invalid(
@@ -470,6 +505,32 @@ def task_counts(spec: JobSpec) -> tuple[int, int | None]:
             f"({task_count})"
         )
     return task_count, parallelism
+
+
+def retry_exit_codes(spec: JobSpec) -> list[int]:
+    """Return the validated ``retry_exit_codes`` option, empty when unset."""
+    options = spec.backend_options
+    codes = options.get("retry_exit_codes")
+    if codes is None:
+        return []
+    if (
+        not isinstance(codes, (list, tuple))
+        or not 0 < len(codes) <= MAX_RETRY_EXIT_CODES
+        # Exactly int: not bool, and not a subclass that may not hash.
+        or not all(type(code) is int and 0 < code < 2**31 for code in codes)
+        or len(set(codes)) != len(codes)
+    ):
+        raise _invalid(
+            "backend_options['retry_exit_codes'] must be a list of up to "
+            f"{MAX_RETRY_EXIT_CODES} distinct positive exit codes"
+        )
+    retries = options.get("max_retry_count")
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 1:
+        raise _invalid(
+            "backend_options['retry_exit_codes'] retries nothing without "
+            "max_retry_count of at least 1"
+        )
+    return list(codes)
 
 
 def _event_time(event: Any) -> float | None:
@@ -518,11 +579,12 @@ def validate_options(spec: JobSpec) -> None:
 
     Covers ``runnable``, ``secret_env_vars``, ``boot_disk_image``,
     ``boot_disk_type``, ``install_gpu_drivers``, ``block_project_ssh_keys``,
-    ``instance_labels``, ``task_count`` and ``parallelism``; ``build_job``
-    checks the rest.
+    ``instance_labels``, ``task_count``, ``parallelism`` and
+    ``retry_exit_codes``; ``build_job`` checks the rest.
     """
     options = spec.backend_options
     task_counts(spec)
+    retry_exit_codes(spec)
     runnable = options.get("runnable", "container")
     if runnable not in _RUNNABLES:
         raise _invalid(
@@ -563,6 +625,8 @@ def validate_options(spec: JobSpec) -> None:
                 "without whitespace"
             )
     _flag(options, "block_project_ssh_keys")
+    _flag(options, "job_labels_on_instances")
+    _flag(options, "boot_disk_fit_image")
     if _flag(options, "install_gpu_drivers") and not spec.gpu:
         machine_type = options.get("machine_type")
         if not isinstance(
@@ -658,6 +722,7 @@ class GcpBatchClient:
         self._batch = batch_v1
         self._client: Any = None
         self._logging_clients: dict[str, Any] = {}
+        self._images_client: Any = None
         self._lock = threading.Lock()
 
     # -- Interactive API (unsupported) -----------------------------------
@@ -707,6 +772,19 @@ class GcpBatchClient:
                     self._logging_clients[project] = client
         return client
 
+    def _images(self) -> Any:
+        if self._images_client is None:
+            try:
+                from google.cloud import (
+                    compute_v1,  # type: ignore[import-untyped]
+                )
+            except ImportError as exc:
+                raise BackendNotInstalledError(_INSTALL_HINT) from exc
+            with self._lock:
+                if self._images_client is None:
+                    self._images_client = compute_v1.ImagesClient()
+        return self._images_client
+
     # -- Submit ----------------------------------------------------------
 
     def build_job(self, spec: JobSpec) -> Any:
@@ -747,6 +825,19 @@ class GcpBatchClient:
             max_run_duration=datetime.timedelta(seconds=int(spec.timeout_secs)),
             max_retry_count=int(options.get("max_retry_count", 0)),
         )
+        codes = retry_exit_codes(spec)
+        if codes:
+            # With a RETRY_TASK policy Batch retries a failure whose exit code
+            # matches and fails the task on any other, instead of retrying
+            # every failure up to max_retry_count.
+            task.lifecycle_policies = [
+                batch.LifecyclePolicy(
+                    action=batch.LifecyclePolicy.Action.RETRY_TASK,
+                    action_condition=batch.LifecyclePolicy.ActionCondition(
+                        exit_codes=codes
+                    ),
+                )
+            ]
         secrets = secret_env_vars(spec)
         if spec.env_vars or secrets:
             task.environment = batch.Environment(variables=dict(spec.env_vars))
@@ -811,9 +902,12 @@ class GcpBatchClient:
             instances.block_project_ssh_keys = True
         allocation = batch.AllocationPolicy(instances=[instances])
         labels = _labels(spec.labels)
-        vm_labels = {**labels, **instance_labels(spec)}
+        # On the VMs too, so their cost is attributed like the job's, unless
+        # the caller wants the VMs to carry its instance labels and no others.
+        vm_labels = instance_labels(spec)
+        if options.get("job_labels_on_instances") is not False:
+            vm_labels = {**labels, **vm_labels}
         if vm_labels:
-            # On the VMs too, so their cost is attributed like the job's.
             allocation.labels = vm_labels
         if options.get("service_account"):
             allocation.service_account = batch.ServiceAccount(
@@ -887,10 +981,71 @@ class GcpBatchClient:
             container.options = " ".join(container_options)
         return container
 
+    def _image_disk_gb(self, image: str, project: str) -> int | None:
+        """Return the smallest disk ``image`` fits on, or ``None`` if unknown."""
+        match = _IMAGE_RE.search(image)
+        if match is None:
+            return None
+        project = match["project"] or project
+        key = f"{project}/{match['family'] or ''}{match['name']}"
+        started = time.monotonic()
+        with _IMAGE_DISK_LOCK:
+            cached = _IMAGE_DISK_GB.get(key)
+        if cached is not None and cached[1] > started:
+            return cached[0]
+        try:
+            if match["family"]:
+                found = self._images().get_from_family(
+                    project=project, family=match["name"], timeout=10
+                )
+            else:
+                found = self._images().get(
+                    project=project, image=match["name"], timeout=10
+                )
+            size = int(getattr(found, "disk_size_gb", 0) or 0)
+        except Exception as exc:  # noqa: BLE001 - the lookup is best effort
+            logger.warning(
+                "could not read the disk size of a boot image: %s",
+                type(exc).__name__,
+            )
+            return None
+        if size <= 0:
+            return None
+        expires = started + _IMAGE_DISK_TTL_SECS
+        with _IMAGE_DISK_LOCK:
+            # Lookups of one image can overlap. The one that started last
+            # read the family most recently, so a slower, older read neither
+            # replaces its answer nor is used in its place.
+            cached = _IMAGE_DISK_GB.get(key)
+            if cached is None or cached[1] <= expires:
+                cached = _IMAGE_DISK_GB[key] = (size, expires)
+            return cached[0]
+
+    def _fit_boot_disk(self, job: Any, options: dict, project: str) -> None:
+        """Raise a boot disk smaller than its image to the image's minimum.
+
+        Left as requested when the image cannot be looked up, so Batch
+        decides, and when ``boot_disk_fit_image`` is ``False``.
+        """
+        if options.get("boot_disk_fit_image") is False:
+            return
+        disk = job.allocation_policy.instances[0].policy.boot_disk
+        if not disk.image or not disk.size_gb:
+            return
+        minimum = self._image_disk_gb(disk.image, project)
+        if minimum is not None and disk.size_gb < minimum:
+            logger.info(
+                "raising the boot disk from %d GB to its image's %d GB",
+                disk.size_gb,
+                minimum,
+            )
+            disk.size_gb = minimum
+
     def submit_job(self, spec: JobSpec) -> str:
         options = spec.backend_options
         job = self.build_job(spec)
         project = self._project(options)
+        self._fit_boot_disk(job, options, project)
         region = self._region(options, project)
         job_id = options.get("job_id") or (
             f"{options.get('job_id_prefix', 'job')}-{uuid.uuid4().hex[:16]}"
@@ -1102,6 +1257,11 @@ class GcpBatchClient:
             # a job is one it started before it cancels it.
             "labels": dict(getattr(job, "labels", None) or {}),
         }
+        allocation = getattr(job, "allocation_policy", None)
+        for instances in getattr(allocation, "instances", None) or ():
+            # The size the job was created with, after any raise at submit.
+            if instances.policy.boot_disk.size_gb:
+                details["boot_disk_gb"] = instances.policy.boot_disk.size_gb
         events = list(getattr(job.status, "status_events", None) or [])
         if events:
             details["last_event"] = getattr(events[-1], "description", None)

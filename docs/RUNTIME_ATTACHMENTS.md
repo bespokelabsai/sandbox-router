@@ -323,6 +323,17 @@ when simulating a crash or expecting resources to remain available for restart.
 
 ## Repository setup
 
+Descriptor and binding-version persistence is behind the `AttachmentStorage`
+protocol in `control_plane/interfaces.py`. The service, `BindingRegistry` and
+`AttachmentCoordinator` receive an opaque transaction handle from
+`storage.transaction()` and pass it back as `connection`; only the storage
+runs statements on it. `AttachmentRepository` is the SQLite implementation and
+`PostgresAttachmentRepository` (`control_plane/store_postgres.py`) the
+PostgreSQL one, created by `PostgresSandboxRecordStore` as its
+`attachment_repository` on the same database. The rest of this section
+describes the SQLite implementation; see
+[PostgreSQL storage](#postgresql-storage) for the differences.
+
 Inject a **connection factory**, not a database filename or a store's private
 attributes. `SQLiteStore.connect()` is the supported connection boundary, and
 `store.attachment_repository` is initialized alongside the store schema, even
@@ -346,11 +357,13 @@ coordinator = AttachmentCoordinator(attachments, bindings)
 
 Attachment initialization creates the namespaced `cp_runtime_attachments_v1`
 and `cp_provider_bindings_v1` tables in that same database; it does not create a
-separate ownership store. The default authority loader
+separate ownership store. The storage's `load_authority` method
 selects tenant-scoped `sandboxes` rows with `organization_id`, `id`, `backend`,
-`status`, `version`, and `provider_resource_id`. A custom `load_authority`
-callback must read equivalent authoritative fields **using the provided
-connection**, return `SandboxAuthority`, and never trust a runtime cache.
+`status`, `version`, and `provider_resource_id`. A storage that keeps sandbox
+authority elsewhere overrides that method; it must read equivalent
+authoritative fields **in the provided transaction**, return
+`SandboxAuthority`, and never trust a runtime cache. (`AttachmentCoordinator`
+no longer takes a `load_authority` callback.)
 
 Rows are keyed by organization and sandbox. A never-written row has generation
 and version zero. Publication advances both counters, except an identical
@@ -522,3 +535,41 @@ Modal 0.60.15's client/credential retention and ambient-singleton reset remain
 unresolved public-API limitations, not an "inert hook" waiver or disabled floor.
 The proposed hosted-only version restriction awaits user approval. This new head
 requires fresh scoped review; earlier review or approval does not transfer.
+
+## PostgreSQL storage
+
+`PostgresAttachmentRepository` keeps the same tables
+(`cp_runtime_attachments_v1`, `cp_provider_bindings_v1`), the same generation
+and version rules, and the same tombstones, journaled in
+`attachment_schema_migrations`. It needs the `sandboxes` table in the same
+database. The handle is a cursor inside one transaction.
+
+SQLite makes a transaction's reads consistent with one database-wide write
+lock. PostgreSQL has none, so each read takes the lock that keeps what it read
+from changing until the transaction ends:
+
+| Read | Lock | Effect |
+|---|---|---|
+| `load_authority` | `FOR SHARE` on the sandbox row | No lifecycle transition can commit meanwhile; all of them lock that row |
+| `load`, `publish`, `invalidate` | transaction-scoped advisory lock per organization and sandbox | Serialized even before an attachment row exists |
+| `load_binding` | `FOR SHARE` on the binding row | Revocation or replacement waits |
+
+Locks are always taken in that order. Every transition that stops a sandbox
+(termination intent, failed termination, lifecycle marks, expired and idle
+claims, failed or late creation) invalidates the descriptor in its own
+transaction, and a created runtime's descriptor is published in the creation
+transaction, as on SQLite. So the final authority check before a reconnected
+handle is installed cannot interleave with a stop on any instance.
+
+Differences from SQLite:
+
+- A transaction that loses to another is reported as `AttachmentConflict`
+  when PostgreSQL reports a deadlock, serialization failure or lock timeout.
+  Ordinary lock waits block instead of failing after SQLite's busy timeout.
+- Unrelated sandboxes do not wait for each other.
+- `save_binding` decides in one statement, so instances that start together
+  with different versions of a binding always end on the newest.
+- Runtime handles stay per process: each instance reconnects for itself from
+  the shared descriptor, and revocation or a stop on one instance is seen by
+  the others at their next use, when authority is read again.
+

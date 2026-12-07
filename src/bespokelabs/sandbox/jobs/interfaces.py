@@ -12,7 +12,12 @@ from typing import Protocol, runtime_checkable
 
 from bespokelabs.sandbox.control_plane.models import IssuedAPIKey, Principal
 
-from .models import HostedJob, JobBinding, ObservationConfidence
+from .models import (
+    HostedJob,
+    JobBinding,
+    JobPlacement,
+    ObservationConfidence,
+)
 
 
 @runtime_checkable
@@ -42,8 +47,14 @@ class JobRepository(Protocol):
         ...
 
     def start_dispatch(
-        self, record: HostedJob, now: float, duration: float
+        self,
+        record: HostedJob,
+        now: float,
+        duration: float,
+        placement: JobPlacement | None = None,
+        deadline: float | None = None,
     ) -> bool:
+        """Authorize the one dispatch, moving the job to ``placement`` if given."""
         ...
 
     def request_cancel(self, organization_id: str, job_id: str) -> HostedJob:
@@ -71,6 +82,18 @@ class JobRepository(Protocol):
         ...
 
     def release_observation(self, record: HostedJob) -> bool:
+        ...
+
+    def claim_stale(
+        self, now: float, stale_before: float, duration: float
+    ) -> HostedJob | None:
+        """Lease one dispatched, unfinished job that is due for a sweep.
+
+        A job is due when its last check was before ``stale_before``, or when
+        its deadline passed and no cancellation was requested yet. The job
+        checked longest ago comes first. Concurrent callers never receive
+        the same job, and the claim itself counts as a check.
+        """
         ...
 
 

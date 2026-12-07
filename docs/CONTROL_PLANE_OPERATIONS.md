@@ -1,16 +1,19 @@
 # Control-plane operations runbook
 
-This runbook covers the SQLite-backed hosted control plane. It is designed for
-one API process with its built-in supervisor. Provider calls, reconciliations,
-and automated cleanup must be tested with non-billable fakes before production.
+This runbook covers the hosted control plane. On SQLite, the default, it is one
+API process with its built-in supervisor. On PostgreSQL several instances can
+share one database; see [PostgreSQL](#postgresql). Provider calls,
+reconciliations, and automated cleanup must be tested with non-billable fakes
+before production.
 
 ## Deployment baseline
 
 Terminate TLS at a trusted reverse proxy and forward only to a loopback or
 private listener. Preserve the original HTTPS scheme, restrict request-body
 size, and do not cache `/dashboard` or `/v1/*`. Run one control-plane process
-for each SQLite database; multiple API replicas need a shared runtime registry
-and a transactional shared store rather than this SQLite implementation.
+for each SQLite database. To run more than one, use PostgreSQL, and read
+[what a second instance can and cannot do](#what-a-second-instance-can-and-cannot-do)
+first: the database is shared, live provider handles are not.
 
 Required server-owned values are:
 
@@ -18,16 +21,18 @@ Required server-owned values are:
 |---|---|
 | `BESPOKE_API_KEY_PEPPER` | Stable HMAC pepper for API keys and sessions |
 | `BESPOKE_CONTROL_PLANE_ADMIN_TOKEN` | Organization bootstrap only |
-| `BESPOKE_CONTROL_PLANE_DB` | Absolute persistent database path |
+| `BESPOKE_CONTROL_PLANE_DB` | Absolute persistent SQLite database path; unused when `BESPOKE_CONTROL_PLANE_DATABASE_URL` is set |
 | `BESPOKE_ALLOWED_BACKENDS` | Comma-separated provider allowlist |
 
 Optional operational values are:
 
 | Variable | Default | Purpose |
 |---|---:|---|
+| `BESPOKE_CONTROL_PLANE_DATABASE_URL` | unset | PostgreSQL connection URL. When set, the service stores everything in that database instead of SQLite. See [PostgreSQL](#postgresql) |
 | `BESPOKE_CUSTOMER_MARKUP` | `1` | Customer/provider cost multiplier |
 | `BESPOKE_SUPERVISION_INTERVAL_SECS` | `30` | TTL, idle, cleanup, orphan, and alert scan interval; `0` disables the loop |
 | `BESPOKE_IDLE_TIMEOUT_SECS` | `0` | Destroy a sandbox unused for this many seconds; `0` disables idle reaping. See [Idle sandbox reaping](#idle-sandbox-reaping) |
+| `BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS` | `0` | `1` lets any organization create from a snapshot ID the service never recorded. See [Snapshot ownership](#snapshot-ownership) |
 | `BESPOKE_SESSION_COOKIE_SECURE` | `1` | Keep `1` behind HTTPS |
 | `BESPOKE_DASHBOARD_SESSION_TTL_SECS` | `28800` | Browser session lifetime |
 | `BESPOKE_ENABLE_LOCAL_DASHBOARD_LOGIN` | `0` | Enables `/dashboard/local`; development only |
@@ -74,7 +79,7 @@ staging checklist above.
 ## Migrations and releases
 
 Schema migrations are ordered, transactional, and applied automatically when
-`SQLiteStore` opens. The current schema version is 6. Before upgrading:
+`SQLiteStore` opens. The current schema version is 14. Before upgrading:
 
 1. Stop the API cleanly and confirm no supervisor process still owns the DB.
 2. Checkpoint the WAL and take a consistent backup of the database.
@@ -83,9 +88,185 @@ Schema migrations are ordered, transactional, and applied automatically when
 4. Never downgrade an upgraded database in place. Restore the pre-upgrade
    backup if rollback is required.
 
+The offline suite covers SQLite. Two CI jobs run against a PostgreSQL service
+container: the store suites (records, attachments, operations, policies,
+executions, accounting, hosted jobs), and the control-plane suites rerun on
+`PostgresStore` together with the combined application. Locally, set
+`SANDBOX_TEST_POSTGRES_DSN` to a disposable database to run them; each test
+uses and drops its own schema.
+
 Release validation must include formatting, lint, the complete offline suite,
 fresh and legacy migration tests, wheel build/install, and a production-session
 dashboard smoke test. See `PHASE5_VERIFICATION.md` for the recorded evidence.
+
+## PostgreSQL
+
+SQLite remains the default and is unchanged. On PostgreSQL the whole service
+runs on one database: organizations, API keys, audit, sandboxes and their
+billing, and hosted jobs, which use the same `organizations`, `api_keys` and
+`audit_log` tables. Several service instances can share it.
+
+Install the `postgres` extra. There are two ways to start it.
+
+**From the environment.** Set `BESPOKE_CONTROL_PLANE_DATABASE_URL` to a
+PostgreSQL URL and start `bespokelabs-sandbox-api` as usual. The service opens
+a connection pool on it, applies its migrations, and closes the pool at
+shutdown. `BESPOKE_CONTROL_PLANE_DB` is then ignored. Every other variable
+means what it does on SQLite; every instance must be given the same
+`BESPOKE_API_KEY_PEPPER`. This entry point serves the sandboxes API.
+
+**From Python,** for the sandboxes API and the jobs API in one process:
+
+```python
+from psycopg_pool import ConnectionPool
+
+from bespokelabs.sandbox.control_plane.app import create_postgres_app
+
+pool = ConnectionPool(database_url, open=True)
+app = create_postgres_app(
+    pool,
+    key_pepper=key_pepper,
+    hosted_job_configuration=job_configuration,  # omit to serve sandboxes only
+    control_plane_options={"allowed_backends": ["daytona"]},
+    admin_token=admin_token,
+    on_shutdown=pool.close,
+)
+```
+
+`control_plane_options` are `ControlPlane`'s arguments (backends, provider
+settings, supervision and idle timeouts, attachment bindings) and the remaining
+keyword arguments are `create_app`'s. With `hosted_job_configuration` the app
+also serves `/v1/jobs`, from a `PostgresHostedJobRepository` on the same
+connections keyed with that configuration's HMAC secret, so one key issued by
+the service works for both APIs. Nothing is read from the environment. To
+assemble the pieces yourself, `PostgresStore(pool, key_pepper=...)` is the
+store `ControlPlane` takes, and `create_app(control_plane,
+hosted_job_configuration=..., job_repository=...)` accepts a ready job
+repository.
+
+The stores take a `psycopg_pool` pool or a zero-argument function returning a
+new `psycopg` connection, and expect the default READ COMMITTED isolation. Key
+digests, session digests and request fingerprints are computed as in SQLite.
+Each part applies its own ordered migrations in one transaction under an
+advisory lock, journaled in `authority_schema_migrations`,
+`sandbox_schema_migrations`, `attachment_schema_migrations`,
+`control_plane_schema_migrations` and `hosted_jobs_schema_migrations`, so
+instances that start together migrate once and the journals and tables of
+jobs and sandboxes do not collide. There is no tool that copies an existing
+SQLite database into PostgreSQL. Never downgrade a migrated database in place.
+
+`PostgresStore` implements the same `SandboxStore` protocol
+(`control_plane/interfaces.py`) as `SQLiteStore`. The rules are not
+duplicated: policies (`policy.py`), execution replay (`executions.py`),
+lifecycle cost and reconciliation (`accounting.py`) and cost summaries
+(`costs.py`) are shared modules both stores call. What differs is the locking,
+described next.
+
+Policies are enforced with the same rules as SQLite
+(`control_plane/policy.py`). A creation that enforces policy takes a
+transaction-scoped advisory lock for its organization before it counts active
+sandboxes, so the concurrent-sandbox limit holds when every instance receives
+creations at once; organizations do not wait for each other. A creation
+replayed with an idempotency key that was already admitted is not counted
+again. A denial is recorded even though the creation is refused.
+
+Executions, their usage events and ledger entries, agent usage and resource
+samples are stored with the same replay rules as SQLite
+(`control_plane/executions.py`). A request ID sent to several instances at
+once starts one execution; the others get a conflict while it runs and its
+saved response once it completes. Usage for a request is metered once.
+
+Lifecycle cost and provider reconciliation run the same rules as SQLite
+(`control_plane/accounting.py`); the store supplies only the reads and writes.
+Every accounting transaction first locks the sandbox's row, as every
+lifecycle transition does, so an estimate, a provider observation and a stop
+of one sandbox are applied one after another on whichever instances they
+arrive, while different sandboxes do not wait for each other. An observation
+or estimate identity is applied once. Spend limits and the policy summary
+read the resulting ledger.
+
+Alerts are recorded once per dedupe key whichever instance raises them, and
+concurrent updates of the alert configuration or retention policy each advance
+its version. Retention deletes one organization's aged history in a single
+transaction.
+
+What the record store guarantees between instances:
+
+| Operation | Guarantee |
+|---|---|
+| Creation with an `Idempotency-Key` | One sandbox row and one attempt, whichever instances receive the request; a different request with the same key is a conflict |
+| Begin termination, completion, failure, lifecycle marks, network update | One transaction that locks the sandbox row; the `version` check and the state checks see the latest committed row |
+| Expired and idle claims | `FOR UPDATE SKIP LOCKED`: a sandbox is claimed by one instance; rows another instance is deciding are skipped and picked up on a later pass |
+| Activity records | Wait for a claim on the same row and then do not apply, so activity never revives a claimed sandbox |
+| Orphan cleanup claims | One claim per provider resource; a failed or stale claim is taken over by exactly one instance |
+
+### What a second instance can and cannot do
+
+With a sandbox another instance created:
+
+- It can read and list the record, record activity, begin termination, and
+  claim it when expired or idle. It can then destroy the provider resource
+  from the stored `provider_resource_id`, but only for backends with a
+  configured provider terminator; otherwise termination from an instance
+  without the live handle is the existing `409`.
+- It cannot execute, transfer files, or change the network on its own: live
+  provider handles exist only in the process that created or attached them.
+  For backends configured for [runtime attachment](RUNTIME_ATTACHMENTS.md)
+  (the SDK adapters for Daytona, E2B, Modal, and Tensorlake), an instance
+  reconnects from the stored descriptor, which the record store keeps in the
+  same database (see
+  [PostgreSQL storage](RUNTIME_ATTACHMENTS.md#postgresql-storage)). Every
+  other backend returns the existing `409`
+  "sandbox runtime is unavailable after a control-plane restart" from any
+  instance but the creator, so those backends need requests for a sandbox
+  routed to the instance that created it.
+- It replays a creation key and a completed execution's saved response, and
+  refuses a key whose execution is still running elsewhere.
+- Each instance runs its own supervisor. Claims make sure an expired or idle
+  sandbox, and an orphaned provider resource, is cleaned up by one of them.
+- The idle heartbeat and the watchdog's exclusion of in-flight operations are
+  per process. Other instances see an operation only through its recorded
+  activity, exactly as described under
+  [Idle sandbox reaping](#idle-sandbox-reaping).
+
+## Snapshot ownership
+
+A create may name a `snapshot_id` only if the service recorded that snapshot
+for the caller's organization, which it does for every snapshot taken through
+`POST /v1/sandboxes/{id}/snapshots`. Without this, any organization that
+learned a snapshot ID could start a sandbox from another organization's data,
+because every organization shares the deployment's provider account.
+
+After upgrading, snapshot IDs created before the record existed, or made
+directly with the provider, are refused with `404`. There are two ways to keep
+using them:
+
+- **Record it for one organization** (preferred). From an operator shell on
+  the service's database:
+
+  ```python
+  store.record_snapshot(
+      organization_id,
+      backend="tensorlake",
+      snapshot_id="...",
+      sandbox_id=source_sandbox_id,  # any sandbox of that organization
+      kind=None,
+      created_at="2026-01-01T00:00:00+00:00",
+  )
+  ```
+
+  A snapshot already recorded for another organization is not reassigned;
+  the call raises a conflict.
+- **Accept every unrecorded ID**: set `BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS=1`
+  (`ControlPlane(allow_unrecorded_snapshots=True)`). Any organization can then
+  create from any snapshot the provider account can read that the service has
+  no record of. Recorded snapshots stay restricted to their owner. Use this
+  only when one organization uses the deployment, or while recording legacy
+  snapshots.
+
+This is a deployment setting rather than an organization policy on purpose: an
+organization can change its own policy, and this decision protects other
+organizations' data.
 
 ## Supervisor and reconciler operation
 

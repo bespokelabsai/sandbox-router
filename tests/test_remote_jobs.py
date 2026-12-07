@@ -226,6 +226,8 @@ def test_http_errors_are_bounded_closed_and_not_reflected(transport):
         status(confidence="invented"),
         status(error_code="raw-secret"),
         status(private="metadata-secret"),
+        status(region="us-east1/secret"),
+        status(region=7),
         status(result=terminal(exit_code=True)),
         status(result=terminal(exit_code=2**31)),
         status(result=terminal(started_at="2026-01-01")),
@@ -281,6 +283,13 @@ def test_malformed_or_extra_response_is_sanitized(transport, payload):
         and caught.value.outcome == "unknown"
     )
     assert "secret" not in "".join(traceback.format_exception(caught.value))
+
+
+def test_chosen_region_is_optional_in_a_status(transport):
+    client, _, queued = transport
+    queued.extend([(200, status()), (200, status(region="us-east1"))])
+    assert client.status("hjob_synthetic").region is None
+    assert client.status("hjob_synthetic").region == "us-east1"
 
 
 @pytest.mark.parametrize(

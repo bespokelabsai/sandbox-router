@@ -72,6 +72,7 @@ app = create_job_app(
         admit=admit,
     ),
     on_shutdown=pool.close,
+    sweep_interval_secs=30,  # optional: see "The sweeper" below
 )
 ```
 
@@ -229,12 +230,11 @@ unconfirmed. The service allows that attempt a 60-second submit deadline.
 - Give instances a graceful shutdown period longer than the request timeout so
   in-flight submissions finish before the process is stopped.
 
-## Jobs advance only when polled
+## Jobs advance when polled, or when swept
 
-There is no background sweeper or reconciler. A job's stored state changes
-only while a request for that job is being served: the read, result, logs,
-and cancel routes observe the provider as needed and record what they see.
-Consequences:
+By default a job's stored state changes only while a request for that job is
+being served: the read, result, logs, and cancel routes observe the provider
+as needed and record what they see. Without the sweeper:
 
 - A job nobody polls stays at its last recorded phase, even after the provider
   finished it. Clients must poll until the phase is `terminal`.
@@ -244,6 +244,78 @@ Consequences:
   poll, not by a timer.
 - Scaling to zero instances is safe for correctness. Nothing is missed while
   no instance runs; state simply does not advance until the next request.
+
+### The sweeper
+
+`create_job_app(..., sweep_interval_secs=30)` starts one daemon thread per
+instance that calls `HostedJobService.sweep_once` on that interval. At
+shutdown the thread is stopped after the job it is on, and `on_shutdown` runs
+only once it has ended, so a pool closed there is no longer in use. Each
+pass:
+
+- takes up to `sweep_limit` (default 100) dispatched, unfinished jobs that
+  nothing has checked for `sweep_stale_after_secs` (default 60), the
+  longest-unchecked first. A poll counts as a check, so jobs that clients are
+  watching are left to them;
+- observes each one exactly as a status read does. A job the provider
+  finished becomes `terminal`, a pending cancellation is carried out, and a
+  submission whose outcome was lost is adopted if the provider has the job or
+  recorded as `uncertain` if it does not;
+- cancels at the provider any job past its deadline (below), whether or not
+  it was polled recently.
+
+The sweeper **never dispatches**. A `reserved` job still needs its client's
+replay, and an `uncertain` job is observed again on later passes but is never
+resubmitted or given an invented result, the same rule as in
+[Hosted jobs](HOSTED_JOBS.md#reservation-and-dispatch).
+
+Every instance may run it. A job is leased before it is touched (on
+PostgreSQL with `FOR UPDATE SKIP LOCKED`, so instances sweeping together take
+different jobs instead of waiting on each other), and the lease is the same
+one a status read holds, so a sweep and a poll of one job cannot both publish.
+One job's failure is counted, logged, and audited as `job.sweep` with outcome
+`failure`; the pass continues. Each pass returns and logs its counts:
+`claimed`, then the phase each job was left in (`terminal`, `active`,
+`uncertain`, `submitting`), `deadline_cancellations`, and `failed`.
+
+Operating notes:
+
+- A pass makes one provider status read per claimed job, in sequence, and uses
+  one pooled connection at a time. Size `sweep_limit` and the interval so a
+  pass finishes within the interval at your provider latency.
+- A platform that only gives CPU during requests, or that scales to zero, does
+  not run the thread reliably. There, leave `sweep_interval_secs` at 0 and
+  call `app.state.hosted_jobs.sweep_once()` from a scheduled job or an
+  operator-only process instead; the function is the same.
+- The control-plane app (`create_app(..., hosted_job_configuration=...)`)
+  starts no sweeper of its own. Its service is `app.state.hosted_jobs` too:
+  call `sweep_once()` on a schedule, or `start_sweeper(...)` after startup
+  and `stop_sweeper()` before the store is closed.
+- An `uncertain` job whose resource the provider does not have is read again
+  each time it goes stale. That is one cheap read per such job per
+  `sweep_stale_after_secs`; there is no automatic give-up.
+
+### Job deadlines
+
+`HostedJobConfiguration(job_lifetime=...)` takes a function from the job's
+spec to the number of seconds after dispatch by which the job must be over,
+or `None` for no deadline:
+
+```python
+def job_lifetime(spec):
+    # The run limit plus time to queue, boot, and upload results.
+    return spec.timeout_secs + 1800
+```
+
+The deadline is stored when dispatch is authorized. Once it passes, the
+sweeper records a cancellation request for the job (audited as
+`job.deadline`) and cancels it at the provider through the normal, verified
+cancellation path; the job then ends as `cancelled`. Without a sweeper the
+deadline is recorded but nothing enforces it. `spec.timeout_secs` limits each
+task's run, not the job: allow for queueing, for every wave of a multi-task
+job, and for retries, or return `None` for jobs you cannot bound. A function
+that raises or returns a non-positive value refuses the submission with a 502
+and leaves the job `reserved`.
 
 ## Connection-pool sizing
 

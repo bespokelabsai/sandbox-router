@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-import sqlite3
+import posixpath
 import threading
 import time
 import uuid
@@ -31,15 +31,18 @@ from bespokelabs.sandbox.control_plane.attachments import (
     BindingRegistry,
     ProviderBinding,
     SDKAttachmentAdapter,
-    load_sandbox_authority,
     release_owned_transport,
 )
 from bespokelabs.sandbox.control_plane.errors import (
     AuthorizationError,
     ConflictError,
+    FileTooLargeError,
+    NotFoundError,
     normalize_provider_error,
     provider_error_payload,
 )
+from bespokelabs.sandbox.control_plane.interfaces import SandboxStore
+from bespokelabs.sandbox.control_plane.labels import validate_labels
 from bespokelabs.sandbox.control_plane.models import (
     AlertConfiguration,
     IssuedAPIKey,
@@ -58,12 +61,14 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
     STALE_SECONDS,
     ResourceMonitor,
 )
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.control_plane.security import redact_payload
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
+    SandboxError,
+    SandboxExecutionError,
 )
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
@@ -91,6 +96,14 @@ _SANDBOX_CONFIG_FIELDS = {
     "git_repo",
     "git_ref",
 }
+
+# Backends whose exposed-port request header is the service's own provider API
+# key. Returning it would hand the caller the whole provider account.
+_PROVIDER_KEY_PORT_BACKENDS = frozenset({"tensorlake"})
+# Header names that carry an account credential rather than a per-port token.
+_ACCOUNT_CREDENTIAL_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "cookie", "x-api-key"}
+)
 
 # An idle timeout must comfortably exceed the in-flight heartbeat, so another
 # service instance always sees a running operation as recent activity.
@@ -135,7 +148,7 @@ class ControlPlane:
 
     def __init__(
         self,
-        store: SQLiteStore,
+        store: SandboxStore,
         *,
         sandbox_factory: Callable[..., SandboxRuntime] = Sandbox,
         customer_markup: Decimal | str = Decimal("1"),
@@ -151,9 +164,13 @@ class ControlPlane:
         supervision_interval_secs: float = 30,
         resource_sampling_interval_secs: float = 15,
         idle_timeout_secs: float | None = None,
+        allow_unrecorded_snapshots: bool = False,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
+        # Off: a create may only name a snapshot this service recorded for
+        # the caller's organization.
+        self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
         self._sandbox_factory = sandbox_factory
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
@@ -289,8 +306,11 @@ class ControlPlane:
         config: dict[str, Any],
         *,
         idempotency_key: str | None = None,
+        labels: dict[str, str] | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
+        # Opaque to the service and never passed to the provider.
+        labels = validate_labels(labels)
         backend = backend.lower().strip()
         if backend not in self._allowed_backends:
             raise ValueError(f"backend is not enabled: {backend}")
@@ -304,6 +324,10 @@ class ControlPlane:
             raise ValueError("idempotency key must contain 1 to 255 characters")
 
         config = dict(config)
+        if config.get("snapshot_id") is not None:
+            self._require_snapshot_access(
+                principal, backend, config["snapshot_id"]
+            )
         network = config.get("network")
         if network is not None:
             if not isinstance(network, NetworkPolicy):
@@ -350,12 +374,17 @@ class ControlPlane:
             backend,
             persisted_config,
             idempotency_key=idempotency_key,
-            request_payload={"backend": backend, **request_config},
+            request_payload={
+                "backend": backend,
+                **request_config,
+                **({"labels": labels} if labels else {}),
+            },
             timestamp=timestamp,
             hourly_rate_usd=hourly_rate,
             pricing_source=pricing.get_pricing()["last_updated"],
             creator_api_key_id=principal.api_key_id,
             enforce_policy=True,
+            labels=labels,
         )
         if not claimed:
             return record
@@ -481,8 +510,8 @@ class ControlPlane:
                 raise
             raise provider_error from exc
         with self.store.attachment_repository.transaction() as connection:
-            authority = load_sandbox_authority(
-                connection, principal.organization_id, record.id
+            authority = self.store.attachment_repository.load_authority(
+                principal.organization_id, record.id, connection=connection
             )
             if authority.status != "running":
                 raise ConflictError("sandbox stopped during creation")
@@ -495,9 +524,13 @@ class ControlPlane:
                     )
         return self.store.get_sandbox(principal.organization_id, record.id)
 
-    def list_sandboxes(self, principal: Principal) -> list[SandboxRecord]:
+    def list_sandboxes(
+        self, principal: Principal, *, labels: dict[str, str] | None = None
+    ) -> list[SandboxRecord]:
         self.require(principal, "sandboxes:read")
-        return self.store.list_sandboxes(principal.organization_id)
+        return self.store.list_sandboxes(
+            principal.organization_id, labels=validate_labels(labels)
+        )
 
     def get_sandbox(
         self, principal: Principal, sandbox_id: str
@@ -603,13 +636,13 @@ class ControlPlane:
 
     def _validate_local_attachment(
         self,
-        connection: sqlite3.Connection,
+        connection: Any,
         organization_id: str,
         sandbox_id: str,
         local: tuple[AttachmentRecord, ProviderBinding],
     ) -> None:
-        authority = load_sandbox_authority(
-            connection, organization_id, sandbox_id
+        authority = self.store.attachment_repository.load_authority(
+            organization_id, sandbox_id, connection=connection
         )
         current = self.store.attachment_repository.load(
             organization_id, sandbox_id, connection=connection
@@ -987,6 +1020,294 @@ class ControlPlane:
                     raise
                 raise provider_error from exc
 
+    def _call_runtime(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        scope: str,
+        op: str,
+        method: str,
+        args: tuple = (),
+    ) -> Any:
+        """Run one session operation on a running sandbox, metered as use.
+
+        The call counts as sandbox activity for its whole duration and records
+        its runtime like an execution. A backend without *method* reports the
+        operation as unsupported.
+        """
+        self.require(principal, scope)
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        if (
+            op == "expose_port"
+            and record.backend in _PROVIDER_KEY_PORT_BACKENDS
+        ):
+            raise FeatureNotSupportedError(
+                "This backend authenticates exposed ports with the service's "
+                "provider credential, which is never returned to a caller.",
+                backend=record.backend,
+                op=op,
+            )
+        with self._sandbox_activity(sandbox_id):
+            with self._lifecycle_lock(sandbox_id):
+                runtime = self._resolve_runtime(
+                    principal, sandbox_id, scope=scope
+                )
+            started = time.monotonic()
+            try:
+                call = getattr(runtime, method, None)
+                if call is None:
+                    raise FeatureNotSupportedError(
+                        f"Backend does not support {op}",
+                        backend=record.backend,
+                        op=op,
+                    )
+                return call(*args)
+            except Exception as exc:
+                provider_error = normalize_provider_error(
+                    exc, backend=record.backend, op=op
+                )
+                if provider_error is exc:
+                    raise
+                raise provider_error from exc
+            finally:
+                self._record_usage(
+                    principal,
+                    record,
+                    runtime,
+                    None,
+                    f"op_{uuid.uuid4().hex}",
+                    time.monotonic() - started,
+                )
+
+    def list_files(
+        self, principal: Principal, sandbox_id: str, path: str = "/"
+    ) -> list[dict]:
+        files = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="list_files",
+            method="list_files",
+            args=(path,),
+        )
+        return [asdict(item) for item in files]
+
+    def _listed_file_size(
+        self, principal: Principal, sandbox_id: str, path: str
+    ) -> int | None:
+        """Return the size the backend lists for a file, when it lists one."""
+        try:
+            entries = self.list_files(
+                principal, sandbox_id, posixpath.dirname(path) or "."
+            )
+        except SandboxError:
+            return None
+        name = posixpath.basename(path)
+        for entry in entries:
+            if (
+                not entry["is_dir"]
+                and posixpath.basename(entry["path"]) == name
+                and isinstance(entry["size"], int)
+            ):
+                return entry["size"]
+        return None
+
+    def read_file(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        path: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        """Read a whole file, refusing one larger than *max_bytes*.
+
+        Sessions return a file in one piece, so the size is checked from a
+        directory listing first and the file is not fetched when the backend
+        reports it as too large. A backend that lists no size is only caught
+        after the read.
+        """
+        if max_bytes is not None:
+            size = self._listed_file_size(principal, sandbox_id, path)
+            if size is not None and size > max_bytes:
+                raise FileTooLargeError(path)
+        content = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="read_file",
+            method="read_file",
+            args=(path,),
+        )
+        content = content if isinstance(content, bytes) else content.encode()
+        if max_bytes is not None and len(content) > max_bytes:
+            raise FileTooLargeError(path)
+        return content
+
+    def write_file(
+        self, principal: Principal, sandbox_id: str, path: str, content: bytes
+    ) -> None:
+        self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="write_file",
+            method="write_file",
+            args=(path, content),
+        )
+
+    def snapshot_sandbox(
+        self, principal: Principal, sandbox_id: str, kind: str | None = None
+    ) -> dict:
+        """Save the sandbox's state and return the provider's snapshot info."""
+        self.require(principal, "sandboxes:snapshot")
+        # Read before the provider call: nothing between the snapshot and its
+        # ownership record can then fail without naming the snapshot.
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        snapshot = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:snapshot",
+            op="snapshot",
+            method="snapshot",
+            args=() if kind is None else (kind,),
+        )
+        # Ownership is what later lets this organization, and no other,
+        # create a sandbox from the snapshot.
+        try:
+            self.store.record_snapshot(
+                principal.organization_id,
+                backend=record.backend,
+                snapshot_id=str(snapshot.snapshot_id),
+                sandbox_id=sandbox_id,
+                kind=snapshot.kind,
+                created_at=self._now().isoformat(),
+            )
+        except ConflictError:
+            raise
+        except Exception:
+            # A failed write can still have committed. Only a snapshot the
+            # store confirms nobody owns is deleted; where the backend cannot,
+            # or the store cannot say, the error names it instead, so it can
+            # be recorded or deleted rather than lost.
+            try:
+                owner = self.store.snapshot_owner(
+                    record.backend, str(snapshot.snapshot_id)
+                )
+            except Exception:
+                owner, deleted = None, False
+            else:
+                deleted = owner is None and self._delete_unrecorded_snapshot(
+                    sandbox_id, str(snapshot.snapshot_id)
+                )
+            if owner == principal.organization_id:
+                # Recorded after all: the snapshot is the caller's.
+                result = asdict(snapshot)
+                result["details"] = redact_payload(result.get("details") or {})
+                return result
+            raise SandboxExecutionError(
+                "Snapshot was created but its ownership was not recorded.",
+                backend=record.backend,
+                op="snapshot",
+                outcome=ErrorOutcome.FAILED
+                if deleted
+                else ErrorOutcome.UNKNOWN,
+                context={
+                    "provider_resource_id": str(snapshot.snapshot_id),
+                    "cleanup_status": "deleted" if deleted else "unknown",
+                },
+            ) from None
+        result = asdict(snapshot)
+        result["details"] = redact_payload(result.get("details") or {})
+        return result
+
+    def _delete_unrecorded_snapshot(
+        self, sandbox_id: str, snapshot_id: str
+    ) -> bool:
+        """Best-effort removal of a snapshot nobody owns; True when deleted."""
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        deleter = getattr(runtime, "delete_snapshot", None)
+        if deleter is None:
+            return False
+        try:
+            deleter(snapshot_id)
+        except Exception:
+            return False
+        return True
+
+    def list_snapshots(self, principal: Principal) -> list[dict]:
+        """List the snapshots this organization took through the service."""
+        self.require(principal, "sandboxes:read")
+        return self.store.list_snapshots(principal.organization_id)
+
+    def _require_snapshot_access(
+        self, principal: Principal, backend: str, snapshot_id: object
+    ) -> None:
+        """Allow a create from the organization's own recorded snapshot only.
+
+        Another organization's snapshot and an unknown one look the same to
+        the caller, so the response does not reveal which IDs exist.
+        """
+        owner = self.store.snapshot_owner(backend, str(snapshot_id))
+        if owner == principal.organization_id:
+            return
+        if owner is None and self._allow_unrecorded_snapshots:
+            return
+        raise NotFoundError("snapshot not found")
+
+    def suspend_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="suspend",
+            method="suspend",
+        )
+        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+
+    def wake_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="wake",
+            method="wake",
+        )
+        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+
+    def expose_port(
+        self, principal: Principal, sandbox_id: str, port: int
+    ) -> dict:
+        """Return a URL for *port* and the per-port headers it needs."""
+        exposed = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:network",
+            op="expose_port",
+            method="expose_port",
+            args=(port,),
+        )
+        headers = dict(exposed.headers or {})
+        if any(name.lower() in _ACCOUNT_CREDENTIAL_HEADERS for name in headers):
+            backend = self.store.get_sandbox(
+                principal.organization_id, sandbox_id
+            ).backend
+            raise FeatureNotSupportedError(
+                "This backend authenticates exposed ports with an account "
+                "credential, which is never returned to a caller.",
+                backend=backend,
+                op="expose_port",
+            )
+        return {"port": exposed.port, "url": exposed.url, "headers": headers}
+
     def destroy_sandbox(
         self,
         principal: Principal,
@@ -1082,6 +1403,61 @@ class ControlPlane:
             record, terminated_at, observation_id=f"terminate:{sandbox_id}"
         )
         return self.store.get_sandbox(principal.organization_id, sandbox_id)
+
+    def terminate_sandboxes_by_labels(
+        self, principal: Principal, labels: dict[str, str]
+    ) -> list[dict]:
+        """Terminate the tenant's live sandboxes that carry all of *labels*.
+
+        Each match goes through the single-sandbox termination path, so a
+        provider failure is recorded exactly as it is for one delete. Already
+        terminated sandboxes are not matched, which makes a repeat a no-op.
+        """
+        self.require(principal, "sandboxes:terminate")
+        labels = validate_labels(labels)
+        if not labels:
+            raise ValueError("a non-empty label selector is required")
+        outcomes = []
+        for record in self.store.list_sandboxes(
+            principal.organization_id, labels=labels
+        ):
+            if record.status == "destroyed" or (
+                record.status == "failed"
+                and not self.store.resource_is_held(record.id)
+            ):
+                continue
+            outcome: dict[str, Any] = {"id": record.id}
+            try:
+                with self._lifecycle_lock(record.id):
+                    self._destroy_sandbox(
+                        principal, record.id, expected_version=None
+                    )
+                outcome["outcome"] = "terminated"
+            except ConflictError as exc:
+                outcome["outcome"] = "conflict"
+                outcome["error"] = {"code": "conflict", "message": str(exc)}
+            except Exception as exc:
+                outcome["outcome"] = "failed"
+                outcome["error"] = provider_error_payload(
+                    normalize_provider_error(
+                        exc, backend=record.backend, op="destroy"
+                    )
+                )
+            outcome["status"] = self.store.get_sandbox(
+                principal.organization_id, record.id
+            ).status
+            self.record_audit(
+                principal,
+                action="sandbox.terminate",
+                outcome={"terminated": "success", "conflict": "denied"}.get(
+                    outcome["outcome"], "failure"
+                ),
+                resource_type="sandbox",
+                resource_id=record.id,
+                details={"selector": labels, "result": outcome["outcome"]},
+            )
+            outcomes.append(outcome)
+        return outcomes
 
     def sandbox_detail(self, principal: Principal, sandbox_id: str) -> dict:
         self.require(principal, "sandboxes:read")
@@ -1298,15 +1674,19 @@ class ControlPlane:
                 status = "degraded"
                 message = "Provider health check failed."
         checked_at = self._now().isoformat()
-        self.store.record_provider_health(
+        # A newer check written first makes this one stale: it is not kept,
+        # and it must not raise an alert either.
+        accepted = self.store.record_provider_health(
             backend,
             status=status,
             checked_at=checked_at,
             message=message,
             actor_api_key_id=principal.api_key_id,
         )
-        if status == "degraded" and (
-            previous is None or previous["status"] != "degraded"
+        if (
+            accepted
+            and status == "degraded"
+            and (previous is None or previous["status"] != "degraded")
         ):
             for organization_id in self.store.list_organization_ids():
                 configuration = self.store.get_alert_configuration(
@@ -1795,7 +2175,7 @@ class ControlPlane:
         principal: Principal,
         record: SandboxRecord,
         runtime: SandboxRuntime,
-        execution_id: str,
+        execution_id: str | None,
         request_id: str,
         elapsed: float,
     ) -> dict[str, str]:

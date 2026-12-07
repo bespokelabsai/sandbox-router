@@ -678,6 +678,30 @@ class Sandbox:
             )
         return self._session.snapshot(kind)
 
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete a snapshot through this sandbox's own provider session.
+
+        One that is already gone is a success.  Only Tensorlake supports
+        this; other backends raise FeatureNotSupportedError.  It is the
+        session-side twin of ``SandboxClient.delete_snapshot``, for callers
+        that hold a sandbox but no client.
+        """
+        self._check_alive()
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            raise SandboxConfigurationError(
+                "delete_snapshot needs a snapshot id",
+                backend=self._config.backend,
+                op="delete_snapshot",
+            )
+        deleter = getattr(self._session, "delete_snapshot", None)
+        if deleter is None:
+            raise FeatureNotSupportedError(
+                f"Backend '{self._config.backend}' cannot delete snapshots",
+                backend=self._config.backend,
+                op="delete_snapshot",
+            )
+        deleter(snapshot_id)
+
     def suspend(self) -> None:
         """Pause the sandbox, keeping its memory and disk, until :meth:`wake`.
 

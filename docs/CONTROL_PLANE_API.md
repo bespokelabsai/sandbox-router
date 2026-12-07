@@ -30,7 +30,7 @@ opener, and HSTS protections.
 
 | Area | Read | Mutate |
 |---|---|---|
-| Sandboxes | `sandboxes:read` | `sandboxes:create`, `sandboxes:execute`, `sandboxes:terminate`, `sandboxes:network` |
+| Sandboxes | `sandboxes:read` | `sandboxes:create`, `sandboxes:execute`, `sandboxes:terminate`, `sandboxes:network`, `sandboxes:snapshot` |
 | Usage/cost | `usage:read` | — |
 | Policy | `policies:read` | `policies:write` |
 | Providers | `providers:read` | `providers:write`, `providers:reconcile` |
@@ -44,6 +44,8 @@ opener, and HSTS protections.
 terminate, and provider reconciliation only.
 Changing a running sandbox's network policy requires `sandboxes:network` or
 `*`; neither `sandboxes:execute` nor legacy `sandboxes:write` grants it.
+The same holds for exposing a port (`sandboxes:network`) and for taking a
+snapshot (`sandboxes:snapshot`).
 
 ## Endpoints
 
@@ -57,11 +59,20 @@ Changing a running sandbox's network policy requires `sandboxes:network` or
 | `POST /v1/api-keys` | `keys:write` | Issue a tenant key and reveal its secret once |
 | `DELETE /v1/api-keys/{key_id}` | `keys:write` | Revoke a tenant key by ID |
 | `POST /v1/sandboxes` | `sandboxes:create` | Policy-atomic, idempotent provider creation |
-| `GET /v1/sandboxes` | `sandboxes:read` | Tenant inventory |
+| `GET /v1/sandboxes` | `sandboxes:read` | Tenant inventory; optional repeated `label=key:value` filter |
+| `POST /v1/sandboxes/terminate` | `sandboxes:terminate` | Terminate every live sandbox matching a label selector |
 | `GET /v1/sandboxes/{id}` | `sandboxes:read` | Lifecycle record |
 | `GET /v1/sandboxes/{id}/detail` | `sandboxes:read` | Timeline, attempts, executions, cost, observations |
 | `PUT /v1/sandboxes/{id}/network` | `sandboxes:network` | Replace egress policy; returns updated lifecycle record |
 | `POST /v1/sandboxes/{id}/execute` | `sandboxes:execute` | Exactly one code or command request |
+| `GET /v1/sandboxes/{id}/files?path=` | `sandboxes:execute` | List a directory (default `/`) |
+| `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |
+| `PUT /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Write the raw request body to one file |
+| `POST /v1/sandboxes/{id}/snapshots` | `sandboxes:snapshot` | Save the sandbox's state; optional `kind` |
+| `GET /v1/snapshots` | `sandboxes:read` | Snapshots the organization took through this API |
+| `POST /v1/sandboxes/{id}/suspend` | `sandboxes:execute` | Pause the sandbox; returns the lifecycle record |
+| `POST /v1/sandboxes/{id}/wake` | `sandboxes:execute` | Start a suspended sandbox again |
+| `POST /v1/sandboxes/{id}/ports` | `sandboxes:network` | Expose a port; returns its URL and request headers |
 | `DELETE /v1/sandboxes/{id}` | `sandboxes:terminate` | Idempotent termination; optional revision `If-Match` |
 | `GET /v1/costs` | `usage:read` | Group by `sandbox`, `backend`, or `day` |
 | `GET/PUT /v1/policies/current` | policy scope | Tenant guardrails |
@@ -81,6 +92,59 @@ Creation and execution accept `Idempotency-Key`. Reusing a creation key with an
 identical request returns the same logical sandbox; changing the request returns
 `409`. Termination accepts a positive version in `If-Match` and rejects a stale
 revision with `409`, while an already completed termination remains idempotent.
+
+## Labels
+
+`POST /v1/sandboxes` accepts optional `labels`, an object of string keys and
+values the caller chooses to find its sandboxes again:
+
+```json
+{"backend": "daytona", "labels": {"team": "search", "run": "2026-01-14"}}
+```
+
+A sandbox carries at most 64 labels. A key is 1 to 63 letters, digits, `_`,
+`.`, `/` or `-`, and starts and ends with a letter or digit. A value is at most
+255 letters, digits, spaces or any of `_.:/@=+-`, and may be empty. Anything
+else returns `422` and creates nothing. Labels are opaque to the service: they
+are stored with the sandbox record, returned as `labels` by every sandbox
+response (`{}` when none were given), and are not sent to the provider, so
+every backend accepts them. They are part of the idempotent creation request
+and cannot be changed after creation.
+
+`GET /v1/sandboxes` accepts a repeatable `label=key:value` query parameter and
+returns only sandboxes that carry every given label, in any lifecycle state.
+The first `:` separates key from value. A filter without `:`, or two different
+values for one key, returns `422`.
+
+`POST /v1/sandboxes/terminate` terminates every sandbox of the caller's
+organization that carries all labels of a non-empty selector and is not already
+terminated:
+
+```json
+{"labels": {"run": "2026-01-14"}}
+```
+
+The response always has status `200` and reports each matched sandbox:
+
+```json
+{"items": [
+  {"id": "sbx_1", "outcome": "terminated", "status": "destroyed"},
+  {"id": "sbx_2", "outcome": "failed", "status": "failed",
+   "error": {"code": "connection", "op": "destroy", "...": "..."}}
+]}
+```
+
+`outcome` is `terminated`; `conflict` when the single delete would return `409`
+(for example a termination already in progress), with the sandbox left as it
+was; or `failed` when the provider call failed, with the same structured
+`error` and the same recorded uncertain termination as
+`DELETE /v1/sandboxes/{id}`. Each sandbox is terminated through that same path,
+one at a time, and one failure does not stop the others. Sandboxes that are
+already terminated are not matched, so repeating the call is safe and returns
+only the sandboxes that still needed work; a `failed` one is tried again. An
+empty or missing selector returns `422`. The call writes one
+`sandbox.terminate_by_labels` audit record and one `sandbox.terminate` record
+per matched sandbox. It does not accept `If-Match`.
 
 ## Idle timeout
 
@@ -109,6 +173,103 @@ unknown fields receive HTTP 422. Host callbacks (`external_functions` or
 `external_lookup`) are supported only through the local Monty SDK, never through
 HTTP. `RemoteSandbox.execute_code(..., external_functions=...)` rejects the
 argument before sending a request.
+
+## Files, snapshots, suspend and ports
+
+These routes run the matching SDK session operation on a running sandbox of
+the caller's organization. Every one of them, reads included, counts as
+[use of the sandbox](#idle-timeout) for its whole duration, records its
+runtime as a usage event exactly as an execution does, and writes an audit
+record (`sandbox.list_files`, `sandbox.read_file`, `sandbox.write_file`,
+`sandbox.snapshot`, `sandbox.suspend`, `sandbox.wake`, `sandbox.expose_port`).
+Audit records hold the route, never a file path or file content. A sandbox that
+is not running returns `409`; one whose runtime this server no longer holds
+behaves as it does for execute. None of these routes accepts an
+`Idempotency-Key`, and none is retried by the client.
+
+A backend that lacks an operation returns `422` with
+`detail.code="feature_not_supported"` and the operation in `detail.op`. Other
+provider failures, including a file that does not exist, keep the structured
+provider error (`502`, or `504` for a timeout); provider messages and paths are
+not echoed.
+
+**Files.** `path` is a required query parameter of 1 to 4096 characters
+(optional for a listing, where it defaults to `/`); relative paths resolve as
+they do in the SDK. A listing returns
+`{"items": [{"path": string, "is_dir": bool, "size": int|null}]}`. A read
+returns the file's bytes as `application/octet-stream`. A write takes the
+request body as the file's exact bytes, whatever its `Content-Type`, replaces
+the file, and returns `{"path": string, "size": int}`. Nothing is decoded or
+re-encoded, so binary content is safe in both directions.
+
+One request carries at most 16 MiB (16,777,216 bytes) of file content. The
+service buffers a file whole, so this bounds its memory per request; there is
+no other body limit on the sandboxes API to align with. A larger write is
+refused with `413` before any byte reaches the sandbox, whether or not
+`Content-Length` was sent, and a larger read returns `413` instead of a
+truncated file. Before a read the service lists the file's directory and
+refuses without fetching when the backend reports a size above the limit. On
+a backend that lists no size, or when a file grows between the listing and the
+read, the file is fetched first and then refused, so the limit is not a hard
+bound on the service's memory. Move larger data in
+pieces, or have the sandbox fetch or push it itself.
+
+**Snapshots.** The optional body is `{"kind": "filesystem"}` or
+`{"kind": "memory"}`; without it the backend takes its one kind or its default.
+A kind the backend cannot take on request is `feature_not_supported`, never a
+different kind of snapshot. The `201` response is the SDK's `SnapshotInfo`:
+`snapshot_id`, `backend`, `created_at`, `kind`, `state` and provider `details`
+(values under secret-looking keys are redacted). Create a sandbox from it by
+passing `snapshot_id` to `POST /v1/sandboxes` on the same backend.
+
+The service records each snapshot taken through this route with its
+organization, backend, source sandbox, kind and time, and
+`GET /v1/snapshots` returns the caller's own, newest first, as
+`{"items": [{"snapshot_id", "backend", "sandbox_id", "kind", "created_at"}]}`.
+`POST /v1/sandboxes` accepts a `snapshot_id` only when the caller's
+organization owns that snapshot on that backend. Another organization's
+snapshot, an ID the service never recorded, and a snapshot of a different
+backend all return `404` with `"snapshot not found"`, so the response does not
+reveal which IDs exist, and no sandbox is recorded or created. Ownership never
+moves: if a provider returns a snapshot ID already recorded for another
+organization, the snapshot request fails with `409`. If the provider made
+the snapshot but the service could not record it, the request fails with `502`
+and the snapshot ID in `detail.context.provider_resource_id`. Where the
+backend can delete snapshots (Tensorlake), the service deletes the unowned
+snapshot first and reports `detail.context.cleanup_status="deleted"` with
+`detail.outcome="failed"`: nothing is left behind and the request can be
+repeated. The service deletes only after confirming that no organization
+owns the snapshot; if the failed write turns out to have been stored, the
+request succeeds normally. Otherwise, or if the deletion fails,
+`cleanup_status` and `outcome` are `"unknown"`: the snapshot may or may not
+still exist. An operator should check the provider first, then record it for
+the organization or delete it.
+Records are kept after the source sandbox is terminated. The service does not
+bill snapshots and deletes none that it recorded.
+
+Snapshot IDs that predate this record, or were made outside the service, are
+refused by default. An operator can either record one for a single
+organization, or accept all unrecorded IDs for every organization; see
+[Snapshot ownership](CONTROL_PLANE_OPERATIONS.md#snapshot-ownership).
+
+**Suspend and wake.** Both return the sandbox record. Its `status` stays
+`running`: the service does not track suspension, so a suspended sandbox still
+counts against concurrency limits, accrues estimated cost at its creation rate,
+and is still destroyed by `timeout_secs` and by the idle timeout. Executing in a
+suspended sandbox fails with the provider's error.
+
+**Ports.** The body is `{"port": 1-65535}`, a JSON integer. The response is
+`{"port": int, "url": string, "headers": {...}}` with `Cache-Control: no-store`.
+Send `headers` with every request to `url` and treat them, and the URL, as
+secrets: where the provider authenticates the URL they carry an access token
+for that sandbox. The service returns only credentials scoped to the caller's
+own sandbox. A backend that authenticates exposed ports with the deployment's
+provider API key (Tensorlake) is refused with `feature_not_supported` before
+the provider is called, and so is any response whose headers include
+`Authorization`, `Proxy-Authorization`, `Cookie` or `X-API-Key`. The URL is
+whatever the provider reports: on Docker it addresses the server's own host,
+and on Kubernetes the pod IP inside the cluster network. Docker and Modal still
+need the port opened at creation, which the hosted API cannot request.
 
 ## Network policies
 

@@ -27,6 +27,7 @@ from bespokelabs.sandbox.exceptions import SandboxNotFoundError
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
+    RegionCandidate,
 )
 from bespokelabs.sandbox.jobs.models import (
     ConfiguredJobBinding,
@@ -39,6 +40,8 @@ from bespokelabs.sandbox.jobs.models import (
 from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.jobs.store import HostedJobRepository
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
+
+RACERS = 8
 
 
 class NativeBackend:
@@ -663,6 +666,8 @@ _SECRET = "projects/example-project/secrets/api-key/versions/latest"
         {"boot_disk_type": ""},
         {"install_gpu_drivers": True},
         {"block_project_ssh_keys": "yes"},
+        {"job_labels_on_instances": "no"},
+        {"boot_disk_fit_image": "no"},
         {"task_count": 0},
         {"task_count": True},
         {"task_count": "4"},
@@ -670,6 +675,10 @@ _SECRET = "projects/example-project/secrets/api-key/versions/latest"
         {"parallelism": 2},
         {"task_count": 4, "parallelism": 5},
         {"task_count": 4, "parallelism": 0},
+        {"retry_exit_codes": [50001]},
+        {"retry_exit_codes": [0], "max_retry_count": 1},
+        {"retry_exit_codes": "50001", "max_retry_count": 1},
+        {"retry_exit_codes": [[1]], "max_retry_count": 1},
     ],
 )
 def test_invalid_batch_options_fail_before_reservation(h, options):
@@ -697,6 +706,8 @@ def test_batch_options_reach_native_submit_with_server_routing(h):
         "install_gpu_drivers": True,
         "block_project_ssh_keys": True,
         "instance_labels": {"pool": "gpu"},
+        "max_retry_count": 1,
+        "retry_exit_codes": [50001, 50002],
     }
     spec = JobSpec("#!/bin/bash\necho hello\n", backend_options=dict(options))
     record = h.submit(spec)
@@ -747,7 +758,7 @@ def test_namespaced_schema_and_same_authority_database(h, tmp_path):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,)]
         versions = connection.execute(
             "SELECT * FROM schema_migrations"
         ).fetchall()
@@ -1181,8 +1192,11 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
         connection.execute(
             "ALTER TABLE hosted_jobs DROP COLUMN submit_deadline"
         )
+        connection.execute("DROP INDEX hosted_jobs_unfinished")
+        for column in ("region", "deadline", "checked_at"):
+            connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(
-            "DELETE FROM hosted_jobs_schema_migrations WHERE version=2"
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version>=2"
         )
         connection.execute(
             "UPDATE hosted_jobs SET phase='submitting', uid=NULL WHERE id=?",
@@ -1196,7 +1210,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,)]
 
 
 def test_update_rejects_a_change_key_that_is_not_a_column_name():
@@ -1330,3 +1344,595 @@ def test_malformed_task_summary_is_dropped_whole(h, summary):
     h.finish(record, JobState.FAILED)
     h.backend.jobs[record.resource_name].details["tasks"] = summary
     assert set(h.service.result(h.principal, record.id)) == _FIVE_KEYS
+
+
+class QuotaClient:
+    """SDK-free stand-in for the Compute regions client the probe reads."""
+
+    def __init__(self, free):
+        self.free = free
+        self.calls = []
+
+    def get(self, *, project, region):
+        self.calls.append((project, region))
+        free = self.free[region]
+        if isinstance(free, Exception):
+            raise free
+        return SimpleNamespace(
+            quotas=[
+                SimpleNamespace(metric=metric, limit=amount, usage=0)
+                for metric, amount in free.items()
+            ]
+        )
+
+
+_REGIONS = (
+    RegionCandidate(
+        "us-central1", subnetwork="regions/us-central1/subnetworks/jobs"
+    ),
+    RegionCandidate(
+        "us-east1",
+        network="global/networks/jobs",
+        subnetwork="regions/us-east1/subnetworks/jobs",
+    ),
+    RegionCandidate("us-west1"),
+)
+
+
+def regional(h, free, **adapter_options):
+    """Give the harness binding three candidate regions and a quota probe."""
+    h.quota = QuotaClient(free)
+    h.audits = []
+    options = {
+        "cancel_client_factory": lambda: h.cancel_rpc(),
+        "logging_client_factory": lambda: h.logging,
+        "regions": _REGIONS,
+        "region_quota": {"CPUS": 8},
+        "quota_client_factory": lambda: h.quota,
+        **adapter_options,
+    }
+    adapter = GcpBatchHostedAdapter(h.binding, lambda: h.backend, **options)
+    h.service = HostedJobService(
+        h.repository,
+        [replace(h.configured(), adapter_factory=lambda: adapter)],
+        clock=lambda: h.now,
+        observation_lease_secs=10,
+        audit=lambda organization_id, **event: h.audits.append(
+            (organization_id, event)
+        ),
+    )
+    return adapter
+
+
+def test_binding_places_a_job_in_the_first_region_with_quota_free(h):
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 4},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    spec = JobSpec(
+        "true", backend_options={"subnetwork": "regions/x/subnetworks/mine"}
+    )
+    record = h.submit(spec)
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"
+    assert "/locations/us-east1/jobs/" in record.resource_name
+    options = h.backend.runtime_spec.backend_options
+    assert options["region"] == "us-east1"
+    # The chosen region's network replaces the request's; nothing else moves.
+    assert options["network"] == "global/networks/jobs"
+    assert options["subnetwork"] == "regions/us-east1/subnetworks/jobs"
+    assert sorted(h.quota.calls) == [
+        ("example-project", region)
+        for region in ("us-central1", "us-east1", "us-west1")
+    ]
+    [(organization, event)] = h.audits
+    assert organization == h.org and event["action"] == "job.place"
+    assert event["outcome"] == "success" and event["resource_id"] == record.id
+    assert event["details"] == {
+        "region": "us-east1",
+        "probed": 3,
+        "unreadable": 0,
+        "has_capacity": True,
+    }
+    # Status, logs and cancel find the job from the row alone, and a replay
+    # neither probes nor dispatches again.
+    assert h.submit(spec).id == record.id
+    assert h.service.get(h.principal, record.id).region == "us-east1"
+    assert h.service.logs(h.principal, record.id) == "runtime output\n"
+    cancelled = h.service.cancel(h.principal, record.id)
+    assert cancelled.cancel_requested and h.backend.cancels == 1
+    assert h.backend.submits == 1 and len(h.quota.calls) == 3
+    assert len(h.audits) == 1
+
+
+def test_no_region_with_quota_free_queues_in_the_first_candidate(h):
+    regional(h, {region.region: {"CPUS": 1} for region in _REGIONS})
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-central1"
+    options = h.backend.runtime_spec.backend_options
+    assert options["subnetwork"] == "regions/us-central1/subnetworks/jobs"
+    assert "network" not in options
+    [(_, event)] = h.audits
+    assert event["outcome"] == "success"
+    assert event["details"]["has_capacity"] is False
+
+
+@pytest.mark.parametrize("broken", ["region", "client", "audit"])
+def test_quota_probe_failure_degrades_to_the_first_candidate(h, broken):
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-east1": RuntimeError("probe-detail"),
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    if broken == "client":
+        h.quota = SimpleNamespace(get=None)
+    if broken == "audit":
+        # A failing audit sink must not fail or repeat the dispatch either.
+        h.service._audit = lambda *args, **kwargs: 1 / 0
+    record = h.submit(
+        JobSpec(
+            "true", backend_options={"regions": ["us-central1", "us-east1"]}
+        )
+    )
+    assert record.phase is JobPhase.ACTIVE and record.region == "us-central1"
+    assert h.backend.submits == 1
+    if broken != "audit":
+        [(_, event)] = h.audits
+        assert event["outcome"] == "failure"
+        assert event["details"] == {
+            "region": "us-central1",
+            "probed": 2,
+            "unreadable": 2 if broken == "client" else 1,
+            "has_capacity": False,
+        }
+        assert "probe-detail" not in str(event)
+
+
+def test_request_narrows_candidates_and_never_widens_them(h):
+    regional(h, {region.region: {"CPUS": 64} for region in _REGIONS})
+    narrowed = JobSpec(
+        "true",
+        backend_options={
+            "regions": ["us-west1", "us-east1"],
+            "region_quota": {"CPUS": 16},
+        },
+    )
+    record = h.submit(narrowed)
+    assert record.region == "us-west1"
+    assert sorted(region for _, region in h.quota.calls) == [
+        "us-east1",
+        "us-west1",
+    ]
+    options = h.backend.runtime_spec.backend_options
+    assert "regions" not in options and "region_quota" not in options
+    # One requested region needs no probe at all.
+    pinned = h.submit(
+        JobSpec("true", backend_options={"regions": ["us-east1"]}),
+        key="pinned",
+    )
+    assert pinned.region == "us-east1" and len(h.quota.calls) == 2
+    for options in (
+        {"regions": ["us-east1", "europe-west1"]},
+        {"regions": ["europe-west1"]},
+        {"regions": []},
+        {"regions": "us-east1"},
+        {"regions": ["us-east1", "us-east1"]},
+        {"region_quota": {"CPUS": "many"}},
+        {"region_quota": {"CPUS": -1}},
+        {"region_quota": {"CPUS": 10**400}},
+        {"region_quota": {"CPUS": float("inf")}},
+        {"region_quota": ["CPUS"]},
+    ):
+        with pytest.raises(ValueError):
+            h.submit(JobSpec("true", backend_options=options), key="refused")
+    assert h.backend.submits == 2 and len(h.quota.calls) == 2
+
+
+def test_single_region_binding_records_no_region_and_probes_nothing(h):
+    record = h.submit(
+        JobSpec("true", backend_options={"regions": ["us-central1"]})
+    )
+    assert record.phase is JobPhase.ACTIVE and record.region is None
+    assert "/locations/us-central1/jobs/" in record.resource_name
+    assert "regions" not in h.backend.runtime_spec.backend_options
+    with pytest.raises(ValueError):
+        h.submit(
+            JobSpec("true", backend_options={"regions": ["us-east1"]}),
+            key="other-region",
+        )
+    assert h.backend.submits == 1
+
+
+def test_one_candidate_binding_applies_its_network_and_records_no_region(h):
+    regional(h, {}, regions=_REGIONS[:1])
+    record = h.submit(
+        JobSpec("true", backend_options={"region_quota": {"CPUS": 8}})
+    )
+    # No choice was made, so nothing is probed, recorded or audited.
+    assert record.phase is JobPhase.ACTIVE and record.region is None
+    assert h.quota.calls == [] and h.audits == []
+    options = h.backend.runtime_spec.backend_options
+    assert options["region"] == "us-central1"
+    assert options["subnetwork"] == "regions/us-central1/subnetworks/jobs"
+
+
+def test_region_is_fixed_by_the_dispatch_authorization(h):
+    adapter = regional(
+        h,
+        {
+            "us-central1": {"CPUS": 0},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    h.backend.submit_error = RuntimeError("Rejected")
+    record = h.submit()
+    # The one attempt named us-east1; later reads look there, never elsewhere.
+    assert record.phase is JobPhase.UNCERTAIN and record.region == "us-east1"
+    h.quota.free["us-central1"] = {"CPUS": 64}
+    h.backend.submit_error = None
+    assert h.submit().resource_name == record.resource_name
+    assert h.backend.submits == 1 and len(h.quota.calls) == 3
+    # A job recorded outside the binding's candidates fails closed.
+    with pytest.raises(OwnershipConflict):
+        adapter.observe(replace(record, region="europe-west1"))
+    single = GcpBatchHostedAdapter(h.binding, lambda: h.backend)
+    with pytest.raises(OwnershipConflict):
+        single.observe(record)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"regions": [RegionCandidate("us-east1")]},
+        {"regions": [_REGIONS[0], _REGIONS[0]]},
+        {"regions": ["us-central1"]},
+        {"regions": [RegionCandidate("us-central1", subnetwork="a b")]},
+        {"regions": [RegionCandidate("us-central1", network="")]},
+        {"region_quota": {"CPUS": 8}, "quota_client_factory": None},
+        {"region_quota": {"CPUS": True}},
+        {"region_quota": {"CPUS": float("nan")}},
+    ],
+)
+def test_invalid_region_configuration_is_rejected_at_construction(h, options):
+    with pytest.raises(ValueError):
+        regional(h, {}, **options)
+
+
+def sweeping(h, **options):
+    """Rebuild the harness service with an audit sink and service options."""
+    h.audits = []
+    h.service = HostedJobService(
+        h.repository,
+        [h.configured()],
+        clock=lambda: h.now,
+        observation_lease_secs=10,
+        audit=lambda organization_id, **event: h.audits.append(
+            (organization_id, event)
+        ),
+        **options,
+    )
+    return h.service
+
+
+def test_sweep_finishes_a_job_that_nobody_polls(h):
+    service = sweeping(h)
+    record = h.submit()
+    h.finish(record)
+    # Checked by its own submit a moment ago: not yet the sweeper's job.
+    assert service.sweep_once()["claimed"] == 0
+    h.now += 61
+    assert service.sweep_once() == {
+        "claimed": 1,
+        "terminal": 1,
+        "active": 0,
+        "uncertain": 0,
+        "submitting": 0,
+        "deadline_cancellations": 0,
+        "failed": 0,
+    }
+    stored = h.repository.get(h.org, record.id)
+    assert stored.phase is JobPhase.TERMINAL and stored.lease_token is None
+    assert stored.terminal_result["state"] == "succeeded"
+    # Terminal jobs are never claimed again, and nothing was dispatched twice.
+    h.now += 1000
+    assert service.sweep_once()["claimed"] == 0
+    assert h.backend.submits == 1 and h.audits == []
+
+
+def test_sweep_takes_the_longest_unchecked_jobs_up_to_its_limit(h):
+    service = sweeping(h)
+    records = []
+    for index in range(3):
+        records.append(h.submit(key=f"job-{index}"))
+        h.now += 10
+    h.now += 100
+    # A poll counts as a check: the first job goes to the back of the queue.
+    service.get(h.principal, records[0].id)
+    reads = h.backend.reads
+    assert service.sweep_once(limit=2)["claimed"] == 2
+    assert h.backend.reads == reads + 2
+    checked = [h.repository.get(h.org, r.id).checked_at for r in records]
+    assert checked == [h.now, h.now, h.now]
+    h.now += 30
+    assert service.sweep_once(stale_after_secs=20)["active"] == 3
+    # A live lease, such as a poll in flight, keeps the sweeper off a job.
+    h.now += 100
+    held = h.repository.claim_observation(
+        h.repository.get(h.org, records[1].id), h.now, 10
+    )
+    assert held is not None and service.sweep_once()["claimed"] == 2
+    for arguments in (
+        {"limit": 0},
+        {"limit": True},
+        {"limit": 1.5},
+        {"stale_after_secs": -1},
+        {"stale_after_secs": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            service.sweep_once(**arguments)
+
+
+def test_sweep_cancels_a_job_past_its_deadline_at_the_provider(h):
+    service = sweeping(h, job_lifetime=lambda spec: spec.timeout_secs + 300)
+    record = h.submit(JobSpec("sleep 1000", timeout_secs=600))
+    assert record.deadline == h.now + 900
+    h.now += 899
+    assert service.sweep_once()["deadline_cancellations"] == 0
+    assert h.backend.cancels == 0
+    h.now += 1
+    # Due at its deadline even though a caller polled it a moment ago.
+    service.get(h.principal, record.id)
+    swept = service.sweep_once()
+    assert swept["deadline_cancellations"] == 1 and swept["active"] == 1
+    assert h.backend.cancels == 1
+    stored = h.repository.get(h.org, record.id)
+    assert stored.cancel_requested and stored.lease_token is None
+    [(organization, event)] = h.audits
+    assert organization == h.org and event["action"] == "job.deadline"
+    assert event["resource_id"] == record.id and event["outcome"] == "success"
+    # The intent is requested once; the provider's cancellation then settles
+    # through ordinary sweeps.
+    assert service.sweep_once()["claimed"] == 0
+    h.finish(record, JobState.CANCELLED)
+    h.now += 61
+    swept = service.sweep_once()
+    assert swept["terminal"] == 1 and swept["deadline_cancellations"] == 0
+    assert h.backend.cancels == 1 and len(h.audits) == 1
+    assert h.repository.get(h.org, record.id).state == "cancelled"
+
+
+def test_sweep_settles_an_interrupted_submit_without_dispatching(h):
+    service = sweeping(h)
+    # Two processes died after authorizing dispatch. The provider accepted
+    # one job and never saw the other.
+    lost, accepted = [], []
+    for key, sink in (("lost", lost), ("accepted", accepted)):
+        with patch.object(h.repository, "start_dispatch", return_value=False):
+            reserved = h.submit(key=key)
+        assert h.repository.start_dispatch(reserved, h.now, 60)
+        sink.append(reserved)
+    h.backend.jobs[accepted[0].resource_name] = JobStatus(
+        accepted[0].resource_name,
+        JobState.RUNNING,
+        details={
+            "uid": "provider-incarnation",
+            "labels": {OWNERSHIP_LABEL: accepted[0].ownership_marker},
+        },
+    )
+    h.now += 61
+    swept = service.sweep_once()
+    assert swept["claimed"] == 2 and swept["failed"] == 0
+    assert (swept["active"], swept["uncertain"]) == (1, 1)
+    adopted = h.repository.get(h.org, accepted[0].id)
+    assert adopted.phase is JobPhase.ACTIVE
+    assert adopted.uid == "provider-incarnation"
+    missing = h.repository.get(h.org, lost[0].id)
+    assert missing.phase is JobPhase.UNCERTAIN
+    assert missing.error_code == "provider_missing"
+    # Never a second dispatch, and no invented terminal result.
+    assert h.backend.submits == 0 and missing.terminal_result is None
+    # A reserved job has no payload to run and is not the sweeper's.
+    with patch.object(h.repository, "start_dispatch", return_value=False):
+        h.submit(key="reserved")
+    h.now += 1000
+    assert service.sweep_once()["claimed"] == 2
+
+
+def test_sweep_isolates_a_failing_job_and_returns_its_lease(h):
+    service = sweeping(h)
+    first = h.submit(key="first")
+    h.now += 1
+    second = h.submit(key="second")
+    h.finish(second)
+    h.now += 100
+    refresh = service._refresh
+
+    def failing(principal, record, claimed=None):
+        if record.id == first.id:
+            raise RuntimeError("provider-detail")
+        return refresh(principal, record, claimed)
+
+    with patch.object(service, "_refresh", failing):
+        swept = service.sweep_once()
+    assert swept["claimed"] == 2 and swept["failed"] == 1
+    assert swept["terminal"] == 1
+    assert h.repository.get(h.org, first.id).lease_token is None
+    [(_, event)] = h.audits
+    assert event["action"] == "job.sweep" and event["outcome"] == "failure"
+    assert event["resource_id"] == first.id
+    assert event["details"] == {"error": "RuntimeError"}
+    # An audit sink that fails does not stop the pass either: the job due
+    # after the failing one is still observed.
+    service._audit = lambda *args, **kwargs: 1 / 0
+    h.now += 1
+    third = h.submit(key="third")
+    h.finish(third)
+    h.now += 100
+    with patch.object(service, "_refresh", failing):
+        swept = service.sweep_once()
+    assert (swept["claimed"], swept["failed"], swept["terminal"]) == (2, 1, 1)
+    assert h.repository.get(h.org, third.id).phase is JobPhase.TERMINAL
+
+
+def test_sweep_visits_each_due_job_once_per_pass(h):
+    service = sweeping(
+        h, job_lifetime=lambda spec: 50 if spec.command == "brief" else None
+    )
+    records = [h.submit(JobSpec("brief"), key="brief")]
+    records += [h.submit(key=f"job-{index}") for index in range(2)]
+    reads = h.backend.reads
+    h.now += 1
+    job_status = h.backend.job_status
+
+    def slow_status(job_id):
+        # Time passes during the pass, as it does with a real provider.
+        h.now += 1
+        return job_status(job_id)
+
+    h.backend.job_status = slow_status
+    claims = []
+    claim_stale = h.repository.claim_stale
+
+    def recording_claim(*arguments):
+        claimed = claim_stale(*arguments)
+        claims.append(claimed and claimed.id)
+        return claimed
+
+    # With no staleness asked for, every job is due at once, but none is
+    # due again in the pass that just observed it: the fourth claim finds
+    # nothing, rather than the first job a second time.
+    with patch.object(h.repository, "claim_stale", recording_claim):
+        swept = service.sweep_once(stale_after_secs=0, limit=50)
+    assert swept["claimed"] == 3 and swept["active"] == 3
+    assert h.backend.reads == reads + 3
+    assert sorted(claims[:3]) == sorted(r.id for r in records)
+    assert claims[3:] == [None]
+    # A deadline that cannot be acted on keeps its job due. The job fails
+    # once, the others still get their turn, and the pass ends.
+    h.now += 100
+    with patch.object(
+        h.repository, "request_cancel", side_effect=RuntimeError("down")
+    ):
+        swept = service.sweep_once(limit=50)
+    assert (swept["claimed"], swept["failed"], swept["active"]) == (3, 1, 2)
+    for record in records:
+        assert h.repository.get(h.org, record.id).lease_token is None
+
+
+@pytest.mark.parametrize("lifetime", [0, -5, float("inf"), "soon", None])
+def test_job_lifetime_policy_sets_the_deadline_or_refuses_dispatch(h, lifetime):
+    service = sweeping(h, job_lifetime=lambda spec: lifetime)
+    if lifetime is None:
+        assert h.submit().deadline is None and h.backend.submits == 1
+        return
+    with pytest.raises(ControlPlaneError):
+        h.submit()
+    # Still reserved: fixing the policy and replaying dispatches it once.
+    service._job_lifetime = lambda spec: 120
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE and record.deadline == h.now + 120
+    assert h.backend.submits == 1
+
+
+def test_sweeper_thread_sweeps_until_stopped(h):
+    service = sweeping(h)
+    record = h.submit()
+    h.finish(record)
+    h.now += 100
+    swept = threading.Event()
+    sweep_once = service.sweep_once
+
+    def sweep(**options):
+        try:
+            return sweep_once(**options)
+        finally:
+            swept.set()
+
+    with patch.object(service, "sweep_once", sweep):
+        service.start_sweeper(0.01, limit=5)
+        service.start_sweeper(0.01)
+        thread = service._sweeper
+        assert swept.wait(5)
+        service.stop_sweeper()
+    assert not thread.is_alive() and service._sweeper is None
+    assert h.repository.get(h.org, record.id).phase is JobPhase.TERMINAL
+    with pytest.raises(ValueError):
+        service.start_sweeper(0)
+
+
+def test_sweeper_starts_once_and_stops_between_jobs(h):
+    service = sweeping(h)
+    for index in range(3):
+        h.submit(key=f"job-{index}")
+    h.now += 100
+    passes = []
+    sweep_once = service.sweep_once
+    sweep = service._sweep
+
+    def stop_during_first_job(claimed, now, result):
+        # Shutdown arrives while the pass is on its first job.
+        service._sweeper_stop.set()
+        return sweep(claimed, now, result)
+
+    def record_pass(**options):
+        passes.append(sweep_once(**options))
+        return passes[-1]
+
+    barrier = threading.Barrier(RACERS)
+
+    def start():
+        barrier.wait()
+        service.start_sweeper(0.01)
+
+    with (
+        patch.object(service, "_sweep", stop_during_first_job),
+        patch.object(service, "sweep_once", record_pass),
+    ):
+        with ThreadPoolExecutor(max_workers=RACERS) as executor:
+            starts = [executor.submit(start) for _ in range(RACERS)]
+        # Every caller returns normally, whether or not it won the start.
+        for future in starts:
+            future.result()
+        thread = service._sweeper
+        thread.join(5)
+        sweepers = [
+            t for t in threading.enumerate() if t.name == "hosted-job-sweeper"
+        ]
+        service.stop_sweeper()
+    # Every caller raced to start it; one thread ran, and it left the other
+    # two jobs for a later pass instead of finishing its batch.
+    assert sweepers == [] and not thread.is_alive()
+    assert [p["claimed"] for p in passes] == [1]
+    # The same call from any other thread is not cut short.
+    assert sweep_once()["claimed"] == 2
+
+
+def test_a_placed_job_is_swept_in_the_region_it_was_dispatched_to(h):
+    regional(
+        h,
+        {
+            "us-central1": {"CPUS": 1},
+            "us-east1": {"CPUS": 64},
+            "us-west1": {"CPUS": 64},
+        },
+    )
+    h.service._job_lifetime = lambda spec: 120
+    record = h.submit()
+    # One dispatch authorization commits both the region and the deadline.
+    assert record.region == "us-east1" and record.deadline == h.now + 120
+    h.now += 120
+    swept = h.service.sweep_once()
+    assert swept["deadline_cancellations"] == 1 and swept["failed"] == 0
+    assert h.backend.cancels == 1 and len(h.quota.calls) == 3
+    h.finish(record, JobState.CANCELLED)
+    h.now += 61
+    assert h.service.sweep_once()["terminal"] == 1
+    stored = h.repository.get(h.org, record.id)
+    assert stored.state == "cancelled" and stored.region == "us-east1"

@@ -694,6 +694,11 @@ resumed by a new client. This entry contains environment values and must be
 protected like session state; it is not exposed as a listing label. Legacy
 sandboxes without it require explicit session state to recover custom settings.
 
+Sandboxes created through the hosted API have separate, service-side labels
+that work on every backend: `RemoteSandboxClient.create(labels=...)`,
+`list(labels=...)` and `terminate_by_labels(...)`. See
+[Labels](CONTROL_PLANE_API.md#labels).
+
 Tensorlake sandboxes have no labels or tags, and its SDK lists a whole project
 without a filter. The one caller-chosen value a sandbox carries is its name, so
 Tensorlake accepts exactly one label key, `name`, and matches it against the
@@ -1017,12 +1022,46 @@ client.submit_job(JobSpec(
   `projects/<project>/global/images/<image>`) and type (`pd-standard`,
   `pd-balanced`, `pd-ssd`, ...); `disk_mb` stays its size, and either works
   without it.
+- Batch rejects a job whose boot disk is smaller than its image. When a job
+  names both a Compute Engine `boot_disk_image`
+  (`projects/<project>/global/images/<image>` or `.../images/family/<family>`,
+  with or without the project) and a `disk_mb`, `submit_job` reads the image's
+  `diskSizeGb` and **raises a smaller disk to that minimum**; a disk that
+  already fits is not changed, and nothing is added on top. The size the job
+  was created with is in `JobStatus.details["boot_disk_gb"]`. The lookup needs
+  `compute.images.get` (or `compute.images.getFromFamily`) on the image's
+  project and is cached per process for an hour. If it fails, or the image is
+  one of Batch's own names such as `batch-debian`, the size is submitted as
+  requested and Batch decides. `boot_disk_fit_image=False` turns the lookup
+  off for callers that want the requested size or a rejection.
+- `max_retry_count` is how many times Batch retries a failed task (0 to 10
+  on Batch's side). On its own it retries **any** failure, including a
+  command that simply exits non-zero. `retry_exit_codes` narrows that to a
+  list of exit codes: the job gets one Batch lifecycle policy with action
+  `RETRY_TASK` on those codes, under which Batch retries a task that failed
+  with a listed code and fails the task immediately on any other. The codes
+  select *which* failures are retried and `max_retry_count` still bounds
+  *how many* retries a task gets, so the list is rejected unless
+  `max_retry_count` is at least 1. Batch reports its own infrastructure
+  failures as reserved exit codes, so `{"max_retry_count": 1,
+  "retry_exit_codes": [50001, 50002, 50003]}` reruns a task whose Spot VM
+  was preempted (50001), whose VM stopped reporting (50002) or rebooted
+  (50003), and not one whose command failed. The list holds 1 to 16 distinct
+  positive integers (`gcp_batch.MAX_RETRY_EXIT_CODES`). A retried task runs
+  the same command again from the start on a new attempt; each attempt gets
+  the full `timeout_secs`.
 - `install_gpu_drivers` defaults to whether `gpu` is set. `True` without `gpu`
   needs an accelerator-optimized `machine_type` (A2, A3, A4, G2 or G4), whose
   VMs carry their GPUs; `False` with `gpu` skips the install for an image that
   ships its own drivers.
 - `instance_labels` are added to the VMs only. `labels` still go on both the
   job and the VMs, so a key in both sets (after coercion) is rejected.
+- `job_labels_on_instances=False` keeps `labels` on the job alone: the VMs
+  then carry exactly `instance_labels` (none, if that is absent), and an
+  instance label may reuse a job label's key. Use it when VM labels feed
+  something that must not see every job label, such as a cost export keyed on
+  a fixed label set. The default, `True`, copies job labels to the VMs so
+  their cost is attributed like the job's.
 
 | `backend_options` key | Meaning |
 |---|---|
@@ -1036,12 +1075,15 @@ client.submit_job(JobSpec(
 | `runnable` | `container` (default) or `script`: run `command` as a script on the VM, with no `image` |
 | `secret_env_vars` | `{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`: environment variables Batch reads from Secret Manager |
 | `boot_disk_image`, `boot_disk_type` | Boot disk image and type, e.g. a custom VM image and `pd-balanced` |
+| `boot_disk_fit_image` | `False` submits `disk_mb` as given; by default a disk smaller than a Compute Engine `boot_disk_image` is raised to the image's minimum |
 | `install_gpu_drivers` | Whether Batch installs GPU drivers (default: whether `gpu` is set); `True` without `gpu` needs an accelerator-optimized `machine_type` |
 | `block_project_ssh_keys` | `True` keeps project-wide SSH keys off the VMs |
 | `instance_labels` | Labels for the VMs only, on top of `labels` |
+| `job_labels_on_instances` | `False` keeps `labels` off the VMs, which then carry exactly `instance_labels` (default `True`) |
 | `provisioning_model` | `STANDARD`, `SPOT`, `PREEMPTIBLE` or `FLEX_START` |
 | `allowed_locations` | e.g. `["zones/us-central1-a"]` |
-| `max_retry_count` | Task retries (default 0) |
+| `max_retry_count` | Task retries (default 0); every failure is retried unless `retry_exit_codes` is set |
+| `retry_exit_codes` | Exit codes worth retrying, e.g. `[50001]`; any other failure then fails the task at once. Needs `max_retry_count` of at least 1 |
 | `task_count` | Number of tasks, 1 (default) to 10,000; each gets its index in Batch's `BATCH_TASK_INDEX` |
 | `parallelism` | Most tasks running at once, 1 to `task_count` (at most 5,000); default: Batch's own |
 | `container_options` | Extra `docker run` options |
@@ -1111,6 +1153,9 @@ for snap in client.list_snapshots():
     print(snap.snapshot_id, snap.kind, snap.state, snap.created_at, snap.details)
 client.delete_snapshot(snap.snapshot_id)
 ```
+
+A live sandbox can delete a snapshot too, with its own session's credentials:
+`sb.delete_snapshot(snap.snapshot_id)`.
 
 The listing is the whole project's, in every state (`in_progress`,
 `local_ready`, `completed`, `failed`, ...), including snapshots this library

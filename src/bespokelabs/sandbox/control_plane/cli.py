@@ -58,8 +58,27 @@ def main() -> None:
         if allowed_backends_env
         else None
     )
-    store = SQLiteStore(database_path, key_pepper=pepper)
     provider_settings = _provider_settings_from_environment(os.environ)
+    database_url = os.environ.get("BESPOKE_CONTROL_PLANE_DATABASE_URL")
+    on_shutdown = None
+    if database_url:
+        # PostgreSQL: several instances may share this database.
+        try:
+            from psycopg_pool import ConnectionPool
+        except ImportError as exc:
+            raise SystemExit(
+                "Install PostgreSQL dependencies with: "
+                "pip install 'bespokelabs-sandbox[postgres]'"
+            ) from exc
+        from bespokelabs.sandbox.control_plane.store_postgres import (
+            PostgresStore,
+        )
+
+        pool = ConnectionPool(database_url, open=True)
+        on_shutdown = pool.close
+        store = PostgresStore(pool, key_pepper=pepper)
+    else:
+        store = SQLiteStore(database_path, key_pepper=pepper)
     control_plane = ControlPlane(
         store,
         customer_markup=Decimal(os.environ.get("BESPOKE_CUSTOMER_MARKUP", "1")),
@@ -74,9 +93,14 @@ def main() -> None:
         idle_timeout_secs=float(
             os.environ.get("BESPOKE_IDLE_TIMEOUT_SECS", "0")
         ),
+        allow_unrecorded_snapshots=os.environ.get(
+            "BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS", "0"
+        )
+        == "1",
     )
     app = create_app(
         control_plane,
+        on_shutdown=on_shutdown,
         admin_token=admin_token,
         session_cookie_secure=os.environ.get(
             "BESPOKE_SESSION_COOKIE_SECURE", "1"

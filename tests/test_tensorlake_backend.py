@@ -96,6 +96,48 @@ class TensorlakeSessionTests(unittest.TestCase):
             ],
         )
 
+    def test_session_deletes_a_snapshot_with_its_own_client(self) -> None:
+        client = mock.Mock()
+        session = TensorlakeSession(
+            client=client, sandbox=_FakeTensorlakeSandbox()
+        )
+        session.delete_snapshot("snap-1")
+        client.delete_snapshot.assert_called_once_with("snap-1")
+
+        # A transient failure is sent again, a bounded number of times.
+        client.delete_snapshot.reset_mock()
+        client.delete_snapshot.side_effect = [_ApiError(503), None]
+        with mock.patch("time.sleep") as slept:
+            session.delete_snapshot("snap-1")
+            self.assertEqual(client.delete_snapshot.call_count, 2)
+            client.delete_snapshot.side_effect = _ApiError(503)
+            with self.assertRaises(SandboxExecutionError):
+                session.delete_snapshot("snap-1")
+        self.assertEqual(
+            client.delete_snapshot.call_count,
+            2 + TensorlakeClient.retry_attempts,
+        )
+        self.assertTrue(slept.called)
+        # A client configured for no retries still makes the one call.
+        client.delete_snapshot.reset_mock(side_effect=True)
+        with mock.patch.object(TensorlakeClient, "retry_attempts", 0):
+            session.delete_snapshot("snap-1")
+        client.delete_snapshot.assert_called_once_with("snap-1")
+
+        # Already gone is a success; any other failure is reported.
+        client.delete_snapshot.side_effect = _ApiError(404)
+        session.delete_snapshot("snap-1")
+        client.delete_snapshot.side_effect = _ApiError(400)
+        with self.assertRaises(SandboxExecutionError) as caught:
+            session.delete_snapshot("snap-1")
+        self.assertEqual(caught.exception.op, "delete_snapshot")
+
+        old_sdk = TensorlakeSession(
+            client=object(), sandbox=_FakeTensorlakeSandbox()
+        )
+        with self.assertRaises(FeatureNotSupportedError):
+            old_sdk.delete_snapshot("snap-1")
+
     def test_session_state_preserves_workdir(self) -> None:
         session = TensorlakeSession(
             client=object(),

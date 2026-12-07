@@ -6,7 +6,7 @@ import csv
 import dataclasses
 import io
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -36,7 +36,15 @@ from bespokelabs.sandbox.common.http import (
     job_route_action,
     path_job_mutation_action,
 )
-from bespokelabs.sandbox.control_plane.errors import AuthenticationError
+from bespokelabs.sandbox.control_plane.errors import (
+    AuthenticationError,
+    FileTooLargeError,
+)
+from bespokelabs.sandbox.control_plane.labels import (
+    MAX_LABELS,
+    parse_label_selector,
+    validate_labels,
+)
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
@@ -48,6 +56,13 @@ from bespokelabs.sandbox.types import NetworkPolicy
 
 if TYPE_CHECKING:
     from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
+    from bespokelabs.sandbox.jobs.interfaces import JobRepository
+
+# Largest file one read or write request may carry. Files are buffered whole
+# in the service, so this bounds its memory per request.
+MAX_FILE_BYTES = 16 * 1024 * 1024
+_SandboxPath = Annotated[str, Query(min_length=1, max_length=4096)]
+_AUDITED_READS = frozenset({"sandbox.list_files", "sandbox.read_file"})
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _CSV_NUMERIC_COLUMNS = frozenset(
@@ -118,6 +133,23 @@ class SandboxCreate(BaseModel):
     workdir: str | None = None
     git_repo: str | None = None
     git_ref: str | None = None
+    labels: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def validate_sandbox_labels(self) -> SandboxCreate:
+        validate_labels(self.labels)
+        return self
+
+
+class LabelSelector(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    labels: dict[str, str] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_selector(self) -> LabelSelector:
+        validate_labels(self.labels)
+        return self
 
 
 class OrganizationPolicyUpdate(BaseModel):
@@ -173,6 +205,18 @@ class ExecuteRequest(BaseModel):
         return self
 
 
+class SnapshotCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    kind: Literal["filesystem", "memory"] | None = None
+
+
+class PortExpose(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    port: int = Field(ge=1, le=65535, strict=True)
+
+
 def _sandbox_response(record: SandboxRecord) -> dict[str, Any]:
     result = dataclasses.asdict(record)
     result.pop("organization_id")
@@ -221,6 +265,9 @@ def create_app(
     enable_local_dashboard_login: bool = False,
     session_ttl_seconds: int = 8 * 60 * 60,
     hosted_job_configuration: HostedJobConfiguration | None = None,
+    job_repository: JobRepository | None = None,
+    on_shutdown: Callable[[], None] | None = None,
+    max_file_bytes: int = MAX_FILE_BYTES,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -228,8 +275,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         control_plane.start_supervision()
-        yield
-        control_plane.close()
+        try:
+            yield
+        finally:
+            control_plane.close()
+            if on_shutdown is not None:
+                on_shutdown()
 
     app = FastAPI(
         title="Bespoke Sandbox Control Plane",
@@ -260,8 +311,25 @@ def create_app(
         names = {
             ("POST", "/v1/sandboxes"): "sandbox.create",
             ("DELETE", "/v1/sandboxes/{sandbox_id}"): "sandbox.terminate",
+            ("POST", "/v1/sandboxes/terminate"): "sandbox.terminate_by_labels",
             ("POST", "/v1/sandboxes/{sandbox_id}/execute"): "sandbox.execute",
             ("POST", "/v1/sandboxes/{sandbox_id}/attach"): "sandbox.attach",
+            ("GET", "/v1/sandboxes/{sandbox_id}/files"): "sandbox.list_files",
+            (
+                "GET",
+                "/v1/sandboxes/{sandbox_id}/files/content",
+            ): "sandbox.read_file",
+            (
+                "PUT",
+                "/v1/sandboxes/{sandbox_id}/files/content",
+            ): "sandbox.write_file",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/snapshots",
+            ): "sandbox.snapshot",
+            ("POST", "/v1/sandboxes/{sandbox_id}/suspend"): "sandbox.suspend",
+            ("POST", "/v1/sandboxes/{sandbox_id}/wake"): "sandbox.wake",
+            ("POST", "/v1/sandboxes/{sandbox_id}/ports"): "sandbox.expose_port",
             (
                 "PUT",
                 "/v1/sandboxes/{sandbox_id}/network",
@@ -351,6 +419,7 @@ def create_app(
                 request.method in {"POST", "PUT", "PATCH", "DELETE"}
                 or request.url.path.startswith("/v1/exports/")
                 or request.url.path.startswith("/v1/jobs")
+                or audit_action(request) in _AUDITED_READS
             )
             if principal is not None and should_audit and not is_login:
                 control_plane.record_audit(
@@ -394,7 +463,15 @@ def create_app(
         from bespokelabs.sandbox.jobs.api import install_job_routes
 
         install_job_routes(
-            app, control_plane.store, hosted_job_configuration, authenticate
+            app,
+            # A ready repository replaces the one built on a SQLite store.
+            control_plane.store if job_repository is None else None,
+            hosted_job_configuration,
+            authenticate,
+            repository=job_repository,
+            # Events that are not a request, such as a placement, go to the
+            # same audit trail whichever repository holds the jobs.
+            audit=control_plane.store.record_audit,
         )
 
     @app.get("/", include_in_schema=False)
@@ -743,7 +820,9 @@ def create_app(
         idempotency_key: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
-        values = body.model_dump(exclude={"backend"}, exclude_none=True)
+        values = body.model_dump(
+            exclude={"backend", "labels"}, exclude_none=True
+        )
         if body.network is not None:
             values["network"] = body.network.to_policy()
         return _sandbox_response(
@@ -752,18 +831,34 @@ def create_app(
                 body.backend,
                 values,
                 idempotency_key=idempotency_key,
+                labels=body.labels,
             )
         )
 
     @app.get("/v1/sandboxes")
     def list_sandboxes(
         authorization: Annotated[str | None, Header()] = None,
+        label: Annotated[list[str] | None, Query(max_length=MAX_LABELS)] = None,
     ) -> list[dict]:
         principal = authenticate(authorization, "sandboxes:read")
         return [
             _sandbox_response(item)
-            for item in control_plane.list_sandboxes(principal)
+            for item in control_plane.list_sandboxes(
+                principal, labels=parse_label_selector(label)
+            )
         ]
+
+    @app.post("/v1/sandboxes/terminate")
+    def terminate_sandboxes_by_labels(
+        body: LabelSelector,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:terminate")
+        return {
+            "items": control_plane.terminate_sandboxes_by_labels(
+                principal, body.labels
+            )
+        }
 
     @app.get("/v1/sandboxes/{sandbox_id}")
     def get_sandbox(
@@ -843,6 +938,117 @@ def create_app(
             command=body.command,
             args=body.args,
             request_id=idempotency_key,
+        )
+
+    def file_too_large() -> HTTPException:
+        return HTTPException(
+            413,
+            f"file exceeds the {max_file_bytes}-byte limit for one hosted "
+            "file request",
+        )
+
+    @app.get("/v1/sandboxes/{sandbox_id}/files")
+    def list_files(
+        sandbox_id: str,
+        path: _SandboxPath = "/",
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return {"items": control_plane.list_files(principal, sandbox_id, path)}
+
+    @app.get("/v1/sandboxes/{sandbox_id}/files/content")
+    def read_file(
+        sandbox_id: str,
+        path: _SandboxPath,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        principal = authenticate(authorization, "sandboxes:execute")
+        try:
+            content = control_plane.read_file(
+                principal, sandbox_id, path, max_bytes=max_file_bytes
+            )
+        except FileTooLargeError:
+            # Never a truncated file: the caller must fetch it another way.
+            raise file_too_large() from None
+        return Response(
+            content,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.put("/v1/sandboxes/{sandbox_id}/files/content")
+    async def write_file(
+        sandbox_id: str,
+        request: Request,
+        path: _SandboxPath,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        declared = request.headers.get("content-length", "")
+        if declared.isdigit() and int(declared) > max_file_bytes:
+            raise file_too_large()
+        data = bytearray()
+        async for chunk in request.stream():
+            if len(data) + len(chunk) > max_file_bytes:
+                raise file_too_large()
+            data.extend(chunk)
+        await run_in_threadpool(
+            control_plane.write_file, principal, sandbox_id, path, bytes(data)
+        )
+        return {"path": path, "size": len(data)}
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/snapshots",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def create_snapshot(
+        sandbox_id: str,
+        body: SnapshotCreate | None = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:snapshot")
+        return control_plane.snapshot_sandbox(
+            principal, sandbox_id, body.kind if body else None
+        )
+
+    @app.get("/v1/snapshots")
+    def list_snapshots(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:read")
+        return {"items": control_plane.list_snapshots(principal)}
+
+    @app.post("/v1/sandboxes/{sandbox_id}/suspend")
+    def suspend_sandbox(
+        sandbox_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return _sandbox_response(
+            control_plane.suspend_sandbox(principal, sandbox_id)
+        )
+
+    @app.post("/v1/sandboxes/{sandbox_id}/wake")
+    def wake_sandbox(
+        sandbox_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return _sandbox_response(
+            control_plane.wake_sandbox(principal, sandbox_id)
+        )
+
+    @app.post("/v1/sandboxes/{sandbox_id}/ports")
+    def expose_port(
+        sandbox_id: str,
+        body: PortExpose,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> JSONResponse:
+        principal = authenticate(authorization, "sandboxes:network")
+        # The headers can hold a per-port access token.
+        return JSONResponse(
+            control_plane.expose_port(principal, sandbox_id, body.port),
+            headers={"Cache-Control": "no-store"},
         )
 
     @app.post("/v1/sandboxes/{sandbox_id}/agent")
