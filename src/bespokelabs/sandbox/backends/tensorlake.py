@@ -909,6 +909,38 @@ class TensorlakeSession:
             )
         return result
 
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete a snapshot of this account; one already gone is a success."""
+        deleter = getattr(self._client, "delete_snapshot", None)
+        if not callable(deleter):
+            raise FeatureNotSupportedError(
+                "This Tensorlake SDK version has no delete_snapshot()",
+                backend="tensorlake",
+                op="delete_snapshot",
+            )
+        # A repeat cannot add a resource, so transient failures are resent
+        # with the client's default attempts and backoff.
+        attempts = max(1, int(TensorlakeClient.retry_attempts))
+        for attempt in range(attempts):
+            try:
+                deleter(snapshot_id)
+                return
+            except Exception as exc:
+                if _is_not_found(exc):
+                    return
+                if attempt == attempts - 1 or not _is_transient(exc):
+                    raise _tensorlake_error(
+                        exc,
+                        op="delete_snapshot",
+                        context={"snapshot_id": snapshot_id},
+                    ) from exc
+                time.sleep(
+                    min(
+                        TensorlakeClient.retry_backoff_max_secs,
+                        TensorlakeClient.retry_backoff_secs * (2**attempt),
+                    )
+                )
+
     def suspend(self) -> None:
         """Suspend the sandbox and wait until it is suspended.
 
