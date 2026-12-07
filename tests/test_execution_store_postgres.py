@@ -34,6 +34,21 @@ class Harness(PostgresHarness, sqlite_suite.Harness):
     def store(self):
         return PostgresStore(self.connections, key_pepper=self.pepper)
 
+    def usage_rows(self) -> list[dict]:
+        fields = (
+            "sandbox_id",
+            "request_id",
+            "quantity",
+            "provider_cost_usd",
+            "customer_cost_usd",
+        )
+        rows = self.rows(
+            "SELECT sandbox_id, request_id, quantity, provider_cost_usd, "
+            "customer_cost_usd FROM usage_events WHERE organization_id=%s",
+            (self.org,),
+        )
+        return [dict(zip(fields, row, strict=True)) for row in rows]
+
 
 def _harness(mode):
     dsn = os.environ.get(DSN_VARIABLE)
@@ -146,6 +161,36 @@ def test_one_request_sent_to_every_instance_runs_once(pg):
         ),
     )
     assert replays == [(started[0][0], {"stdout": "ok"})] * RACERS
+
+
+def test_simultaneous_samples_never_exceed_the_cap(pg):
+    sandbox = pg.create()
+    for index in range(240):
+        pg.records.record_resource_sample(
+            pg.org,
+            sandbox.id,
+            {"collected_at": sqlite_suite.at(index), "n": index},
+        )
+    stores = [pg.store() for _ in range(RACERS)]
+    for round_number in range(5):
+        _race(
+            RACERS,
+            lambda index, base=240 + round_number * RACERS: stores[
+                index
+            ].record_resource_sample(
+                pg.org,
+                sandbox.id,
+                {
+                    "collected_at": sqlite_suite.at(base + index),
+                    "n": base + index,
+                },
+            ),
+        )
+        assert pg.rows("SELECT count(*) FROM resource_samples") == [(240,)]
+    newest = {
+        item["n"] for item in pg.records.resource_samples(pg.org, sandbox.id)
+    }
+    assert newest == set(range(5 * RACERS, 240 + 5 * RACERS))
 
 
 def test_one_request_metered_by_every_instance_is_billed_once(pg):

@@ -25,6 +25,20 @@ class Harness(records_suite.Harness):
             {"operation": "execute", "code": code}
         )
 
+    def usage_rows(self) -> list[dict]:
+        """Return the organization's stored usage events."""
+        fields = (
+            "sandbox_id",
+            "request_id",
+            "quantity",
+            "provider_cost_usd",
+            "customer_cost_usd",
+        )
+        _, rows, _ = self.records.export_rows(
+            self.org, kind="usage", offset=0, limit=100
+        )
+        return [{field: row[field] for field in fields} for row in rows]
+
     def meter(self, store, sandbox_id, request_id, execution_id=None):
         return store.record_runtime_usage(
             organization_id=self.org,
@@ -189,6 +203,22 @@ def test_runtime_usage_is_metered_once_per_request(h):
     assert not h.meter(h.records, sandbox.id, "op-1")
     # Usage that cannot be attached to a sandbox is not recorded.
     assert not h.meter(h.records, "sbx_missing", "req-9")
+    assert sorted(h.usage_rows(), key=lambda row: row["request_id"]) == [
+        {
+            "sandbox_id": sandbox.id,
+            "request_id": "op-1",
+            "quantity": "1.5",
+            "provider_cost_usd": "0.002",
+            "customer_cost_usd": "0.003",
+        },
+        {
+            "sandbox_id": sandbox.id,
+            "request_id": "req-1",
+            "quantity": "1.5",
+            "provider_cost_usd": "0.002",
+            "customer_cost_usd": "0.003",
+        },
+    ]
 
 
 def test_resource_samples_are_bounded_and_tenant_scoped(h):
@@ -217,6 +247,9 @@ def test_resource_samples_are_bounded_and_tenant_scoped(h):
             h.org, running.id, {"collected_at": at(1), "cpu": float("nan")}
         )
 
+    assert h.records.resource_samples(h.other_org, foreign.id) == [
+        {"collected_at": at(7), "cpu": 7}
+    ]
     h.store().prune_resource_samples(at(240))
     assert [
         item["cpu"] for item in h.records.resource_samples(h.org, running.id)

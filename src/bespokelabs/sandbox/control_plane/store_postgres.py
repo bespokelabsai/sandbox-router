@@ -2139,6 +2139,15 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
     ) -> None:
         """Keep the latest 240 observations, excluding terminated sandboxes."""
         with transaction(self._connections) as cursor:
+            # One writer per sandbox at a time: two that trimmed from the
+            # same snapshot would each leave their own row over the cap.
+            key = hashlib.sha256(
+                f"samples\0{organization_id}\0{sandbox_id}".encode()
+            ).digest()[:8]
+            cursor.execute(
+                "SELECT pg_advisory_xact_lock(%s)",
+                (int.from_bytes(key, "big", signed=True),),
+            )
             cursor.execute(
                 """INSERT INTO resource_samples(
                        organization_id, sandbox_id, collected_at, sample_json)
