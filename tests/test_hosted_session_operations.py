@@ -9,6 +9,7 @@ from unittest import mock
 
 import pytest
 
+from bespokelabs.sandbox.control_plane.errors import ConflictError
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
@@ -453,6 +454,92 @@ def test_a_snapshot_that_cannot_be_recorded_is_named_in_the_error(hosted):
     assert client.get("/v1/snapshots", headers=auth(key)).json() == {
         "items": []
     }
+
+
+def test_an_unrecorded_snapshot_is_deleted_where_the_backend_can(hosted):
+    service, client, key, runtimes = hosted
+    sandbox_id = create(hosted)
+    runtime = runtimes[0]
+    runtime.delete_snapshot = mock.Mock()
+
+    def snapshot():
+        with mock.patch.object(
+            service.store, "record_snapshot", side_effect=RuntimeError("down")
+        ):
+            return client.post(
+                f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+            )
+
+    cleaned = snapshot()
+    assert cleaned.status_code == 502
+    detail = cleaned.json()["detail"]
+    assert detail["outcome"] == "failed"
+    assert detail["context"] == {
+        "provider_resource_id": "snap-1",
+        "cleanup_status": "deleted",
+    }
+    runtime.delete_snapshot.assert_called_once_with("snap-1")
+
+    # A deletion that fails leaves the outcome unknown, never "deleted".
+    runtime.delete_snapshot.side_effect = RuntimeError("provider: secret")
+    stranded = snapshot()
+    assert stranded.status_code == 502
+    assert stranded.json()["detail"]["outcome"] == "unknown"
+    assert stranded.json()["detail"]["context"]["cleanup_status"] == "unknown"
+    assert "secret" not in stranded.text
+
+    runtime.delete_snapshot.reset_mock(side_effect=True)
+    # A write that failed after it was stored: the snapshot is the caller's,
+    # so it is returned and not deleted.
+    real_record = service.store.record_snapshot
+
+    def record_then_fail(*args, **kwargs):
+        real_record(*args, **kwargs)
+        raise RuntimeError("connection lost after commit")
+
+    with mock.patch.object(service.store, "record_snapshot", record_then_fail):
+        committed = client.post(
+            f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+        )
+    assert committed.status_code == 201, committed.text
+    assert create_from(hosted, "snap-1").status_code == 201
+    # A store that cannot say who owns it: nothing is deleted on a guess.
+    with (
+        mock.patch.object(
+            service.store, "record_snapshot", side_effect=RuntimeError("down")
+        ),
+        mock.patch.object(
+            service.store, "snapshot_owner", side_effect=RuntimeError("down")
+        ),
+    ):
+        blind = client.post(
+            f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+        )
+    assert blind.status_code == 502
+    assert blind.json()["detail"]["outcome"] == "unknown"
+    assert blind.json()["detail"]["context"]["cleanup_status"] == "unknown"
+    runtime.delete_snapshot.assert_not_called()
+
+    # A snapshot that was recorded is never deleted by this path, and neither
+    # is one whose ID another organization owns.
+    assert (
+        client.post(
+            f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+        ).status_code
+        == 201
+    )
+    with mock.patch.object(
+        service.store,
+        "record_snapshot",
+        side_effect=ConflictError("snapshot is recorded elsewhere"),
+    ):
+        assert (
+            client.post(
+                f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+            ).status_code
+            == 409
+        )
+    runtime.delete_snapshot.assert_not_called()
 
 
 def test_a_snapshot_id_already_owned_elsewhere_is_never_reassigned(hosted):

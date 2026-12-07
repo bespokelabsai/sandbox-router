@@ -1189,21 +1189,55 @@ class ControlPlane:
         except ConflictError:
             raise
         except Exception:
-            # The provider snapshot exists but nobody owns it. Name it in the
-            # error, so it can be recorded or deleted instead of being lost.
+            # A failed write can still have committed. Only a snapshot the
+            # store confirms nobody owns is deleted; where the backend cannot,
+            # or the store cannot say, the error names it instead, so it can
+            # be recorded or deleted rather than lost.
+            try:
+                owner = self.store.snapshot_owner(
+                    record.backend, str(snapshot.snapshot_id)
+                )
+            except Exception:
+                owner, deleted = None, False
+            else:
+                deleted = owner is None and self._delete_unrecorded_snapshot(
+                    sandbox_id, str(snapshot.snapshot_id)
+                )
+            if owner == principal.organization_id:
+                # Recorded after all: the snapshot is the caller's.
+                result = asdict(snapshot)
+                result["details"] = redact_payload(result.get("details") or {})
+                return result
             raise SandboxExecutionError(
                 "Snapshot was created but its ownership was not recorded.",
                 backend=record.backend,
                 op="snapshot",
-                outcome=ErrorOutcome.UNKNOWN,
+                outcome=ErrorOutcome.FAILED
+                if deleted
+                else ErrorOutcome.UNKNOWN,
                 context={
                     "provider_resource_id": str(snapshot.snapshot_id),
-                    "cleanup_status": "unknown",
+                    "cleanup_status": "deleted" if deleted else "unknown",
                 },
             ) from None
         result = asdict(snapshot)
         result["details"] = redact_payload(result.get("details") or {})
         return result
+
+    def _delete_unrecorded_snapshot(
+        self, sandbox_id: str, snapshot_id: str
+    ) -> bool:
+        """Best-effort removal of a snapshot nobody owns; True when deleted."""
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        deleter = getattr(runtime, "delete_snapshot", None)
+        if deleter is None:
+            return False
+        try:
+            deleter(snapshot_id)
+        except Exception:
+            return False
+        return True
 
     def list_snapshots(self, principal: Principal) -> list[dict]:
         """List the snapshots this organization took through the service."""
