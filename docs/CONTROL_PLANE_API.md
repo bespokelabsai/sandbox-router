@@ -57,7 +57,8 @@ Changing a running sandbox's network policy requires `sandboxes:network` or
 | `POST /v1/api-keys` | `keys:write` | Issue a tenant key and reveal its secret once |
 | `DELETE /v1/api-keys/{key_id}` | `keys:write` | Revoke a tenant key by ID |
 | `POST /v1/sandboxes` | `sandboxes:create` | Policy-atomic, idempotent provider creation |
-| `GET /v1/sandboxes` | `sandboxes:read` | Tenant inventory |
+| `GET /v1/sandboxes` | `sandboxes:read` | Tenant inventory; optional repeated `label=key:value` filter |
+| `POST /v1/sandboxes/terminate` | `sandboxes:terminate` | Terminate every live sandbox matching a label selector |
 | `GET /v1/sandboxes/{id}` | `sandboxes:read` | Lifecycle record |
 | `GET /v1/sandboxes/{id}/detail` | `sandboxes:read` | Timeline, attempts, executions, cost, observations |
 | `PUT /v1/sandboxes/{id}/network` | `sandboxes:network` | Replace egress policy; returns updated lifecycle record |
@@ -81,6 +82,59 @@ Creation and execution accept `Idempotency-Key`. Reusing a creation key with an
 identical request returns the same logical sandbox; changing the request returns
 `409`. Termination accepts a positive version in `If-Match` and rejects a stale
 revision with `409`, while an already completed termination remains idempotent.
+
+## Labels
+
+`POST /v1/sandboxes` accepts optional `labels`, an object of string keys and
+values the caller chooses to find its sandboxes again:
+
+```json
+{"backend": "daytona", "labels": {"team": "search", "run": "2026-01-14"}}
+```
+
+A sandbox carries at most 64 labels. A key is 1 to 63 letters, digits, `_`,
+`.`, `/` or `-`, and starts and ends with a letter or digit. A value is at most
+255 letters, digits, spaces or any of `_.:/@=+-`, and may be empty. Anything
+else returns `422` and creates nothing. Labels are opaque to the service: they
+are stored with the sandbox record, returned as `labels` by every sandbox
+response (`{}` when none were given), and are not sent to the provider, so
+every backend accepts them. They are part of the idempotent creation request
+and cannot be changed after creation.
+
+`GET /v1/sandboxes` accepts a repeatable `label=key:value` query parameter and
+returns only sandboxes that carry every given label, in any lifecycle state.
+The first `:` separates key from value. A filter without `:`, or two different
+values for one key, returns `422`.
+
+`POST /v1/sandboxes/terminate` terminates every sandbox of the caller's
+organization that carries all labels of a non-empty selector and is not already
+terminated:
+
+```json
+{"labels": {"run": "2026-01-14"}}
+```
+
+The response always has status `200` and reports each matched sandbox:
+
+```json
+{"items": [
+  {"id": "sbx_1", "outcome": "terminated", "status": "destroyed"},
+  {"id": "sbx_2", "outcome": "failed", "status": "failed",
+   "error": {"code": "connection", "op": "destroy", "...": "..."}}
+]}
+```
+
+`outcome` is `terminated`; `conflict` when the single delete would return `409`
+(for example a termination already in progress), with the sandbox left as it
+was; or `failed` when the provider call failed, with the same structured
+`error` and the same recorded uncertain termination as
+`DELETE /v1/sandboxes/{id}`. Each sandbox is terminated through that same path,
+one at a time, and one failure does not stop the others. Sandboxes that are
+already terminated are not matched, so repeating the call is safe and returns
+only the sandboxes that still needed work; a `failed` one is tried again. An
+empty or missing selector returns `422`. The call writes one
+`sandbox.terminate_by_labels` audit record and one `sandbox.terminate` record
+per matched sandbox. It does not accept `If-Match`.
 
 ## Idle timeout
 

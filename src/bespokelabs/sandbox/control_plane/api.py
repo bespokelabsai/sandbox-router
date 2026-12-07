@@ -37,6 +37,11 @@ from bespokelabs.sandbox.common.http import (
     path_job_mutation_action,
 )
 from bespokelabs.sandbox.control_plane.errors import AuthenticationError
+from bespokelabs.sandbox.control_plane.labels import (
+    MAX_LABELS,
+    parse_label_selector,
+    validate_labels,
+)
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
@@ -118,6 +123,23 @@ class SandboxCreate(BaseModel):
     workdir: str | None = None
     git_repo: str | None = None
     git_ref: str | None = None
+    labels: dict[str, str] | None = None
+
+    @model_validator(mode="after")
+    def validate_sandbox_labels(self) -> SandboxCreate:
+        validate_labels(self.labels)
+        return self
+
+
+class LabelSelector(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    labels: dict[str, str] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def validate_selector(self) -> LabelSelector:
+        validate_labels(self.labels)
+        return self
 
 
 class OrganizationPolicyUpdate(BaseModel):
@@ -260,6 +282,7 @@ def create_app(
         names = {
             ("POST", "/v1/sandboxes"): "sandbox.create",
             ("DELETE", "/v1/sandboxes/{sandbox_id}"): "sandbox.terminate",
+            ("POST", "/v1/sandboxes/terminate"): "sandbox.terminate_by_labels",
             ("POST", "/v1/sandboxes/{sandbox_id}/execute"): "sandbox.execute",
             ("POST", "/v1/sandboxes/{sandbox_id}/attach"): "sandbox.attach",
             (
@@ -743,7 +766,9 @@ def create_app(
         idempotency_key: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
-        values = body.model_dump(exclude={"backend"}, exclude_none=True)
+        values = body.model_dump(
+            exclude={"backend", "labels"}, exclude_none=True
+        )
         if body.network is not None:
             values["network"] = body.network.to_policy()
         return _sandbox_response(
@@ -752,18 +777,34 @@ def create_app(
                 body.backend,
                 values,
                 idempotency_key=idempotency_key,
+                labels=body.labels,
             )
         )
 
     @app.get("/v1/sandboxes")
     def list_sandboxes(
         authorization: Annotated[str | None, Header()] = None,
+        label: Annotated[list[str] | None, Query(max_length=MAX_LABELS)] = None,
     ) -> list[dict]:
         principal = authenticate(authorization, "sandboxes:read")
         return [
             _sandbox_response(item)
-            for item in control_plane.list_sandboxes(principal)
+            for item in control_plane.list_sandboxes(
+                principal, labels=parse_label_selector(label)
+            )
         ]
+
+    @app.post("/v1/sandboxes/terminate")
+    def terminate_sandboxes_by_labels(
+        body: LabelSelector,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:terminate")
+        return {
+            "items": control_plane.terminate_sandboxes_by_labels(
+                principal, body.labels
+            )
+        }
 
     @app.get("/v1/sandboxes/{sandbox_id}")
     def get_sandbox(
