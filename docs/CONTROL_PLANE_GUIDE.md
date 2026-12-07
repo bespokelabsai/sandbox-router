@@ -270,9 +270,31 @@ HTTP time for provider creation. A client timeout does not cancel server work.
 
 The remote surface currently supports creation, inventory (`list` / `get`),
 code/command execution, `run_agent`, destruction, costs, and reconciliation.
+A remote handle also has the SDK's file, snapshot, suspend and port methods:
+
+```python
+sandbox.write_file("/work/input.bin", data)        # bytes or str, up to 16 MiB
+data = sandbox.read_file("/work/output.bin")       # bytes
+entries = sandbox.list_files("/work")              # list[FileInfo]
+sandbox.upload_file("in.bin", "/work/in.bin")      # local file -> sandbox
+sandbox.download_file("/work/out.bin", "out.bin")  # sandbox -> local file
+snapshot = sandbox.snapshot()                      # SnapshotInfo
+restored = client.create("tensorlake", snapshot_id=snapshot.snapshot_id)
+sandbox.suspend(); sandbox.wake()
+port = sandbox.expose_port(8080)                   # ExposedPort(url, headers)
+```
+
+`client.attach(sandbox_id)` returns a handle to an existing sandbox through
+`POST /v1/sandboxes/{id}/attach`, so it works only for backends the deployment
+has configured for [runtime attachment](RUNTIME_ATTACHMENTS.md). Backends
+without an operation raise `RemoteSandboxError` with
+`code="feature_not_supported"`; see
+[files, snapshots, suspend and ports](CONTROL_PLANE_API.md#files-snapshots-suspend-and-ports)
+for scopes, the file size limit, and which port credentials are returned.
+
 Hosted `run_agent` records model usage for the dashboard. The remote client does
-not expose the direct SDK's file transfers, `Manifest`, `backend_options`,
-`AgentSpec` bindings, structured `return_type`, snapshot creation, or session resume. See the
+not expose the direct SDK's directory transfers, `Manifest`, `backend_options`, `AgentSpec` bindings, structured
+`return_type`, or session resume from provider state. See the
 [API contract](CONTROL_PLANE_API.md) for the remaining HTTP endpoints.
 Cost amounts and durations arrive as decimal strings; `group_by` accepts
 `"sandbox"`, `"backend"`, or `"day"`.

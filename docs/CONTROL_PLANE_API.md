@@ -30,7 +30,7 @@ opener, and HSTS protections.
 
 | Area | Read | Mutate |
 |---|---|---|
-| Sandboxes | `sandboxes:read` | `sandboxes:create`, `sandboxes:execute`, `sandboxes:terminate`, `sandboxes:network` |
+| Sandboxes | `sandboxes:read` | `sandboxes:create`, `sandboxes:execute`, `sandboxes:terminate`, `sandboxes:network`, `sandboxes:snapshot` |
 | Usage/cost | `usage:read` | — |
 | Policy | `policies:read` | `policies:write` |
 | Providers | `providers:read` | `providers:write`, `providers:reconcile` |
@@ -44,6 +44,8 @@ opener, and HSTS protections.
 terminate, and provider reconciliation only.
 Changing a running sandbox's network policy requires `sandboxes:network` or
 `*`; neither `sandboxes:execute` nor legacy `sandboxes:write` grants it.
+The same holds for exposing a port (`sandboxes:network`) and for taking a
+snapshot (`sandboxes:snapshot`).
 
 ## Endpoints
 
@@ -62,6 +64,13 @@ Changing a running sandbox's network policy requires `sandboxes:network` or
 | `GET /v1/sandboxes/{id}/detail` | `sandboxes:read` | Timeline, attempts, executions, cost, observations |
 | `PUT /v1/sandboxes/{id}/network` | `sandboxes:network` | Replace egress policy; returns updated lifecycle record |
 | `POST /v1/sandboxes/{id}/execute` | `sandboxes:execute` | Exactly one code or command request |
+| `GET /v1/sandboxes/{id}/files?path=` | `sandboxes:execute` | List a directory (default `/`) |
+| `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |
+| `PUT /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Write the raw request body to one file |
+| `POST /v1/sandboxes/{id}/snapshots` | `sandboxes:snapshot` | Save the sandbox's state; optional `kind` |
+| `POST /v1/sandboxes/{id}/suspend` | `sandboxes:execute` | Pause the sandbox; returns the lifecycle record |
+| `POST /v1/sandboxes/{id}/wake` | `sandboxes:execute` | Start a suspended sandbox again |
+| `POST /v1/sandboxes/{id}/ports` | `sandboxes:network` | Expose a port; returns its URL and request headers |
 | `DELETE /v1/sandboxes/{id}` | `sandboxes:terminate` | Idempotent termination; optional revision `If-Match` |
 | `GET /v1/costs` | `usage:read` | Group by `sandbox`, `backend`, or `day` |
 | `GET/PUT /v1/policies/current` | policy scope | Tenant guardrails |
@@ -109,6 +118,73 @@ unknown fields receive HTTP 422. Host callbacks (`external_functions` or
 `external_lookup`) are supported only through the local Monty SDK, never through
 HTTP. `RemoteSandbox.execute_code(..., external_functions=...)` rejects the
 argument before sending a request.
+
+## Files, snapshots, suspend and ports
+
+These routes run the matching SDK session operation on a running sandbox of
+the caller's organization. Every one of them, reads included, counts as
+[use of the sandbox](#idle-timeout) for its whole duration, records its
+runtime as a usage event exactly as an execution does, and writes an audit
+record (`sandbox.list_files`, `sandbox.read_file`, `sandbox.write_file`,
+`sandbox.snapshot`, `sandbox.suspend`, `sandbox.wake`, `sandbox.expose_port`).
+Audit records hold the route, never a file path or file content. A sandbox that
+is not running returns `409`; one whose runtime this server no longer holds
+behaves as it does for execute. None of these routes accepts an
+`Idempotency-Key`, and none is retried by the client.
+
+A backend that lacks an operation returns `422` with
+`detail.code="feature_not_supported"` and the operation in `detail.op`. Other
+provider failures, including a file that does not exist, keep the structured
+provider error (`502`, or `504` for a timeout); provider messages and paths are
+not echoed.
+
+**Files.** `path` is a required query parameter of 1 to 4096 characters
+(optional for a listing, where it defaults to `/`); relative paths resolve as
+they do in the SDK. A listing returns
+`{"items": [{"path": string, "is_dir": bool, "size": int|null}]}`. A read
+returns the file's bytes as `application/octet-stream`. A write takes the
+request body as the file's exact bytes, whatever its `Content-Type`, replaces
+the file, and returns `{"path": string, "size": int}`. Nothing is decoded or
+re-encoded, so binary content is safe in both directions.
+
+One request carries at most 16 MiB (16,777,216 bytes) of file content. The
+service buffers a file whole, so this bounds its memory per request; there is
+no other body limit on the sandboxes API to align with. A larger write is
+refused with `413` before any byte reaches the sandbox, whether or not
+`Content-Length` was sent, and a larger read returns `413` instead of a
+truncated file (the service has still read the file from the provider). Move
+larger data in pieces, or have the sandbox fetch or push it itself.
+
+**Snapshots.** The optional body is `{"kind": "filesystem"}` or
+`{"kind": "memory"}`; without it the backend takes its one kind or its default.
+A kind the backend cannot take on request is `feature_not_supported`, never a
+different kind of snapshot. The `201` response is the SDK's `SnapshotInfo`:
+`snapshot_id`, `backend`, `created_at`, `kind`, `state` and provider `details`
+(values under secret-looking keys are redacted). Create a sandbox from it by
+passing `snapshot_id` to `POST /v1/sandboxes` on the same backend. The service
+does not record, list, bill or delete snapshots, and does not tie a
+`snapshot_id` to the organization that made it: creation accepts any snapshot
+the deployment's provider account can read. Treat snapshot IDs as secrets in
+a multi-tenant deployment.
+
+**Suspend and wake.** Both return the sandbox record. Its `status` stays
+`running`: the service does not track suspension, so a suspended sandbox still
+counts against concurrency limits, accrues estimated cost at its creation rate,
+and is still destroyed by `timeout_secs` and by the idle timeout. Executing in a
+suspended sandbox fails with the provider's error.
+
+**Ports.** The body is `{"port": 1-65535}`. The response is
+`{"port": int, "url": string, "headers": {...}}` with `Cache-Control: no-store`.
+Send `headers` with every request to `url` and treat them, and the URL, as
+secrets: where the provider authenticates the URL they carry an access token
+for that sandbox. The service returns only credentials scoped to the caller's
+own sandbox. A backend that authenticates exposed ports with the deployment's
+provider API key (Tensorlake) is refused with `feature_not_supported` before
+the provider is called, and so is any response whose headers include
+`Authorization`, `Proxy-Authorization`, `Cookie` or `X-API-Key`. The URL is
+whatever the provider reports: on Docker it addresses the server's own host,
+and on Kubernetes the pod IP inside the cluster network. Docker and Modal still
+need the port opened at creation, which the hosted API cannot request.
 
 ## Network policies
 
