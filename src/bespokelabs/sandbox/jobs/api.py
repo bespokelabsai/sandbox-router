@@ -98,6 +98,11 @@ class HostedJobConfiguration:
     submit_bindings: dict[str, int]
     hmac_secret: bytes = field(repr=False)
     admit: Callable[[Principal, JobBinding, JobSpec], bool] = field(repr=False)
+    #: Seconds after dispatch by which a job with this spec must be over, or
+    #: ``None`` for no deadline. The sweeper cancels a job that outlives it.
+    job_lifetime: Callable[[JobSpec], float | None] | None = field(
+        default=None, repr=False
+    )
 
     def __post_init__(self) -> None:
         if (
@@ -109,6 +114,7 @@ class HostedJobConfiguration:
             or not isinstance(self.hmac_secret, bytes)
             or len(self.hmac_secret) < 32
             or not callable(self.admit)
+            or not (self.job_lifetime is None or callable(self.job_lifetime))
         ):
             raise ValueError("Invalid hosted-job server configuration")
         bindings = tuple(self.bindings)
@@ -213,13 +219,18 @@ def install_job_routes(
     authenticate: Callable[[str | None, str], Principal],
     *,
     repository: JobRepository | None = None,
-) -> None:
+    audit: Callable[..., object] | None = None,
+) -> HostedJobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
 
     By default the repository is built on ``store``'s SQLite database. Pass a
     ready ``repository`` (and ``store=None``) to use another implementation; it
     must have been built with ``hosted_job_hmac(configuration.hmac_secret)`` on
     the database that owns the organizations ``authenticate`` resolves.
+    ``audit`` is the authority's ``record_audit`` for events that are not an
+    HTTP request, such as a sweep; it defaults to ``store``'s.
+
+    Returns the service behind the routes, so the host can run its sweeper.
     """
     if not isinstance(configuration, HostedJobConfiguration):
         raise ValueError("Explicit hosted-job server configuration is required")
@@ -235,7 +246,14 @@ def install_job_routes(
     admit = configuration.admit
     if repository is None:
         repository = HostedJobRepository(store.connect, hosted_job_hmac(secret))
-    service = HostedJobService(repository, bindings)
+    if audit is None and store is not None:
+        audit = store.record_audit
+    service = HostedJobService(
+        repository,
+        bindings,
+        audit=audit,
+        job_lifetime=configuration.job_lifetime,
+    )
 
     def invoke(operation: Callable):
         try:
@@ -347,3 +365,5 @@ def install_job_routes(
             request.headers.get("authorization"), "jobs:cancel"
         )
         return invoke(lambda: _job_response(service.cancel(principal, job_id)))
+
+    return service

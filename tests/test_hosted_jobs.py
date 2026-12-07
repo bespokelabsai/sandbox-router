@@ -747,7 +747,7 @@ def test_namespaced_schema_and_same_authority_database(h, tmp_path):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,)]
         versions = connection.execute(
             "SELECT * FROM schema_migrations"
         ).fetchall()
@@ -1181,8 +1181,11 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
         connection.execute(
             "ALTER TABLE hosted_jobs DROP COLUMN submit_deadline"
         )
+        connection.execute("DROP INDEX hosted_jobs_unfinished")
+        for column in ("deadline", "checked_at"):
+            connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(
-            "DELETE FROM hosted_jobs_schema_migrations WHERE version=2"
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version>=2"
         )
         connection.execute(
             "UPDATE hosted_jobs SET phase='submitting', uid=NULL WHERE id=?",
@@ -1196,7 +1199,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,)]
+        ).fetchall() == [(1,), (2,), (3,)]
 
 
 def test_update_rejects_a_change_key_that_is_not_a_column_name():
@@ -1330,3 +1333,214 @@ def test_malformed_task_summary_is_dropped_whole(h, summary):
     h.finish(record, JobState.FAILED)
     h.backend.jobs[record.resource_name].details["tasks"] = summary
     assert set(h.service.result(h.principal, record.id)) == _FIVE_KEYS
+
+
+def sweeping(h, **options):
+    """Rebuild the harness service with an audit sink and service options."""
+    h.audits = []
+    h.service = HostedJobService(
+        h.repository,
+        [h.configured()],
+        clock=lambda: h.now,
+        observation_lease_secs=10,
+        audit=lambda organization_id, **event: h.audits.append(
+            (organization_id, event)
+        ),
+        **options,
+    )
+    return h.service
+
+
+def test_sweep_finishes_a_job_that_nobody_polls(h):
+    service = sweeping(h)
+    record = h.submit()
+    h.finish(record)
+    # Checked by its own submit a moment ago: not yet the sweeper's job.
+    assert service.sweep_once()["claimed"] == 0
+    h.now += 61
+    assert service.sweep_once() == {
+        "claimed": 1,
+        "terminal": 1,
+        "active": 0,
+        "uncertain": 0,
+        "submitting": 0,
+        "deadline_cancellations": 0,
+        "failed": 0,
+    }
+    stored = h.repository.get(h.org, record.id)
+    assert stored.phase is JobPhase.TERMINAL and stored.lease_token is None
+    assert stored.terminal_result["state"] == "succeeded"
+    # Terminal jobs are never claimed again, and nothing was dispatched twice.
+    h.now += 1000
+    assert service.sweep_once()["claimed"] == 0
+    assert h.backend.submits == 1 and h.audits == []
+
+
+def test_sweep_takes_the_longest_unchecked_jobs_up_to_its_limit(h):
+    service = sweeping(h)
+    records = []
+    for index in range(3):
+        records.append(h.submit(key=f"job-{index}"))
+        h.now += 10
+    h.now += 100
+    # A poll counts as a check: the first job goes to the back of the queue.
+    service.get(h.principal, records[0].id)
+    reads = h.backend.reads
+    assert service.sweep_once(limit=2)["claimed"] == 2
+    assert h.backend.reads == reads + 2
+    checked = [h.repository.get(h.org, r.id).checked_at for r in records]
+    assert checked == [h.now, h.now, h.now]
+    h.now += 30
+    assert service.sweep_once(stale_after_secs=20)["active"] == 3
+    # A live lease, such as a poll in flight, keeps the sweeper off a job.
+    h.now += 100
+    held = h.repository.claim_observation(
+        h.repository.get(h.org, records[1].id), h.now, 10
+    )
+    assert held is not None and service.sweep_once()["claimed"] == 2
+    for arguments in (
+        {"limit": 0},
+        {"limit": True},
+        {"limit": 1.5},
+        {"stale_after_secs": -1},
+        {"stale_after_secs": float("inf")},
+    ):
+        with pytest.raises(ValueError):
+            service.sweep_once(**arguments)
+
+
+def test_sweep_cancels_a_job_past_its_deadline_at_the_provider(h):
+    service = sweeping(h, job_lifetime=lambda spec: spec.timeout_secs + 300)
+    record = h.submit(JobSpec("sleep 1000", timeout_secs=600))
+    assert record.deadline == h.now + 900
+    h.now += 899
+    assert service.sweep_once()["deadline_cancellations"] == 0
+    assert h.backend.cancels == 0
+    h.now += 1
+    # Due at its deadline even though a caller polled it a moment ago.
+    service.get(h.principal, record.id)
+    swept = service.sweep_once()
+    assert swept["deadline_cancellations"] == 1 and swept["active"] == 1
+    assert h.backend.cancels == 1
+    stored = h.repository.get(h.org, record.id)
+    assert stored.cancel_requested and stored.lease_token is None
+    [(organization, event)] = h.audits
+    assert organization == h.org and event["action"] == "job.deadline"
+    assert event["resource_id"] == record.id and event["outcome"] == "success"
+    # The intent is requested once; the provider's cancellation then settles
+    # through ordinary sweeps.
+    assert service.sweep_once()["claimed"] == 0
+    h.finish(record, JobState.CANCELLED)
+    h.now += 61
+    swept = service.sweep_once()
+    assert swept["terminal"] == 1 and swept["deadline_cancellations"] == 0
+    assert h.backend.cancels == 1 and len(h.audits) == 1
+    assert h.repository.get(h.org, record.id).state == "cancelled"
+
+
+def test_sweep_settles_an_interrupted_submit_without_dispatching(h):
+    service = sweeping(h)
+    # Two processes died after authorizing dispatch. The provider accepted
+    # one job and never saw the other.
+    lost, accepted = [], []
+    for key, sink in (("lost", lost), ("accepted", accepted)):
+        with patch.object(h.repository, "start_dispatch", return_value=False):
+            reserved = h.submit(key=key)
+        assert h.repository.start_dispatch(reserved, h.now, 60)
+        sink.append(reserved)
+    h.backend.jobs[accepted[0].resource_name] = JobStatus(
+        accepted[0].resource_name,
+        JobState.RUNNING,
+        details={
+            "uid": "provider-incarnation",
+            "labels": {OWNERSHIP_LABEL: accepted[0].ownership_marker},
+        },
+    )
+    h.now += 61
+    swept = service.sweep_once()
+    assert swept["claimed"] == 2 and swept["failed"] == 0
+    assert (swept["active"], swept["uncertain"]) == (1, 1)
+    adopted = h.repository.get(h.org, accepted[0].id)
+    assert adopted.phase is JobPhase.ACTIVE
+    assert adopted.uid == "provider-incarnation"
+    missing = h.repository.get(h.org, lost[0].id)
+    assert missing.phase is JobPhase.UNCERTAIN
+    assert missing.error_code == "provider_missing"
+    # Never a second dispatch, and no invented terminal result.
+    assert h.backend.submits == 0 and missing.terminal_result is None
+    # A reserved job has no payload to run and is not the sweeper's.
+    with patch.object(h.repository, "start_dispatch", return_value=False):
+        h.submit(key="reserved")
+    h.now += 1000
+    assert service.sweep_once()["claimed"] == 2
+
+
+def test_sweep_isolates_a_failing_job_and_returns_its_lease(h):
+    service = sweeping(h)
+    first = h.submit(key="first")
+    h.now += 1
+    second = h.submit(key="second")
+    h.finish(second)
+    h.now += 100
+    refresh = service._refresh
+
+    def failing(principal, record, claimed=None):
+        if record.id == first.id:
+            raise RuntimeError("provider-detail")
+        return refresh(principal, record, claimed)
+
+    with patch.object(service, "_refresh", failing):
+        swept = service.sweep_once()
+    assert swept["claimed"] == 2 and swept["failed"] == 1
+    assert swept["terminal"] == 1
+    assert h.repository.get(h.org, first.id).lease_token is None
+    [(_, event)] = h.audits
+    assert event["action"] == "job.sweep" and event["outcome"] == "failure"
+    assert event["resource_id"] == first.id
+    assert event["details"] == {"error": "RuntimeError"}
+    # An audit sink that fails does not stop the pass either.
+    service._audit = lambda *args, **kwargs: 1 / 0
+    h.now += 100
+    with patch.object(service, "_refresh", failing):
+        assert service.sweep_once()["failed"] == 1
+
+
+@pytest.mark.parametrize("lifetime", [0, -5, float("inf"), "soon", None])
+def test_job_lifetime_policy_sets_the_deadline_or_refuses_dispatch(h, lifetime):
+    service = sweeping(h, job_lifetime=lambda spec: lifetime)
+    if lifetime is None:
+        assert h.submit().deadline is None and h.backend.submits == 1
+        return
+    with pytest.raises(ControlPlaneError):
+        h.submit()
+    # Still reserved: fixing the policy and replaying dispatches it once.
+    service._job_lifetime = lambda spec: 120
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE and record.deadline == h.now + 120
+    assert h.backend.submits == 1
+
+
+def test_sweeper_thread_sweeps_until_stopped(h):
+    service = sweeping(h)
+    record = h.submit()
+    h.finish(record)
+    h.now += 100
+    swept = threading.Event()
+    sweep_once = service.sweep_once
+
+    def sweep(**options):
+        try:
+            return sweep_once(**options)
+        finally:
+            swept.set()
+
+    with patch.object(service, "sweep_once", sweep):
+        service.start_sweeper(0.01, limit=5)
+        service.start_sweeper(0.01)
+        thread = service._sweeper
+        assert swept.wait(5)
+        service.stop_sweeper()
+    assert not thread.is_alive() and service._sweeper is None
+    assert h.repository.get(h.org, record.id).phase is JobPhase.TERMINAL
+    with pytest.raises(ValueError):
+        service.start_sweeper(0)

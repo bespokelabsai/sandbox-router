@@ -383,7 +383,9 @@ replay may resume a **previously committed, authorized cancellation intent**.
 They cannot create fresh intent without `jobs:cancel`; they continue the durable
 operation already authorized by a canceller, even if that API key is no longer
 present. Hosts must document this behavior rather than promising that read-only
-scopes never trigger mutation RPCs. No background reconciler is included.
+scopes never trigger mutation RPCs. The optional sweeper resumes such intent
+as well, and creates intent of its own only for a job past a deadline the host
+configured.
 
 `HostedJob` separates durable orchestration `phase`, last verified provider
 `state`, and `confidence`. It is not a raw provider response and contains no
@@ -568,8 +570,9 @@ Cancellation intent commits before any cancellation RPC. A reserved job can be
 cancelled locally without dispatch. A submitted job is observed and its UID
 pinned before cancellation; a late submission acceptance triggers the pending
 intent when it is observed. If another observer currently holds a lease, the
-next authorized read/cancel/result operation resumes that intent. There is no
-second provider reaper or background redispatch mechanism in this module.
+next authorized read/cancel/result operation resumes that intent, and so does
+the optional sweeper. There is no background redispatch mechanism in this
+module.
 
 Only CancelJob is allowed: the hosted adapter never invokes DeleteJob, even
 when the SDK or service lacks CancelJob. Missing configuration, a missing SDK
@@ -598,7 +601,11 @@ against external name replacement is required, this public API is an exact
 blocker; a preflight check must not be represented as an atomic provider UID
 precondition. The module does not claim that stronger guarantee.
 
-Observation is demand-driven. Configure RPC timeouts appropriate to the lease
+Observation is demand-driven unless the host runs the sweeper
+(`HostedJobService.sweep_once`, described under
+[The sweeper](JOBS_SERVICE_DEPLOYMENT.md#the-sweeper)), which observes jobs
+nobody polled, enforces a host-configured job deadline by cancelling, and
+never dispatches. Configure RPC timeouts appropriate to the lease
 window; an overlong RPC loses its ability to publish a stale observation.
 Provider retention, log availability, task retries configured in the native
 spec, and application-level side effects remain provider/application concerns.

@@ -147,6 +147,11 @@ class HostedJob:
     lease_token: str | None = None
     lease_until: float | None = None
     submit_deadline: float | None = None
+    #: When the job must be over, if the host set a lifetime; the sweeper
+    #: cancels a job still running after it.
+    deadline: float | None = None
+    #: Last time an observation of the job was claimed or recorded.
+    checked_at: float | None = None
 
 
 @dataclass(frozen=True)

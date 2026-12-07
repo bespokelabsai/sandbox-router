@@ -598,3 +598,29 @@ def test_service_image_is_unprivileged_and_never_published():
     workflow = (ROOT / ".github/workflows/build-images.yml").read_text()
     assert workflow.count('. != "service"') == 2
     assert "images/service is not published" in workflow
+
+
+def test_app_sweeper_finishes_a_job_without_a_poll(h):
+    from fastapi.testclient import TestClient
+
+    app = h.new_app(sweep_interval_secs=0.01, sweep_stale_after_secs=0)
+    service = app.state.hosted_jobs
+    assert service._sweeper is None
+    with TestClient(app) as client:
+        thread = service._sweeper
+        assert thread.is_alive() and thread.daemon
+        job = h.post(client=client).json()
+        record = h.repository.get(h.org, job["id"])
+        h.finish(record)
+        for _ in range(500):
+            if h.repository.get(h.org, job["id"]).phase.value == "terminal":
+                break
+            thread.join(0.01)
+        assert h.repository.get(h.org, job["id"]).phase.value == "terminal"
+    # Shutdown stops the thread before the host closes its stores.
+    assert not thread.is_alive() and service._sweeper is None
+    # Off by default: the service is still there for a host-run sweep.
+    idle = h.new_app()
+    with TestClient(idle):
+        assert idle.state.hosted_jobs._sweeper is None
+    assert idle.state.hosted_jobs.sweep_once(limit=1)["claimed"] == 0

@@ -59,9 +59,26 @@ _SCHEMA = (
         lease_token TEXT,
         lease_until REAL,
         submit_deadline REAL,
+        deadline REAL,
+        checked_at REAL,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
     )""",
+)
+# The sweeper's scan stays proportional to unfinished jobs, not to history.
+_SWEEP_INDEX = (
+    "CREATE INDEX IF NOT EXISTS hosted_jobs_unfinished "
+    "ON hosted_jobs(checked_at) "
+    "WHERE phase IN ('submitting','uncertain','active')"
+)
+# One due job, oldest check first. Parameters: now, stale_before, now.
+STALE_JOB = (
+    "SELECT id FROM hosted_jobs "
+    "WHERE phase IN ('submitting','uncertain','active') "
+    "AND (lease_until IS NULL OR lease_until <= {0}) "
+    "AND (COALESCE(checked_at, 0) <= {0} "
+    "OR (deadline <= {0} AND cancel_requested = 0)) "
+    "ORDER BY COALESCE(checked_at, 0), id LIMIT 1"
 )
 
 
@@ -131,10 +148,16 @@ class HostedJobRepositoryBase:
             lease_token=row["lease_token"],
             lease_until=row["lease_until"],
             submit_deadline=row["submit_deadline"],
+            deadline=row["deadline"],
+            checked_at=row["checked_at"],
         )
 
     def start_dispatch(
-        self, record: HostedJob, now: float, duration: float
+        self,
+        record: HostedJob,
+        now: float,
+        duration: float,
+        deadline: float | None = None,
     ) -> bool:
         if record.phase is not JobPhase.RESERVED or record.cancel_requested:
             return False
@@ -143,6 +166,10 @@ class HostedJobRepositoryBase:
             {
                 "phase": JobPhase.SUBMITTING.value,
                 "submit_deadline": now + duration,
+                "deadline": deadline,
+                # The dispatching request watches the job first; the sweeper
+                # takes over once nothing has checked it for a while.
+                "checked_at": now,
             },
         )
 
@@ -177,7 +204,12 @@ class HostedJobRepositoryBase:
             return None
         token = uuid.uuid4().hex
         if not self._update(
-            record, {"lease_token": token, "lease_until": now + duration}
+            record,
+            {
+                "lease_token": token,
+                "lease_until": now + duration,
+                "checked_at": now,
+            },
         ):
             return None
         claimed = self.get(record.organization_id, record.id)
@@ -290,6 +322,15 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (2, CURRENT_TIMESTAMP)"
             )
+            for column in ("deadline", "checked_at"):
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE hosted_jobs ADD COLUMN {column} REAL"
+                    )
+            connection.execute(_SWEEP_INDEX)
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (3, CURRENT_TIMESTAMP)"
+            )
 
     @contextmanager
     def _transaction(
@@ -367,6 +408,28 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 "SELECT * FROM hosted_jobs WHERE id=?", (job_id,)
             ).fetchone()
             return self._decode(row)
+
+    def claim_stale(
+        self, now: float, stale_before: float, duration: float
+    ) -> HostedJob | None:
+        # BEGIN IMMEDIATE admits one writer, so two sweepers cannot both read
+        # the same row as unleased before one of them leases it.
+        with self._transaction() as connection:
+            row = connection.execute(
+                STALE_JOB.format("?"), (now, stale_before, now)
+            ).fetchone()
+            if row is None:
+                return None
+            connection.execute(
+                "UPDATE hosted_jobs SET lease_token=?, lease_until=?, "
+                "checked_at=?, version=version+1 WHERE id=?",
+                (uuid.uuid4().hex, now + duration, now, row["id"]),
+            )
+            return self._decode(
+                connection.execute(
+                    "SELECT * FROM hosted_jobs WHERE id=?", (row["id"],)
+                ).fetchone()
+            )
 
     def _update(self, record: HostedJob, changes: dict) -> bool:
         """Every mutable write fences version, lease, UID and full binding.

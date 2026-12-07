@@ -1,8 +1,9 @@
 """Jobs-only HTTP application: the hosted-job routes and nothing else.
 
 The app holds no state of its own, so several instances can serve one
-database. It builds no sandbox control plane, mounts no dashboard, exposes no
-organization or key administration, and starts no background thread. The host
+database. It builds no sandbox control plane, mounts no dashboard, and exposes
+no organization or key administration. Its only background thread is the
+job sweeper, and only when the host sets ``sweep_interval_secs``. The host
 supplies the stores and the hosted-job configuration as Python objects;
 nothing here is read from the environment.
 """
@@ -47,6 +48,9 @@ def create_job_app(
     readiness_check: Callable[[], None] | None = None,
     readiness_timeout_secs: float = 5.0,
     on_shutdown: Callable[[], None] | None = None,
+    sweep_interval_secs: float = 0,
+    sweep_stale_after_secs: float = 60,
+    sweep_limit: int = 100,
 ) -> FastAPI:
     """Create the hosted-jobs API over caller-owned stores.
 
@@ -56,15 +60,31 @@ def create_job_app(
     check still running after ``readiness_timeout_secs`` counts as not ready.
     ``on_shutdown`` runs once at server shutdown, for example to close a
     connection pool the host opened.
+
+    A positive ``sweep_interval_secs`` runs ``HostedJobService.sweep_once``
+    that often while the server is up, with ``sweep_stale_after_secs`` and
+    ``sweep_limit`` as its arguments. Every instance may sweep. The service
+    is also ``app.state.hosted_jobs``, for a host that sweeps on its own
+    schedule instead.
     """
     if not isinstance(configuration, HostedJobConfiguration):
         raise ValueError("Explicit hosted-job server configuration is required")
 
     @asynccontextmanager
-    async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        service = app.state.hosted_jobs
+        if sweep_interval_secs > 0:
+            service.start_sweeper(
+                sweep_interval_secs,
+                stale_after_secs=sweep_stale_after_secs,
+                limit=sweep_limit,
+            )
         try:
             yield
         finally:
+            # A stopping sweeper may be mid-pass; it must be done with the
+            # stores before the host closes them.
+            await run_in_threadpool(service.stop_sweeper)
             if on_shutdown is not None:
                 on_shutdown()
 
@@ -125,8 +145,13 @@ def create_job_app(
             raise AuthorizationError(f"API key requires scope: {scope}")
         return principal
 
-    install_job_routes(
-        app, None, configuration, authenticate, repository=repository
+    app.state.hosted_jobs = install_job_routes(
+        app,
+        None,
+        configuration,
+        authenticate,
+        repository=repository,
+        audit=authority.record_audit,
     )
 
     @app.get("/healthz")
