@@ -426,7 +426,8 @@ def test_a_snapshot_that_cannot_be_recorded_is_named_in_the_error(hosted):
         "cleanup_status": "unknown",
     }
     assert "secret-detail" not in response.text
-    # A store that fails on every call after the snapshot still names it.
+    # Guard the ordering: any store read made after the provider snapshot
+    # would fail here and turn this into a 500 without the snapshot ID.
     real_get = service.store.get_sandbox
     runtime = hosted[3][0]
     runtime.calls.clear()
