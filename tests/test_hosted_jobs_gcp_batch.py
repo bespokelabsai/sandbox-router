@@ -11,6 +11,7 @@ from bespokelabs.sandbox.control_plane.errors import ControlPlaneError
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
+    RegionCandidate,
 )
 from bespokelabs.sandbox.jobs.models import (
     MAX_LOG_BYTES,
@@ -93,8 +94,8 @@ def test_real_public_client_receives_reserved_name_and_reports_actual_ownership(
 
 def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
     h, rpc, jobs = sdk_harness
-    # Only the last candidate has the quota free, so nothing but the probe's
-    # answer can lead there.
+    # The first candidate with the quota free is neither first, second nor
+    # last, so nothing but the probe's answer can lead there.
     central, east, west = _REGIONS
     regional(
         h,
@@ -102,8 +103,9 @@ def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
             "us-central1": {"CPUS": 1},
             "us-west1": {"CPUS": 1},
             "us-east1": {"CPUS": 64},
+            "us-south1": {"CPUS": 64},
         },
-        regions=(central, west, east),
+        regions=(central, west, east, RegionCandidate("us-south1")),
     )
     record = h.submit()
     assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"

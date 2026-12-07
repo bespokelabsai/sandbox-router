@@ -1125,10 +1125,19 @@ def test_chosen_region_is_returned_and_the_choice_is_audited(h):
     assert retried.status_code == 202 and h.backend.submits == 2
     assert retried.json()["region"] == "us-central1"
     with h.store.connect() as connection:
-        audit, _ = connection.execute(
+        audit, second = connection.execute(
             "SELECT * FROM audit_log WHERE action='job.place' "
             "ORDER BY created_at"
         ).fetchall()
+    # The retry chose among all three candidates; one could not be read.
+    assert second["resource_id"] == retried.json()["id"]
+    assert second["outcome"] == "failure"
+    assert json.loads(second["details_json"]) == {
+        "region": "us-central1",
+        "probed": 3,
+        "unreadable": 1,
+        "has_capacity": True,
+    }
     assert audit["organization_id"] == h.org
     assert audit["outcome"] == "failure" and audit["resource_id"] == job["id"]
     assert json.loads(audit["details_json"]) == {
