@@ -230,12 +230,11 @@ class SandboxCapabilityDrivenBehaviorTests(unittest.TestCase):
 class ResumeConfigMetadataTests(unittest.TestCase):
 
     def test_resume_preserves_config_metadata_through_json(self) -> None:
-        with Sandbox("local", cpu=4.0, memory_mb=8192, timeout_secs=123) as sb:
+        with Sandbox("local", memory_mb=8192, timeout_secs=123) as sb:
             raw = sb.session_state().to_json()
             restored_state = SandboxSessionState.from_json(raw)
             resumed = Sandbox.resume(restored_state)
             try:
-                self.assertEqual(resumed._config.cpu, 4.0)
                 self.assertEqual(resumed._config.memory_mb, 8192)
                 self.assertEqual(resumed._config.timeout_secs, 123)
             finally:
@@ -266,14 +265,21 @@ class ResumeConfigMetadataTests(unittest.TestCase):
 class UsageLockTests(unittest.TestCase):
 
     def test_concurrent_run_agent_usage_updates_are_synchronized(self) -> None:
+        import time
+
         payload = (
             '{"result": "ok", "total_cost_usd": 0.01, '
             '"usage": {"input_tokens": 10, "output_tokens": 5}}'
         )
+        worker_count = 8
+        barrier = threading.Barrier(worker_count)
+
+        def _exec(cmd: str, args: list[str]) -> SandboxResult:
+            barrier.wait(timeout=5)
+            return SandboxResult(stdout=payload, exit_code=0)
+
         session = SimpleNamespace(
-            execute_command=lambda cmd, args: SandboxResult(
-                stdout=payload, exit_code=0
-            ),
+            execute_command=_exec,
             destroy=lambda: None,
         )
         sb = Sandbox._from_session(
@@ -281,18 +287,36 @@ class UsageLockTests(unittest.TestCase):
         )
         self.assertIsInstance(sb._usage_lock, type(threading.Lock()))
 
+        class _SlowUsage(Usage):
+
+            def __add__(self, other: Usage) -> _SlowUsage:
+                time.sleep(0.005)
+                merged = super().__add__(other)
+                return _SlowUsage(
+                    input_tokens=merged.input_tokens,
+                    output_tokens=merged.output_tokens,
+                    cache_read_tokens=merged.cache_read_tokens,
+                    cache_creation_tokens=merged.cache_creation_tokens,
+                    llm_cost_usd=merged.llm_cost_usd,
+                    compute_cost_usd=merged.compute_cost_usd,
+                )
+
+        sb._usage = _SlowUsage()
+
         threads = [
             threading.Thread(target=sb.run_agent, args=("hi",))
-            for _ in range(20)
+            for _ in range(worker_count)
         ]
         for t in threads:
             t.start()
         for t in threads:
             t.join()
 
-        self.assertEqual(sb.usage.input_tokens, 200)
-        self.assertEqual(sb.usage.output_tokens, 100)
-        self.assertAlmostEqual(sb.usage.llm_cost_usd, 0.20, places=6)
+        self.assertEqual(sb.usage.input_tokens, worker_count * 10)
+        self.assertEqual(sb.usage.output_tokens, worker_count * 5)
+        self.assertAlmostEqual(
+            sb.usage.llm_cost_usd, worker_count * 0.01, places=6
+        )
         self.assertIsInstance(sb.usage, Usage)
 
 

@@ -104,7 +104,11 @@ def _classify_runpod_error(
             "quota",
             "insufficient funds",
             "spending limit",
-            "balance",
+            "insufficient balance",
+            "low balance",
+            "account balance",
+            "zero balance",
+            "negative balance",
         )
     ):
         return SandboxQuotaError(default_msg, **common)

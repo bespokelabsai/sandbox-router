@@ -186,7 +186,7 @@ class BackendErrorClassificationTests(unittest.TestCase):
                 err = _classify_e2b_error(
                     exc, op="create", default_msg=f"e2b: {exc}"
                 )
-                self.assertIsInstance(err, expected)
+                self.assertIs(type(err), expected)
                 self.assertEqual(err.backend, "e2b")
                 self.assertEqual(err.op, "create")
 
@@ -203,10 +203,18 @@ class BackendErrorClassificationTests(unittest.TestCase):
 
         cases = [
             (AuthError("bad token"), SandboxAuthenticationError),
+            (
+                RuntimeError("insufficient permissions for workspace"),
+                SandboxAuthenticationError,
+            ),
             (NotFoundError("sbx-1"), SandboxNotFoundError),
             (RateLimitError("slow down"), SandboxRateLimitError),
             (QuotaExceededError("limit"), SandboxQuotaError),
             (ResourceExhaustedError("no H100"), SandboxCapacityError),
+            (
+                RuntimeError("insufficient capacity in region"),
+                SandboxCapacityError,
+            ),
             (TimeoutError("deadline"), SandboxTimeoutError),
             (ConnectionError("dropped"), SandboxConnectionError),
             (RuntimeError("other"), SandboxExecutionError),

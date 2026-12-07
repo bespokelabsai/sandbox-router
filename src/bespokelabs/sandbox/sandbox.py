@@ -274,10 +274,19 @@ class Sandbox:
         # Skip setup commands if the preset image was used (everything
         # is already baked into the image).  Fall back to setup_commands
         # for backends that don't support images (local, ray, etc.).
+        has_explicit_caps = isinstance(
+            getattr(backend_client, "capabilities", None), BackendCapabilities
+        )
+        image_based = (
+            caps.image_based
+            if has_explicit_caps
+            else backend
+            in {"docker", "daytona", "modal", "tensorlake", "kubernetes"}
+        )
         using_preset_image = (
             preset_image_for_backend is not None
             and self._config.image == preset_image_for_backend
-            and caps.image_based
+            and image_based
         )
         # Presets may install prerequisites before cloning. Otherwise setup
         # runs after materialization, so it can rely on workspace files.
@@ -605,13 +614,16 @@ class Sandbox:
                 backend=self._config.backend,
                 op="expose_port",
             )
-        if not isinstance(self._session, SandboxPortBackend):
+        expose = getattr(self._session, "expose_port", None)
+        if not isinstance(self._session, SandboxPortBackend) or not callable(
+            expose
+        ):
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' cannot expose ports",
                 backend=self._config.backend,
                 op="expose_port",
             )
-        return self._session.expose_port(port)
+        return expose(port)
 
     # -- Network -----------------------------------------------------------
 
@@ -628,14 +640,17 @@ class Sandbox:
                 backend=self._config.backend,
                 op="set_network",
             )
-        if not isinstance(self._session, SandboxNetworkBackend):
+        setter = getattr(self._session, "set_network", None)
+        if not isinstance(self._session, SandboxNetworkBackend) or not callable(
+            setter
+        ):
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' cannot change the network "
                 "policy of a running sandbox",
                 backend=self._config.backend,
                 op="set_network",
             )
-        self._session.set_network(policy)
+        setter(policy)
         self._config.network = policy
 
     # -- Lifecycle ---------------------------------------------------------
@@ -713,13 +728,16 @@ class Sandbox:
 
     def _lifecycle_call(self, name: str, phrase: str) -> None:
         self._check_alive()
-        if not isinstance(self._session, SandboxSuspendBackend):
+        method = getattr(self._session, name, None)
+        if not isinstance(self._session, SandboxSuspendBackend) or not callable(
+            method
+        ):
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' sandboxes cannot {phrase}",
                 backend=self._config.backend,
                 op=name,
             )
-        getattr(self._session, name)()
+        method()
 
     def session_state(self) -> SandboxSessionState:
         """Serialize a reattachable handle to this *running* sandbox.

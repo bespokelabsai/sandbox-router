@@ -65,7 +65,11 @@ def _classify_modal_error(
     if (
         name in {"AuthError", "PermissionDeniedError"}
         or "unauthenticated" in lower
+        or "unauthorized" in lower
+        or "forbidden" in lower
         or "permission denied" in lower
+        or "insufficient permission" in lower
+        or "insufficient privilege" in lower
         or "token missing" in lower
         or "invalid token" in lower
     ):
@@ -91,7 +95,9 @@ def _classify_modal_error(
         name in {"ResourceExhaustedError", "CapacityError"}
         or "capacity" in lower
         or "no gpu" in lower
-        or "insufficient" in lower
+        or "insufficient capacity" in lower
+        or "insufficient gpu" in lower
+        or "insufficient resources" in lower
         or "resource exhausted" in lower
     ):
         return SandboxCapacityError(default_msg, **common)
