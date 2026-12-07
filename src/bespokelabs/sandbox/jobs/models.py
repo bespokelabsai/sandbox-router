@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
@@ -88,6 +89,10 @@ def adapter_reserved_options(adapter: object) -> frozenset[str]:
     return COMMON_RESERVED_OPTIONS | frozenset(declared)
 
 
+FAILURE_REASON_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+_FAILURE_REASON_RE = re.compile(FAILURE_REASON_PATTERN)
+
+
 def adapter_failure_reasons(adapter: object) -> frozenset[str]:
     """Return allowlisted terminal failure reasons for *adapter*."""
     declared = getattr(adapter, "known_failure_reasons", None)
@@ -96,7 +101,11 @@ def adapter_failure_reasons(adapter: object) -> frozenset[str]:
     if (
         not isinstance(declared, Collection)
         or isinstance(declared, (str, bytes))
-        or not all(isinstance(reason, str) and reason for reason in declared)
+        or not all(
+            isinstance(reason, str)
+            and bool(_FAILURE_REASON_RE.fullmatch(reason))
+            for reason in declared
+        )
     ):
         raise ValueError("Invalid adapter known_failure_reasons")
     return COMMON_FAILURE_REASONS | frozenset(declared)

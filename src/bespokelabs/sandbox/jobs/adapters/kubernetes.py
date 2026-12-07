@@ -11,9 +11,8 @@ from __future__ import annotations
 import copy
 import inspect
 import re
-from contextlib import contextmanager
 from dataclasses import replace
-from typing import Any, Callable, Iterator
+from typing import Any, Callable
 
 from bespokelabs.sandbox.backends import _kubernetes_job as _job
 from bespokelabs.sandbox.backends import _kubernetes_pod as _pod
@@ -184,25 +183,66 @@ class KubernetesHostedJobAdapter:
             raise OwnershipConflict()
         return JobObservation(status, uid)
 
-    @contextmanager
-    def _bound_context(self, client: Any) -> Iterator[Any]:
-        """Ensure a KubernetesClient uses ``self._context`` for all operations."""
-        if self._context is None or not callable(
-            getattr(client, "_cluster", None)
+    def _read_status(
+        self, client: Any, record: HostedJob, namespace: str, name: str
+    ) -> JobStatus:
+        """Read Job status using ``self._context`` without mutating ``client``."""
+        cluster_fn = getattr(client, "_cluster", None)
+        status_fn = getattr(client, "_job_status", None)
+        if (
+            self._context is not None
+            and callable(cluster_fn)
+            and callable(status_fn)
         ):
-            yield client
-            return
-        original = client._cluster
-        bound_ctx = self._context
+            cluster = cluster_fn(self._context, "job_status")
+            try:
+                job = cluster.call(
+                    cluster.batch.read_namespaced_job, name, namespace
+                )
+            except Exception as exc:
+                if getattr(exc, "status", None) == 404:
+                    raise ProviderMissing() from None
+                raise
+            return status_fn(cluster, namespace, name, job, "job_status")
+        return client.job_status(record.resource_name)
 
-        def _cluster_for_context(context: str | None, op: str) -> Any:
-            return original(context or bound_ctx, op)
-
-        client._cluster = _cluster_for_context
-        try:
-            yield client
-        finally:
-            client._cluster = original
+    def _read_logs(
+        self,
+        client: Any,
+        record: HostedJob,
+        namespace: str,
+        name: str,
+        tail: int,
+    ) -> str:
+        """Read bounded Job logs using ``self._context`` without mutating ``client``."""
+        cluster_fn = getattr(client, "_cluster", None)
+        if self._context is not None and callable(cluster_fn):
+            cluster = cluster_fn(self._context, "job_logs")
+            pods = cluster.call(
+                cluster.core.list_namespaced_pod,
+                namespace,
+                label_selector=f"job-name={name}",
+            )
+            items = (pods.get("items") if isinstance(pods, dict) else []) or []
+            lines: list[str] = []
+            for pod in items:
+                pod_name = (pod.get("metadata") or {}).get("name")
+                if not isinstance(pod_name, str) or not pod_name:
+                    continue
+                raw = cluster.call(
+                    cluster.core.read_namespaced_pod_log,
+                    pod_name,
+                    namespace,
+                    tail_lines=tail or None,
+                )
+                if isinstance(raw, bytes):
+                    raw = raw.decode("utf-8", errors="replace")
+                if isinstance(raw, str):
+                    lines.extend(raw.splitlines())
+            if tail:
+                lines = lines[-tail:]
+            return "".join(f"{line}\n" for line in lines)
+        return client.job_logs(record.resource_name, tail=tail)
 
     def _cancel_job_pinned(
         self,
@@ -243,57 +283,58 @@ class KubernetesHostedJobAdapter:
         cancel_fn = getattr(client, "cancel_job", None)
         if not callable(cancel_fn):
             raise CancellationUnavailable()
+        params = inspect.signature(cancel_fn).parameters
+        if "uid" not in params:
+            raise CancellationUnavailable()
         try:
-            params = inspect.signature(cancel_fn).parameters
-            if "uid" in params:
-                cancel_fn(record.resource_name, uid=uid)
-            else:
-                cancel_fn(record.resource_name)
+            cancel_fn(record.resource_name, uid=uid)
         except NotImplementedError:
             raise CancellationUnavailable() from None
 
     def observe(self, record: HostedJob) -> JobObservation:
-        self._check_record(record)
-        with self._bound_context(self._factory()) as client:
-            try:
-                status = client.job_status(record.resource_name)
-            except SandboxNotFoundError:
-                raise ProviderMissing() from None
+        namespace, name = self._check_record(record)
+        client = self._factory()
+        try:
+            status = self._read_status(client, record, namespace, name)
+        except SandboxNotFoundError:
+            raise ProviderMissing() from None
         return self._verified(record, status)
 
     def cancel(self, record: HostedJob) -> JobObservation:
         namespace, name = self._check_record(record)
         if record.uid is None or not record.cancel_requested:
             raise OwnershipConflict()
-        with self._bound_context(self._factory()) as client:
-            try:
-                before = self._verified(
-                    record, client.job_status(record.resource_name)
-                )
-                if before.status.done:
-                    return before
-                self._cancel_job_pinned(
-                    client, record, namespace, name, before.uid
-                )
-                return self._verified(
-                    record, client.job_status(record.resource_name)
-                )
-            except SandboxNotFoundError:
-                raise ProviderMissing() from None
+        client = self._factory()
+        try:
+            before = self._verified(
+                record, self._read_status(client, record, namespace, name)
+            )
+            if before.status.done:
+                return before
+            self._cancel_job_pinned(client, record, namespace, name, before.uid)
+            return self._verified(
+                record, self._read_status(client, record, namespace, name)
+            )
+        except SandboxNotFoundError:
+            raise ProviderMissing() from None
 
     def logs(self, record: HostedJob, tail: int | None) -> str:
         tail = bounded_tail(tail)
-        self._check_record(record)
+        namespace, name = self._check_record(record)
         if record.uid is None:
             raise OwnershipConflict()
-        with self._bound_context(self._factory()) as client:
-            try:
-                self._verified(record, client.job_status(record.resource_name))
-                if tail == 0:
-                    return ""
-                raw = client.job_logs(record.resource_name, tail=tail)
-                text = bounded_log_text(raw)
-                self._verified(record, client.job_status(record.resource_name))
-                return text
-            except SandboxNotFoundError:
-                raise ProviderMissing() from None
+        client = self._factory()
+        try:
+            self._verified(
+                record, self._read_status(client, record, namespace, name)
+            )
+            if tail == 0:
+                return ""
+            raw = self._read_logs(client, record, namespace, name, tail)
+            text = bounded_log_text(raw)
+            self._verified(
+                record, self._read_status(client, record, namespace, name)
+            )
+            return text
+        except SandboxNotFoundError:
+            raise ProviderMissing() from None
