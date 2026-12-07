@@ -496,19 +496,45 @@ def test_sqlite_store_satisfies_the_storage_protocols(tmp_path):
     assert isinstance(store, SandboxRecordStore)
     assert isinstance(store, SandboxStore)
     for name, declared in _protocol_methods(SandboxStore).items():
-        implemented = inspect.signature(getattr(SQLiteStore, name))
-        wanted = inspect.signature(declared)
-        assert list(wanted.parameters) == [
-            parameter
-            for parameter in implemented.parameters
-            if not parameter.startswith("_")
-        ], name
-        for parameter in wanted.parameters.values():
-            actual = implemented.parameters[parameter.name]
-            assert (parameter.kind, parameter.default) == (
-                actual.kind,
-                actual.default,
-            ), (name, parameter.name)
+        _assert_implements(declared, getattr(SQLiteStore, name), name)
+
+
+def _assert_implements(declared, implementation, name) -> None:
+    """Fail unless a caller using the declared signature can call this."""
+    wanted = inspect.signature(declared).parameters
+    implemented = inspect.signature(implementation).parameters
+    extras = [p for p in implemented.values() if p.name not in wanted]
+    # A store may add private, optional arguments; a required one would
+    # break every caller that only knows the protocol.
+    for parameter in extras:
+        assert parameter.name.startswith("_"), (name, parameter.name)
+        assert parameter.default is not parameter.empty, (name, parameter.name)
+    assert list(wanted) == [p for p in implemented if p in wanted], name
+    for parameter in wanted.values():
+        actual = implemented[parameter.name]
+        assert (parameter.kind, parameter.default) == (
+            actual.kind,
+            actual.default,
+        ), (name, parameter.name)
+
+
+def test_signature_check_rejects_a_required_private_parameter():
+    def declared(self, sandbox_id: str) -> None:
+        ...
+
+    def optional(self, sandbox_id: str, _connection=None) -> None:
+        ...
+
+    def required(self, sandbox_id: str, *, _required) -> None:
+        ...
+
+    def public(self, sandbox_id: str, extra=None) -> None:
+        ...
+
+    _assert_implements(declared, optional, "optional")
+    for broken in (required, public):
+        with pytest.raises(AssertionError):
+            _assert_implements(declared, broken, broken.__name__)
 
 
 def test_the_protocol_names_every_store_call_the_service_makes():

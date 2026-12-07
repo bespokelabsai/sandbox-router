@@ -123,6 +123,20 @@ def test_sqlite_behaviour_suite_is_reused():
         in (_REUSED)
     )
     assert "test_orphan_cleanup_is_claimed_by_one_owner_at_a_time" in _REUSED
+    # Collected, not merely listed: pytest finds each one in this module under
+    # its own name, running the shared function with this module's fixture.
+    module = sys.modules[__name__]
+    for name, test in _REUSED.items():
+        assert getattr(module, name, None) is test, name
+        assert test.__module__ == sqlite_suite.__name__
+    collected = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", __file__],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout
+    for name in _REUSED:
+        assert f"::{name}[" in collected, name
 
 
 def test_postgres_store_satisfies_the_record_protocol():
