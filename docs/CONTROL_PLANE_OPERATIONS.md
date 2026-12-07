@@ -1,19 +1,19 @@
 # Control-plane operations runbook
 
-This runbook covers the SQLite-backed hosted control plane. It is designed for
-one API process with its built-in supervisor. Provider calls, reconciliations,
-and automated cleanup must be tested with non-billable fakes before production.
+This runbook covers the hosted control plane. On SQLite, the default, it is one
+API process with its built-in supervisor. On PostgreSQL several instances can
+share one database; see [PostgreSQL](#postgresql). Provider calls,
+reconciliations, and automated cleanup must be tested with non-billable fakes
+before production.
 
 ## Deployment baseline
 
 Terminate TLS at a trusted reverse proxy and forward only to a loopback or
 private listener. Preserve the original HTTPS scheme, restrict request-body
 size, and do not cache `/dashboard` or `/v1/*`. Run one control-plane process
-for each SQLite database; multiple API replicas need a shared runtime registry
-and a transactional shared store rather than this SQLite implementation. The
-first part of that store exists; see
-[PostgreSQL sandbox records](#postgresql-sandbox-records) for what it covers
-and why the service cannot run on it yet.
+for each SQLite database. To run more than one, use PostgreSQL, and read
+[what a second instance can and cannot do](#what-a-second-instance-can-and-cannot-do)
+first: the database is shared, live provider handles are not.
 
 Required server-owned values are:
 
@@ -21,13 +21,14 @@ Required server-owned values are:
 |---|---|
 | `BESPOKE_API_KEY_PEPPER` | Stable HMAC pepper for API keys and sessions |
 | `BESPOKE_CONTROL_PLANE_ADMIN_TOKEN` | Organization bootstrap only |
-| `BESPOKE_CONTROL_PLANE_DB` | Absolute persistent database path |
+| `BESPOKE_CONTROL_PLANE_DB` | Absolute persistent SQLite database path; unused when `BESPOKE_CONTROL_PLANE_DATABASE_URL` is set |
 | `BESPOKE_ALLOWED_BACKENDS` | Comma-separated provider allowlist |
 
 Optional operational values are:
 
 | Variable | Default | Purpose |
 |---|---:|---|
+| `BESPOKE_CONTROL_PLANE_DATABASE_URL` | unset | PostgreSQL connection URL. When set, the service stores everything in that database instead of SQLite. See [PostgreSQL](#postgresql) |
 | `BESPOKE_CUSTOMER_MARKUP` | `1` | Customer/provider cost multiplier |
 | `BESPOKE_SUPERVISION_INTERVAL_SECS` | `30` | TTL, idle, cleanup, orphan, and alert scan interval; `0` disables the loop |
 | `BESPOKE_IDLE_TIMEOUT_SECS` | `0` | Destroy a sandbox unused for this many seconds; `0` disables idle reaping. See [Idle sandbox reaping](#idle-sandbox-reaping) |
@@ -87,54 +88,79 @@ Schema migrations are ordered, transactional, and applied automatically when
 4. Never downgrade an upgraded database in place. Restore the pre-upgrade
    backup if rollback is required.
 
+The offline suite covers SQLite. Two CI jobs run against a PostgreSQL service
+container: the store suites (records, attachments, operations, policies,
+executions, accounting, hosted jobs), and the control-plane suites rerun on
+`PostgresStore` together with the combined application. Locally, set
+`SANDBOX_TEST_POSTGRES_DSN` to a disposable database to run them; each test
+uses and drops its own schema.
+
 Release validation must include formatting, lint, the complete offline suite,
 fresh and legacy migration tests, wheel build/install, and a production-session
 dashboard smoke test. See `PHASE5_VERIFICATION.md` for the recorded evidence.
 
-## PostgreSQL sandbox records
+## PostgreSQL
 
-`ControlPlane` and the API are written against the `SandboxStore` protocol in
-`control_plane/interfaces.py`, which lists every store method they call.
-`SQLiteStore` implements all of it. The protocol's `SandboxRecordStore` part,
-which is the sandbox rows, their lifecycle transitions, and the claims that
-service instances race for, also has a PostgreSQL implementation that several
-instances can share:
+SQLite remains the default and is unchanged. On PostgreSQL the whole service
+runs on one database: organizations, API keys, audit, sandboxes and their
+billing, and hosted jobs, which use the same `organizations`, `api_keys` and
+`audit_log` tables. Several service instances can share it.
+
+Install the `postgres` extra. There are two ways to start it.
+
+**From the environment.** Set `BESPOKE_CONTROL_PLANE_DATABASE_URL` to a
+PostgreSQL URL and start `bespokelabs-sandbox-api` as usual. The service opens
+a connection pool on it, applies its migrations, and closes the pool at
+shutdown. `BESPOKE_CONTROL_PLANE_DB` is then ignored. Every other variable
+means what it does on SQLite; every instance must be given the same
+`BESPOKE_API_KEY_PEPPER`. This entry point serves the sandboxes API.
+
+**From Python,** for the sandboxes API and the jobs API in one process:
 
 ```python
 from psycopg_pool import ConnectionPool
 
-from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
+from bespokelabs.sandbox.control_plane.app import create_postgres_app
 
-pool = ConnectionPool(dsn, open=True)
-store = PostgresStore(pool, key_pepper=key_pepper)
+pool = ConnectionPool(database_url, open=True)
+app = create_postgres_app(
+    pool,
+    key_pepper=key_pepper,
+    hosted_job_configuration=job_configuration,  # omit to serve sandboxes only
+    control_plane_options={"allowed_backends": ["daytona"]},
+    admin_token=admin_token,
+    on_shutdown=pool.close,
+)
 ```
 
-`PostgresStore` is the one store for a PostgreSQL deployment. It is the
-authority store (`PostgresAuthorityStore`: organizations, API keys, audit) and
-the sandbox record store (`PostgresSandboxRecordStore`) in one object, and adds
-dashboard sessions, API-key revocation, audit reads, alerts, retention,
-provider health and organization policies. Hosted jobs use the same database and the same
-`organizations`, `api_keys` and `audit_log` tables: build
-`PostgresHostedJobRepository` on the same pool.
+`control_plane_options` are `ControlPlane`'s arguments (backends, provider
+settings, supervision and idle timeouts, attachment bindings) and the remaining
+keyword arguments are `create_app`'s. With `hosted_job_configuration` the app
+also serves `/v1/jobs`, from a `PostgresHostedJobRepository` on the same
+connections keyed with that configuration's HMAC secret, so one key issued by
+the service works for both APIs. Nothing is read from the environment. To
+assemble the pieces yourself, `PostgresStore(pool, key_pepper=...)` is the
+store `ControlPlane` takes, and `create_app(control_plane,
+hosted_job_configuration=..., job_repository=...)` accepts a ready job
+repository.
 
-Install the `postgres` extra. The store takes a `psycopg_pool` pool or a
-zero-argument function returning a new `psycopg` connection, reads nothing from
-the environment, and expects the default READ COMMITTED isolation. Use the
-pepper the deployment already has; key digests, session digests and creation
-fingerprints are computed as in SQLite. Each part applies its own ordered
-migrations in one transaction under an advisory lock, journaled in
-`authority_schema_migrations`, `sandbox_schema_migrations`,
-`attachment_schema_migrations` and `control_plane_schema_migrations` (and
-`hosted_jobs_schema_migrations` for jobs), so instances that start together
-migrate once. There is no tool that copies an existing SQLite database into
-PostgreSQL.
+The stores take a `psycopg_pool` pool or a zero-argument function returning a
+new `psycopg` connection, and expect the default READ COMMITTED isolation. Key
+digests, session digests and request fingerprints are computed as in SQLite.
+Each part applies its own ordered migrations in one transaction under an
+advisory lock, journaled in `authority_schema_migrations`,
+`sandbox_schema_migrations`, `attachment_schema_migrations`,
+`control_plane_schema_migrations` and `hosted_jobs_schema_migrations`, so
+instances that start together migrate once and the journals and tables of
+jobs and sandboxes do not collide. There is no tool that copies an existing
+SQLite database into PostgreSQL. Never downgrade a migrated database in place.
 
-**There is no way yet to start the sandboxes API on PostgreSQL**, and no
-environment variable selects it: `bespokelabs-sandbox-api` always opens
-`BESPOKE_CONTROL_PLANE_DB` as SQLite. `ControlPlane` needs the whole
-`SandboxStore`, and these parts exist only in SQLite:
-
-- sandbox detail, cost summaries and CSV exports.
+`PostgresStore` implements the same `SandboxStore` protocol
+(`control_plane/interfaces.py`) as `SQLiteStore`. The rules are not
+duplicated: policies (`policy.py`), execution replay (`executions.py`),
+lifecycle cost and reconciliation (`accounting.py`) and cost summaries
+(`costs.py`) are shared modules both stores call. What differs is the locking,
+described next.
 
 Policies are enforced with the same rules as SQLite
 (`control_plane/policy.py`). A creation that enforces policy takes a
@@ -174,8 +200,9 @@ What the record store guarantees between instances:
 | Activity records | Wait for a claim on the same row and then do not apply, so activity never revives a claimed sandbox |
 | Orphan cleanup claims | One claim per provider resource; a failed or stale claim is taken over by exactly one instance |
 
-What a second instance can and cannot do with a sandbox the first one created,
-once the service does run on a shared store:
+### What a second instance can and cannot do
+
+With a sandbox another instance created:
 
 - It can read and list the record, record activity, begin termination, and
   claim it when expired or idle. It can then destroy the provider resource
@@ -193,6 +220,10 @@ once the service does run on a shared store:
   "sandbox runtime is unavailable after a control-plane restart" from any
   instance but the creator, so those backends need requests for a sandbox
   routed to the instance that created it.
+- It replays a creation key and a completed execution's saved response, and
+  refuses a key whose execution is still running elsewhere.
+- Each instance runs its own supervisor. Claims make sure an expired or idle
+  sandbox, and an orphaned provider resource, is cleaned up by one of them.
 - The idle heartbeat and the watchdog's exclusion of in-flight operations are
   per process. Other instances see an operation only through its recorded
   activity, exactly as described under

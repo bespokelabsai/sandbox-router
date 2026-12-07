@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
+import threading
 import time
 import uuid
 from dataclasses import asdict, replace
@@ -64,6 +66,7 @@ class HostedJobService:
         observation_lease_secs: float = 30,
         submit_timeout_secs: float = 60,
         audit: Callable[..., object] | None = None,
+        job_lifetime: Callable[[JobSpec], float | None] | None = None,
     ) -> None:
         if not 0 < observation_lease_secs < float("inf"):
             raise ValueError("Observation lease must be positive and finite")
@@ -88,6 +91,12 @@ class HostedJobService:
         # Called like ``AuthorityStore.record_audit``; a failure is logged and
         # never changes the outcome of the job operation that reported it.
         self._audit = audit
+        # Seconds after dispatch by which a job with this spec must be over,
+        # or None for no deadline. Enforced only by the sweeper.
+        self._job_lifetime = job_lifetime
+        self._sweeper: threading.Thread | None = None
+        self._sweeper_stop = threading.Event()
+        self._sweeper_lock = threading.Lock()
 
     def _record_audit(
         self, record: HostedJob, action: str, outcome: str, details: dict
@@ -229,10 +238,26 @@ class HostedJobService:
                 raise ControlPlaneError(
                     "Hosted-job provider is unavailable"
                 ) from None
+        deadline = None
+        if record.phase is JobPhase.RESERVED and self._job_lifetime is not None:
+            try:
+                lifetime = self._job_lifetime(runtime_spec)
+                if lifetime is not None:
+                    if not 0 < lifetime < math.inf:
+                        raise ValueError("Job lifetime must be positive")
+                    deadline = self._clock() + lifetime
+            except Exception:
+                raise ControlPlaneError(
+                    "Hosted-job lifetime policy is unavailable"
+                ) from None
         if (
             record.phase is JobPhase.RESERVED
             and self.repository.start_dispatch(
-                record, self._clock(), self._submit_timeout_secs, placement
+                record,
+                self._clock(),
+                self._submit_timeout_secs,
+                placement,
+                deadline,
             )
         ):
             if placement is not None:
@@ -257,6 +282,23 @@ class HostedJobService:
         self._authorize(principal, "read")
         return self._refresh(
             principal, self.repository.get(principal.organization_id, job_id)
+        )
+
+    def find(self, principal: Principal, idempotency_key: str) -> HostedJob:
+        """Return the job this organization submitted under a key.
+
+        A read like ``get``: it observes the job but never dispatches it, so
+        a job still ``reserved`` needs a replay of its submission to run.
+        """
+        self._authorize(principal, "read")
+        if (
+            not isinstance(idempotency_key, str)
+            or not 0 < len(idempotency_key) <= 512
+        ):
+            raise ValueError("A bounded nonempty idempotency key is required")
+        return self._refresh(
+            principal,
+            self.repository.find(principal.organization_id, idempotency_key),
         )
 
     def cancel(self, principal: Principal, job_id: str) -> HostedJob:
@@ -337,14 +379,160 @@ class HostedJobService:
         if observation.status.state is JobState.UNKNOWN:
             raise ProviderMissing()
 
-    def _refresh(self, principal: Principal, record: HostedJob) -> HostedJob:
+    def sweep_once(
+        self, *, stale_after_secs: float = 60, limit: int = 100
+    ) -> dict[str, int]:
+        """Advance dispatched jobs that nothing has polled recently.
+
+        Takes up to ``limit`` unfinished jobs not checked for
+        ``stale_after_secs``, oldest check first, and observes each one the
+        way a status read does: a finished job becomes terminal, a pending
+        cancellation is carried out, and a submit whose outcome was lost is
+        adopted if the provider has it. A job past its deadline is cancelled
+        at the provider first. Nothing is ever dispatched again.
+
+        Each job is leased before it is touched, so several instances may
+        sweep at once, and one job's failure does not stop the pass.
+        """
+        if not 0 <= stale_after_secs < math.inf:
+            raise ValueError("Sweep staleness must be nonnegative and finite")
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
+            raise ValueError("Sweep limit must be a positive integer")
+        result = {
+            "claimed": 0,
+            "terminal": 0,
+            "active": 0,
+            "uncertain": 0,
+            "submitting": 0,
+            "deadline_cancellations": 0,
+            "failed": 0,
+        }
+        # One cutoff for the whole pass: a job checked during the pass, by
+        # this sweep or by a poll, is not due again within it.
+        stale_before = self._clock() - stale_after_secs
+        seen: set[str] = set()
+        for _ in range(limit):
+            if (
+                threading.current_thread() is self._sweeper
+                and self._sweeper_stop.is_set()
+            ):
+                # Shutdown asked the sweeper thread to stop mid-pass.
+                break
+            now = self._clock()
+            claimed = self.repository.claim_stale(
+                now, stale_before, self._lease_secs
+            )
+            if claimed is None:
+                break
+            if claimed.id in seen:
+                # Only a deadline that could not be acted on makes a job due
+                # twice in a pass. It was put behind every other due job, so
+                # those have had their turn: leave it for the next pass.
+                self.repository.release_observation(claimed)
+                break
+            seen.add(claimed.id)
+            result["claimed"] += 1
+            try:
+                record = self._sweep(claimed, now, result)
+            except Exception as exc:
+                result["failed"] += 1
+                self._sweep_failed(claimed, exc)
+                continue
+            # The phase each job was left in; "submitting" is a dispatch
+            # still inside its submit window.
+            result[record.phase.value] += 1
+        logger.info("hosted-job sweep: %s", result)
+        return result
+
+    def _sweep(self, claimed: HostedJob, now: float, result: dict) -> HostedJob:
+        # No API key acts here: the lease is the authority, and the binding's
+        # organization allowlist is still checked before any provider call.
+        principal = Principal(claimed.organization_id, "sweeper", frozenset())
+        if (
+            claimed.deadline is not None
+            and claimed.deadline <= now
+            and not claimed.cancel_requested
+        ):
+            # Durable intent first, exactly like a caller's cancel request;
+            # it changes the row version but not who holds the lease.
+            self.repository.request_cancel(claimed.organization_id, claimed.id)
+            leased = self.repository.get(claimed.organization_id, claimed.id)
+            if leased.lease_token != claimed.lease_token:
+                return leased
+            claimed = leased
+            result["deadline_cancellations"] += 1
+            self._record_audit(
+                claimed,
+                "job.deadline",
+                "success",
+                {"deadline": claimed.deadline},
+            )
+        return self._refresh(principal, claimed, claimed)
+
+    def _sweep_failed(self, claimed: HostedJob, exc: Exception) -> None:
+        error = type(exc).__name__
+        logger.warning("hosted-job sweep of %s failed: %s", claimed.id, error)
+        self._record_audit(claimed, "job.sweep", "failure", {"error": error})
+        try:
+            # Return the lease so a caller's poll is not held off by it.
+            current = self.repository.get(claimed.organization_id, claimed.id)
+            if current.lease_token == claimed.lease_token:
+                self.repository.release_observation(current)
+        except Exception:
+            pass
+
+    def start_sweeper(self, interval_secs: float, **options: object) -> None:
+        """Run ``sweep_once(**options)`` on a daemon thread every interval."""
+        if not 0 < interval_secs < math.inf:
+            raise ValueError("Sweep interval must be positive and finite")
+
+        def loop() -> None:
+            while not self._sweeper_stop.wait(interval_secs):
+                try:
+                    self.sweep_once(**options)
+                except Exception as exc:
+                    logger.warning(
+                        "hosted-job sweep failed: %s", type(exc).__name__
+                    )
+
+        # One thread per service, however many callers start it at once.
+        with self._sweeper_lock:
+            if self._sweeper is not None and self._sweeper.is_alive():
+                return
+            self._sweeper_stop.clear()
+            self._sweeper = threading.Thread(
+                target=loop, name="hosted-job-sweeper", daemon=True
+            )
+            self._sweeper.start()
+
+    def stop_sweeper(self) -> None:
+        """Stop the sweeper thread and wait for the job it is on to finish."""
+        with self._sweeper_lock:
+            self._sweeper_stop.set()
+            thread = self._sweeper
+        # The thread ends its pass after the job it is on, and it is still
+        # the sweeper until then. Wait for it, outside the lock and without
+        # a time limit: the caller may close the stores it is using next.
+        if thread is not None and thread is not threading.current_thread():
+            thread.join()
+        with self._sweeper_lock:
+            if self._sweeper is thread:
+                self._sweeper = None
+
+    def _refresh(
+        self,
+        principal: Principal,
+        record: HostedJob,
+        claimed: HostedJob | None = None,
+    ) -> HostedJob:
+        """Observe ``record``; ``claimed`` is a lease on it already held."""
         if record.phase in {JobPhase.RESERVED, JobPhase.TERMINAL}:
             return record
         adapter = self._adapter(principal, record)
         # Retry only a locally invalidated observation, never submission. A
         # cancellation intent arriving during status invalidates that status.
         for _ in range(2):
-            claimed = self.repository.claim_observation(
+            claimed = claimed or self.repository.claim_observation(
                 record, self._clock(), self._lease_secs
             )
             if claimed is None:
@@ -416,6 +604,7 @@ class HostedJobService:
                 or record.version == claimed.version + 1
             ):
                 break
+            claimed = None
         return self.repository.get(principal.organization_id, record.id)
 
     def _save(self, record: HostedJob, observation: JobObservation) -> bool:

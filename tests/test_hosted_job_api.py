@@ -1180,6 +1180,10 @@ def test_provider_resource_id_is_returned_only_when_enabled(h):
         method = client.post if path else client.get
         response = method(f"/v1/jobs/{job['id']}{path}", headers=h.headers)
         assert response.json()["provider_resource_id"] == name
+    found = client.get(
+        "/v1/jobs", headers={**h.headers, "Idempotency-Key": "exposed"}
+    )
+    assert found.json()["provider_resource_id"] == name
     # Tenant-scoped like the job itself: another organization gets nothing.
     other = {"Authorization": f"Bearer {h.other_key.secret}"}
     foreign = client.get(f"/v1/jobs/{job['id']}", headers=other)

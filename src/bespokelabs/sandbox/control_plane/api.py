@@ -6,7 +6,7 @@ import csv
 import dataclasses
 import io
 import secrets
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -56,6 +56,7 @@ from bespokelabs.sandbox.types import NetworkPolicy
 
 if TYPE_CHECKING:
     from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
+    from bespokelabs.sandbox.jobs.interfaces import JobRepository
 
 # Largest file one read or write request may carry. Files are buffered whole
 # in the service, so this bounds its memory per request.
@@ -264,6 +265,8 @@ def create_app(
     enable_local_dashboard_login: bool = False,
     session_ttl_seconds: int = 8 * 60 * 60,
     hosted_job_configuration: HostedJobConfiguration | None = None,
+    job_repository: JobRepository | None = None,
+    on_shutdown: Callable[[], None] | None = None,
     max_file_bytes: int = MAX_FILE_BYTES,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
@@ -272,8 +275,12 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
         control_plane.start_supervision()
-        yield
-        control_plane.close()
+        try:
+            yield
+        finally:
+            control_plane.close()
+            if on_shutdown is not None:
+                on_shutdown()
 
     app = FastAPI(
         title="Bespoke Sandbox Control Plane",
@@ -456,7 +463,15 @@ def create_app(
         from bespokelabs.sandbox.jobs.api import install_job_routes
 
         install_job_routes(
-            app, control_plane.store, hosted_job_configuration, authenticate
+            app,
+            # A ready repository replaces the one built on a SQLite store.
+            control_plane.store if job_repository is None else None,
+            hosted_job_configuration,
+            authenticate,
+            repository=job_repository,
+            # Events that are not a request, such as a placement, go to the
+            # same audit trail whichever repository holds the jobs.
+            audit=control_plane.store.record_audit,
         )
 
     @app.get("/", include_in_schema=False)

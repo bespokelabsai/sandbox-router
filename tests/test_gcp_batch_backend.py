@@ -23,7 +23,7 @@ from bespokelabs.sandbox.exceptions import (
 
 try:
     from google.api_core import exceptions as gexc
-    from google.cloud import batch_v1
+    from google.cloud import batch_v1, compute_v1
 
     _HAS_BATCH = True
 except ImportError:  # pragma: no cover - exercised only without the extra
@@ -223,6 +223,15 @@ class GcpBatchTestCase(unittest.TestCase):
         self.service = mock.MagicMock()
         self.backend = GcpBatchClient()
         self.backend._client = self.service
+        # The real Compute client's signatures, never its network: an image
+        # lookup the test did not arrange fails like an unreadable image.
+        self.images = mock.create_autospec(
+            compute_v1.ImagesClient, instance=True, spec_set=True
+        )
+        self.images.get.side_effect = RuntimeError("no image arranged")
+        self.images.get_from_family.side_effect = RuntimeError("no family")
+        self.backend._images_client = self.images
+        gcp_batch._IMAGE_DISK_GB.clear()
         patcher = mock.patch.dict(
             "bespokelabs.sandbox.backends.BACKENDS",
             {"gcp_batch": mock.Mock(return_value=self.backend)},
@@ -879,6 +888,53 @@ class BuildJobTests(GcpBatchTestCase):
                 )
             )
 
+    def test_job_labels_can_be_kept_off_the_vms(self) -> None:
+        job = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                labels={"team": "a", "run": "r1"},
+                backend_options={
+                    # A key the job also uses is allowed: only this one
+                    # reaches the VMs.
+                    "instance_labels": {"pool": "gpu", "team": "b"},
+                    "job_labels_on_instances": False,
+                },
+            )
+        )
+        self.assertEqual(dict(job.labels), {"team": "a", "run": "r1"})
+        self.assertEqual(
+            dict(job.allocation_policy.labels), {"pool": "gpu", "team": "b"}
+        )
+        bare = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                labels={"team": "a"},
+                backend_options={"job_labels_on_instances": False},
+            )
+        )
+        self.assertEqual(dict(bare.labels), {"team": "a"})
+        self.assertEqual(dict(bare.allocation_policy.labels), {})
+        # True is the default spelled out; anything else is rejected.
+        same = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                labels={"team": "a"},
+                backend_options={"job_labels_on_instances": True},
+            )
+        )
+        self.assertEqual(dict(same.allocation_policy.labels), {"team": "a"})
+        with self.assertRaises(SandboxConfigurationError):
+            self.backend.build_job(
+                JobSpec(
+                    command="x",
+                    image="i",
+                    backend_options={"job_labels_on_instances": "no"},
+                )
+            )
+
     def test_instance_labels_go_on_the_vms_only(self) -> None:
         job = self.backend.build_job(
             JobSpec(
@@ -980,6 +1036,124 @@ class SubmitTests(GcpBatchTestCase):
         self.assertEqual(request.parent, "projects/proj/locations/us-central1")
         self.assertEqual(request.job_id, "job-1")
         self.assertTrue(request.request_id)
+
+    def _submitted_disk(self, disk_mb: int | None, **options: object) -> int:
+        self.service.create_job.reset_mock()
+        self.service.create_job.return_value = batch_v1.Job()
+        self.client.submit_job(
+            JobSpec(
+                command="true",
+                image="img",
+                disk_mb=disk_mb,
+                backend_options=options,
+            )
+        )
+        # This submission's own request, never an earlier call's.
+        self.service.create_job.assert_called_once()
+        request = self.service.create_job.call_args.kwargs["request"]
+        policy = request.job.allocation_policy.instances[0].policy
+        return policy.boot_disk.size_gb
+
+    def test_boot_disk_is_raised_to_its_image_minimum(self) -> None:
+        image = "projects/images-project/global/images/worker-image"
+        self.images.get.side_effect = None
+        self.images.get.return_value = compute_v1.Image(disk_size_gb=150)
+        self.assertEqual(
+            self._submitted_disk(60 * 1024, boot_disk_image=image), 150
+        )
+        self.images.get.assert_called_once_with(
+            project="images-project", image="worker-image", timeout=10
+        )
+        # A disk that already fits is left alone, and so is an unsized one,
+        # which Batch sizes itself.  The image is read once per process.
+        self.assertEqual(
+            self._submitted_disk(200 * 1024, boot_disk_image=image), 200
+        )
+        self.assertEqual(self._submitted_disk(None, boot_disk_image=image), 0)
+        self.assertEqual(
+            self._submitted_disk(
+                60 * 1024,
+                boot_disk_image=f"https://compute.googleapis.com/compute/v1/{image}",
+            ),
+            150,
+        )
+        self.images.get.assert_called_once()
+        # Strict behaviour on request: the size goes to Batch as given.
+        self.assertEqual(
+            self._submitted_disk(
+                60 * 1024, boot_disk_image=image, boot_disk_fit_image=False
+            ),
+            60,
+        )
+
+    def test_an_older_overlapping_image_read_does_not_replace_a_newer(
+        self,
+    ) -> None:
+        image = "projects/images-project/global/images/family/workers"
+        self.images.get_from_family.side_effect = None
+
+        def newer_read_finishes_first(**_: object) -> object:
+            # While this read is in flight, a later one stores its answer.
+            self.images.get_from_family.side_effect = None
+            self.images.get_from_family.return_value = compute_v1.Image(
+                disk_size_gb=200
+            )
+            self.assertEqual(
+                self._submitted_disk(10 * 1024, boot_disk_image=image), 200
+            )
+            return compute_v1.Image(disk_size_gb=80)
+
+        self.images.get_from_family.side_effect = newer_read_finishes_first
+        with mock.patch.object(
+            gcp_batch.time, "monotonic", side_effect=[100.0, 101.0, 102.0]
+        ):
+            # The older read finishes last and still answers with the newer.
+            self.assertEqual(self.backend._image_disk_gb(image, "proj"), 200)
+            # The cache holds the newer read's answer, not the older one's.
+            self.assertEqual(
+                self._submitted_disk(10 * 1024, boot_disk_image=image), 200
+            )
+        self.assertEqual(self.images.get_from_family.call_count, 2)
+
+    def test_boot_disk_image_family_and_default_project(self) -> None:
+        self.images.get_from_family.side_effect = None
+        self.images.get_from_family.return_value = compute_v1.Image(
+            disk_size_gb=80
+        )
+        self.assertEqual(
+            self._submitted_disk(
+                10 * 1024, boot_disk_image="global/images/family/workers"
+            ),
+            80,
+        )
+        self.images.get_from_family.assert_called_once_with(
+            project="proj", family="workers", timeout=10
+        )
+        self.images.get.assert_not_called()
+
+    def test_boot_disk_is_left_alone_when_the_image_is_unknown(self) -> None:
+        image = "projects/images-project/global/images/worker-image"
+        # A failed lookup is not cached and never fails the submit.
+        for _ in range(2):
+            self.assertEqual(
+                self._submitted_disk(60 * 1024, boot_disk_image=image), 60
+            )
+        self.assertEqual(self.images.get.call_count, 2)
+        self.images.get.side_effect = None
+        self.images.get.return_value = compute_v1.Image()
+        self.assertEqual(
+            self._submitted_disk(60 * 1024, boot_disk_image=image), 60
+        )
+        # Batch's own image names are not Compute images: nothing is read.
+        self.images.get.reset_mock()
+        self.assertEqual(
+            self._submitted_disk(60 * 1024, boot_disk_image="batch-debian"), 60
+        )
+        self.assertEqual(self._submitted_disk(60 * 1024), 60)
+        self.images.get.assert_not_called()
+        self.images.get_from_family.assert_not_called()
+        with self.assertRaises(SandboxConfigurationError):
+            self._submitted_disk(60 * 1024, boot_disk_fit_image="no")
 
     def test_generated_ids_and_explicit_location(self) -> None:
         self.service.create_job.return_value = batch_v1.Job()
@@ -1281,6 +1455,22 @@ class StatusTests(GcpBatchTestCase):
             at(10, _QUOTA_EVENT),
         ]
         self.assertIsNone(capacity_reason(events))
+
+    def test_status_reports_the_boot_disk_the_job_was_created_with(
+        self,
+    ) -> None:
+        job = _job("RUNNING")
+        self.service.get_job.return_value = job
+        self.assertNotIn("boot_disk_gb", self.client.job_status(JOB).details)
+        policy = batch_v1.AllocationPolicy.InstancePolicy(
+            boot_disk=batch_v1.AllocationPolicy.Disk(size_gb=150)
+        )
+        job.allocation_policy.instances = [
+            batch_v1.AllocationPolicy.InstancePolicyOrTemplate(policy=policy)
+        ]
+        self.assertEqual(
+            self.client.job_status(JOB).details["boot_disk_gb"], 150
+        )
 
     def test_single_task_status_has_no_task_summary(self) -> None:
         for task_count in (0, 1):

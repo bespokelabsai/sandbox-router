@@ -24,7 +24,12 @@ from bespokelabs.sandbox.control_plane.errors import (
 )
 
 from .models import HostedJob, JobBinding
-from .store import HostedJobRepositoryBase, canonical, check_column_names
+from .store import (
+    STALE_JOB,
+    HostedJobRepositoryBase,
+    canonical,
+    check_column_names,
+)
 
 _JOURNAL = "hosted_jobs_schema_migrations"
 
@@ -61,6 +66,16 @@ _MIGRATIONS = (
         ),
     ),
     (2, ("ALTER TABLE hosted_jobs ADD COLUMN region TEXT",)),
+    (
+        3,
+        (
+            "ALTER TABLE hosted_jobs ADD COLUMN deadline DOUBLE PRECISION",
+            "ALTER TABLE hosted_jobs ADD COLUMN checked_at DOUBLE PRECISION",
+            # The sweeper's scan stays proportional to unfinished jobs.
+            "CREATE INDEX hosted_jobs_unfinished ON hosted_jobs(checked_at) "
+            "WHERE phase IN ('submitting','uncertain','active')",
+        ),
+    ),
 )
 
 
@@ -88,6 +103,18 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             cursor.execute(
                 "SELECT * FROM hosted_jobs WHERE organization_id=%s AND id=%s",
                 (organization_id, job_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("Hosted job not found")
+            return self._decode(row)
+
+    def find(self, organization_id: str, key: str) -> HostedJob:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT * FROM hosted_jobs WHERE organization_id=%s "
+                "AND operation='submit' AND key_digest=%s",
+                (organization_id, self.digest("submit-key", key)),
             )
             row = cursor.fetchone()
             if row is None:
@@ -149,6 +176,23 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             ):
                 raise ConflictError("Idempotency key has a different request")
             return self._decode(row)
+
+    def claim_stale(
+        self, now: float, stale_before: float, duration: float
+    ) -> HostedJob | None:
+        # SKIP LOCKED: a row another sweeper is leasing right now is passed
+        # over instead of waited for, so concurrent sweepers take different
+        # jobs. Once that sweeper commits, its lease excludes the row.
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "UPDATE hosted_jobs SET lease_token=%s, lease_until=%s, "
+                "checked_at=%s, version=version+1 WHERE id = ("
+                + STALE_JOB.format("%s")
+                + " FOR UPDATE SKIP LOCKED) RETURNING *",
+                (uuid.uuid4().hex, now + duration, now, now, stale_before, now),
+            )
+            row = cursor.fetchone()
+            return None if row is None else self._decode(row)
 
     def _update(self, record: HostedJob, changes: dict) -> bool:
         """Fence version, lease, UID and full binding in one atomic statement.

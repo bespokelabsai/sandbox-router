@@ -21,6 +21,7 @@ from bespokelabs.sandbox.exceptions import ErrorCode, SandboxError
 
 _JOB_ROUTE_ACTIONS = {
     ("POST", "/v1/jobs"): "job.submit",
+    ("GET", "/v1/jobs"): "job.find",
     ("GET", "/v1/jobs/{job_id}"): "job.read",
     ("GET", "/v1/jobs/{job_id}/result"): "job.result",
     ("GET", "/v1/jobs/{job_id}/logs"): "job.logs",

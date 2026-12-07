@@ -37,6 +37,7 @@ from .attachments import (
     InvalidDescriptor,
     SandboxAuthority,
 )
+from .costs import sandbox_detail_from_rows, summarize_cost_rows
 from .errors import (
     AuthenticationError,
     ConflictError,
@@ -53,6 +54,7 @@ from .executions import (
 from .labels import labels_match
 from .models import (
     AlertConfiguration,
+    CostSummary,
     IssuedAPIKey,
     OrganizationPolicy,
     Principal,
@@ -1804,6 +1806,86 @@ _CONTROL_PLANE_MIGRATIONS = (
 )
 
 
+# The same columns and ordering as the SQLite exports; each statement is a
+# complete constant.
+_EXPORTS = {
+    "usage": (
+        (
+            "id",
+            "sandbox_id",
+            "request_id",
+            "metric",
+            "quantity",
+            "unit",
+            "provider_cost_usd",
+            "customer_cost_usd",
+            "created_at",
+        ),
+        """SELECT id, sandbox_id, request_id, metric, quantity, unit,
+                  provider_cost_usd, customer_cost_usd, created_at
+           FROM usage_events WHERE organization_id=%s
+           ORDER BY created_at, id COLLATE "C" LIMIT %s OFFSET %s""",
+    ),
+    "costs": (
+        (
+            "sandbox_id",
+            "backend",
+            "billable_seconds",
+            "estimated_cost_usd",
+            "provider_reported_cost_usd",
+            "effective_cost_usd",
+            "customer_cost_usd",
+            "currency",
+            "pricing_source",
+            "cost_state",
+            "updated_at",
+        ),
+        """SELECT c.sandbox_id, s.backend, c.billable_seconds,
+                  c.estimated_cost_usd, c.provider_reported_cost_usd,
+                  c.effective_cost_usd, c.customer_cost_usd, c.currency,
+                  c.pricing_source, c.cost_state, c.updated_at
+           FROM lifecycle_costs c JOIN sandboxes s ON s.id=c.sandbox_id
+           WHERE c.organization_id=%s
+           ORDER BY c.updated_at, c.sandbox_id COLLATE "C"
+           LIMIT %s OFFSET %s""",
+    ),
+    "ledger": (
+        (
+            "id",
+            "sandbox_id",
+            "kind",
+            "reference_id",
+            "runtime_seconds",
+            "provider_delta_usd",
+            "customer_delta_usd",
+            "cost_state",
+            "created_at",
+        ),
+        """SELECT id, sandbox_id, kind, reference_id, runtime_seconds,
+                  provider_delta_usd, customer_delta_usd, cost_state,
+                  created_at FROM (
+               SELECT id, organization_id, sandbox_id, kind,
+                      usage_event_id AS reference_id,
+                      '0' AS runtime_seconds,
+                      CASE WHEN kind='provider_cost'
+                          THEN amount_usd ELSE '0' END AS provider_delta_usd,
+                      CASE WHEN kind='customer_cost'
+                          THEN amount_usd ELSE '0' END AS customer_delta_usd,
+                      'execution' AS cost_state, created_at
+               FROM ledger_entries
+               UNION ALL
+               SELECT id, organization_id, sandbox_id, 'lifecycle' AS kind,
+                      observation_id AS reference_id,
+                      billable_seconds_delta AS runtime_seconds,
+                      provider_delta_usd, customer_delta_usd, cost_state,
+                      created_at FROM lifecycle_ledger_entries
+           ) AS entries WHERE organization_id=%s
+           ORDER BY created_at COLLATE "C", id COLLATE "C"
+           LIMIT %s OFFSET %s""",
+    ),
+}
+
+
 class PostgresStore(
     PostgresAuthorityStore, PostgresSandboxRecordStore, LifecycleAccounting
 ):
@@ -1812,10 +1894,10 @@ class PostgresStore(
     It shares the ``organizations``, ``api_keys`` and ``audit_log`` tables
     with the hosted-job repository, which can be built on the same
     connections. On top of the authority and sandbox-record stores it holds
-    dashboard sessions, alerts, retention and provider health. It does not
-    implement the whole ``SandboxStore`` protocol yet: sandbox detail, cost
-    summaries and exports are still SQLite-only. Lifecycle cost and provider
-    reconciliation use the rules in ``LifecycleAccounting``, as SQLite does.
+    everything else in the ``SandboxStore`` protocol, so ``ControlPlane`` runs
+    on it unchanged. The rules it applies (policies, execution replay,
+    lifecycle cost, reconciliation, cost summaries) are the shared ones SQLite
+    uses; only the SQL and the locking are its own.
     """
 
     _stores_policies = True
@@ -2520,6 +2602,117 @@ class PostgresStore(
             "UPDATE sandboxes SET cost_state=%s, currency=%s, "
             "pricing_source=%s WHERE id=%s",
             (state, currency, pricing_source, sandbox_id),
+        )
+
+    def sandbox_detail(self, organization_id: str, sandbox_id: str) -> dict:
+        """Return tenant-scoped operational history for a sandbox."""
+        with transaction(self._connections) as cursor:
+            sandbox = self._load(cursor, sandbox_id, organization_id)
+            cursor.execute(
+                """SELECT attempt_number, status, error_json, retry_status,
+                          cleanup_status, provider_resource_id, started_at,
+                          completed_at
+                   FROM sandbox_creation_attempts WHERE sandbox_id=%s
+                   ORDER BY attempt_number""",
+                (sandbox_id,),
+            )
+            attempts = cursor.fetchall()
+            cursor.execute(
+                """SELECT id, request_id, status, response_json, error,
+                          created_at, completed_at FROM executions
+                   WHERE sandbox_id=%s AND organization_id=%s
+                   ORDER BY created_at DESC""",
+                (sandbox_id, organization_id),
+            )
+            executions = cursor.fetchall()
+            cursor.execute(
+                """SELECT billable_seconds, estimated_cost_usd,
+                          provider_reported_cost_usd, effective_cost_usd,
+                          customer_cost_usd, currency, pricing_source,
+                          cost_state, updated_at FROM lifecycle_costs
+                   WHERE sandbox_id=%s AND organization_id=%s""",
+                (sandbox_id, organization_id),
+            )
+            cost = cursor.fetchone()
+            cursor.execute(
+                """SELECT observation_id, provider_resource_id, status,
+                          observed_at, provider_cost_usd, currency, missing
+                   FROM provider_observations
+                   WHERE sandbox_id=%s AND organization_id=%s
+                   ORDER BY observed_at DESC""",
+                (sandbox_id, organization_id),
+            )
+            observations = cursor.fetchall()
+        return sandbox_detail_from_rows(
+            sandbox, attempts, executions, cost, observations
+        )
+
+    def summarize_costs(
+        self,
+        organization_id: str,
+        *,
+        group_by: str = "sandbox",
+        start: str | None = None,
+        end: str | None = None,
+    ) -> list[CostSummary]:
+        if group_by not in {"sandbox", "backend", "day"}:
+            raise ValueError("group_by must be sandbox, backend, or day")
+        start_at = _parse_time_bound(start, "start")
+        end_at = _parse_time_bound(end, "end")
+        if start_at is not None and end_at is not None and start_at >= end_at:
+            raise ValueError("start must be before end")
+        lower = start_at.isoformat() if start_at else None
+        upper = end_at.isoformat() if end_at else None
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT u.sandbox_id, s.backend, u.created_at, u.quantity,
+                          u.provider_cost_usd, u.customer_cost_usd
+                   FROM usage_events u
+                   JOIN sandboxes s ON s.id = u.sandbox_id
+                   WHERE u.organization_id=%s
+                     AND (%s::text IS NULL OR u.created_at >= %s)
+                     AND (%s::text IS NULL OR u.created_at < %s)
+                     AND NOT EXISTS (SELECT 1 FROM lifecycle_costs lc
+                                     WHERE lc.sandbox_id = u.sandbox_id)
+                   ORDER BY u.created_at""",
+                (organization_id, lower, lower, upper, upper),
+            )
+            rows = cursor.fetchall()
+            cursor.execute(
+                """SELECT l.sandbox_id, s.backend, l.created_at,
+                          l.billable_seconds_delta AS quantity,
+                          l.provider_delta_usd AS provider_cost_usd,
+                          l.customer_delta_usd AS customer_cost_usd
+                   FROM lifecycle_ledger_entries l
+                   JOIN sandboxes s ON s.id = l.sandbox_id
+                   WHERE l.organization_id=%s""",
+                (organization_id,),
+            )
+            lifecycle_rows = cursor.fetchall()
+        return summarize_cost_rows(
+            rows, lifecycle_rows, group_by, start_at=start_at, end_at=end_at
+        )
+
+    def export_rows(
+        self,
+        organization_id: str,
+        *,
+        kind: str,
+        offset: int,
+        limit: int,
+    ) -> tuple[list[str], list[dict], int | None]:
+        """Read one tenant-scoped page for a stable CSV export contract."""
+        if kind not in _EXPORTS:
+            raise ValueError("unsupported export kind")
+        columns, query = _EXPORTS[kind]
+        with transaction(self._connections) as cursor:
+            cursor.execute(query, (organization_id, limit + 1, offset))
+            rows = cursor.fetchall()
+        has_more = len(rows) > limit
+        return (
+            list(columns),
+            [dict(row) for row in rows[:limit]],
+            (offset + limit if has_more else None),
         )
 
     def revoke_api_key(self, organization_id: str, key_id: str) -> None:

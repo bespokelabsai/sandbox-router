@@ -98,6 +98,11 @@ class HostedJobConfiguration:
     submit_bindings: dict[str, int]
     hmac_secret: bytes = field(repr=False)
     admit: Callable[[Principal, JobBinding, JobSpec], bool] = field(repr=False)
+    #: Seconds after dispatch by which a job with this spec must be over, or
+    #: ``None`` for no deadline. The sweeper cancels a job that outlives it.
+    job_lifetime: Callable[[JobSpec], float | None] | None = field(
+        default=None, repr=False
+    )
     #: Return each verified job's provider resource name to its own
     #: organization, as ``provider_resource_id``. The name carries the
     #: binding's project and region, so it is withheld unless enabled.
@@ -113,6 +118,7 @@ class HostedJobConfiguration:
             or not isinstance(self.hmac_secret, bytes)
             or len(self.hmac_secret) < 32
             or not callable(self.admit)
+            or not (self.job_lifetime is None or callable(self.job_lifetime))
             or not isinstance(self.expose_provider_resource_id, bool)
         ):
             raise ValueError("Invalid hosted-job server configuration")
@@ -236,7 +242,7 @@ def install_job_routes(
     *,
     repository: JobRepository | None = None,
     audit: Callable[..., object] | None = None,
-) -> None:
+) -> HostedJobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
 
     By default the repository is built on ``store``'s SQLite database. Pass a
@@ -244,7 +250,11 @@ def install_job_routes(
     must have been built with ``hosted_job_hmac(configuration.hmac_secret)`` on
     the database that owns the organizations ``authenticate`` resolves.
     ``audit`` is the authority's ``record_audit`` for events that are not an
-    HTTP request, such as a region choice; it defaults to ``store``'s.
+    HTTP request, such as a region choice or a sweep; it defaults to
+    ``store``'s.
+
+    Returns the service behind the routes, also set as
+    ``app.state.hosted_jobs``, so the host can run its sweeper.
     """
     if not isinstance(configuration, HostedJobConfiguration):
         raise ValueError("Explicit hosted-job server configuration is required")
@@ -267,7 +277,12 @@ def install_job_routes(
         repository = HostedJobRepository(store.connect, hosted_job_hmac(secret))
     if audit is None and store is not None:
         audit = store.record_audit
-    service = HostedJobService(repository, bindings, audit=audit)
+    service = HostedJobService(
+        repository,
+        bindings,
+        audit=audit,
+        job_lifetime=configuration.job_lifetime,
+    )
 
     def invoke(operation: Callable):
         try:
@@ -343,6 +358,20 @@ def install_job_routes(
 
         return await run_in_threadpool(invoke, dispatch)
 
+    @app.get("/v1/jobs")
+    def find_job(request: Request):
+        principal = authenticate(
+            request.headers.get("authorization"), "jobs:read"
+        )
+        # The key travels as on submit, in a header: never in a URL, where
+        # access logs and proxies would record it.
+        key = request.headers.get("idempotency-key", "")
+        if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
+            raise HTTPException(
+                422, "A bounded Idempotency-Key header is required"
+            )
+        return invoke(lambda: job_response(service.find(principal, key)))
+
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str, request: Request):
         principal = authenticate(
@@ -379,3 +408,6 @@ def install_job_routes(
             request.headers.get("authorization"), "jobs:cancel"
         )
         return invoke(lambda: job_response(service.cancel(principal, job_id)))
+
+    app.state.hosted_jobs = service
+    return service
