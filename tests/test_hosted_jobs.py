@@ -1513,6 +1513,8 @@ def test_request_narrows_candidates_and_never_widens_them(h):
         {"regions": ["us-east1", "us-east1"]},
         {"region_quota": {"CPUS": "many"}},
         {"region_quota": {"CPUS": -1}},
+        {"region_quota": {"CPUS": 10**400}},
+        {"region_quota": {"CPUS": float("inf")}},
         {"region_quota": ["CPUS"]},
     ):
         with pytest.raises(ValueError):
@@ -1533,6 +1535,19 @@ def test_single_region_binding_records_no_region_and_probes_nothing(h):
             key="other-region",
         )
     assert h.backend.submits == 1
+
+
+def test_one_candidate_binding_applies_its_network_and_records_no_region(h):
+    regional(h, {}, regions=_REGIONS[:1])
+    record = h.submit(
+        JobSpec("true", backend_options={"region_quota": {"CPUS": 8}})
+    )
+    # No choice was made, so nothing is probed, recorded or audited.
+    assert record.phase is JobPhase.ACTIVE and record.region is None
+    assert h.quota.calls == [] and h.audits == []
+    options = h.backend.runtime_spec.backend_options
+    assert options["region"] == "us-central1"
+    assert options["subnetwork"] == "regions/us-central1/subnetworks/jobs"
 
 
 def test_region_is_fixed_by_the_dispatch_authorization(h):

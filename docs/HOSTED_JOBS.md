@@ -163,8 +163,10 @@ GcpBatchHostedAdapter(
   remove a region while jobs placed there still need observation. A job whose
   recorded region is no longer listed fails closed as an ownership conflict.
 
-A binding without `regions` behaves exactly as before: nothing is probed, no
-region is recorded, and the response has no `region` key.
+A binding with fewer than two candidates behaves exactly as before: nothing
+is probed, no region is recorded, and the response has no `region` key. A
+single candidate is still useful to give the binding's own region a network
+and subnetwork.
 
 The core remains independent of HTTP and optional server dependencies.
 `HostedJob` must not be serialized directly. The HTTP plugin uses an explicit

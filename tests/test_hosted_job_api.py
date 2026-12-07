@@ -1116,9 +1116,18 @@ def test_chosen_region_is_returned_and_the_choice_is_audited(h):
         },
     )
     assert widened.status_code == 422 and h.backend.submits == 1
+    # The refused request reserved nothing: its key still works.
+    retried = h.post(
+        client=client,
+        key="widened",
+        body={"binding_id": h.binding.id, "spec": {"command": "true"}},
+    )
+    assert retried.status_code == 202 and h.backend.submits == 2
+    assert retried.json()["region"] == "us-central1"
     with h.store.connect() as connection:
-        [audit] = connection.execute(
-            "SELECT * FROM audit_log WHERE action='job.place'"
+        audit, _ = connection.execute(
+            "SELECT * FROM audit_log WHERE action='job.place' "
+            "ORDER BY created_at"
         ).fetchall()
     assert audit["organization_id"] == h.org
     assert audit["outcome"] == "failure" and audit["resource_id"] == job["id"]

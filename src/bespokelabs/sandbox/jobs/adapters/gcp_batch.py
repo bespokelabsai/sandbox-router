@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import copy
 import json
-import math
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
@@ -48,6 +47,7 @@ _RESERVED_OPTIONS = {"project", "region", "job_id", "job_id_prefix"}
 # Empty/partial pages may carry continuation tokens without making progress.
 _MAX_LOG_PAGES = 20
 _MAX_REGIONS = 32
+_MAX_QUOTA = 10**12
 _REGION_RE = re.compile(r"[a-zA-Z0-9_.:-]+")
 
 
@@ -70,8 +70,9 @@ def _quota(value: object) -> dict[str, float] | None:
             or not re.fullmatch(r"[A-Za-z0-9_]{1,128}", metric)
             or isinstance(amount, bool)
             or not isinstance(amount, (int, float))
-            or not math.isfinite(amount)
-            or amount < 0
+            # Also false for NaN, and safe for an integer too large to be
+            # converted to a float.
+            or not 0 <= amount <= _MAX_QUOTA
         ):
             return None
     return dict(value)
@@ -80,7 +81,7 @@ def _quota(value: object) -> dict[str, float] | None:
 class GcpBatchHostedAdapter:
     """Hosted adapter for one binding.
 
-    With ``regions`` the binding places each job in one of several regions:
+    With two or more ``regions`` the binding places each job in one of them:
     the first, in order, with ``region_quota`` free according to the Compute
     client from ``quota_client_factory``, else the first candidate. The first
     candidate must be ``binding.region``. Like the binding itself, the
@@ -226,7 +227,9 @@ class GcpBatchHostedAdapter:
 
     def place(self, record: HostedJob, spec: JobSpec) -> JobPlacement | None:
         self._check_record(record)
-        if not self._candidates:
+        if len(self._candidates) < 2:
+            # Nothing to choose: the job stays under its reserved name and
+            # its response says nothing about a region.
             return None
         regions, quota = self._requested(spec)
         region, probed, unreadable, has_capacity = regions[0], 0, 0, True

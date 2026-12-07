@@ -20,7 +20,7 @@ from bespokelabs.sandbox.jobs.models import (
 )
 from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.types import JobState
-from tests.test_hosted_jobs import Harness, regional
+from tests.test_hosted_jobs import _REGIONS, Harness, regional
 
 batch = pytest.importorskip("google.cloud.batch_v1")
 
@@ -93,13 +93,17 @@ def test_real_public_client_receives_reserved_name_and_reports_actual_ownership(
 
 def test_real_batch_request_goes_to_the_chosen_region(sdk_harness):
     h, rpc, jobs = sdk_harness
+    # Only the last candidate has the quota free, so nothing but the probe's
+    # answer can lead there.
+    central, east, west = _REGIONS
     regional(
         h,
         {
             "us-central1": {"CPUS": 1},
+            "us-west1": {"CPUS": 1},
             "us-east1": {"CPUS": 64},
-            "us-west1": {"CPUS": 64},
         },
+        regions=(central, west, east),
     )
     record = h.submit()
     assert record.phase is JobPhase.ACTIVE and record.region == "us-east1"
