@@ -9,9 +9,11 @@ annotates the verified Job rather than blindly deleting it.
 from __future__ import annotations
 
 import copy
+import inspect
 import re
+from contextlib import contextmanager
 from dataclasses import replace
-from typing import Callable
+from typing import Any, Callable, Iterator
 
 from bespokelabs.sandbox.backends import _kubernetes_job as _job
 from bespokelabs.sandbox.backends import _kubernetes_pod as _pod
@@ -182,52 +184,116 @@ class KubernetesHostedJobAdapter:
             raise OwnershipConflict()
         return JobObservation(status, uid)
 
+    @contextmanager
+    def _bound_context(self, client: Any) -> Iterator[Any]:
+        """Ensure a KubernetesClient uses ``self._context`` for all operations."""
+        if self._context is None or not callable(
+            getattr(client, "_cluster", None)
+        ):
+            yield client
+            return
+        original = client._cluster
+        bound_ctx = self._context
+
+        def _cluster_for_context(context: str | None, op: str) -> Any:
+            return original(context or bound_ctx, op)
+
+        client._cluster = _cluster_for_context
+        try:
+            yield client
+        finally:
+            client._cluster = original
+
+    def _cancel_job_pinned(
+        self,
+        client: Any,
+        record: HostedJob,
+        namespace: str,
+        name: str,
+        uid: str,
+    ) -> None:
+        """Suspend the Job pinned to its verified UID to prevent name-reuse races."""
+        cluster_fn = getattr(client, "_cluster", None)
+        if callable(cluster_fn):
+            cluster = cluster_fn(self._context, "cancel_job")
+            base_patch = copy.deepcopy(_job.cancel_patch())
+            if isinstance(base_patch, list):
+                patch: Any = [
+                    {"op": "test", "path": "/metadata/uid", "value": uid},
+                    *base_patch,
+                ]
+            else:
+                base_patch.setdefault("metadata", {})["uid"] = uid
+                patch = base_patch
+            try:
+                cluster.call(
+                    cluster.batch.patch_namespaced_job,
+                    name,
+                    namespace,
+                    patch,
+                )
+            except Exception as exc:
+                status = getattr(exc, "status", None)
+                if status in (409, 422):
+                    raise OwnershipConflict() from None
+                if status == 404:
+                    raise ProviderMissing() from None
+                raise
+            return
+        cancel_fn = getattr(client, "cancel_job", None)
+        if not callable(cancel_fn):
+            raise CancellationUnavailable()
+        try:
+            params = inspect.signature(cancel_fn).parameters
+            if "uid" in params:
+                cancel_fn(record.resource_name, uid=uid)
+            else:
+                cancel_fn(record.resource_name)
+        except NotImplementedError:
+            raise CancellationUnavailable() from None
+
     def observe(self, record: HostedJob) -> JobObservation:
         self._check_record(record)
-        try:
-            status = self._factory().job_status(record.resource_name)
-        except SandboxNotFoundError:
-            raise ProviderMissing() from None
+        with self._bound_context(self._factory()) as client:
+            try:
+                status = client.job_status(record.resource_name)
+            except SandboxNotFoundError:
+                raise ProviderMissing() from None
         return self._verified(record, status)
 
     def cancel(self, record: HostedJob) -> JobObservation:
-        self._check_record(record)
+        namespace, name = self._check_record(record)
         if record.uid is None or not record.cancel_requested:
             raise OwnershipConflict()
-        client = self._factory()
-        try:
-            before = self._verified(
-                record, client.job_status(record.resource_name)
-            )
-            if before.status.done:
-                return before
-            cancel_fn = getattr(client, "cancel_job", None)
-            if not callable(cancel_fn):
-                raise CancellationUnavailable()
+        with self._bound_context(self._factory()) as client:
             try:
-                # Suspends the Job and annotates it cancelled; never deletes.
-                cancel_fn(record.resource_name)
-            except NotImplementedError:
-                raise CancellationUnavailable() from None
-            return self._verified(
-                record, client.job_status(record.resource_name)
-            )
-        except SandboxNotFoundError:
-            raise ProviderMissing() from None
+                before = self._verified(
+                    record, client.job_status(record.resource_name)
+                )
+                if before.status.done:
+                    return before
+                self._cancel_job_pinned(
+                    client, record, namespace, name, before.uid
+                )
+                return self._verified(
+                    record, client.job_status(record.resource_name)
+                )
+            except SandboxNotFoundError:
+                raise ProviderMissing() from None
 
     def logs(self, record: HostedJob, tail: int | None) -> str:
         tail = bounded_tail(tail)
         self._check_record(record)
         if record.uid is None:
             raise OwnershipConflict()
-        client = self._factory()
-        try:
-            self._verified(record, client.job_status(record.resource_name))
-            if tail == 0:
-                return ""
-            raw = client.job_logs(record.resource_name, tail=tail)
-            text = bounded_log_text(raw)
-            self._verified(record, client.job_status(record.resource_name))
-            return text
-        except SandboxNotFoundError:
-            raise ProviderMissing() from None
+        with self._bound_context(self._factory()) as client:
+            try:
+                self._verified(record, client.job_status(record.resource_name))
+                if tail == 0:
+                    return ""
+                raw = client.job_logs(record.resource_name, tail=tail)
+                text = bounded_log_text(raw)
+                self._verified(record, client.job_status(record.resource_name))
+                return text
+            except SandboxNotFoundError:
+                raise ProviderMissing() from None
