@@ -78,7 +78,10 @@ The client uses urllib's socket timeout, not an end-to-end workload deadline.
 
 `RemoteJobStatus` is a strict, frozen response model with exactly `id`,
 `backend`, `phase`, `state`, `confidence`, `cancel_requested`, `error_code`, and
-`result`. State uses the existing `JobState` enum, but this is **not** a native
+`result`, plus `region`: the region the service chose for the job, or `None`
+when its binding has a single region. A client older than this field rejects
+a response that carries it, so upgrade clients before giving a binding
+candidate regions. State uses the existing `JobState` enum, but this is **not** a native
 `JobStatus`: it deliberately has no `done` property. Preserve phase/confidence
 and nullable result fields. A missing/unavailable/ownership-conflicting
 observation, an uncertain submission, a last-known state, or cancellation intent

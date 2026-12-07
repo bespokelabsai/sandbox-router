@@ -27,6 +27,7 @@ from .models import (
     HostedJob,
     JobBinding,
     JobPhase,
+    JobPlacement,
     ObservationConfidence,
 )
 
@@ -59,6 +60,7 @@ _SCHEMA = (
         lease_token TEXT,
         lease_until REAL,
         submit_deadline REAL,
+        region TEXT,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
     )""",
@@ -131,20 +133,29 @@ class HostedJobRepositoryBase:
             lease_token=row["lease_token"],
             lease_until=row["lease_until"],
             submit_deadline=row["submit_deadline"],
+            region=row["region"],
         )
 
     def start_dispatch(
-        self, record: HostedJob, now: float, duration: float
+        self,
+        record: HostedJob,
+        now: float,
+        duration: float,
+        placement: JobPlacement | None = None,
     ) -> bool:
         if record.phase is not JobPhase.RESERVED or record.cancel_requested:
             return False
-        return self._update(
-            record,
-            {
-                "phase": JobPhase.SUBMITTING.value,
-                "submit_deadline": now + duration,
-            },
-        )
+        changes: dict = {
+            "phase": JobPhase.SUBMITTING.value,
+            "submit_deadline": now + duration,
+        }
+        if placement is not None:
+            # The same statement that consumes the dispatch authorization, so
+            # a dispatched job is never observed under another name.
+            changes.update(
+                resource_name=placement.resource_name, region=placement.region
+            )
+        return self._update(record, changes)
 
     def request_cancel(self, organization_id: str, job_id: str) -> HostedJob:
         while True:
@@ -289,6 +300,13 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 )
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (2, CURRENT_TIMESTAMP)"
+            )
+            if "region" not in columns:
+                connection.execute(
+                    "ALTER TABLE hosted_jobs ADD COLUMN region TEXT"
+                )
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (3, CURRENT_TIMESTAMP)"
             )
 
     @contextmanager

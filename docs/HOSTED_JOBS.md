@@ -102,6 +102,72 @@ def make_hosted_jobs(connection_factory, hmac_function, binding,
     return HostedJobService(repository, [configured])
 ```
 
+### Choosing a region within a binding
+
+A binding names one region. To let it place each job in one of several, give
+the adapter an ordered candidate list, the Compute quota a job needs free, and
+a factory for the client that reads it:
+
+```python
+from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
+    GcpBatchHostedAdapter, RegionCandidate,
+)
+
+GcpBatchHostedAdapter(
+    binding,  # binding.region must be the first candidate
+    client_factory=native_client_factory,
+    cancel_client_factory=cancel_client_factory,
+    logging_client_factory=logging_client_factory,
+    regions=[
+        RegionCandidate("us-central1",
+                        subnetwork="regions/us-central1/subnetworks/jobs"),
+        RegionCandidate("us-east1",
+                        subnetwork="regions/us-east1/subnetworks/jobs"),
+    ],
+    region_quota={"CPUS": 16, "SSD_TOTAL_GB": 600},
+    quota_client_factory=regions_client_factory,
+)
+```
+
+- At submit the job goes to the first candidate, in order, with every
+  `region_quota` metric free, else to the first candidate so it queues there.
+  This is the direct backend's `regions` / `region_quota` rule, including
+  its limits: free quota is a snapshot and says nothing about Spot capacity.
+- `quota_client_factory` returns a `compute_v1.RegionsClient` bound to the
+  binding's credential account, like the other factories; there is no ambient
+  fallback. Its account needs `compute.regions.get`. The reads run inside the
+  submit request, one per candidate in parallel, so give the client a short
+  timeout.
+- A candidate's `network` and `subnetwork`, when set, are applied to the job
+  placed there and replace the request's `network` / `subnetwork` options.
+- A request may send `backend_options.regions` to narrow or reorder the
+  candidates and `backend_options.region_quota` to state what its own job
+  needs. A region the binding does not list is a 422 before the operation key
+  is reserved; a request can never widen the list. On a binding without
+  candidates the only accepted value is the binding's own region.
+- **A probe that fails never fails the submit.** A region that cannot be read
+  is skipped; if the probe cannot run at all the job goes to the first
+  candidate. Every probed choice is written to the audit trail as `job.place`
+  on the job (`resource_type` `hosted_job`), with the chosen `region`, how
+  many regions were `probed`, how many were `unreadable`, and `has_capacity`.
+  Its outcome is `failure` when any region was unreadable, and the
+  `bespokelabs.sandbox.jobs.service` logger warns whenever a job went to a
+  fallback.
+- The choice is made once, while the job is still `reserved`, and committed
+  in the same compare-and-swap that authorizes dispatch: the row's resource
+  name and its `region` column name the chosen region before the provider is
+  called. Status, logs, and cancellation read the region from the row, so a
+  caller never repeats it, and a replay never probes or moves a dispatched
+  job. The job response then carries `region`.
+- The candidate list is part of the binding version, like its project: do not
+  remove a region while jobs placed there still need observation. A job whose
+  recorded region is no longer listed fails closed as an ownership conflict.
+
+A binding with fewer than two candidates behaves exactly as before: nothing
+is probed, no region is recorded, and the response has no `region` key. A
+single candidate is still useful to give the binding's own region a network
+and subnetwork.
+
 The core remains independent of HTTP and optional server dependencies.
 `HostedJob` must not be serialized directly. The HTTP plugin uses an explicit
 allowlisted DTO, never a dataclass dump, and creates its own repository using
@@ -288,6 +354,7 @@ reserved (422, with a fixed message that never repeats the input).
 | `install_gpu_drivers` | Driver install for `spec.gpu` or an accelerator-optimized `machine_type` | - |
 | `block_project_ssh_keys` | Keeps project-wide SSH keys off the VMs | - |
 | `instance_labels` | Extra labels on the VMs only | The `hosted-job-owner` label, in any spelling that normalizes to it, is rejected; the server's ownership label is still applied to the job and its VMs as before |
+| `regions`, `region_quota` | Which of the binding's candidate regions the job may use, in the caller's order, and the free quota it needs | The candidates: a region the binding does not list is rejected (see "Choosing a region within a binding") |
 | `task_count`, `parallelism` | How many tasks the job runs (1 to 10,000, default 1) and how many at once (1 to `task_count`, at most 5,000) | The bounds only: admission must decide how many tasks, and so how many VMs, a tenant may start |
 
 **Secrets.** The request, the job row, the audit trail, and every response
@@ -327,7 +394,8 @@ ones, so an option added in a later release is denied until the host has
 reviewed it.
 
 The job DTO exposes only `id`, `backend`, `phase`, `state`, `confidence`,
-`cancel_requested`, safe `error_code`, and terminal-only `result`. Results expose
+`cancel_requested`, safe `error_code`, and terminal-only `result`, plus the
+`region` name for a job whose binding chose among regions. Results expose
 only terminal state, bounded integer exit code, allowlisted reason and parsed
 ISO timestamps, plus, for a multi-task job only, the bounded task summary
 described under "Result reasons and multi-task results". Provider names,
@@ -405,7 +473,9 @@ value out of the Batch job definition as well, pass it by reference with the
 `secret_env_vars` option (see "Cloud Batch options a caller may send").
 
 Before dispatch, the row contains the full provider resource name, a random
-ownership marker, and the trusted binding identity. Batch receives that reserved
+ownership marker, and the trusted binding identity. A binding with candidate
+regions rewrites the name's region in the statement that authorizes dispatch,
+never after it. Batch receives that reserved
 name via `backend_options.job_id`. The routing fields (`project`, `region`,
 `job_id`, `job_id_prefix`) and `hosted-job-owner` ownership label are reserved
 for the server and cannot be overridden by hosted request payloads, including
