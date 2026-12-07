@@ -40,6 +40,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     normalize_provider_error,
     provider_error_payload,
 )
+from bespokelabs.sandbox.control_plane.interfaces import SandboxStore
 from bespokelabs.sandbox.control_plane.labels import validate_labels
 from bespokelabs.sandbox.control_plane.models import (
     AlertConfiguration,
@@ -59,7 +60,6 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
     STALE_SECONDS,
     ResourceMonitor,
 )
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
@@ -136,7 +136,7 @@ class ControlPlane:
 
     def __init__(
         self,
-        store: SQLiteStore,
+        store: SandboxStore,
         *,
         sandbox_factory: Callable[..., SandboxRuntime] = Sandbox,
         customer_markup: Decimal | str = Decimal("1"),
