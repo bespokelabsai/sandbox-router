@@ -104,6 +104,23 @@ class TensorlakeSessionTests(unittest.TestCase):
         session.delete_snapshot("snap-1")
         client.delete_snapshot.assert_called_once_with("snap-1")
 
+        # A transient failure is sent again, a bounded number of times.
+        client.delete_snapshot.reset_mock()
+        client.delete_snapshot.side_effect = [_ApiError(503), None]
+        with mock.patch("time.sleep") as slept:
+            session.delete_snapshot("snap-1")
+            self.assertEqual(client.delete_snapshot.call_count, 2)
+            client.delete_snapshot.side_effect = _ApiError(503)
+            with self.assertRaises(
+                (SandboxConnectionError, SandboxExecutionError)
+            ):
+                session.delete_snapshot("snap-1")
+        self.assertEqual(
+            client.delete_snapshot.call_count,
+            2 + TensorlakeClient.retry_attempts,
+        )
+        self.assertTrue(slept.called)
+
         # Already gone is a success; any other failure is reported.
         client.delete_snapshot.side_effect = _ApiError(404)
         session.delete_snapshot("snap-1")

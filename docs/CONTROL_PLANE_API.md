@@ -238,9 +238,12 @@ and the snapshot ID in `detail.context.provider_resource_id`. Where the
 backend can delete snapshots (Tensorlake), the service deletes the unowned
 snapshot first and reports `detail.context.cleanup_status="deleted"` with
 `detail.outcome="failed"`: nothing is left behind and the request can be
-repeated. Otherwise, or if that deletion fails, `cleanup_status` and
-`outcome` are `"unknown"`: the snapshot exists but is not usable until an
-operator records it for the organization or deletes it at the provider.
+repeated. The service deletes only after confirming that no organization
+owns the snapshot; if the failed write turns out to have been stored, the
+request succeeds normally. Otherwise, or if the deletion fails,
+`cleanup_status` and `outcome` are `"unknown"`: the snapshot may or may not
+still exist. An operator should check the provider first, then record it for
+the organization or delete it.
 Records are kept after the source sandbox is terminated. The service does not
 bill snapshots and deletes none that it recorded.
 
