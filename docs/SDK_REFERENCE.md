@@ -694,6 +694,11 @@ resumed by a new client. This entry contains environment values and must be
 protected like session state; it is not exposed as a listing label. Legacy
 sandboxes without it require explicit session state to recover custom settings.
 
+Sandboxes created through the hosted API have separate, service-side labels
+that work on every backend: `RemoteSandboxClient.create(labels=...)`,
+`list(labels=...)` and `terminate_by_labels(...)`. See
+[Labels](CONTROL_PLANE_API.md#labels).
+
 Tensorlake sandboxes have no labels or tags, and its SDK lists a whole project
 without a filter. The one caller-chosen value a sandbox carries is its name, so
 Tensorlake accepts exactly one label key, `name`, and matches it against the

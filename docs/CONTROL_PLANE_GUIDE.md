@@ -270,6 +270,14 @@ HTTP time for provider creation. A client timeout does not cancel server work.
 
 The remote surface currently supports creation, inventory (`list` / `get`),
 code/command execution, `run_agent`, destruction, costs, and reconciliation.
+Label sandboxes at creation to find and clean up your own later:
+
+```python
+sandbox = client.create("daytona", labels={"run": "2026-01-14"})
+client.list(labels={"run": "2026-01-14"})      # every label must match
+client.terminate_by_labels({"run": "2026-01-14"})  # per-sandbox outcomes
+```
+
 Hosted `run_agent` records model usage for the dashboard. The remote client does
 not expose the direct SDK's file transfers, `Manifest`, `backend_options`,
 `AgentSpec` bindings, structured `return_type`, snapshot creation, or session resume. See the

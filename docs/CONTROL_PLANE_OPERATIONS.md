@@ -74,7 +74,7 @@ staging checklist above.
 ## Migrations and releases
 
 Schema migrations are ordered, transactional, and applied automatically when
-`SQLiteStore` opens. The current schema version is 6. Before upgrading:
+`SQLiteStore` opens. The current schema version is 13. Before upgrading:
 
 1. Stop the API cleanly and confirm no supervisor process still owns the DB.
 2. Checkpoint the WAL and take a consistent backup of the database.

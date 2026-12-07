@@ -40,6 +40,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     normalize_provider_error,
     provider_error_payload,
 )
+from bespokelabs.sandbox.control_plane.labels import validate_labels
 from bespokelabs.sandbox.control_plane.models import (
     AlertConfiguration,
     IssuedAPIKey,
@@ -289,8 +290,11 @@ class ControlPlane:
         config: dict[str, Any],
         *,
         idempotency_key: str | None = None,
+        labels: dict[str, str] | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
+        # Opaque to the service and never passed to the provider.
+        labels = validate_labels(labels)
         backend = backend.lower().strip()
         if backend not in self._allowed_backends:
             raise ValueError(f"backend is not enabled: {backend}")
@@ -350,12 +354,17 @@ class ControlPlane:
             backend,
             persisted_config,
             idempotency_key=idempotency_key,
-            request_payload={"backend": backend, **request_config},
+            request_payload={
+                "backend": backend,
+                **request_config,
+                **({"labels": labels} if labels else {}),
+            },
             timestamp=timestamp,
             hourly_rate_usd=hourly_rate,
             pricing_source=pricing.get_pricing()["last_updated"],
             creator_api_key_id=principal.api_key_id,
             enforce_policy=True,
+            labels=labels,
         )
         if not claimed:
             return record
@@ -495,9 +504,13 @@ class ControlPlane:
                     )
         return self.store.get_sandbox(principal.organization_id, record.id)
 
-    def list_sandboxes(self, principal: Principal) -> list[SandboxRecord]:
+    def list_sandboxes(
+        self, principal: Principal, *, labels: dict[str, str] | None = None
+    ) -> list[SandboxRecord]:
         self.require(principal, "sandboxes:read")
-        return self.store.list_sandboxes(principal.organization_id)
+        return self.store.list_sandboxes(
+            principal.organization_id, labels=validate_labels(labels)
+        )
 
     def get_sandbox(
         self, principal: Principal, sandbox_id: str
@@ -1082,6 +1095,61 @@ class ControlPlane:
             record, terminated_at, observation_id=f"terminate:{sandbox_id}"
         )
         return self.store.get_sandbox(principal.organization_id, sandbox_id)
+
+    def terminate_sandboxes_by_labels(
+        self, principal: Principal, labels: dict[str, str]
+    ) -> list[dict]:
+        """Terminate the tenant's live sandboxes that carry all of *labels*.
+
+        Each match goes through the single-sandbox termination path, so a
+        provider failure is recorded exactly as it is for one delete. Already
+        terminated sandboxes are not matched, which makes a repeat a no-op.
+        """
+        self.require(principal, "sandboxes:terminate")
+        labels = validate_labels(labels)
+        if not labels:
+            raise ValueError("a non-empty label selector is required")
+        outcomes = []
+        for record in self.store.list_sandboxes(
+            principal.organization_id, labels=labels
+        ):
+            if record.status == "destroyed" or (
+                record.status == "failed"
+                and not self.store.resource_is_held(record.id)
+            ):
+                continue
+            outcome: dict[str, Any] = {"id": record.id}
+            try:
+                with self._lifecycle_lock(record.id):
+                    self._destroy_sandbox(
+                        principal, record.id, expected_version=None
+                    )
+                outcome["outcome"] = "terminated"
+            except ConflictError as exc:
+                outcome["outcome"] = "conflict"
+                outcome["error"] = {"code": "conflict", "message": str(exc)}
+            except Exception as exc:
+                outcome["outcome"] = "failed"
+                outcome["error"] = provider_error_payload(
+                    normalize_provider_error(
+                        exc, backend=record.backend, op="destroy"
+                    )
+                )
+            outcome["status"] = self.store.get_sandbox(
+                principal.organization_id, record.id
+            ).status
+            self.record_audit(
+                principal,
+                action="sandbox.terminate",
+                outcome={"terminated": "success", "conflict": "denied"}.get(
+                    outcome["outcome"], "failure"
+                ),
+                resource_type="sandbox",
+                resource_id=record.id,
+                details={"selector": labels, "result": outcome["outcome"]},
+            )
+            outcomes.append(outcome)
+        return outcomes
 
     def sandbox_detail(self, principal: Principal, sandbox_id: str) -> dict:
         self.require(principal, "sandboxes:read")
