@@ -126,6 +126,74 @@ def test_migrations_are_journaled_and_need_the_sandbox_records(pg):
             connection.execute(f"DROP SCHEMA {pg.schema}_empty CASCADE")
 
 
+def test_jobs_and_sandboxes_share_one_database(pg):
+    """Every PostgreSQL store migrates into, and works in, the same schema."""
+    from bespokelabs.sandbox.jobs.models import JobBinding
+    from bespokelabs.sandbox.jobs.store import hosted_job_hmac
+    from bespokelabs.sandbox.jobs.store_postgres import (
+        PostgresHostedJobRepository,
+    )
+
+    jobs = PostgresHostedJobRepository(
+        pg.connections, hosted_job_hmac(b"k" * 32)
+    )
+    journals = {
+        name: pg.rows(f"SELECT count(*) FROM {name}")[0][0]
+        for name in (
+            "authority_schema_migrations",
+            "hosted_jobs_schema_migrations",
+            "sandbox_schema_migrations",
+            "attachment_schema_migrations",
+        )
+    }
+    assert all(journals.values()), journals
+    tables = {
+        row[0]
+        for row in pg.rows(
+            "SELECT table_name FROM information_schema.tables "
+            "WHERE table_schema=%s",
+            (pg.schema,),
+        )
+    }
+    # One organizations/api_keys/audit_log set, used by jobs and sandboxes.
+    assert tables == set(journals) | {
+        "organizations",
+        "api_keys",
+        "audit_log",
+        "hosted_jobs",
+        "sandboxes",
+        "sandbox_creation_attempts",
+        "orphan_cleanups",
+        "cp_runtime_attachments_v1",
+        "cp_provider_bindings_v1",
+    }
+    # Reopening every store in any order changes nothing.
+    pg.store()
+    pg.open_authority()
+    PostgresHostedJobRepository(pg.connections, hosted_job_hmac(b"k" * 32))
+    assert journals == {
+        name: pg.rows(f"SELECT count(*) FROM {name}")[0][0] for name in journals
+    }
+
+    # The same organization and key own a job and a sandbox.
+    job = jobs.reserve(
+        pg.org,
+        "submit-key",
+        "f" * 64,
+        JobBinding("batch", 1, "gcp_batch", "account", "project", "region"),
+        "resource-1",
+        "marker-1",
+    )
+    sandbox = pg.running()
+    assert jobs.get(pg.org, job.id).organization_id == pg.org
+    assert sandbox.organization_id == pg.org
+    assert pg.authority.authenticate(pg.key.secret).organization_id == pg.org
+    pg.authority.record_audit(
+        pg.org, action="sandbox.create", outcome="success", created_at=at(0)
+    )
+    assert pg.rows("SELECT count(*) FROM audit_log") == [(1,)]
+
+
 def test_a_handle_must_be_inside_a_transaction(pg):
     sandbox = pg.running()
     with pg.connect() as connection:
