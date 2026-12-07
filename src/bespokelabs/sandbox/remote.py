@@ -91,9 +91,13 @@ class RemoteSandboxClient:
         *,
         idempotency_key: str | None = None,
         network: NetworkPolicy | None = None,
+        labels: dict[str, str] | None = None,
         **config: Any,
     ) -> RemoteSandbox:
+        """Create a sandbox; *labels* are stored with it for later lookup."""
         payload = {"backend": backend, **config}
+        if labels:
+            payload["labels"] = dict(labels)
         if network is not None:
             if not isinstance(network, NetworkPolicy):
                 raise SandboxConfigurationError(
@@ -126,8 +130,31 @@ class RemoteSandboxClient:
         record = self._request("POST", f"/v1/sandboxes/{sandbox_id}/attach")
         return RemoteSandbox(self, record["id"], record["backend"])
 
-    def list(self) -> list[dict]:
-        return self._request("GET", "/v1/sandboxes")
+    def list(self, *, labels: dict[str, str] | None = None) -> list[dict]:
+        """List this organization's sandboxes that carry all of *labels*."""
+        query = urllib.parse.urlencode(
+            [
+                ("label", f"{key}:{value}")
+                for key, value in (labels or {}).items()
+            ]
+        )
+        return self._request(
+            "GET", f"/v1/sandboxes?{query}" if query else "/v1/sandboxes"
+        )
+
+    def terminate_by_labels(self, labels: dict[str, str]) -> list[dict]:
+        """Terminate every live sandbox that carries all of *labels*.
+
+        Returns one ``{"id", "outcome", "status"}`` item per matched sandbox,
+        where ``outcome`` is ``terminated``, ``conflict`` or ``failed`` (the
+        last two add ``error``). Requires ``sandboxes:terminate``; repeating
+        the call is safe.
+        """
+        if not labels:
+            raise ValueError("labels must name at least one label")
+        return self._request(
+            "POST", "/v1/sandboxes/terminate", {"labels": dict(labels)}
+        )["items"]
 
     def costs(
         self,

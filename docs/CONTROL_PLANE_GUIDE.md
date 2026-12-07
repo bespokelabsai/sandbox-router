@@ -292,9 +292,18 @@ without an operation raise `RemoteSandboxError` with
 [files, snapshots, suspend and ports](CONTROL_PLANE_API.md#files-snapshots-suspend-and-ports)
 for scopes, the file size limit, and which port credentials are returned.
 
+Label sandboxes at creation to find and clean up your own later:
+
+```python
+sandbox = client.create("daytona", labels={"run": "2026-01-14"})
+client.list(labels={"run": "2026-01-14"})      # every label must match
+client.terminate_by_labels({"run": "2026-01-14"})  # per-sandbox outcomes
+```
+
 Hosted `run_agent` records model usage for the dashboard. The remote client does
-not expose the direct SDK's directory transfers, `Manifest`, `backend_options`, `AgentSpec` bindings, structured
-`return_type`, or session resume from provider state. See the
+not expose the direct SDK's directory transfers, `Manifest`,
+`backend_options`, `AgentSpec` bindings, structured `return_type`, or session
+resume from provider state. See the
 [API contract](CONTROL_PLANE_API.md) for the remaining HTTP endpoints.
 Cost amounts and durations arrive as decimal strings; `group_by` accepts
 `"sandbox"`, `"backend"`, or `"day"`.

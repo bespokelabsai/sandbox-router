@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from decimal import Decimal
 
 
@@ -77,6 +77,7 @@ class SandboxRecord:
     termination_reason: str | None = None
     last_activity_at: str | None = None
     idle_timeout_secs: int | None = None
+    labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

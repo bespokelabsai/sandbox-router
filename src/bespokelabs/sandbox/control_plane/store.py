@@ -25,6 +25,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     NotFoundError,
     PolicyDeniedError,
 )
+from bespokelabs.sandbox.control_plane.labels import labels_match
 from bespokelabs.sandbox.control_plane.models import (
     AlertConfiguration,
     CostSummary,
@@ -457,6 +458,12 @@ _MIGRATIONS = (
             """UPDATE sandboxes
                SET last_activity_at = strftime('%Y-%m-%dT%H:%M:%S+00:00', 'now')
                WHERE status = 'running'""",
+        ),
+    ),
+    (
+        13,
+        (
+            "ALTER TABLE sandboxes ADD COLUMN labels_json TEXT NOT NULL DEFAULT '{}'",
         ),
     ),
 )
@@ -1269,6 +1276,7 @@ class SQLiteStore:
         pricing_source: str = "bundled",
         creator_api_key_id: str | None = None,
         enforce_policy: bool = False,
+        labels: dict[str, str] | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt.
 
@@ -1357,8 +1365,8 @@ class SQLiteStore:
                         created_at, idempotency_key, request_fingerprint,
                         requested_at, provisioning_at, hourly_rate_usd,
                         currency, pricing_source, creator_api_key_id, expires_at,
-                        last_activity_at, idle_timeout_secs
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_activity_at, idle_timeout_secs, labels_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         record.id,
@@ -1380,6 +1388,7 @@ class SQLiteStore:
                         int(idle_timeout_secs)
                         if idle_timeout_secs is not None
                         else None,
+                        json.dumps(labels or {}, sort_keys=True),
                     ),
                 )
                 connection.execute(
@@ -2590,7 +2599,10 @@ class SQLiteStore:
             raise NotFoundError("sandbox not found")
         return self._sandbox_from_row(row)
 
-    def list_sandboxes(self, organization_id: str) -> list[SandboxRecord]:
+    def list_sandboxes(
+        self, organization_id: str, *, labels: dict[str, str] | None = None
+    ) -> list[SandboxRecord]:
+        """List a tenant's sandboxes, optionally only those with all *labels*."""
         with self._connect() as connection:
             rows = connection.execute(
                 """
@@ -2606,7 +2618,12 @@ class SQLiteStore:
                 """,
                 (organization_id,),
             ).fetchall()
-        return [self._sandbox_from_row(row) for row in rows]
+        records = [self._sandbox_from_row(row) for row in rows]
+        if not labels:
+            return records
+        return [
+            record for record in records if labels_match(record.labels, labels)
+        ]
 
     def get_sandbox_internal(self, sandbox_id: str) -> SandboxRecord:
         """Load a sandbox for trusted lifecycle workers without tenant input."""
@@ -3310,6 +3327,7 @@ class SQLiteStore:
             termination_reason=row["termination_reason"],
             last_activity_at=row["last_activity_at"],
             idle_timeout_secs=row["idle_timeout_secs"],
+            labels=json.loads(row["labels_json"]),
         )
 
     @staticmethod
