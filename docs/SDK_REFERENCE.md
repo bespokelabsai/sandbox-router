@@ -1058,7 +1058,7 @@ sb2 = Sandbox("tensorlake", snapshot_id=snap.snapshot_id)
 | Backend | Snapshot support |
 |---|---|
 | Docker | Yes (`container.commit()`) |
-| Tensorlake | Yes (filesystem + memory) |
+| Tensorlake | Yes (filesystem or memory, see below) |
 | Modal | Yes (filesystem) |
 | boxd | Yes (memory and disk, running processes included) |
 | Maritime | Yes (disk, as a named snapshot) |
@@ -1073,6 +1073,64 @@ outlive the sandbox, so remove them with `boxd snapshot remove` when you are
 done. Daytona can create
 from an existing provider snapshot via `snapshot_id`, although this adapter
 cannot create snapshots with `snapshot()`.
+
+#### Snapshot kind
+
+`snapshot(kind=...)` asks for a `"filesystem"` snapshot (disk only; a sandbox
+restored from it boots fresh) or a `"memory"` snapshot (disk, memory and
+running processes). Only Tensorlake lets the caller choose. Any other backend
+raises `FeatureNotSupportedError` when a kind is given, as does a Tensorlake
+SDK too old to request it: a snapshot of a different kind is never returned in
+its place. Without `kind`, each backend takes the one kind it has, and
+Tensorlake takes its own default.
+
+```python
+snap = sb.snapshot(kind="memory")
+snap.kind, snap.state      # "memory", "completed"
+```
+
+Tensorlake `snapshot()` returns only once the snapshot is `completed`, which
+is when it is durable; before that it may exist only on the machine that took
+it. The wait is bounded by `backend_options={"snapshot_timeout_secs": ...}`
+(default 300). When it runs out, `SandboxTimeoutError` carries the snapshot id
+in `context["snapshot_id"]` with `outcome` unknown, since the snapshot may
+still complete: find it with `list_snapshots()` or delete it. Restore a memory
+snapshot with the `cpu=` and `memory_mb=` of the sandbox it was taken from.
+
+#### Listing and deleting snapshots
+
+Snapshots outlive their sandbox. On Tensorlake, list and delete them through
+the client; other backends raise `FeatureNotSupportedError`.
+
+```python
+client = SandboxClient("tensorlake")
+for snap in client.list_snapshots():
+    print(snap.snapshot_id, snap.kind, snap.state, snap.created_at, snap.details)
+client.delete_snapshot(snap.snapshot_id)
+```
+
+The listing is the whole project's, in every state (`in_progress`,
+`local_ready`, `completed`, `failed`, ...), including snapshots this library
+did not take. `details` carries the source `sandbox_id`, `size_bytes`,
+`snapshot_uri` and `base_image` when Tensorlake reports them. Deleting a
+snapshot that is already gone succeeds.
+
+### Suspend and wake
+
+`suspend()` pauses a sandbox, keeping its memory and disk, and `wake()` starts
+it running again. Both block until the sandbox has changed state. A suspended
+sandbox cannot run commands. The method is `wake()` because `resume()` already
+means reattaching to a sandbox from its session state.
+
+```python
+sb = Sandbox("tensorlake", backend_options={"name": "builder"})
+sb.suspend()
+sb.wake()
+```
+
+Only Tensorlake supports this, and only for sandboxes created with a name;
+Tensorlake refuses to suspend an unnamed sandbox. Other backends raise
+`FeatureNotSupportedError`.
 
 ### Lifecycle
 

@@ -46,6 +46,7 @@ from bespokelabs.sandbox.types import (
     SandboxResult,
     SandboxSessionState,
     SnapshotInfo,
+    SnapshotKind,
     Usage,
 )
 
@@ -299,9 +300,17 @@ class AsyncSandbox:
         """Async version of :meth:`Sandbox.set_network`."""
         await asyncio.to_thread(self._sandbox.set_network, policy)
 
-    async def snapshot(self) -> SnapshotInfo:
+    async def snapshot(self, kind: SnapshotKind | None = None) -> SnapshotInfo:
         """Async version of :meth:`Sandbox.snapshot`."""
-        return await asyncio.to_thread(self._sandbox.snapshot)
+        return await asyncio.to_thread(self._sandbox.snapshot, kind)
+
+    async def suspend(self) -> None:
+        """Async version of :meth:`Sandbox.suspend`."""
+        await asyncio.to_thread(self._sandbox.suspend)
+
+    async def wake(self) -> None:
+        """Async version of :meth:`Sandbox.wake`."""
+        await asyncio.to_thread(self._sandbox.wake)
 
     def session_state(self) -> SandboxSessionState:
         """Serialize a reattachable handle to this running sandbox.
