@@ -34,6 +34,35 @@ from bespokelabs.sandbox.control_plane.app import (  # noqa: E402
 )
 
 
+def test_job_events_reach_the_audit_trail_with_a_ready_repository(tmp_path):
+    """Whichever repository holds the jobs, their events are audited."""
+    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.control_plane.service import ControlPlane
+    from bespokelabs.sandbox.control_plane.store import SQLiteStore
+    from bespokelabs.sandbox.jobs import api as jobs_api
+
+    store = SQLiteStore(tmp_path / "audit.sqlite", key_pepper="pepper")
+    control_plane = ControlPlane(
+        store, allowed_backends={"local"}, resource_sampling_interval_secs=0
+    )
+    configuration, repository = mock.sentinel.configuration, mock.sentinel.repo
+    with mock.patch.object(jobs_api, "install_job_routes") as install:
+        create_app(
+            control_plane,
+            hosted_job_configuration=configuration,
+            job_repository=repository,
+        )
+        create_app(control_plane, hosted_job_configuration=configuration)
+    ready, default = install.call_args_list
+    # A ready repository replaces the store, never the audit trail.
+    assert ready.args[1] is None
+    assert ready.kwargs["repository"] is repository
+    assert ready.kwargs["audit"] == store.record_audit
+    assert default.args[1] is store
+    assert default.kwargs["audit"] == store.record_audit
+    control_plane.close()
+
+
 def _dsn() -> str:
     dsn = os.environ.get(DSN_VARIABLE)
     if not dsn:
@@ -229,12 +258,15 @@ def test_costs_exports_and_detail_match_sqlite(tmp_path, seed):
         generator = random.Random(seed)
         sandboxes = {store: store.priced("3600") for store in (sqlite, pg)}
         for index in range(25):
-            _, call = _random_step(generator, index)
+            description, call = _random_step(generator, index)
+            outcomes = {}
             for store in (sqlite, pg):
                 try:
-                    call(store, sandboxes[store])
-                except Exception:  # noqa: BLE001, S110 - compared below
-                    pass
+                    outcomes[store] = call(store, sandboxes[store])
+                except Exception as exc:  # noqa: BLE001 - compared below
+                    outcomes[store] = (type(exc).__name__, str(exc))
+            # A call PostgreSQL rejects must be one SQLite rejects as well.
+            assert outcomes[sqlite] == outcomes[pg], description
         views = {}
         for store in (sqlite, pg):
             sandbox_id = sandboxes[store].id

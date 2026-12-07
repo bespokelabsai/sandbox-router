@@ -469,6 +469,9 @@ def create_app(
             hosted_job_configuration,
             authenticate,
             repository=job_repository,
+            # Events that are not a request, such as a placement, go to the
+            # same audit trail whichever repository holds the jobs.
+            audit=control_plane.store.record_audit,
         )
 
     @app.get("/", include_in_schema=False)

@@ -32,7 +32,7 @@ _SQLITE_ONLY = (
     "_SCHEMA",
     "schema_migrations",
     ".connect(",
-    "read_bytes",
+    "path.read_bytes",
 )
 # SQLiteStore members that are not part of the storage protocol. A test or
 # one of its helpers that reaches for them is about the SQLite file.
@@ -154,8 +154,20 @@ def postgres_case(module, case: type, skip: dict[str, str]) -> type:
     return PostgresCase
 
 
+def runnable(test) -> bool:
+    """Whether a reused test will run rather than be skipped up front."""
+    if getattr(test, "__unittest_skip__", False):
+        return False
+    return not any(
+        mark.name == "skip" for mark in getattr(test, "pytestmark", [])
+    )
+
+
 def reuse_cases(modules, namespace: dict, skip: dict[str, str]) -> list[str]:
-    """Add a PostgreSQL twin of every test case in *modules* to *namespace*."""
+    """Add a PostgreSQL twin of every test case in *modules* to *namespace*.
+
+    Returns ``Class.test`` for every reused test that is not skipped up front.
+    """
     added = []
     for module in modules:
         for value in list(vars(module).values()):
@@ -167,12 +179,19 @@ def reuse_cases(modules, namespace: dict, skip: dict[str, str]) -> list[str]:
                 twin = postgres_case(module, value, skip)
                 twin.__module__ = namespace["__name__"]
                 namespace[twin.__name__] = twin
-                added.append(twin.__name__)
+                added.extend(
+                    f"{twin.__name__}.{name}"
+                    for name in unittest.TestLoader().getTestCaseNames(twin)
+                    if runnable(getattr(twin, name))
+                )
     return added
 
 
 def reuse_functions(module, namespace: dict, skip: dict[str, str]) -> list[str]:
-    """Add *module*'s test functions and fixtures, run on PostgreSQL."""
+    """Add *module*'s test functions and fixtures, run on PostgreSQL.
+
+    Returns the names of the reused tests that are not skipped up front.
+    """
 
     @pytest.fixture(autouse=True)
     def _postgres_store():
@@ -191,7 +210,8 @@ def reuse_functions(module, namespace: dict, skip: dict[str, str]) -> list[str]:
                 if reason
                 else skip_sqlite_internals(value)
             )
-            added.append(name)
+            if runnable(namespace[name]):
+                added.append(name)
         elif (
             not name.startswith("_")
             and getattr(value, "__module__", None) == module.__name__
