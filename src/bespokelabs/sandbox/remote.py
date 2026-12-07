@@ -8,6 +8,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 from bespokelabs.sandbox.exceptions import (
@@ -15,9 +16,13 @@ from bespokelabs.sandbox.exceptions import (
     SandboxConfigurationError,
 )
 from bespokelabs.sandbox.types import (
+    ExposedPort,
     ExternalFunctions,
+    FileInfo,
     NetworkPolicy,
     SandboxResult,
+    SnapshotInfo,
+    SnapshotKind,
 )
 
 
@@ -114,6 +119,17 @@ class RemoteSandboxClient:
     def get(self, sandbox_id: str) -> dict:
         return self._request("GET", f"/v1/sandboxes/{sandbox_id}")
 
+    def attach(self, sandbox_id: str) -> RemoteSandbox:
+        """Return a handle to an existing sandbox of this organization.
+
+        The service reconnects to the sandbox's runtime if it does not hold
+        it already. Backends the deployment has not configured for runtime
+        attachment raise ``RemoteSandboxError`` (``feature_not_supported``).
+        Leaving a ``with`` block destroys the sandbox, as for ``create``.
+        """
+        record = self._request("POST", f"/v1/sandboxes/{sandbox_id}/attach")
+        return RemoteSandbox(self, record["id"], record["backend"])
+
     def list(self, *, labels: dict[str, str] | None = None) -> list[dict]:
         """List this organization's sandboxes that carry all of *labels*."""
         query = urllib.parse.urlencode(
@@ -171,14 +187,21 @@ class RemoteSandboxClient:
         payload: dict | None = None,
         *,
         idempotency_key: str | None = None,
+        data: bytes | None = None,
+        raw_response: bool = False,
     ) -> Any:
-        body = json.dumps(payload).encode() if payload is not None else None
+        """Send one request; *data* is a raw body, sent instead of *payload*."""
+        body = json.dumps(payload).encode() if payload is not None else data
         headers = {
             "Authorization": f"Bearer {self._api_key}",
             "Accept": "application/json",
         }
         if body is not None:
-            headers["Content-Type"] = "application/json"
+            headers["Content-Type"] = (
+                "application/json"
+                if payload is not None
+                else "application/octet-stream"
+            )
         if idempotency_key is not None and not (
             1 <= len(idempotency_key) <= 255
         ):
@@ -221,7 +244,13 @@ class RemoteSandboxClient:
                 retryable=True,
                 outcome="unknown",
             ) from exc
+        if raw_response:
+            return raw
         return json.loads(raw) if raw else None
+
+
+def _path_query(path: str) -> str:
+    return urllib.parse.urlencode({"path": path})
 
 
 class RemoteSandbox:
@@ -326,6 +355,72 @@ class RemoteSandbox:
             )
         self._client._request(
             "PUT", f"/v1/sandboxes/{self.id}/network", asdict(policy)
+        )
+
+    def list_files(self, path: str = "/") -> list[FileInfo]:
+        """List files and directories at *path* inside the sandbox."""
+        result = self._call("GET", f"files?{_path_query(path)}")
+        return [FileInfo(**item) for item in result["items"]]
+
+    def read_file(self, path: str) -> bytes:
+        """Read a whole file as bytes.
+
+        A file above the service's per-request limit raises
+        ``RemoteSandboxError`` with status 413; it is never truncated.
+        """
+        return self._call(
+            "GET", f"files/content?{_path_query(path)}", raw_response=True
+        )
+
+    def write_file(self, path: str, content: bytes | str) -> None:
+        """Write *content* to a file; ``str`` is sent as UTF-8."""
+        data = content.encode() if isinstance(content, str) else bytes(content)
+        self._call("PUT", f"files/content?{_path_query(path)}", data=data)
+
+    def upload_file(self, local_path: str, remote_path: str) -> None:
+        """Write a local file into the sandbox (see :meth:`write_file`)."""
+        self.write_file(remote_path, Path(local_path).read_bytes())
+
+    def download_file(self, remote_path: str, local_path: str) -> None:
+        """Read a sandbox file into a local path (see :meth:`read_file`)."""
+        Path(local_path).write_bytes(self.read_file(remote_path))
+
+    def snapshot(self, kind: SnapshotKind | None = None) -> SnapshotInfo:
+        """Save the sandbox's state; requires the ``sandboxes:snapshot`` scope.
+
+        Create a sandbox from it with ``client.create(backend,
+        snapshot_id=...)``.
+        """
+        payload = {} if kind is None else {"kind": kind}
+        return SnapshotInfo(**self._call("POST", "snapshots", payload))
+
+    def suspend(self) -> None:
+        """Pause the sandbox, keeping its memory and disk, until ``wake``."""
+        self._call("POST", "suspend")
+
+    def wake(self) -> None:
+        """Start a suspended sandbox running again."""
+        self._call("POST", "wake")
+
+    def expose_port(self, port: int) -> ExposedPort:
+        """Return a URL reaching *port*; requires the ``sandboxes:network`` scope.
+
+        Send the returned ``headers`` with each request and treat them as a
+        secret. The service refuses backends whose port access needs its own
+        provider credential.
+        """
+        result = self._call("POST", "ports", {"port": port})
+        return ExposedPort(
+            port=result["port"],
+            url=result["url"],
+            headers=result.get("headers") or {},
+        )
+
+    def _call(self, method: str, suffix: str, *args: Any, **kwargs: Any) -> Any:
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        return self._client._request(
+            method, f"/v1/sandboxes/{self.id}/{suffix}", *args, **kwargs
         )
 
     def destroy(self) -> None:

@@ -2989,7 +2989,7 @@ class SQLiteStore:
         *,
         organization_id: str,
         sandbox_id: str,
-        execution_id: str,
+        execution_id: str | None,
         request_id: str,
         runtime_seconds: Decimal,
         provider_cost_usd: Decimal,
