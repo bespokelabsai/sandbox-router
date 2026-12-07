@@ -1022,6 +1022,22 @@ client.submit_job(JobSpec(
   `projects/<project>/global/images/<image>`) and type (`pd-standard`,
   `pd-balanced`, `pd-ssd`, ...); `disk_mb` stays its size, and either works
   without it.
+- `max_retry_count` is how many times Batch retries a failed task (0 to 10
+  on Batch's side). On its own it retries **any** failure, including a
+  command that simply exits non-zero. `retry_exit_codes` narrows that to a
+  list of exit codes: the job gets one Batch lifecycle policy with action
+  `RETRY_TASK` on those codes, under which Batch retries a task that failed
+  with a listed code and fails the task immediately on any other. The codes
+  select *which* failures are retried and `max_retry_count` still bounds
+  *how many* retries a task gets, so the list is rejected unless
+  `max_retry_count` is at least 1. Batch reports its own infrastructure
+  failures as reserved exit codes, so `{"max_retry_count": 1,
+  "retry_exit_codes": [50001, 50002, 50003]}` reruns a task whose Spot VM
+  was preempted (50001), whose VM stopped reporting (50002) or rebooted
+  (50003), and not one whose command failed. The list holds 1 to 16 distinct
+  positive integers (`gcp_batch.MAX_RETRY_EXIT_CODES`). A retried task runs
+  the same command again from the start on a new attempt; each attempt gets
+  the full `timeout_secs`.
 - `install_gpu_drivers` defaults to whether `gpu` is set. `True` without `gpu`
   needs an accelerator-optimized `machine_type` (A2, A3, A4, G2 or G4), whose
   VMs carry their GPUs; `False` with `gpu` skips the install for an image that
@@ -1046,7 +1062,8 @@ client.submit_job(JobSpec(
 | `instance_labels` | Labels for the VMs only, on top of `labels` |
 | `provisioning_model` | `STANDARD`, `SPOT`, `PREEMPTIBLE` or `FLEX_START` |
 | `allowed_locations` | e.g. `["zones/us-central1-a"]` |
-| `max_retry_count` | Task retries (default 0) |
+| `max_retry_count` | Task retries (default 0); every failure is retried unless `retry_exit_codes` is set |
+| `retry_exit_codes` | Exit codes worth retrying, e.g. `[50001]`; any other failure then fails the task at once. Needs `max_retry_count` of at least 1 |
 | `task_count` | Number of tasks, 1 (default) to 10,000; each gets its index in Batch's `BATCH_TASK_INDEX` |
 | `parallelism` | Most tasks running at once, 1 to `task_count` (at most 5,000); default: Batch's own |
 | `container_options` | Extra `docker run` options |

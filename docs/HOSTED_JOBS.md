@@ -354,6 +354,7 @@ reserved (422, with a fixed message that never repeats the input).
 | `install_gpu_drivers` | Driver install for `spec.gpu` or an accelerator-optimized `machine_type` | - |
 | `block_project_ssh_keys` | Keeps project-wide SSH keys off the VMs | - |
 | `instance_labels` | Extra labels on the VMs only | The `hosted-job-owner` label, in any spelling that normalizes to it, is rejected; the server's ownership label is still applied to the job and its VMs as before |
+| `max_retry_count`, `retry_exit_codes` | How often a failed task is rerun, and on which exit codes (without the list, on any failure). The list needs `max_retry_count` of at least 1 | Nothing more: each retry is another run of the task, so admission must bound `max_retry_count` |
 | `regions`, `region_quota` | Which of the binding's candidate regions the job may use, in the caller's order, and the free quota it needs | The candidates: a region the binding does not list is rejected (see "Choosing a region within a binding") |
 | `task_count`, `parallelism` | How many tasks the job runs (1 to 10,000, default 1) and how many at once (1 to `task_count`, at most 5,000) | The bounds only: admission must decide how many tasks, and so how many VMs, a tenant may start |
 
