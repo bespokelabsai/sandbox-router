@@ -103,26 +103,31 @@ instances can share:
 ```python
 from psycopg_pool import ConnectionPool
 
-from bespokelabs.sandbox.control_plane.store_postgres import (
-    PostgresAuthorityStore,
-    PostgresSandboxRecordStore,
-)
+from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
 
 pool = ConnectionPool(dsn, open=True)
-authority = PostgresAuthorityStore(pool, key_pepper=key_pepper)
-records = PostgresSandboxRecordStore(pool, key_pepper=key_pepper)
+store = PostgresStore(pool, key_pepper=key_pepper)
 ```
 
-Install the `postgres` extra. Both stores take a `psycopg_pool` pool or a
-zero-argument function returning a new `psycopg` connection, read nothing from
-the environment, and expect the default READ COMMITTED isolation. Construct the
-authority store first: the record store refuses a database without the
-`organizations` table. Use the pepper the deployment already has; key digests
-and creation fingerprints are computed as in SQLite. Each store applies its own
-ordered migrations in one transaction under an advisory lock, journaled in
-`authority_schema_migrations` and `sandbox_schema_migrations`, so instances
-that start together migrate once. There is no tool that copies an existing
-SQLite database into PostgreSQL.
+`PostgresStore` is the one store for a PostgreSQL deployment. It is the
+authority store (`PostgresAuthorityStore`: organizations, API keys, audit) and
+the sandbox record store (`PostgresSandboxRecordStore`) in one object, and adds
+dashboard sessions, API-key revocation, audit reads, alerts, retention and
+provider health. Hosted jobs use the same database and the same
+`organizations`, `api_keys` and `audit_log` tables: build
+`PostgresHostedJobRepository` on the same pool.
+
+Install the `postgres` extra. The store takes a `psycopg_pool` pool or a
+zero-argument function returning a new `psycopg` connection, reads nothing from
+the environment, and expects the default READ COMMITTED isolation. Use the
+pepper the deployment already has; key digests, session digests and creation
+fingerprints are computed as in SQLite. Each part applies its own ordered
+migrations in one transaction under an advisory lock, journaled in
+`authority_schema_migrations`, `sandbox_schema_migrations`,
+`attachment_schema_migrations` and `control_plane_schema_migrations` (and
+`hosted_jobs_schema_migrations` for jobs), so instances that start together
+migrate once. There is no tool that copies an existing SQLite database into
+PostgreSQL.
 
 **There is no way yet to start the sandboxes API on PostgreSQL**, and no
 environment variable selects it: `bespokelabs-sandbox-api` always opens
@@ -133,9 +138,13 @@ environment variable selects it: `bespokelabs-sandbox-api` always opens
   refuses `enforce_policy=True` instead of skipping the check);
 - executions and their idempotent replay, usage events and ledgers, lifecycle
   cost, agent usage, and resource samples;
-- provider observations, reconciliation, and provider health;
-- alerts, retention, dashboard sessions, API-key listing and revocation, audit
-  reads, and CSV exports.
+- provider observations and reconciliation;
+- cost summaries and CSV exports.
+
+Alerts are recorded once per dedupe key whichever instance raises them, and
+concurrent updates of the alert configuration or retention policy each advance
+its version. Retention deletes one organization's aged history in a single
+transaction.
 
 What the record store guarantees between instances:
 

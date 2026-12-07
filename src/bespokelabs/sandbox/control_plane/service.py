@@ -1640,15 +1640,19 @@ class ControlPlane:
                 status = "degraded"
                 message = "Provider health check failed."
         checked_at = self._now().isoformat()
-        self.store.record_provider_health(
+        # A newer check written first makes this one stale: it is not kept,
+        # and it must not raise an alert either.
+        accepted = self.store.record_provider_health(
             backend,
             status=status,
             checked_at=checked_at,
             message=message,
             actor_api_key_id=principal.api_key_id,
         )
-        if status == "degraded" and (
-            previous is None or previous["status"] != "degraded"
+        if (
+            accepted
+            and status == "degraded"
+            and (previous is None or previous["status"] != "degraded")
         ):
             for organization_id in self.store.list_organization_ids():
                 configuration = self.store.get_alert_configuration(

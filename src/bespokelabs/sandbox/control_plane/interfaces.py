@@ -477,7 +477,8 @@ class SandboxStore(SandboxRecordStore, Protocol):
         checked_at: str,
         message: str,
         actor_api_key_id: str | None,
-    ) -> None:
+    ) -> bool:
+        """Keep the newest check; return whether this one was kept."""
         ...
 
     def list_provider_health(self) -> dict[str, dict]:

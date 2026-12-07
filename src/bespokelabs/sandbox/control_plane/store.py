@@ -516,6 +516,14 @@ def api_key_digest(pepper: bytes, secret: str) -> str:
     return hmac.new(pepper, secret.encode(), hashlib.sha256).hexdigest()
 
 
+def session_csrf_value(pepper: bytes, session_id: str) -> str:
+    """Stable CSRF token derived from a dashboard session, for every store."""
+    digest = hmac.new(
+        pepper, f"dashboard-csrf:{session_id}".encode(), hashlib.sha256
+    ).hexdigest()
+    return f"csrf_{digest}"
+
+
 def request_fingerprint(pepper: bytes, payload: dict) -> str:
     """Keyed digest of a canonical request, for every store."""
     canonical = json.dumps(
@@ -1953,7 +1961,7 @@ class SQLiteStore:
         checked_at: str,
         message: str,
         actor_api_key_id: str | None,
-    ) -> None:
+    ) -> bool:
         if status not in {
             "healthy",
             "degraded",
@@ -1962,14 +1970,15 @@ class SQLiteStore:
         }:
             raise ValueError("invalid provider health status")
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """INSERT INTO provider_health(
                    backend, status, checked_at, message,
                    checked_by_api_key_id) VALUES (?, ?, ?, ?, ?)
                    ON CONFLICT(backend) DO UPDATE SET
                    status=excluded.status, checked_at=excluded.checked_at,
                    message=excluded.message,
-                   checked_by_api_key_id=excluded.checked_by_api_key_id""",
+                   checked_by_api_key_id=excluded.checked_by_api_key_id
+                   WHERE provider_health.checked_at <= excluded.checked_at""",
                 (
                     backend,
                     status,
@@ -1978,6 +1987,7 @@ class SQLiteStore:
                     actor_api_key_id,
                 ),
             )
+        return cursor.rowcount == 1
 
     def list_provider_health(self) -> dict[str, dict]:
         with self._connect() as connection:
@@ -3362,12 +3372,7 @@ class SQLiteStore:
         return api_key_digest(self._pepper, secret)
 
     def _session_csrf_value(self, session_id: str) -> str:
-        digest = hmac.new(
-            self._pepper,
-            f"dashboard-csrf:{session_id}".encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        return f"csrf_{digest}"
+        return session_csrf_value(self._pepper, session_id)
 
     def fingerprint_execution_request(self, payload: dict) -> str:
         """Key an ordinary execution's canonical request digest with the store pepper."""
