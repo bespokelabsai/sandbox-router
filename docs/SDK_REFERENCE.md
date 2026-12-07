@@ -1117,6 +1117,9 @@ for snap in client.list_snapshots():
 client.delete_snapshot(snap.snapshot_id)
 ```
 
+A live sandbox can delete a snapshot too, with its own session's credentials:
+`sb.delete_snapshot(snap.snapshot_id)`.
+
 The listing is the whole project's, in every state (`in_progress`,
 `local_ready`, `completed`, `failed`, ...), including snapshots this library
 did not take. `details` carries the source `sandbox_id`, `size_bytes`,

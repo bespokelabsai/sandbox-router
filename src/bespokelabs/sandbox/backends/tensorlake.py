@@ -909,6 +909,24 @@ class TensorlakeSession:
             )
         return result
 
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete a snapshot of this account; one already gone is a success."""
+        deleter = getattr(self._client, "delete_snapshot", None)
+        if not callable(deleter):
+            raise FeatureNotSupportedError(
+                "This Tensorlake SDK version has no delete_snapshot()",
+                backend="tensorlake",
+                op="delete_snapshot",
+            )
+        try:
+            deleter(snapshot_id)
+        except Exception as exc:
+            if _is_not_found(exc):
+                return
+            raise _tensorlake_error(
+                exc, op="delete_snapshot", context={"snapshot_id": snapshot_id}
+            ) from exc
+
     def suspend(self) -> None:
         """Suspend the sandbox and wait until it is suspended.
 

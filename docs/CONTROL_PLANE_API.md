@@ -233,13 +233,16 @@ backend all return `404` with `"snapshot not found"`, so the response does not
 reveal which IDs exist, and no sandbox is recorded or created. Ownership never
 moves: if a provider returns a snapshot ID already recorded for another
 organization, the snapshot request fails with `409`. If the provider made
-the snapshot but the service could not record it, the request fails with `502`,
-`detail.outcome="unknown"` and the snapshot ID in
-`detail.context.provider_resource_id`: the snapshot exists but is not usable
-until an operator records it for the organization or deletes it at the
-provider. Records are kept after
-the source sandbox is terminated. The service does not bill or delete
-snapshots.
+the snapshot but the service could not record it, the request fails with `502`
+and the snapshot ID in `detail.context.provider_resource_id`. Where the
+backend can delete snapshots (Tensorlake), the service deletes the unowned
+snapshot first and reports `detail.context.cleanup_status="deleted"` with
+`detail.outcome="failed"`: nothing is left behind and the request can be
+repeated. Otherwise, or if that deletion fails, `cleanup_status` and
+`outcome` are `"unknown"`: the snapshot exists but is not usable until an
+operator records it for the organization or deletes it at the provider.
+Records are kept after the source sandbox is terminated. The service does not
+bill snapshots and deletes none that it recorded.
 
 Snapshot IDs that predate this record, or were made outside the service, are
 refused by default. An operator can either record one for a single
