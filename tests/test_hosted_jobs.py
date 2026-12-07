@@ -670,6 +670,9 @@ _SECRET = "projects/example-project/secrets/api-key/versions/latest"
         {"parallelism": 2},
         {"task_count": 4, "parallelism": 5},
         {"task_count": 4, "parallelism": 0},
+        {"retry_exit_codes": [50001]},
+        {"retry_exit_codes": [0], "max_retry_count": 1},
+        {"retry_exit_codes": "50001", "max_retry_count": 1},
     ],
 )
 def test_invalid_batch_options_fail_before_reservation(h, options):
@@ -697,6 +700,8 @@ def test_batch_options_reach_native_submit_with_server_routing(h):
         "install_gpu_drivers": True,
         "block_project_ssh_keys": True,
         "instance_labels": {"pool": "gpu"},
+        "max_retry_count": 1,
+        "retry_exit_codes": [50001, 50002],
     }
     spec = JobSpec("#!/bin/bash\necho hello\n", backend_options=dict(options))
     record = h.submit(spec)

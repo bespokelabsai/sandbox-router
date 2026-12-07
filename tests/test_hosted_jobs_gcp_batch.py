@@ -138,6 +138,20 @@ def test_real_batch_request_carries_the_new_options(sdk_harness):
     }
 
 
+def test_real_batch_request_retries_only_the_listed_exit_codes(sdk_harness):
+    h, rpc, _ = sdk_harness
+    h.spec.backend_options = {
+        "max_retry_count": 1,
+        "retry_exit_codes": [50001, 50002, 50003],
+    }
+    assert h.submit().phase is JobPhase.ACTIVE
+    task = rpc.create_job.call_args.kwargs["request"].job.task_groups[0]
+    assert task.task_spec.max_retry_count == 1
+    [policy] = task.task_spec.lifecycle_policies
+    assert policy.action == batch.LifecyclePolicy.Action.RETRY_TASK
+    assert list(policy.action_condition.exit_codes) == [50001, 50002, 50003]
+
+
 def test_real_batch_request_blocks_project_ssh_keys(sdk_harness):
     policy = batch.AllocationPolicy.InstancePolicyOrTemplate
     if "block_project_ssh_keys" not in policy.meta.fields:
