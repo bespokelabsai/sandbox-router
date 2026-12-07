@@ -88,6 +88,13 @@ Schema migrations are ordered, transactional, and applied automatically when
 4. Never downgrade an upgraded database in place. Restore the pre-upgrade
    backup if rollback is required.
 
+The offline suite covers SQLite. Two CI jobs run against a PostgreSQL service
+container: the store suites (records, attachments, operations, policies,
+executions, accounting, hosted jobs), and the control-plane suites rerun on
+`PostgresStore` together with the combined application. Locally, set
+`SANDBOX_TEST_POSTGRES_DSN` to a disposable database to run them; each test
+uses and drops its own schema.
+
 Release validation must include formatting, lint, the complete offline suite,
 fresh and legacy migration tests, wheel build/install, and a production-session
 dashboard smoke test. See `PHASE5_VERIFICATION.md` for the recorded evidence.
