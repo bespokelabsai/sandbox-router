@@ -499,11 +499,19 @@ class ControlPlaneHardeningTests(unittest.TestCase):
                 org["id"]: [
                     # Known active sandbox -> kept (IN_USE)
                     ProviderObservation(
-                        "o-known", "known-res", "running", old_1
+                        "o-known",
+                        "known-res",
+                        "running",
+                        old_1,
+                        created_at=old_1,
                     ),
                     # Too young (in-flight creating race) -> kept (TOO_YOUNG)
                     ProviderObservation(
-                        "o-young", "res-young", "running", too_young
+                        "o-young",
+                        "res-young",
+                        "running",
+                        too_young,
+                        created_at=too_young,
                     ),
                     # Naive timestamp -> kept (AGE_UNKNOWN)
                     ProviderObservation(
@@ -516,6 +524,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
                         "running",
                         old_1,
                         organization_id="org_other",
+                        created_at=old_1,
                     ),
                     # Wrong backend -> kept (NOT_OWNED)
                     ProviderObservation(
@@ -524,23 +533,52 @@ class ControlPlaneHardeningTests(unittest.TestCase):
                         "running",
                         old_1,
                         backend="e2b",
+                        created_at=old_1,
                     ),
                     # Duplicate listing -> kept (DUPLICATE_LISTING)
-                    ProviderObservation("o-dup-1", "res-dup", "running", old_1),
-                    ProviderObservation("o-dup-2", "res-dup", "running", old_2),
+                    ProviderObservation(
+                        "o-dup-1",
+                        "res-dup",
+                        "running",
+                        old_1,
+                        created_at=old_1,
+                    ),
+                    ProviderObservation(
+                        "o-dup-2",
+                        "res-dup",
+                        "running",
+                        old_2,
+                        created_at=old_2,
+                    ),
                     # Unknown state -> kept (STATE_NOT_DELETABLE)
                     ProviderObservation(
-                        "o-unk", "res-unknown", "unknown", old_1
+                        "o-unk",
+                        "res-unknown",
+                        "unknown",
+                        old_1,
+                        created_at=old_1,
                     ),
                     # Three eligible old orphans -> capped at 2 oldest per pass
                     ProviderObservation(
-                        "o-el-3", "res-old-3", "running", old_3
+                        "o-el-3",
+                        "res-old-3",
+                        "running",
+                        old_3,
+                        created_at=old_3,
                     ),
                     ProviderObservation(
-                        "o-el-1", "res-old-1", "running", old_1
+                        "o-el-1",
+                        "res-old-1",
+                        "running",
+                        old_1,
+                        created_at=old_1,
                     ),
                     ProviderObservation(
-                        "o-el-2", "res-old-2", "running", old_2
+                        "o-el-2",
+                        "res-old-2",
+                        "running",
+                        old_2,
+                        created_at=old_2,
                     ),
                 ]
             }

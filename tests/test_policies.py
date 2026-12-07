@@ -603,7 +603,11 @@ class SupervisorTest(unittest.TestCase):
             observed = datetime(2026, 9, 4, tzinfo=UTC).isoformat()
             reconciler.by_org[org["id"]] = [
                 ProviderObservation(
-                    "orphan-1", "resource-orphan", "running", observed
+                    "orphan-1",
+                    "resource-orphan",
+                    "running",
+                    observed,
+                    created_at=observed,
                 )
             ]
             deleted: list[str] = []
@@ -641,6 +645,7 @@ class SupervisorTest(unittest.TestCase):
                     "resource-after-crash",
                     "running",
                     (clock.value - timedelta(hours=2)).isoformat(),
+                    created_at=(clock.value - timedelta(hours=2)).isoformat(),
                 )
             ]
 

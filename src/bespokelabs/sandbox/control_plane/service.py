@@ -2390,20 +2390,12 @@ class ControlPlane:
                             backend,
                             observation.provider_resource_id,
                         )
-                        observed_ts = provider_timestamp(
-                            observation.observed_at
-                        )
                         with self._orphan_first_seen_lock:
-                            if (
-                                first_seen_key not in self._orphan_first_seen
-                                and observed_ts is not None
-                            ):
+                            if first_seen_key not in self._orphan_first_seen:
                                 self._orphan_first_seen[first_seen_key] = (
-                                    observed_ts
+                                    now_utc
                                 )
-                            created_at = self._orphan_first_seen.get(
-                                first_seen_key
-                            )
+                            created_at = self._orphan_first_seen[first_seen_key]
                     labels: dict[str, str] = {}
                     if observation.organization_id is not None:
                         labels["organization_id"] = observation.organization_id
