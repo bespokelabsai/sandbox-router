@@ -590,7 +590,9 @@ class Sandbox:
 
         Send the returned ``headers`` with each request. On Daytona, and on
         E2B sandboxes with restricted public traffic, they carry the access
-        token and the URL is useless without them. Docker and Modal URLs are
+        token and the URL is useless without them; on Tensorlake they
+        carry the API key unless the sandbox was created to allow
+        unauthenticated access. Docker and Modal URLs are
         not authenticated, and both need the port opened at creation through
         ``backend_options``.  Raises FeatureNotSupportedError on backends
         that cannot expose ports.

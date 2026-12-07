@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -29,9 +30,16 @@ class _FakeTensorlakeSandbox:
 
     def __init__(self) -> None:
         self.calls: list[tuple[str, list[str]]] = []
+        self.envs: list[dict[str, str] | None] = []
 
-    def run(self, command: str, args: list[str]) -> object:
+    def run(
+        self,
+        command: str,
+        args: list[str],
+        env: dict[str, str] | None = None,
+    ) -> object:
         self.calls.append((command, args))
+        self.envs.append(env)
         return SimpleNamespace(stdout="ok", stderr="", exit_code=0)
 
     def close(self) -> None:
@@ -99,6 +107,122 @@ class TensorlakeSessionTests(unittest.TestCase):
             session.session_state(),
             {"sandbox_id": "sbx-test", "workdir": "/tmp/project"},
         )
+
+    def test_env_vars_reach_every_command_and_survive_resume(self) -> None:
+        sandbox = _FakeTensorlakeSandbox()
+        session = TensorlakeSession(
+            client=object(), sandbox=sandbox, env_vars={"TOKEN": "abc"}
+        )
+
+        session.execute_command("env")
+        session.execute_code("print(1)")
+
+        self.assertEqual(sandbox.envs, [{"TOKEN": "abc"}] * 2)
+        state = session.session_state()
+        self.assertEqual(state["env_vars"], {"TOKEN": "abc"})
+
+        sdk = mock.MagicMock()
+        sdk.connect.return_value = sandbox
+        _client(sdk).resume(state).execute_command("env")
+        self.assertEqual(sandbox.envs[-1], {"TOKEN": "abc"})
+
+    def test_no_env_is_sent_without_env_vars(self) -> None:
+        sandbox = _FakeTensorlakeSandbox()
+
+        TensorlakeSession(client=object(), sandbox=sandbox).execute_command(
+            "env"
+        )
+
+        self.assertEqual(sandbox.envs, [None])
+
+
+def _port_url(ingress: str, sandbox_id: str, port: int | None = None) -> str:
+    """Stands in for the SDK's sandbox_url_from_ingress_endpoint."""
+    return f"https://{port}-{sandbox_id}.{ingress.removeprefix('https://')}"
+
+
+def _port_access(public: bool = False, ingress: str | None = "https://in.test"):
+    return SimpleNamespace(
+        allow_unauthenticated_access=public, ingress_endpoint=ingress
+    )
+
+
+class TensorlakeExposePortTests(unittest.TestCase):
+    """expose_port opens the port on the proxy and says how to reach it."""
+
+    def setUp(self) -> None:
+        sdk_module = SimpleNamespace(
+            sandbox_url_from_ingress_endpoint=_port_url
+        )
+        patches = [
+            mock.patch.dict(sys.modules, {"tensorlake.sandbox": sdk_module}),
+            mock.patch.dict(os.environ, {"TENSORLAKE_API_KEY": "key-1"}),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.sdk = mock.MagicMock()
+        self.sdk.get_port_access.return_value = _port_access()
+        self.session = TensorlakeSession(
+            client=self.sdk, sandbox=_FakeTensorlakeSandbox()
+        )
+
+    def test_an_authenticated_url_carries_the_api_key(self) -> None:
+        exposed = self.session.expose_port(8080)
+
+        # The access mode is left alone, so the port stays authenticated.
+        self.sdk.expose_ports.assert_called_once_with("sbx-test", [8080])
+        self.assertEqual(exposed.port, 8080)
+        self.assertEqual(exposed.url, "https://8080-sbx-test.in.test")
+        self.assertEqual(exposed.headers, {"Authorization": "Bearer key-1"})
+        self.assertNotIn("key-1", repr(exposed))
+
+    def test_an_unauthenticated_sandbox_needs_no_headers(self) -> None:
+        self.sdk.get_port_access.return_value = _port_access(public=True)
+
+        exposed = self.session.expose_port(8080)
+
+        self.assertEqual(exposed.headers, {})
+
+    def test_an_authenticated_url_without_an_api_key_is_refused(self) -> None:
+        with mock.patch.dict(os.environ, clear=True):
+            with self.assertRaises(SandboxConfigurationError):
+                self.session.expose_port(8080)
+
+    def test_the_management_port_is_refused_without_a_request(self) -> None:
+        with self.assertRaises(SandboxConfigurationError):
+            self.session.expose_port(9501)
+
+        self.sdk.expose_ports.assert_not_called()
+
+    def test_an_sdk_without_port_access_is_unsupported(self) -> None:
+        session = TensorlakeSession(
+            client=object(), sandbox=_FakeTensorlakeSandbox()
+        )
+
+        with self.assertRaises(FeatureNotSupportedError):
+            session.expose_port(8080)
+
+    def test_an_sdk_without_the_url_builder_is_unsupported(self) -> None:
+        with mock.patch.dict(
+            sys.modules, {"tensorlake.sandbox": SimpleNamespace()}
+        ):
+            with self.assertRaises(FeatureNotSupportedError):
+                self.session.expose_port(8080)
+
+        self.sdk.expose_ports.assert_not_called()
+
+    def test_a_provider_failure_is_translated(self) -> None:
+        self.sdk.expose_ports.side_effect = _ApiError(403)
+
+        with self.assertRaises(SandboxAuthenticationError):
+            self.session.expose_port(8080)
+
+    def test_a_missing_ingress_endpoint_raises(self) -> None:
+        self.sdk.get_port_access.return_value = _port_access(ingress=None)
+
+        with self.assertRaises(SandboxExecutionError):
+            self.session.expose_port(8080)
 
 
 # Stands in for the SDK's connection error, which the backend matches by name.
@@ -361,6 +485,86 @@ class TensorlakeCreateTests(unittest.TestCase):
         )
         self.assertIs(session.native, sdk.create_and_connect.return_value)
 
+    def _create_with(self, sdk: object, **fields: object) -> object:
+        return _client(sdk).create(
+            SandboxConfig(backend="tensorlake", **fields)
+        )
+
+    def test_disk_and_gpu_are_requested(self) -> None:
+        sdk = mock.MagicMock()
+
+        self._create_with(sdk, disk_mb=20480, gpu="H100:2")
+
+        kwargs = sdk.create_and_connect.call_args.kwargs
+        self.assertEqual(kwargs["disk_mb"], 20480)
+        self.assertEqual(kwargs["gpu_model"], "H100")
+        self.assertEqual(kwargs["gpus"], 2)
+
+    def test_a_gpu_without_a_count_is_one_gpu(self) -> None:
+        sdk = mock.MagicMock()
+
+        self._create_with(sdk, gpu="A10")
+
+        kwargs = sdk.create_and_connect.call_args.kwargs
+        self.assertEqual((kwargs["gpu_model"], kwargs["gpus"]), ("A10", 1))
+
+    def test_no_disk_or_gpu_is_sent_unless_asked_for(self) -> None:
+        sdk = mock.MagicMock()
+
+        self._create_with(sdk)
+
+        kwargs = sdk.create_and_connect.call_args.kwargs
+        self.assertFalse({"disk_mb", "gpu_model", "gpus"} & set(kwargs))
+
+    def test_a_malformed_gpu_is_refused_without_a_request(self) -> None:
+        for gpu in ("", ":2", "A10:0", "A10:two"):
+            sdk = mock.MagicMock()
+            with self.subTest(gpu=gpu):
+                with self.assertRaises(SandboxConfigurationError):
+                    self._create_with(sdk, gpu=gpu)
+                sdk.create_and_connect.assert_not_called()
+
+    def test_gpu_cannot_be_combined_with_gpu_backend_options(self) -> None:
+        sdk = mock.MagicMock()
+
+        with self.assertRaises(SandboxConfigurationError):
+            self._create_with(sdk, gpu="A10", backend_options={"gpus": 2})
+
+        sdk.create_and_connect.assert_not_called()
+
+    def test_an_sdk_without_gpu_or_disk_arguments_is_unsupported(self) -> None:
+        calls: list[tuple] = []
+
+        def create_and_connect(
+            cpus, memory_mb, timeout_secs, allow_internet_access
+        ):
+            calls.append((cpus, memory_mb))
+
+        old_sdk = SimpleNamespace(create_and_connect=create_and_connect)
+
+        for fields in ({"gpu": "A10"}, {"disk_mb": 20480}):
+            with self.subTest(fields=fields):
+                with self.assertRaises(FeatureNotSupportedError):
+                    self._create_with(old_sdk, **fields)
+        self.assertEqual(calls, [])
+
+    def test_an_entrypoint_and_env_vars_reach_the_sandbox(self) -> None:
+        sdk = mock.MagicMock()
+        sdk.create_and_connect.return_value = sandbox = _FakeTensorlakeSandbox()
+
+        session = self._create_with(
+            sdk,
+            env_vars={"TOKEN": "abc"},
+            backend_options={"entrypoint": ["sleep", "infinity"]},
+        )
+        session.execute_command("env")
+
+        kwargs = sdk.create_and_connect.call_args.kwargs
+        self.assertEqual(kwargs["entrypoint"], ["sleep", "infinity"])
+        # The SDK's create takes no environment; commands carry it instead.
+        self.assertNotIn("env_vars", kwargs)
+        self.assertEqual(sandbox.envs, [{"TOKEN": "abc"}])
+
 
 class TensorlakeResumeTests(unittest.TestCase):
 
@@ -590,6 +794,32 @@ class TensorlakeSuspendTests(unittest.TestCase):
         with self.assertRaises(SandboxConnectionError) as caught:
             session.wake()
         self.assertEqual(caught.exception.op, "wake")
+
+    def test_env_vars_and_state_outlive_a_suspend_and_wake(self) -> None:
+        sandbox = _FakeTensorlakeSandbox()
+        sandbox.suspend = mock.MagicMock()
+        sandbox.resume = mock.MagicMock()
+        session = TensorlakeSession(
+            client=object(),
+            sandbox=sandbox,
+            env_vars={"TOKEN": "abc"},
+            snapshot_timeout_secs=900.0,
+        )
+
+        session.suspend()
+        session.wake()
+        session.execute_command("env")
+
+        self.assertEqual(sandbox.envs, [{"TOKEN": "abc"}])
+        self.assertEqual(
+            session.session_state(),
+            {
+                "sandbox_id": "sbx-test",
+                "workdir": "/tmp",
+                "snapshot_timeout_secs": 900.0,
+                "env_vars": {"TOKEN": "abc"},
+            },
+        )
 
     def test_an_sdk_without_suspend_is_unsupported(self) -> None:
         session = TensorlakeSession(

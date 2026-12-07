@@ -41,8 +41,8 @@ sb = Sandbox(
     preset=None,          # Preset name or SandboxPreset object
     cpu=1.0,              # vCPUs (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
     memory_mb=1024,       # RAM in MB (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
-    disk_mb=None,         # Disk in MB (Daytona, RunPod)
-    gpu=None,             # GPU type/count (Modal, RunPod)
+    disk_mb=None,         # Disk in MB (Daytona, RunPod, Tensorlake)
+    gpu=None,             # GPU type/count (Modal, RunPod, Tensorlake)
     timeout_secs=None,    # Omitted: preset default, otherwise 600 seconds
     image=None,           # OCI image, or Tensorlake project image name
     dockerfile=None,      # Local Dockerfile to build instead of image (Docker, Daytona, Modal)
@@ -374,8 +374,11 @@ The URLs are authenticated where the provider supports it. Daytona returns the
 sandbox's preview link and keeps the sandbox private, so the link answers 401
 without the `X-Daytona-Preview-Token` header in `headers`. E2B returns the
 `get_host` address, and adds its traffic access token to `headers` when the
-sandbox was created with restricted public traffic. Treat `headers` as a
-secret; it is left out of `repr`.
+sandbox was created with restricted public traffic. Tensorlake opens the port
+on the sandbox proxy and returns its URL with an `Authorization` header that
+carries the Tensorlake API key (from `TENSORLAKE_API_KEY`); a sandbox created
+with `backend_options={"allow_unauthenticated_access": True}` gets a public
+URL and no headers. Treat `headers` as a secret; it is left out of `repr`.
 
 Docker and Modal can only open ports at creation, and their URLs carry no
 authentication. On Docker, publish the port with
@@ -553,6 +556,11 @@ On Daytona, `env_vars` given here is merged over the `env_vars=` parameter
 rather than replacing it, and `create_timeout` (seconds) is consumed by the SDK
 adapter to bound the create call itself instead of being passed as a sandbox
 parameter.
+
+On Tensorlake, keys are `create_and_connect` arguments, such as `name`,
+`entrypoint` (the sandbox's start command, as an argv list),
+`allow_unauthenticated_access` and `exposed_ports`. `gpu`, `gpus` and
+`gpu_model` cannot be combined with the `gpu=` parameter.
 
 On RunPod, transport-only options are consumed by the adapter rather than sent
 to the REST API: `create_timeout_secs`, `api_timeout_secs`,
