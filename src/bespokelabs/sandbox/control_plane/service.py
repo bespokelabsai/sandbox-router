@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import posixpath
 import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
@@ -51,11 +52,19 @@ from bespokelabs.sandbox.control_plane.models import (
     RetentionPolicy,
     SandboxRecord,
 )
+from bespokelabs.sandbox.control_plane.reaper import (
+    LivenessReport,
+    ReapCandidate,
+    ReapLimits,
+    plan_reap,
+)
 from bespokelabs.sandbox.control_plane.reconciliation import (
+    PROVIDER_STATUSES,
     ProviderObservation,
     ProviderReconciler,
     lookup_resource,
     normalize_observation,
+    provider_timestamp,
 )
 from bespokelabs.sandbox.control_plane.resource_metrics import (
     STALE_SECONDS,
@@ -76,6 +85,8 @@ from bespokelabs.sandbox.types import (
     NetworkPolicy,
     SandboxResult,
 )
+
+logger = logging.getLogger(__name__)
 
 _SANDBOX_CONFIG_FIELDS = {
     "preset",
@@ -165,6 +176,8 @@ class ControlPlane:
         resource_sampling_interval_secs: float = 15,
         idle_timeout_secs: float | None = None,
         allow_unrecorded_snapshots: bool = False,
+        destroy_on_close: bool = True,
+        orphan_reap_limits: ReapLimits | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
@@ -176,7 +189,9 @@ class ControlPlane:
         if self._customer_markup < 0:
             raise ValueError("customer_markup must be non-negative")
         # Job-only backends (no interactive sessions) cannot serve sandboxes:
-        # never a default, and an error when named explicitly.
+        # never a default, and an error when named explicitly. Programmatic
+        # callers default to all session-capable backends; the CLI fails closed
+        # unless BESPOKE_ALLOWED_BACKENDS is explicitly configured.
         job_only = {
             name
             for name, cls in BACKENDS.items()
@@ -226,6 +241,14 @@ class ControlPlane:
         self._provider_health_checks = provider_health_checks or {}
         self._provider_terminators = provider_terminators or {}
         self._supervision_interval_secs = supervision_interval_secs
+        self._destroy_on_close = bool(destroy_on_close)
+        self._orphan_reap_limits = (
+            orphan_reap_limits
+            if orphan_reap_limits is not None
+            else ReapLimits()
+        )
+        self._orphan_first_seen: dict[tuple[str, str, str], datetime] = {}
+        self._orphan_first_seen_lock = threading.Lock()
         if idle_timeout_secs and idle_timeout_secs < _MIN_IDLE_TIMEOUT_SECS:
             raise ValueError(
                 "idle_timeout_secs must be 0 (disabled) or at least "
@@ -292,10 +315,22 @@ class ControlPlane:
         expires_at: str | None = None,
     ) -> IssuedAPIKey:
         self.require(principal, "keys:write")
+        requested_scopes = tuple(sorted(set(scopes)))
+        if "*" not in principal.scopes:
+            disallowed = [
+                scope
+                for scope in requested_scopes
+                if not principal.allows(scope)
+            ]
+            if disallowed:
+                raise AuthorizationError(
+                    "API key cannot grant scopes it does not possess: "
+                    f"{', '.join(disallowed)}"
+                )
         return self.store.issue_api_key(
             principal.organization_id,
             name=name,
-            scopes=scopes,
+            scopes=requested_scopes,
             expires_at=expires_at,
         )
 
@@ -605,6 +640,10 @@ class ControlPlane:
                     sandbox_ids, self._now().isoformat()
                 )
             except Exception:
+                logger.exception(
+                    "Activity heartbeat failed for %d sandbox(es)",
+                    len(sandbox_ids),
+                )
                 continue
 
     def _creation_binding(
@@ -2109,10 +2148,19 @@ class ControlPlane:
         }
 
     def close(self) -> None:
-        """Best-effort cleanup of runtimes owned by this process."""
+        """Stop background workers and clean up or detach process-owned runtimes."""
         self.stop_supervision()
         with self._runtime_lock:
             sandbox_ids = list(self._runtimes)
+        if not self._destroy_on_close:
+            for sandbox_id in sandbox_ids:
+                with self._lifecycle_lock(sandbox_id):
+                    with self._runtime_lock:
+                        runtime = self._runtimes.pop(sandbox_id, None)
+                        self._runtime_attachment_records.pop(sandbox_id, None)
+                    if runtime is not None:
+                        release_owned_transport(runtime)
+            return
         for sandbox_id in sandbox_ids:
             with self._lifecycle_lock(sandbox_id):
                 with self._runtime_lock:
@@ -2214,17 +2262,12 @@ class ControlPlane:
         self, organization_id: str, *, timestamp: str | None = None
     ) -> None:
         timestamp = timestamp or self._now().isoformat()
-        for record in self.store.list_sandboxes(organization_id):
-            if record.status in {
-                "creating",
-                "running",
-                "stopping",
-            } or self.store.resource_is_held(record.id):
-                self._record_lifecycle_estimate(
-                    record,
-                    timestamp,
-                    observation_id=f"estimate:{record.id}:{timestamp}",
-                )
+        for record in self.store.list_accruable_sandboxes(organization_id):
+            self._record_lifecycle_estimate(
+                record,
+                timestamp,
+                observation_id=f"estimate:{record.id}:{timestamp}",
+            )
 
     def start_supervision(self) -> None:
         """Start the daemon supervisor once for this service process."""
@@ -2303,26 +2346,133 @@ class ControlPlane:
             else:
                 result["idle_failed"] += 1
 
+        remaining_deletes = self._orphan_reap_limits.max_deletes
+        now_utc = when.astimezone(timezone.utc)
         for backend, reconciler in self._provider_reconcilers.items():
+            if remaining_deletes <= 0:
+                break
             terminator = self._provider_terminators.get(backend)
             if terminator is None:
                 continue
             for organization_id in self.store.list_organization_ids():
+                if remaining_deletes <= 0:
+                    break
                 try:
-                    observations = reconciler.list_resources(organization_id)
+                    observations = list(
+                        reconciler.list_resources(organization_id)
+                    )
                 except Exception:
+                    logger.exception(
+                        "Failed to list provider resources for orphan cleanup "
+                        "(backend=%s, organization_id=%s)",
+                        backend,
+                        organization_id,
+                    )
                     continue
-                known = self.store.known_provider_resource_ids(
-                    organization_id, backend
-                )
-                for observation in observations:
-                    if observation.provider_resource_id in known:
+                candidates: list[ReapCandidate] = []
+                observed_by_id: dict[str, str] = {}
+                for raw_observation in observations:
+                    observation = normalize_observation(
+                        raw_observation, now=now_utc
+                    )
+                    if observation is None:
                         continue
+                    obs_created = (
+                        provider_timestamp(observation.created_at)
+                        if isinstance(observation.created_at, str)
+                        else None
+                    )
+                    if obs_created is not None:
+                        created_at = obs_created
+                    else:
+                        first_seen_key = (
+                            organization_id,
+                            backend,
+                            observation.provider_resource_id,
+                        )
+                        with self._orphan_first_seen_lock:
+                            if first_seen_key not in self._orphan_first_seen:
+                                self._orphan_first_seen[first_seen_key] = (
+                                    now_utc
+                                )
+                            created_at = self._orphan_first_seen[first_seen_key]
+                    labels: dict[str, str] = {}
+                    if observation.organization_id is not None:
+                        labels["organization_id"] = observation.organization_id
+                    if observation.backend is not None:
+                        labels["backend"] = observation.backend
+                    candidates.append(
+                        ReapCandidate(
+                            resource_id=observation.provider_resource_id,
+                            created_at=created_at,
+                            state=observation.status,
+                            labels=labels,
+                            labels_complete=True,
+                        )
+                    )
+                    if observation.provider_resource_id not in observed_by_id:
+                        observed_by_id[observation.provider_resource_id] = (
+                            observation.observed_at
+                        )
+                try:
+                    known = self.store.known_provider_resource_ids(
+                        organization_id, backend
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to read known provider resources for orphan "
+                        "cleanup (backend=%s, organization_id=%s)",
+                        backend,
+                        organization_id,
+                    )
+                    liveness = LivenessReport.failed(
+                        "failed to load known provider resources"
+                    )
+                else:
+                    unreferenced = {
+                        candidate.resource_id
+                        for candidate in candidates
+                        if isinstance(candidate.resource_id, str)
+                        and candidate.resource_id.strip()
+                        and candidate.resource_id not in known
+                    }
+                    liveness = LivenessReport.from_facts(
+                        in_use=known, not_in_use=unreferenced
+                    )
+
+                def _is_owned(
+                    candidate: ReapCandidate,
+                    expected_org: str = organization_id,
+                    expected_backend: str = backend,
+                ) -> bool:
+                    obs_org = candidate.labels.get("organization_id")
+                    obs_backend = candidate.labels.get("backend")
+                    return obs_org in {None, expected_org} and obs_backend in {
+                        None,
+                        expected_backend,
+                    }
+
+                pass_limits = replace(
+                    self._orphan_reap_limits,
+                    max_deletes=remaining_deletes,
+                )
+                plan = plan_reap(
+                    candidates,
+                    liveness,
+                    now=now_utc,
+                    is_owned=_is_owned,
+                    deletable_states=PROVIDER_STATUSES - {"unknown"},
+                    limits=pass_limits,
+                )
+                for candidate in plan.deletes:
+                    if remaining_deletes <= 0:
+                        break
+                    resource_id = candidate.resource_id
                     claim_id = self.store.claim_orphan_cleanup(
                         organization_id=organization_id,
                         backend=backend,
-                        provider_resource_id=observation.provider_resource_id,
-                        observed_at=observation.observed_at,
+                        provider_resource_id=resource_id,
+                        observed_at=observed_by_id[resource_id],
                         claimed_at=timestamp,
                         stale_before=stale_before,
                     )
@@ -2330,20 +2480,25 @@ class ControlPlane:
                         continue
                     if not self.store.renew_orphan_cleanup_claim(
                         backend,
-                        observation.provider_resource_id,
+                        resource_id,
                         claim_id=claim_id,
                         claimed_at=self._now().isoformat(),
                     ):
                         continue
+                    remaining_deletes -= 1
                     try:
-                        terminator(observation.provider_resource_id)
+                        terminator(resource_id)
+                        with self._orphan_first_seen_lock:
+                            self._orphan_first_seen.pop(
+                                (organization_id, backend, resource_id), None
+                            )
                     except Exception:
                         cleanup_status = "failed"
                     else:
                         cleanup_status = "deleted"
                     completed = self.store.complete_orphan_cleanup(
                         backend,
-                        observation.provider_resource_id,
+                        resource_id,
                         claim_id=claim_id,
                         status=cleanup_status,
                         completed_at=timestamp,
@@ -2364,10 +2519,10 @@ class ControlPlane:
                             severity="critical",
                             message="Orphan provider cleanup failed.",
                             resource_type="provider_resource",
-                            resource_id=observation.provider_resource_id,
+                            resource_id=resource_id,
                             dedupe_key=(
                                 "failed_cleanup:orphan:"
-                                f"{backend}:{observation.provider_resource_id}:"
+                                f"{backend}:{resource_id}:"
                                 f"{timestamp}"
                             ),
                             created_at=timestamp,
@@ -2563,6 +2718,7 @@ class ControlPlane:
             try:
                 self.run_watchdog_once()
             except Exception:
+                logger.exception("Lifecycle supervision pass failed")
                 continue
 
     def _provider_public_status(

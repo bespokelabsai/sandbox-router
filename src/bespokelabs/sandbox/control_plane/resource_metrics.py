@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import logging
 import math
 import threading
 import time
+
+logger = logging.getLogger(__name__)
 
 STALE_SECONDS = 45
 
@@ -206,7 +209,9 @@ class ResourceMonitor:
                 self._save(record, sample)
         except Exception:
             # A failed telemetry write must still release this worker slot.
-            pass
+            logger.exception(
+                "Failed to persist resource sample for sandbox %s", record.id
+            )
         finally:
             with self._lock:
                 self._active.pop(record.id, None)
@@ -217,5 +222,5 @@ class ResourceMonitor:
                 self.tick()
             except Exception:
                 # Telemetry outages must not interrupt lifecycle or requests.
-                pass
+                logger.exception("Resource monitor tick failed")
             self._stop.wait(1)
