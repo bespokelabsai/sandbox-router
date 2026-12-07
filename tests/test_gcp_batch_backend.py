@@ -888,6 +888,53 @@ class BuildJobTests(GcpBatchTestCase):
                 )
             )
 
+    def test_job_labels_can_be_kept_off_the_vms(self) -> None:
+        job = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                labels={"team": "a", "run": "r1"},
+                backend_options={
+                    # A key the job also uses is allowed: only this one
+                    # reaches the VMs.
+                    "instance_labels": {"pool": "gpu", "team": "b"},
+                    "job_labels_on_instances": False,
+                },
+            )
+        )
+        self.assertEqual(dict(job.labels), {"team": "a", "run": "r1"})
+        self.assertEqual(
+            dict(job.allocation_policy.labels), {"pool": "gpu", "team": "b"}
+        )
+        bare = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                labels={"team": "a"},
+                backend_options={"job_labels_on_instances": False},
+            )
+        )
+        self.assertEqual(dict(bare.labels), {"team": "a"})
+        self.assertEqual(dict(bare.allocation_policy.labels), {})
+        # True is the default spelled out; anything else is rejected.
+        same = self.backend.build_job(
+            JobSpec(
+                command="x",
+                image="i",
+                labels={"team": "a"},
+                backend_options={"job_labels_on_instances": True},
+            )
+        )
+        self.assertEqual(dict(same.allocation_policy.labels), {"team": "a"})
+        with self.assertRaises(SandboxConfigurationError):
+            self.backend.build_job(
+                JobSpec(
+                    command="x",
+                    image="i",
+                    backend_options={"job_labels_on_instances": "no"},
+                )
+            )
+
     def test_instance_labels_go_on_the_vms_only(self) -> None:
         job = self.backend.build_job(
             JobSpec(

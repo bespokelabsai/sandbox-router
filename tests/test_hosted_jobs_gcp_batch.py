@@ -215,6 +215,39 @@ def test_real_batch_request_retries_only_the_listed_exit_codes(sdk_harness):
     assert list(policy.action_condition.exit_codes) == [50001, 50002, 50003]
 
 
+def test_real_batch_request_can_keep_job_labels_off_the_vms(sdk_harness):
+    h, rpc, _ = sdk_harness
+    h.spec = replace(
+        h.spec,
+        labels={"team": "a"},
+        backend_options={
+            "instance_labels": {"pool": "gpu"},
+            "job_labels_on_instances": False,
+        },
+    )
+    record = h.submit()
+    assert record.phase is JobPhase.ACTIVE
+    job = rpc.create_job.call_args.kwargs["request"].job
+    # The ownership marker is a job label: still on the job, where it is
+    # verified, and no longer copied to the VMs.
+    assert dict(job.labels) == {
+        "team": "a",
+        OWNERSHIP_LABEL: record.ownership_marker,
+    }
+    assert dict(job.allocation_policy.labels) == {"pool": "gpu"}
+    # An instance label may still not be spelled like the ownership label.
+    h.spec = replace(
+        h.spec,
+        backend_options={
+            "instance_labels": {OWNERSHIP_LABEL: "mine"},
+            "job_labels_on_instances": False,
+        },
+    )
+    with pytest.raises(ValueError):
+        h.submit(key="spoofed")
+    rpc.create_job.assert_called_once()
+
+
 def test_real_batch_request_blocks_project_ssh_keys(sdk_harness):
     policy = batch.AllocationPolicy.InstancePolicyOrTemplate
     if "block_project_ssh_keys" not in policy.meta.fields:

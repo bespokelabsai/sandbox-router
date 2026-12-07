@@ -44,6 +44,8 @@ Configuration (``JobSpec.backend_options`` wins over the environment):
   block_project_ssh_keys  ``True`` keeps project-wide SSH keys off the VMs.
   instance_labels  Labels for the VMs only, on top of ``JobSpec.labels``
                    (which go on the job and the VMs).
+  job_labels_on_instances  ``False`` keeps ``JobSpec.labels`` on the job
+                   only, so the VMs carry exactly ``instance_labels``.
   provisioning_model  ``STANDARD`` (default), ``SPOT``, ``PREEMPTIBLE`` or
                    ``FLEX_START``.
   allowed_locations   List such as ``["zones/us-central1-a"]``.
@@ -135,6 +137,7 @@ _OPTION_KEYS = frozenset(
         "install_gpu_drivers",
         "block_project_ssh_keys",
         "instance_labels",
+        "job_labels_on_instances",
         "job_id",
         "job_id_prefix",
     }
@@ -458,6 +461,9 @@ def instance_labels(spec: JobSpec) -> dict[str, str]:
             "strings"
         )
     labels = _labels(extra)
+    if spec.backend_options.get("job_labels_on_instances") is False:
+        # The job's labels stay off the VMs, so there is nothing to repeat.
+        return labels
     repeated = sorted(set(labels) & set(_labels(spec.labels)))
     if repeated:
         raise _invalid(
@@ -619,6 +625,7 @@ def validate_options(spec: JobSpec) -> None:
                 "without whitespace"
             )
     _flag(options, "block_project_ssh_keys")
+    _flag(options, "job_labels_on_instances")
     _flag(options, "boot_disk_fit_image")
     if _flag(options, "install_gpu_drivers") and not spec.gpu:
         machine_type = options.get("machine_type")
@@ -895,9 +902,12 @@ class GcpBatchClient:
             instances.block_project_ssh_keys = True
         allocation = batch.AllocationPolicy(instances=[instances])
         labels = _labels(spec.labels)
-        vm_labels = {**labels, **instance_labels(spec)}
+        # On the VMs too, so their cost is attributed like the job's, unless
+        # the caller wants the VMs to carry its instance labels and no others.
+        vm_labels = instance_labels(spec)
+        if options.get("job_labels_on_instances") is not False:
+            vm_labels = {**labels, **vm_labels}
         if vm_labels:
-            # On the VMs too, so their cost is attributed like the job's.
             allocation.labels = vm_labels
         if options.get("service_account"):
             allocation.service_account = batch.ServiceAccount(
