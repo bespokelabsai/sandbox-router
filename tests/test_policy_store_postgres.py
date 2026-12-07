@@ -11,13 +11,18 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 
 import pytest
 
+from bespokelabs.sandbox.common.postgres import transaction
 from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
-from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
+from bespokelabs.sandbox.control_plane.store_postgres import (
+    PostgresSandboxRecordStore,
+    PostgresStore,
+)
 from tests import test_policy_store as sqlite_suite
 from tests.test_sandbox_record_store_postgres import (
     DSN_VARIABLE,
@@ -158,6 +163,43 @@ def test_the_concurrent_limit_holds_across_instances(pg):
             RACERS, lambda i: pg.claim(store=stores[i], org=pg.other_org)
         )
     )
+
+
+def test_a_creation_waits_only_for_its_own_organization(pg):
+    pg.policy(max_concurrent_sandboxes=5)
+    pg.policy(org=pg.other_org, max_concurrent_sandboxes=5)
+    holder, other = pg.store(), pg.store()
+    waiting = (
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE %s = ANY(pg_blocking_pids(pid))"
+    )
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        with transaction(pg.connections) as cursor:
+            # An unfinished creation of the first organization.
+            holder._lock_organization_policy(cursor, pg.org)
+            pid = (cursor.connection.info.backend_pid,)
+            # Another organization's creation completes meanwhile.
+            record, claimed = pg.claim(store=other, org=pg.other_org)
+            assert claimed and record.organization_id == pg.other_org
+            # The same organization's creation waits for the first one.
+            pending = executor.submit(pg.claim, store=other)
+            deadline = time.monotonic() + 10
+            while not pg.rows(waiting, pid)[0][0]:
+                assert not pending.done(), "the creation was not serialized"
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+        assert pending.result(10)[1]
+
+
+def test_the_record_store_alone_never_claims_to_enforce(pg):
+    records = PostgresSandboxRecordStore(pg.connections, key_pepper=pg.pepper)
+    records.claim_sandbox_creation(pg.org, "local", {}, idempotency_key="k")
+    for key in ("k", "new", None):
+        with pytest.raises(NotImplementedError, match="policies"):
+            records.claim_sandbox_creation(
+                pg.org, "local", {}, idempotency_key=key, enforce_policy=True
+            )
+    assert pg.rows("SELECT count(*) FROM sandboxes") == [(1,)]
 
 
 def test_one_key_sent_to_every_instance_uses_one_slot(pg):

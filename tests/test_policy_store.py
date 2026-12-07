@@ -145,7 +145,12 @@ def test_a_denied_creation_claims_nothing(
     )
     assert h.records.list_sandboxes(h.org) == []
     # The other organization has no policy and is unaffected.
-    assert h.claim(org=h.other_org, backend=backend, **request_config)[1]
+    record, claimed = h.claim(
+        org=h.other_org, backend=backend, **request_config
+    )
+    assert claimed and record.organization_id == h.other_org
+    assert [r.id for r in h.records.list_sandboxes(h.other_org)] == [record.id]
+    assert h.records.list_sandboxes(h.org) == []
 
 
 def test_allowed_requests_pass_every_rule(h):

@@ -742,6 +742,8 @@ class PostgresSandboxRecordStore:
     class refuses ``enforce_policy`` rather than ignoring it.
     """
 
+    _stores_policies = False
+
     def __init__(
         self, connections: ConnectionSource, *, key_pepper: str
     ) -> None:
@@ -810,6 +812,11 @@ class PostgresSandboxRecordStore:
         record with ``claimed=False`` and never starts another attempt, also
         when two instances send the same key at once.
         """
+        if enforce_policy and not self._stores_policies:
+            # Also for a replayed key: never claim to have enforced a policy.
+            raise NotImplementedError(
+                _UNSUPPORTED.format("Organization policies are")
+            )
         timestamp = timestamp or _now()
         sandbox_id = _id("sbx")
         fingerprint = request_fingerprint(
@@ -1689,6 +1696,8 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
     and reconciliation are still SQLite-only, so a policy that sets a spend
     limit refuses creations instead of going unchecked.
     """
+
+    _stores_policies = True
 
     def __init__(
         self, connections: ConnectionSource, *, key_pepper: str
