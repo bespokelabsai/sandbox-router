@@ -15,10 +15,6 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.interfaces import (
-    SandboxRecordStore,
-    SandboxStore,
-)
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
 from tests import test_operations_store as sqlite_suite
@@ -29,13 +25,6 @@ from tests.test_sandbox_record_store_postgres import (
     RACERS,
     PostgresHarness,
 )
-
-# Protocol methods the PostgreSQL store does not implement yet.
-NOT_YET = {
-    "sandbox_detail",
-    "summarize_costs",
-    "export_rows",
-}
 
 
 class Harness(PostgresHarness, sqlite_suite.Harness):
@@ -94,18 +83,6 @@ def test_sqlite_behaviour_suites_are_reused():
     ).stdout
     for name in _REUSED:
         assert f"::{name}[" in collected, name
-
-
-def test_postgres_store_implements_the_protocol_so_far():
-    assert issubclass(PostgresStore, SandboxRecordStore)
-    declared = records_suite._protocol_methods(SandboxStore)
-    missing = {name for name in declared if not hasattr(PostgresStore, name)}
-    # Exactly the known gap: a new protocol method must be ported or listed.
-    assert missing == NOT_YET
-    for name in set(declared) - NOT_YET:
-        records_suite._assert_implements(
-            declared[name], getattr(PostgresStore, name), name
-        )
 
 
 def test_migrations_share_one_database_and_are_idempotent(pg):

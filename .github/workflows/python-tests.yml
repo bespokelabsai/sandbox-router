@@ -88,6 +88,10 @@ jobs:
           tests/test_policy_store_postgres.py
           tests/test_execution_store_postgres.py
           tests/test_accounting_store_postgres.py
+          tests/test_postgres_app.py
+          tests/test_control_plane_postgres.py
+          tests/test_hosted_network_postgres.py
+          tests/test_hosted_session_operations_postgres.py
           -ra
 
   lint:
