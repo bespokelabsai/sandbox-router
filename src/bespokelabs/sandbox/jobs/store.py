@@ -15,7 +15,6 @@ import sqlite3
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
-from dataclasses import asdict
 from typing import Any, Callable, Iterator
 
 from bespokelabs.sandbox.control_plane.errors import (
@@ -133,7 +132,7 @@ class HostedJobRepositoryBase:
         return HostedJob(
             id=row["id"],
             organization_id=row["organization_id"],
-            binding=JobBinding(**json.loads(row["binding_json"])),
+            binding=JobBinding.from_dict(json.loads(row["binding_json"])),
             resource_name=row["resource_name"],
             ownership_marker=row["ownership_marker"],
             phase=JobPhase(row["phase"]),
@@ -407,7 +406,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
             if row is not None:
                 if row["fingerprint"] != fingerprint or row[
                     "binding_json"
-                ] != canonical(asdict(binding)):
+                ] != canonical(binding.to_dict()):
                     raise ConflictError(
                         "Idempotency key has a different request"
                     )
@@ -423,7 +422,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     organization_id,
                     key_digest,
                     fingerprint,
-                    canonical(asdict(binding)),
+                    canonical(binding.to_dict()),
                     binding.backend,
                     binding.account,
                     resource_name,
@@ -480,7 +479,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                         record.version,
                         record.uid,
                         record.lease_token,
-                        canonical(asdict(record.binding)),
+                        canonical(record.binding.to_dict()),
                         record.resource_name,
                         record.phase.value,
                     ),

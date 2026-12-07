@@ -29,6 +29,7 @@ from bespokelabs.sandbox.protocols import SandboxJobBackend
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
 from ..models import (
+    DEFAULT_FAILURE_REASONS,
     MAX_LOG_BYTES,
     MAX_LOG_TAIL,
     CancellationUnavailable,
@@ -43,7 +44,7 @@ from ..models import (
 )
 
 OWNERSHIP_LABEL = "hosted-job-owner"
-_RESERVED_OPTIONS = {"project", "region", "job_id", "job_id_prefix"}
+_RESERVED_OPTIONS = frozenset({"project", "region", "job_id", "job_id_prefix"})
 # Empty/partial pages may carry continuation tokens without making progress.
 _MAX_LOG_PAGES = 20
 _MAX_REGIONS = 32
@@ -89,6 +90,9 @@ class GcpBatchHostedAdapter:
     job recorded in a region that is no longer listed fails closed.
     """
 
+    reserved_options: frozenset[str] = _RESERVED_OPTIONS
+    known_failure_reasons: frozenset[str] = DEFAULT_FAILURE_REASONS
+
     def __init__(
         self,
         binding: JobBinding,
@@ -101,7 +105,7 @@ class GcpBatchHostedAdapter:
         quota_client_factory: Callable[[], object] | None = None,
     ) -> None:
         if binding.backend != "gcp_batch" or not all(
-            _REGION_RE.fullmatch(part)
+            isinstance(part, str) and _REGION_RE.fullmatch(part)
             for part in (binding.project, binding.region)
         ):
             raise ValueError("Invalid Cloud Batch binding")
@@ -197,7 +201,7 @@ class GcpBatchHostedAdapter:
         """Validate hosted routing purely, before reserving an operation key."""
         if binding != self.binding:
             raise OwnershipConflict()
-        if _RESERVED_OPTIONS.intersection(spec.backend_options):
+        if self.reserved_options.intersection(spec.backend_options):
             raise ValueError("Hosted resource routing is server-controlled")
         self._requested(spec)
         try:

@@ -11,7 +11,7 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Callable
+from typing import TYPE_CHECKING, Callable, Collection
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
@@ -28,6 +28,8 @@ from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
 from .models import (
+    COMMON_RESERVED_OPTIONS,
+    DEFAULT_FAILURE_REASONS,
     ConfiguredJobBinding,
     HostedJob,
     JobBinding,
@@ -41,22 +43,6 @@ if TYPE_CHECKING:
     from bespokelabs.sandbox.control_plane.store import SQLiteStore
 
 _MAX_REQUEST_BYTES = 64 * 1024
-_SAFE_REASONS = frozenset(
-    {
-        "cancelled_before_dispatch",
-        "cancelled",
-        "timeout",
-        "batch_failed",
-        "quota_exceeded",
-        "capacity_unavailable",
-        "exit_code",
-        "vm_preempted",
-        "vm_lost",
-        "vm_rebooted",
-        "vm_unresponsive",
-        "vm_recreated",
-    }
-)
 _SAFE_ERRORS = frozenset(
     {
         "submit_unconfirmed",
@@ -65,19 +51,6 @@ _SAFE_ERRORS = frozenset(
         "provider_unavailable",
         "cancel_unavailable",
         "cancel_unconfirmed",
-    }
-)
-_RESERVED_OPTIONS = frozenset(
-    {
-        "project",
-        "region",
-        "job_id",
-        "job_id_prefix",
-        "credentials",
-        "binding",
-        "binding_id",
-        "binding_version",
-        "account",
     }
 )
 
@@ -162,7 +135,11 @@ class _Submission(BaseModel):
     spec: _Spec
 
 
-def _result_response(result: dict | None) -> dict | None:
+def _result_response(
+    result: dict | None,
+    *,
+    safe_reasons: Collection[str] = DEFAULT_FAILURE_REASONS,
+) -> dict | None:
     if not isinstance(result, dict):
         return None
     states = {"succeeded", "failed", "cancelled"}
@@ -176,7 +153,7 @@ def _result_response(result: dict | None) -> dict | None:
         else None,
         "reason": result.get("reason")
         if isinstance(result.get("reason"), str)
-        and result["reason"] in _SAFE_REASONS
+        and result["reason"] in safe_reasons
         else None,
     }
     for key in ("started_at", "finished_at"):
@@ -190,13 +167,18 @@ def _result_response(result: dict | None) -> dict | None:
             except ValueError:
                 pass
     # Multi-task jobs only: the key is absent from a single-task result.
-    tasks = bounded_task_summary(result.get("tasks"), _SAFE_REASONS)
+    tasks = bounded_task_summary(result.get("tasks"), safe_reasons)
     if tasks is not None:
         response["tasks"] = tasks
     return response
 
 
-def _job_response(record: HostedJob, expose_resource: bool = False) -> dict:
+def _job_response(
+    record: HostedJob,
+    expose_resource: bool = False,
+    *,
+    safe_reasons: Collection[str] = DEFAULT_FAILURE_REASONS,
+) -> dict:
     # Deliberately not asdict/model_dump: provider identity and metadata never
     # cross this boundary, even if a future adapter adds fields to its snapshot.
     response = {
@@ -211,7 +193,9 @@ def _job_response(record: HostedJob, expose_resource: bool = False) -> dict:
         "error_code": record.error_code
         if record.error_code in _SAFE_ERRORS
         else None,
-        "result": _result_response(record.terminal_result)
+        "result": _result_response(
+            record.terminal_result, safe_reasons=safe_reasons
+        )
         if record.phase is JobPhase.TERMINAL
         else None,
     }
@@ -270,9 +254,6 @@ def install_job_routes(
     admit = configuration.admit
     expose_resource = configuration.expose_provider_resource_id
 
-    def job_response(record: HostedJob) -> dict:
-        return _job_response(record, expose_resource)
-
     if repository is None:
         repository = HostedJobRepository(store.connect, hosted_job_hmac(secret))
     if audit is None and store is not None:
@@ -302,6 +283,14 @@ def install_job_routes(
                 502, "Hosted-job operation unavailable"
             ) from None
 
+    def job_response(principal: Principal, record: HostedJob) -> dict:
+        reasons = (
+            service.failure_reasons_for(principal, record)
+            if record.phase is JobPhase.TERMINAL
+            else DEFAULT_FAILURE_REASONS
+        )
+        return _job_response(record, expose_resource, safe_reasons=reasons)
+
     @app.post("/v1/jobs", status_code=202)
     async def submit(request: Request):
         principal = authenticate(
@@ -327,7 +316,7 @@ def install_job_routes(
                 json.loads(data, parse_constant=reject_constant)
             )
             spec = JobSpec(**body.spec.model_dump())
-            if _RESERVED_OPTIONS.intersection(spec.backend_options):
+            if COMMON_RESERVED_OPTIONS.intersection(spec.backend_options):
                 raise ValueError()
         except Exception:
             raise HTTPException(422, "Invalid hosted-job request") from None
@@ -347,13 +336,14 @@ def install_job_routes(
             if allowed is not True:
                 raise AuthorizationError()
             return job_response(
+                principal,
                 service.submit(
                     principal,
                     spec,
                     idempotency_key=key,
                     binding_id=body.binding_id,
                     binding_version=version,
-                )
+                ),
             )
 
         return await run_in_threadpool(invoke, dispatch)
@@ -370,25 +360,38 @@ def install_job_routes(
             raise HTTPException(
                 422, "A bounded Idempotency-Key header is required"
             )
-        return invoke(lambda: job_response(service.find(principal, key)))
+        return invoke(
+            lambda: job_response(principal, service.find(principal, key))
+        )
 
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str, request: Request):
         principal = authenticate(
             request.headers.get("authorization"), "jobs:read"
         )
-        return invoke(lambda: job_response(service.get(principal, job_id)))
+        return invoke(
+            lambda: job_response(principal, service.get(principal, job_id))
+        )
 
     @app.get("/v1/jobs/{job_id}/result")
     def result(job_id: str, request: Request):
         principal = authenticate(
             request.headers.get("authorization"), "jobs:result"
         )
-        return invoke(
-            lambda: {
-                "result": _result_response(service.result(principal, job_id))
+
+        def read_result():
+            terminal = service.result(principal, job_id)
+            if terminal is None:
+                return {"result": None}
+            record = repository.get(principal.organization_id, job_id)
+            return {
+                "result": _result_response(
+                    terminal,
+                    safe_reasons=service.failure_reasons_for(principal, record),
+                )
             }
-        )
+
+        return invoke(read_result)
 
     @app.get("/v1/jobs/{job_id}/logs")
     def logs(job_id: str, request: Request):
@@ -407,7 +410,9 @@ def install_job_routes(
         principal = authenticate(
             request.headers.get("authorization"), "jobs:cancel"
         )
-        return invoke(lambda: job_response(service.cancel(principal, job_id)))
+        return invoke(
+            lambda: job_response(principal, service.cancel(principal, job_id))
+        )
 
     app.state.hosted_jobs = service
     return service

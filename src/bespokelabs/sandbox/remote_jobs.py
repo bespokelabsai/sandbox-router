@@ -74,6 +74,12 @@ _Reason = Literal[
     "vm_rebooted",
     "vm_unresponsive",
     "vm_recreated",
+    "pod_failed",
+    "out_of_memory",
+    "evicted",
+    "preempted",
+    "image_pull_failed",
+    "job_failed",
 ]
 
 
