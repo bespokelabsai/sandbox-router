@@ -273,18 +273,20 @@ def test_simultaneous_binding_versions_never_go_backwards(pg):
 
 def _blocked_until_commit(pg, read, write) -> None:
     """Assert ``write`` cannot finish while a transaction that ``read`` is open."""
+    # Sessions whose statement is blocked by the reading transaction itself.
     waiting = (
         "SELECT count(*) FROM pg_stat_activity "
-        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+        "WHERE %s = ANY(pg_blocking_pids(pid))"
     )
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg.attachments.transaction() as handle:
             read(handle)
+            reader = (handle.connection.info.backend_pid,)
             pending = executor.submit(write)
             # The server itself reports the writer's statement as waiting on
             # a lock; a writer that was never blocked finishes instead.
             deadline = time.monotonic() + 10
-            while not pg.rows(waiting)[0][0]:
+            while not pg.rows(waiting, reader)[0][0]:
                 assert not pending.done(), "the write was not blocked"
                 assert time.monotonic() < deadline, "the write never started"
                 time.sleep(0.02)
