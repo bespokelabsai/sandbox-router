@@ -1276,12 +1276,14 @@ class SandboxClient:
     def submit_job(self, spec: JobSpec) -> str:
         """Start *spec*'s command detached and return its job id at once.
 
-        Only ``gcp_batch`` runs jobs (as Google Cloud Batch jobs); every
-        other backend raises :class:`FeatureNotSupportedError`.  The job
-        keeps running when this process exits.  The id is the Batch job's
-        resource name: store it, and any process can later pass it to
-        :meth:`job_status`, :meth:`wait_job`, :meth:`job_logs` or
-        :meth:`cancel_job` on a ``SandboxClient("gcp_batch")``.
+        ``gcp_batch`` runs jobs as Google Cloud Batch jobs and
+        ``kubernetes`` as ``batch/v1`` Jobs; every other backend raises
+        :class:`FeatureNotSupportedError`.  The job keeps running when this
+        process exits.  The id names the provider's job (the Batch job's
+        resource name, or ``<namespace>/<Job name>``): store it, and any
+        process can later pass it to :meth:`job_status`, :meth:`wait_job`,
+        :meth:`job_logs` or :meth:`cancel_job` on a ``SandboxClient`` of the
+        same backend.
         """
         return self._jobs("submit_job").submit_job(spec)
 
@@ -1331,9 +1333,9 @@ class SandboxClient:
     def cancel_job(self, job_id: str) -> JobStatus:
         """Stop the job and release its resources; return its status after.
 
-        ``gcp_batch`` cancels asynchronously: the result is ``running`` with
-        ``reason="cancelling"`` until Batch settles the job as ``cancelled``
-        (``wait_job`` to see it).  A finished job keeps its state, and
+        ``gcp_batch`` and ``kubernetes`` cancel asynchronously: the result
+        is ``running`` with ``reason="cancelling"`` until the provider settles
+        the job as ``cancelled`` (``wait_job`` to see it).  A finished job keeps its state, and
         cancelling a job that is already gone returns its ``unknown`` status
         rather than raising.
         """

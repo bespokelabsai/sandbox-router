@@ -44,7 +44,7 @@ the runtime requirements listed below.
 | [boxd](https://boxd.sh) | `[boxd]` | `BOXD_API_KEY` |
 | [Maritime](https://maritime.sh) | _(none)_ | `MARITIME_API_KEY` |
 | [Google Cloud Batch](https://cloud.google.com/batch) (jobs only) | `[gcp-batch]` | Application Default Credentials |
-| [Kubernetes](https://kubernetes.io) (your own cluster) | `[kubernetes]` | kubeconfig, or the pod's service account in-cluster |
+| [Kubernetes](https://kubernetes.io) (your own cluster; sandboxes and jobs) | `[kubernetes]` | kubeconfig, or the pod's service account in-cluster |
 
 You only need to install the backend you use. The others are lazily imported.
 
@@ -309,7 +309,8 @@ validation: its collection can create unrelated provider resources.
 ## Google Cloud Batch: detached jobs
 
 `gcp_batch` runs detached jobs only (`SandboxClient("gcp_batch").submit_job`);
-it has no interactive sandboxes. A job is one Batch job with one task, or
+it has no interactive sandboxes. (Kubernetes runs both; see
+[Detached jobs on Kubernetes](#detached-jobs-on-kubernetes).) A job is one Batch job with one task, or
 with `task_count` tasks of the same command, on VMs
 in your own project, authenticated with Application Default Credentials.
 
@@ -457,8 +458,109 @@ calls take.
 | `networkpolicies` (`networking.k8s.io`) | `create`, `delete` | Only for `network` modes `none` and `allowlist` |
 
 **Not supported.** Snapshots (taking, listing or deleting them), `suspend()`
-and `wake()`, `set_network()`, domain allow-lists, building from a
-Dockerfile, and detached jobs.
+and `wake()`, `set_network()`, domain allow-lists, and building from a
+Dockerfile.
+
+### Detached jobs on Kubernetes
+
+`SandboxClient("kubernetes")` also runs [detached jobs](SDK_REFERENCE.md#detached-jobs-google-cloud-batch)
+(`submit_job`, `job_status`, `wait_job`, `job_logs`, `cancel_job`), each as
+one `batch/v1` Job with a single container:
+
+```python
+from bespokelabs.sandbox import JobSpec, SandboxClient
+
+client = SandboxClient("kubernetes")
+job_id = client.submit_job(JobSpec(
+    command=["python", "train.py"],
+    image="registry.example.com/trainer:1",
+    cpu=4, memory_mb=8192, timeout_secs=2 * 3600,
+    labels={"team": "evals"},
+    backend_options={
+        "namespace": "jobs",
+        "job_id": "train-2026-10-17",              # makes the submit idempotent
+        "secret_env_vars": {"API_KEY": "provider-keys/api-key"},
+        "ttl_seconds_after_finished": 86400,
+    },
+))                                                  # "jobs/train-2026-10-17"
+status = client.wait_job(job_id, poll_secs=10)
+print(status.state, status.exit_code, status.reason)
+print(client.job_logs(job_id, tail=100))
+```
+
+The job id is `<namespace>/<Job name>`. Status, logs and cancel find the
+cluster through `KUBERNETES_CONTEXT` (or the current context), so a job
+submitted with `backend_options["context"]` needs that variable set to be
+read back.
+
+| `JobSpec` | Job |
+|---|---|
+| `command` | Container command: an argv list as is, a string under `sh -c` |
+| `image` | Container image (required) |
+| `cpu`, `memory_mb`, `disk_mb`, `gpu` | As for sandboxes |
+| `env_vars`, `workdir`, `labels` | Container environment and working directory; labels on the Job and its pods, sanitized as for sandboxes |
+| `timeout_secs` | The Job's `activeDeadlineSeconds`. It counts from when the Job starts, so time spent waiting for a node or an image is included |
+| `allow_internet=False` | The job's pods are labelled `bespokelabs.sandbox/egress=none`, and one NetworkPolicy per namespace, `bespokelabs-sandbox-jobs-deny-egress`, denies egress to every pod with that label. It is created on first use and left in place. Enforcement depends on the network plugin, as for sandboxes |
+
+`backend_options` takes the sandbox keys that describe a pod (`context`,
+`namespace`, `service_account`, `automount_service_account_token`,
+`node_selector`, `tolerations`, `runtime_class`, `image_pull_secrets`,
+`image_pull_policy`, `annotations`, `privileged`, `gpu_resource`) and:
+
+| Key | Effect |
+|---|---|
+| `secret_env_vars` | Variables read from Kubernetes Secrets in the job's namespace, as `{"NAME": "<secret name>/<key>"}`. The Job carries a `secretKeyRef`, never the value |
+| `max_retry_count` | The Job's `backoffLimit` (default 0): how many failed pods are retried, counted across all tasks of the job |
+| `ttl_seconds_after_finished` | Kubernetes deletes the finished Job and its pods after this many seconds. Unset, they are kept until you delete them |
+| `task_count`, `parallelism` | An Indexed Job with `task_count` completions (1 to 10,000), at most `parallelism` at once (default: all). Each task reads its index from `BATCH_TASK_INDEX` and the total from `BATCH_TASK_COUNT`, the names Cloud Batch uses; `details["tasks"]` counts tasks by outcome |
+| `job_id`, `job_id_prefix` | The Job's name, or the prefix of a random one (default `job`) |
+
+**Idempotent submit.** With `job_id`, submitting again returns the existing
+job instead of starting another, provided the spec is the same. The Job
+carries a SHA-256 digest of its own manifest (canonical, sorted-key JSON) in
+the `bespokelabs.sandbox/spec-sha256` annotation; a second submit whose
+digest differs raises `SandboxConfigurationError`.
+
+**States and reasons.**
+
+| Job | `state` | `reason` |
+|---|---|---|
+| No pod has started | `pending` | `capacity_unavailable` (unschedulable), `image_pull_failed`, `quota_exceeded` (a ResourceQuota blocks the pod), or none; the cluster's message is in `details["message"]` |
+| A pod started | `running` | |
+| `Complete` | `succeeded` | |
+| `Failed`, deadline passed | `failed` | `timeout` |
+| `Failed`, a pod failed | `failed` | `exit_code` (with `exit_code`), `out_of_memory`, `evicted` (node pressure, drain, taint or shutdown), `preempted` (by the scheduler), `pod_failed` (no exit code reported) |
+| `Failed`, no pod left to read | `failed` | `job_failed` |
+| Cancelled, pods stopping | `running` | `cancelling` |
+| Cancelled, pods gone | `cancelled` | `cancelled` |
+| Being deleted | `running` | `deleting` |
+| Not found | `unknown` | `job_not_found` |
+
+A pending reason is advice, not an outcome: the job stays `pending` until it
+runs, is cancelled, or reaches its deadline, and a job that times out while
+unschedulable ends as `timeout` because Kubernetes removes its pods.
+
+**Cancel.** `cancel_job` suspends the Job, which makes Kubernetes delete its
+pods, and marks it with the `bespokelabs.sandbox/cancelled` annotation. The
+Job object stays (with no pods), so it keeps reading as `cancelled`;
+`ttl_seconds_after_finished` does not remove it, so delete it yourself when
+you no longer need the record.
+
+**Logs.** `job_logs` reads the pods' logs through the API, oldest task first.
+They exist only while the pods do: not after a cancel, and not after the TTL
+removes the Job.
+
+**RBAC for jobs**, in the job's namespace (jobs need none of the sandbox
+verbs above):
+
+| Resource | Verbs | Used for |
+|---|---|---|
+| `jobs` (`batch`) | `create`, `get` | Submit and status |
+| `jobs` (`batch`) | `patch` | `cancel_job` |
+| `pods` | `list` | Status and logs |
+| `pods/log` | `get` | `job_logs` |
+| `events` | `list` | Status of a job that has no pod yet |
+| `networkpolicies` (`networking.k8s.io`) | `create` | Only for `allow_internet=False` |
 
 ## Feature Support Matrix
 

@@ -186,7 +186,7 @@ the runtime requirements listed below.
 | [boxd](https://boxd.sh) | `[boxd]` | `BOXD_API_KEY` |
 | [Maritime](https://maritime.sh) | _(none)_ | `MARITIME_API_KEY` |
 | [Google Cloud Batch](https://cloud.google.com/batch) (jobs only) | `[gcp-batch]` | Application Default Credentials |
-| [Kubernetes](https://kubernetes.io) (your own cluster) | `[kubernetes]` | kubeconfig, or the pod's service account in-cluster |
+| [Kubernetes](https://kubernetes.io) (your own cluster; sandboxes and jobs) | `[kubernetes]` | kubeconfig, or the pod's service account in-cluster |
 
 You only need to install the backend you use. The others are lazily imported.
 

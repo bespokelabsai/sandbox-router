@@ -985,10 +985,6 @@ class SandboxApiTests(_KubernetesTest):
         with self.assertRaises(FeatureNotSupportedError):
             Sandbox("kubernetes", dockerfile=dockerfile)
 
-    def test_jobs_are_not_supported(self) -> None:
-        with self.assertRaises(FeatureNotSupportedError):
-            SandboxClient("kubernetes").job_status("job-1")
-
 
 if __name__ == "__main__":
     unittest.main()

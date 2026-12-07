@@ -411,18 +411,22 @@ class JobSpec:
     """A command to run to completion, detached from the submitting process.
 
     Resource fields mean what they mean on :class:`SandboxConfig`.  Jobs
-    run on ``gcp_batch`` only; the README maps each field onto Cloud Batch.
+    run on ``gcp_batch`` and ``kubernetes``; the docs map each field onto
+    Cloud Batch and onto a Kubernetes Job.
 
       - command: an argv list (run without a shell) or a shell string (run
         with ``sh -c``).
-      - image: the container image the job runs in (none for a script job).
+      - image: the container image the job runs in (none for a Cloud Batch
+        script job; required on Kubernetes).
       - env_vars: literal values exported for the command only.  Names must
         be valid shell identifiers.
-      - timeout_secs: the command's own run-time limit.
-      - labels: provider labels (Cloud Batch job and VM labels).
+      - timeout_secs: the command's own run-time limit (on Kubernetes the
+        Job's deadline, which also counts time spent waiting to start).
+      - labels: provider labels (Cloud Batch job and VM labels; Kubernetes
+        Job and pod labels).
       - workdir: the command's working directory.
-      - backend_options: provider settings; see the README for the
-        ``gcp_batch`` keys.
+      - backend_options: provider settings; see the docs for the
+        ``gcp_batch`` and ``kubernetes`` keys.
     """
 
     command: str | list[str]

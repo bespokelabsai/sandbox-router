@@ -179,6 +179,9 @@ class FakeCluster:
     def __init__(self) -> None:
         self.pods: dict[tuple[str, str], dict] = {}
         self.policies: dict[tuple[str, str], dict] = {}
+        self.jobs: dict[tuple[str, str], dict] = {}
+        # Pod name -> the log text its container wrote.
+        self.logs: dict[str, str] = {}
         self.calls: list[tuple] = []
         self.events: list[dict] = []
         self.status_for: Callable[[dict], dict] = running_status
@@ -207,6 +210,16 @@ class FakeCluster:
         return [call[0] for call in self.calls]
 
 
+def _with_status(cluster: "FakeCluster", pod: dict) -> dict:
+    """Return *pod* with the status a test gave it, else the cluster's."""
+    return {**pod, "status": pod.get("status") or cluster.status_for(pod)}
+
+
+def conflict(kind: str, name: str) -> ApiException:
+    body = json.dumps({"message": f'{kind} "{name}" already exists'})
+    return ApiException(409, "Conflict", body)
+
+
 class _CoreV1Api:
 
     def __init__(self, cluster: FakeCluster):
@@ -232,9 +245,7 @@ class _CoreV1Api:
                 del cluster.pods[(namespace, name)]
                 raise not_found("pods", name)
             cluster.terminating_reads -= 1
-        return _raw(
-            _preload_content, {**pod, "status": cluster.status_for(pod)}
-        )
+        return _raw(_preload_content, _with_status(cluster, pod))
 
     def delete_namespaced_pod(
         self, name: str, namespace: str, _preload_content: object = True
@@ -261,7 +272,7 @@ class _CoreV1Api:
             for pair in str(kwargs["label_selector"]).split(",")
         )
         found = [
-            {**pod, "status": cluster.status_for(pod)}
+            _with_status(cluster, pod)
             for (pod_namespace, _), pod in sorted(cluster.pods.items())
             if pod_namespace == namespace
             and all(
@@ -287,6 +298,26 @@ class _CoreV1Api:
         self._cluster.record("list_events", namespace, kwargs)
         return _raw(_preload_content, {"items": list(self._cluster.events)})
 
+    def read_namespaced_pod_log(
+        self,
+        name: str,
+        namespace: str,
+        _preload_content: object = True,
+        **kwargs: object,
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("read_log", namespace, name, kwargs)
+        assert _preload_content is False
+        if name not in cluster.logs:
+            raise ApiException(
+                400, "Bad Request", '{"message": "container is waiting"}'
+            )
+        lines = cluster.logs[name].splitlines(keepends=True)
+        tail = kwargs.get("tail_lines")
+        response = Response(None)
+        response.data = "".join(lines[-tail:] if tail else lines).encode()
+        return response
+
     def connect_get_namespaced_pod_exec(self, *args: object, **kwargs: object):
         raise AssertionError("exec must go through kubernetes.stream.stream")
 
@@ -300,6 +331,8 @@ class _NetworkingV1Api:
         self, namespace: str, body: dict, _preload_content: object = True
     ) -> Response:
         self._cluster.record("create_policy", namespace, body)
+        if (namespace, body["metadata"]["name"]) in self._cluster.policies:
+            raise conflict("networkpolicies", body["metadata"]["name"])
         self._cluster.policies[(namespace, body["metadata"]["name"])] = body
         return _raw(_preload_content, body)
 
@@ -310,6 +343,59 @@ class _NetworkingV1Api:
         if self._cluster.policies.pop((namespace, name), None) is None:
             raise not_found("networkpolicies", name)
         return _raw(_preload_content, {"kind": "Status", "status": "Success"})
+
+
+class _BatchV1Api:
+
+    def __init__(self, cluster: FakeCluster):
+        self._cluster = cluster
+
+    def create_namespaced_job(
+        self, namespace: str, body: dict, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("create_job", namespace, body)
+        name = body["metadata"]["name"]
+        if (namespace, name) in cluster.jobs:
+            raise conflict("jobs.batch", name)
+        stored = json.loads(json.dumps(body))
+        stored["metadata"]["uid"] = f"uid-{name}"
+        stored.setdefault("status", {})
+        cluster.jobs[(namespace, name)] = stored
+        return _raw(_preload_content, stored)
+
+    def read_namespaced_job(
+        self, name: str, namespace: str, _preload_content: object = True
+    ) -> Response:
+        self._cluster.record("read_job", namespace, name)
+        job = self._cluster.jobs.get((namespace, name))
+        if job is None:
+            raise not_found("jobs.batch", name)
+        return _raw(_preload_content, job)
+
+    def patch_namespaced_job(
+        self,
+        name: str,
+        namespace: str,
+        body: list,
+        _preload_content: object = True,
+    ) -> Response:
+        self._cluster.record("patch_job", namespace, name, body)
+        job = self._cluster.jobs.get((namespace, name))
+        if job is None:
+            raise not_found("jobs.batch", name)
+        assert isinstance(body, list), "a JSON patch is a list of operations"
+        for operation in body:
+            assert operation["op"] == "add"
+            keys = [
+                key.replace("~1", "/").replace("~0", "~")
+                for key in operation["path"].split("/")[1:]
+            ]
+            target = job
+            for key in keys[:-1]:
+                target = target[key]  # A JSON patch needs the parent to exist.
+            target[keys[-1]] = operation["value"]
+        return _raw(_preload_content, job)
 
 
 class _ApiClient:
@@ -362,6 +448,7 @@ def fake_module(cluster: FakeCluster) -> dict[str, types.ModuleType]:
     root.client.NetworkingV1Api = lambda api_client=None: _NetworkingV1Api(
         cluster
     )
+    root.client.BatchV1Api = lambda api_client=None: _BatchV1Api(cluster)
     root.config.ConfigException = ConfigException
     root.config.load_incluster_config = load_incluster_config
     root.config.load_kube_config = load_kube_config

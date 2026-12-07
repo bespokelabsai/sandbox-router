@@ -2,7 +2,8 @@
 
 A job runs one command to completion without the submitting process staying
 attached, like an AWS Batch job.  Only a backend with a native job service
-(``gcp_batch``) runs jobs; it implements :class:`SandboxJobBackend` itself.
+(``gcp_batch``, ``kubernetes``) runs jobs; it implements
+:class:`SandboxJobBackend` itself.
 Asking any other backend for a job raises :class:`FeatureNotSupportedError`.
 
 The wait loop rides out transient provider read failures: a few consecutive
@@ -53,7 +54,7 @@ def check_supports_jobs(backend_name: str, backend_cls: type, op: str) -> None:
     if not callable(getattr(backend_cls, "submit_job", None)):
         raise FeatureNotSupportedError(
             f"The '{backend_name}' backend does not support jobs; "
-            "use SandboxClient('gcp_batch')",
+            "use SandboxClient('gcp_batch') or SandboxClient('kubernetes')",
             backend=backend_name,
             op=op,
         )

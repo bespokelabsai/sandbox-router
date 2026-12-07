@@ -16,7 +16,7 @@ from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
 )
-from bespokelabs.sandbox.types import NetworkPolicy, SandboxConfig
+from bespokelabs.sandbox.types import JobSpec, NetworkPolicy, SandboxConfig
 
 BACKEND = "kubernetes"
 DEFAULT_IMAGE = "python:3.12-slim"
@@ -289,7 +289,7 @@ def gpu_count(gpu: str | None) -> int:
     return int(text)
 
 
-def resources(config: SandboxConfig, options: PodOptions) -> dict:
+def resources(config: SandboxConfig | JobSpec, options: PodOptions) -> dict:
     """Return requests equal to limits: the pod gets what it asked for."""
     if not config.cpu > 0 or not config.memory_mb > 0:
         raise _bad("cpu and memory_mb must be positive")
@@ -366,18 +366,19 @@ def network_policy_manifest(
     }
 
 
-def pod_manifest(
-    name: str,
-    config: SandboxConfig,
+def pod_spec(
+    config: SandboxConfig | JobSpec,
     options: PodOptions,
     *,
-    policy_name: str | None,
+    container_name: str,
+    image: str,
+    command: list[str],
 ) -> dict:
-    """Build the Pod for one sandbox: one container that stays alive."""
+    """Build the pod spec sandboxes and jobs share: one container, run once."""
     container: dict[str, Any] = {
-        "name": CONTAINER_NAME,
-        "image": config.image or DEFAULT_IMAGE,
-        "command": options.command or list(KEEPALIVE_COMMAND),
+        "name": container_name,
+        "image": image,
+        "command": command,
         "resources": resources(config, options),
         "securityContext": {"privileged": options.privileged},
     }
@@ -394,17 +395,11 @@ def pod_manifest(
     spec: dict[str, Any] = {
         "containers": [container],
         "restartPolicy": "Never",
-        # A sandbox runs untrusted code: no API credentials and no service
-        # discovery variables unless the caller opts in.
+        # The container runs untrusted code: no API credentials and no
+        # service discovery variables unless the caller opts in.
         "automountServiceAccountToken": options.automount_service_account_token,
         "enableServiceLinks": False,
-        "terminationGracePeriodSeconds": 1,
     }
-    # timeout_secs becomes a hard wall-clock kill, so only a value the caller
-    # asked for is applied: a preset or library default must not end a
-    # sandbox that is still in use.
-    if config.timeout_secs_explicit:
-        spec["activeDeadlineSeconds"] = int(config.timeout_secs)
     if options.service_account:
         spec["serviceAccountName"] = options.service_account
     if options.node_selector:
@@ -417,6 +412,30 @@ def pod_manifest(
         spec["imagePullSecrets"] = [
             {"name": secret} for secret in options.image_pull_secrets
         ]
+    return spec
+
+
+def pod_manifest(
+    name: str,
+    config: SandboxConfig,
+    options: PodOptions,
+    *,
+    policy_name: str | None,
+) -> dict:
+    """Build the Pod for one sandbox: one container that stays alive."""
+    spec = pod_spec(
+        config,
+        options,
+        container_name=CONTAINER_NAME,
+        image=config.image or DEFAULT_IMAGE,
+        command=options.command or list(KEEPALIVE_COMMAND),
+    )
+    spec["terminationGracePeriodSeconds"] = 1
+    # timeout_secs becomes a hard wall-clock kill, so only a value the caller
+    # asked for is applied: a preset or library default must not end a
+    # sandbox that is still in use.
+    if config.timeout_secs_explicit:
+        spec["activeDeadlineSeconds"] = int(config.timeout_secs)
 
     annotations = dict(options.annotations)
     if policy_name:
