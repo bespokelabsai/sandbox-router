@@ -10,8 +10,8 @@ import inspect
 import subprocess
 import sys
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeout
 
 import pytest
 
@@ -273,20 +273,22 @@ def test_simultaneous_binding_versions_never_go_backwards(pg):
 
 def _blocked_until_commit(pg, read, write) -> None:
     """Assert ``write`` cannot finish while a transaction that ``read`` is open."""
-    reached = threading.Event()
-
-    def writer():
-        reached.set()
-        return write()
-
+    waiting = (
+        "SELECT count(*) FROM pg_stat_activity "
+        "WHERE datname = current_database() AND wait_event_type = 'Lock'"
+    )
     with ThreadPoolExecutor(max_workers=1) as executor:
         with pg.attachments.transaction() as handle:
             read(handle)
-            pending = executor.submit(writer)
-            # Only start the clock once the writer is running its statement.
-            assert reached.wait(10)
-            with pytest.raises(FutureTimeout):
-                pending.result(1)
+            pending = executor.submit(write)
+            # The server itself reports the writer's statement as waiting on
+            # a lock; a writer that was never blocked finishes instead.
+            deadline = time.monotonic() + 10
+            while not pg.rows(waiting)[0][0]:
+                assert not pending.done(), "the write was not blocked"
+                assert time.monotonic() < deadline, "the write never started"
+                time.sleep(0.02)
+            assert not pending.done()
         pending.result(10)
 
 
