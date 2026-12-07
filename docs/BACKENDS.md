@@ -354,6 +354,9 @@ Novita's reattachment limitations are covered in the
 | `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
 | `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
 | `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) |
+| `snapshot(kind=)` | No | No | No | No | No | filesystem, memory | No | No | No | No | No | No |
+| `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | No | Yes | No | No | No | No | No | No |
+| `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | No | No |
 | `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected |
 | `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token |
 | Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk |
@@ -382,7 +385,10 @@ the returned `Authorization` header, which carries the Tensorlake API key
 (read from `TENSORLAKE_API_KEY`), unless the sandbox was created with
 `backend_options={"allow_unauthenticated_access": True}`; port 9501 is
 reserved and cannot be exposed. Its `read_file` converts text stdout to bytes;
-use `download_file` for binary data. Tensorlake sandboxes have no labels, so `list_sandboxes`
+use `download_file` for binary data. Tensorlake `snapshot()` waits until the snapshot is durable
+and can be asked for a memory snapshot; see
+[Snapshots](SDK_REFERENCE.md#snapshots). Tensorlake suspends only sandboxes
+created with `backend_options={"name": ...}`. Tensorlake sandboxes have no labels, so `list_sandboxes`
 accepts only `{"name": ...}`; see
 [Listing sandboxes by label](SDK_REFERENCE.md#listing-sandboxes-by-label). Modal is the
 only backend that groups sandboxes into apps; see

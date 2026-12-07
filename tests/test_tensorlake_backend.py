@@ -19,7 +19,9 @@ from bespokelabs.sandbox.exceptions import (
     SandboxConnectionError,
     SandboxCreationError,
     SandboxExecutionError,
+    SandboxTimeoutError,
 )
+from bespokelabs.sandbox.sandbox import Sandbox, SandboxClient
 from bespokelabs.sandbox.types import SandboxConfig
 
 
@@ -586,6 +588,343 @@ class TensorlakeResumeTests(unittest.TestCase):
             _client(sdk).resume({"sandbox_id": "sbx-test"})
 
         sdk.connect.assert_called_once_with("sbx-test")
+
+
+def _snapshot(
+    status: str,
+    snapshot_type: str | None = None,
+    snapshot_id: str = "snap-1",
+    **fields: object,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        snapshot_id=snapshot_id,
+        status=SimpleNamespace(value=status),
+        snapshot_type=snapshot_type and SimpleNamespace(value=snapshot_type),
+        **fields,
+    )
+
+
+# Stands in for the SDK's SnapshotType enum.
+_SnapshotType = SimpleNamespace(MEMORY="type-memory", FILESYSTEM="type-fs")
+
+
+class TensorlakeSnapshotTests(unittest.TestCase):
+    """snapshot() returns a durable snapshot of the kind asked for, or raises."""
+
+    def setUp(self) -> None:
+        patches = [
+            mock.patch.dict(
+                sys.modules,
+                {
+                    "tensorlake.sandbox": SimpleNamespace(
+                        SnapshotType=_SnapshotType
+                    )
+                },
+            ),
+            mock.patch("time.sleep"),
+        ]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.sdk = mock.MagicMock()
+        self.sdk.snapshot.return_value = SimpleNamespace(snapshot_id="snap-1")
+        self.sdk.get_snapshot.return_value = _snapshot("completed")
+        self.session = TensorlakeSession(
+            client=self.sdk, sandbox=_FakeTensorlakeSandbox()
+        )
+
+    def test_it_waits_past_local_ready_until_completed(self) -> None:
+        created = datetime(2026, 1, 2, tzinfo=timezone.utc)
+        self.sdk.get_snapshot.side_effect = [
+            _snapshot("in_progress"),
+            _snapshot("local_ready"),
+            _ApiError(503),
+            _snapshot(
+                "completed", "filesystem", created_at=created, size_bytes=7
+            ),
+        ]
+
+        info = self.session.snapshot()
+
+        # No kind was asked for, so the provider picks its default.
+        self.sdk.snapshot.assert_called_once_with("sbx-test")
+        self.assertEqual(self.sdk.get_snapshot.call_count, 4)
+        self.assertEqual(info.snapshot_id, "snap-1")
+        self.assertEqual(info.backend, "tensorlake")
+        self.assertEqual(info.kind, "filesystem")
+        self.assertEqual(info.state, "completed")
+        self.assertEqual(info.created_at, created.isoformat())
+        self.assertEqual(info.details, {"size_bytes": 7})
+
+    def test_a_kind_is_requested_by_the_sdk_type(self) -> None:
+        for kind, sdk_type in (
+            ("memory", "type-memory"),
+            ("filesystem", "type-fs"),
+        ):
+            with self.subTest(kind=kind):
+                self.sdk.get_snapshot.return_value = _snapshot(
+                    "completed", kind
+                )
+
+                info = self.session.snapshot(kind)
+
+                self.sdk.snapshot.assert_called_with(
+                    "sbx-test", snapshot_type=sdk_type
+                )
+                self.assertEqual(info.kind, kind)
+
+    def test_an_sdk_without_the_kind_is_unsupported(self) -> None:
+        with mock.patch.dict(
+            sys.modules, {"tensorlake.sandbox": SimpleNamespace()}
+        ):
+            with self.assertRaises(FeatureNotSupportedError):
+                self.session.snapshot("memory")
+
+        self.sdk.snapshot.assert_not_called()
+
+    def test_an_sdk_whose_snapshot_takes_no_type_is_unsupported(self) -> None:
+        self.sdk.snapshot = lambda sandbox_id: self.fail("was sent")
+
+        with self.assertRaises(FeatureNotSupportedError):
+            self.session.snapshot("memory")
+
+    def test_an_sdk_that_cannot_poll_is_unsupported(self) -> None:
+        session = TensorlakeSession(
+            client=SimpleNamespace(snapshot_and_wait=mock.MagicMock()),
+            sandbox=_FakeTensorlakeSandbox(),
+        )
+
+        with self.assertRaises(FeatureNotSupportedError):
+            session.snapshot()
+
+    def test_a_snapshot_of_another_kind_is_an_error(self) -> None:
+        self.sdk.get_snapshot.return_value = _snapshot(
+            "completed", "filesystem"
+        )
+
+        with self.assertRaises(SandboxExecutionError) as caught:
+            self.session.snapshot("memory")
+
+        self.assertEqual(caught.exception.context["snapshot_id"], "snap-1")
+
+    def test_a_failed_snapshot_raises_with_the_reason(self) -> None:
+        self.sdk.get_snapshot.return_value = _snapshot(
+            "failed", error="no space"
+        )
+
+        with self.assertRaises(SandboxExecutionError) as caught:
+            self.session.snapshot()
+
+        self.assertIn("no space", str(caught.exception))
+
+    def test_the_wait_is_bounded_and_names_the_snapshot(self) -> None:
+        self.sdk.get_snapshot.return_value = _snapshot("local_ready")
+        session = TensorlakeSession(
+            client=self.sdk,
+            sandbox=_FakeTensorlakeSandbox(),
+            snapshot_timeout_secs=0.0,
+        )
+
+        with self.assertRaises(SandboxTimeoutError) as caught:
+            session.snapshot()
+
+        error = caught.exception
+        self.assertIs(error.outcome, ErrorOutcome.UNKNOWN)
+        self.assertEqual(error.context["snapshot_id"], "snap-1")
+        self.assertIn("local_ready", str(error))
+
+    def test_a_rejected_request_is_translated(self) -> None:
+        self.sdk.snapshot.side_effect = _ApiError(403)
+
+        with self.assertRaises(SandboxAuthenticationError):
+            self.session.snapshot()
+
+    def test_a_permanent_poll_failure_stops_the_wait(self) -> None:
+        self.sdk.get_snapshot.side_effect = _ApiError(400)
+
+        with self.assertRaises(SandboxExecutionError) as caught:
+            self.session.snapshot()
+
+        self.sdk.get_snapshot.assert_called_once()
+        self.assertIs(caught.exception.outcome, ErrorOutcome.UNKNOWN)
+
+    def test_the_timeout_is_a_backend_option_kept_across_resume(self) -> None:
+        self.sdk.create_and_connect.return_value = _FakeTensorlakeSandbox()
+
+        session = _client(self.sdk).create(
+            SandboxConfig(
+                backend="tensorlake",
+                backend_options={"snapshot_timeout_secs": 900},
+            )
+        )
+
+        self.assertNotIn(
+            "snapshot_timeout_secs",
+            self.sdk.create_and_connect.call_args.kwargs,
+        )
+        state = session.session_state()
+        self.assertEqual(state["snapshot_timeout_secs"], 900.0)
+        self.sdk.connect.return_value = _FakeTensorlakeSandbox()
+        resumed = _client(self.sdk).resume(state)
+        self.assertEqual(resumed.session_state(), state)
+
+
+class TensorlakeSuspendTests(unittest.TestCase):
+
+    def test_suspend_and_wake_call_the_sandbox(self) -> None:
+        sandbox = mock.MagicMock()
+        session = TensorlakeSession(client=object(), sandbox=sandbox)
+
+        session.suspend()
+        sandbox.suspend.assert_called_once_with()
+        sandbox.resume.assert_not_called()
+
+        session.wake()
+        sandbox.resume.assert_called_once_with()
+
+    def test_a_provider_failure_is_translated(self) -> None:
+        sandbox = mock.MagicMock()
+        sandbox.suspend.side_effect = _ApiError(400)
+        sandbox.resume.side_effect = _SdkConnectionError("reset")
+        session = TensorlakeSession(client=object(), sandbox=sandbox)
+
+        with self.assertRaises(SandboxExecutionError) as caught:
+            session.suspend()
+        self.assertEqual(caught.exception.op, "suspend")
+        with self.assertRaises(SandboxConnectionError) as caught:
+            session.wake()
+        self.assertEqual(caught.exception.op, "wake")
+
+    def test_env_vars_and_state_outlive_a_suspend_and_wake(self) -> None:
+        sandbox = _FakeTensorlakeSandbox()
+        sandbox.suspend = mock.MagicMock()
+        sandbox.resume = mock.MagicMock()
+        session = TensorlakeSession(
+            client=object(),
+            sandbox=sandbox,
+            env_vars={"TOKEN": "abc"},
+            snapshot_timeout_secs=900.0,
+        )
+
+        session.suspend()
+        session.wake()
+        session.execute_command("env")
+
+        self.assertEqual(sandbox.envs, [{"TOKEN": "abc"}])
+        self.assertEqual(
+            session.session_state(),
+            {
+                "sandbox_id": "sbx-test",
+                "workdir": "/tmp",
+                "snapshot_timeout_secs": 900.0,
+                "env_vars": {"TOKEN": "abc"},
+            },
+        )
+
+    def test_an_sdk_without_suspend_is_unsupported(self) -> None:
+        session = TensorlakeSession(
+            client=object(), sandbox=_FakeTensorlakeSandbox()
+        )
+
+        for call in (session.suspend, session.wake):
+            with self.assertRaises(FeatureNotSupportedError):
+                call()
+
+
+class TensorlakeSnapshotStoreTests(unittest.TestCase):
+    """list_snapshots and delete_snapshot act on the whole project."""
+
+    def test_every_snapshot_is_listed_with_its_state(self) -> None:
+        sdk = mock.MagicMock()
+        sdk.list_snapshots.side_effect = [
+            _ApiError(503),
+            iter(
+                [
+                    _snapshot("completed", "memory", sandbox_id="sbx-1"),
+                    _snapshot("failed", snapshot_id="snap-2"),
+                ]
+            ),
+        ]
+
+        found = _client(sdk).list_snapshots()
+
+        self.assertEqual(
+            [(s.snapshot_id, s.kind, s.state) for s in found],
+            [("snap-1", "memory", "completed"), ("snap-2", None, "failed")],
+        )
+        self.assertEqual(found[0].details, {"sandbox_id": "sbx-1"})
+
+    def test_a_listing_failure_raises(self) -> None:
+        sdk = mock.MagicMock()
+        sdk.list_snapshots.side_effect = _ApiError(403)
+
+        with self.assertRaises(SandboxAuthenticationError):
+            _client(sdk).list_snapshots()
+
+    def test_a_snapshot_without_an_id_raises_instead_of_a_partial_list(
+        self,
+    ) -> None:
+        sdk = mock.MagicMock()
+        sdk.list_snapshots.return_value = [
+            _snapshot("completed", snapshot_id="")
+        ]
+
+        with self.assertRaises(SandboxExecutionError):
+            _client(sdk).list_snapshots()
+
+    def test_delete_retries_and_treats_a_missing_snapshot_as_deleted(
+        self,
+    ) -> None:
+        sdk = mock.MagicMock()
+        sdk.delete_snapshot.side_effect = [_ApiError(503), _ApiError(404)]
+
+        _client(sdk).delete_snapshot("snap-1")
+
+        self.assertEqual(
+            sdk.delete_snapshot.call_args_list, [mock.call("snap-1")] * 2
+        )
+
+    def test_a_failed_delete_raises(self) -> None:
+        sdk = mock.MagicMock()
+        sdk.delete_snapshot.side_effect = _ApiError(400)
+
+        with self.assertRaises(SandboxExecutionError) as caught:
+            _client(sdk).delete_snapshot("snap-1")
+
+        self.assertEqual(caught.exception.context["snapshot_id"], "snap-1")
+
+    def test_an_sdk_without_snapshot_calls_is_unsupported(self) -> None:
+        client = _client(SimpleNamespace())
+
+        with self.assertRaises(FeatureNotSupportedError):
+            client.list_snapshots()
+        with self.assertRaises(FeatureNotSupportedError):
+            client.delete_snapshot("snap-1")
+
+
+class SnapshotAndSuspendFacadeTests(unittest.TestCase):
+    """Backends without these features refuse them instead of guessing."""
+
+    def test_local_refuses_a_snapshot_kind_suspend_and_wake(self) -> None:
+        with Sandbox("local") as sb:
+            for call in (lambda: sb.snapshot("memory"), sb.suspend, sb.wake):
+                with self.assertRaises(FeatureNotSupportedError):
+                    call()
+
+    def test_an_unknown_snapshot_kind_is_a_configuration_error(self) -> None:
+        with Sandbox("local") as sb:
+            with self.assertRaises(SandboxConfigurationError):
+                sb.snapshot("disk")
+
+    def test_local_has_no_snapshots_to_list_or_delete(self) -> None:
+        client = SandboxClient("local")
+
+        with self.assertRaises(FeatureNotSupportedError):
+            client.list_snapshots()
+        with self.assertRaises(FeatureNotSupportedError):
+            client.delete_snapshot("snap-1")
+        with self.assertRaises(SandboxConfigurationError):
+            client.delete_snapshot("")
 
 
 if __name__ == "__main__":
