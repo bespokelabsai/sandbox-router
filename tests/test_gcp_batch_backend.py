@@ -594,7 +594,9 @@ class BuildJobTests(GcpBatchTestCase):
         )
 
     def test_retry_exit_codes_rejections(self) -> None:
+        unhashable = type("Unhashable", (int,), {"__hash__": None})
         for options in (
+            {"retry_exit_codes": [unhashable(7)], "max_retry_count": 1},
             {"retry_exit_codes": [50001]},
             {"retry_exit_codes": [50001], "max_retry_count": 0},
             {"retry_exit_codes": [50001], "max_retry_count": True},
