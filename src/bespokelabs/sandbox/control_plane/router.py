@@ -1,0 +1,792 @@
+"""Requirement-based multi-cloud placement and backend router.
+
+Selects an eligible sandbox backend (plus ordered fallbacks) from configured
+backend profiles using allowlists, health status, capability requirements, GPU
+support, and a deterministic ranking strategy.  Also provides safe failover
+execution that retries only on proven non-mutating transient/capacity errors.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
+from decimal import Decimal
+from typing import Any, Literal, TypeVar
+
+from bespokelabs.sandbox.backends import BACKENDS
+from bespokelabs.sandbox.exceptions import (
+    ErrorCode,
+    ErrorOutcome,
+    SandboxError,
+)
+from bespokelabs.sandbox.pricing import get_backend_pricing
+
+from .errors import ControlPlaneError
+
+T = TypeVar("T")
+
+RoutingStrategy = Literal["cost", "preference", "balanced"]
+
+_VALID_STRATEGIES: frozenset[str] = frozenset(
+    {"cost", "preference", "balanced"}
+)
+_VALID_NETWORK_MODES: frozenset[str] = frozenset(
+    {"public", "none", "allowlist"}
+)
+_UNHEALTHY_STATUSES: frozenset[str] = frozenset(
+    {"unhealthy", "unconfigured", "down"}
+)
+_DEGRADED_STATUSES: frozenset[str] = frozenset({"degraded"})
+
+_FAILOVER_HTTP_STATUSES: frozenset[int] = frozenset({429, 502, 503, 504})
+_FAILOVER_ERROR_KEYWORDS: tuple[str, ...] = (
+    "capacity",
+    "exhausted",
+    "insufficient",
+    "overloaded",
+    "quota",
+    "rate limit",
+    "rate_limit",
+    "ratelimit",
+    "resource_exhausted",
+    "temporarily unavailable",
+    "throttl",
+    "too many requests",
+    "try again",
+    "unavailable",
+)
+_NON_FAILOVER_ERROR_CODES: frozenset[ErrorCode] = frozenset(
+    {
+        ErrorCode.AUTHENTICATION,
+        ErrorCode.BACKEND_NOT_INSTALLED,
+        ErrorCode.COMMAND_FAILED,
+        ErrorCode.CONFIGURATION,
+        ErrorCode.EXECUTION_FAILED,
+        ErrorCode.FEATURE_NOT_SUPPORTED,
+        ErrorCode.NOT_FOUND,
+        ErrorCode.WORKSPACE,
+    }
+)
+
+# Static capability facts verified against backend implementations in
+# ``bespokelabs.sandbox.backends`` without importing any cloud SDKs.
+_BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
+    "boxd": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": True,
+    },
+    "daytona": {
+        "commands": True,
+        "dockerfile": True,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "docker": {
+        "commands": True,
+        "dockerfile": True,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": True,
+    },
+    "e2b": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "gcp_batch": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": False,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "kubernetes": {
+        "commands": True,
+        "dockerfile": True,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "local": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": False,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "maritime": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": True,
+    },
+    "modal": {
+        "commands": True,
+        "dockerfile": True,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": True,
+    },
+    "monty": {
+        "commands": False,
+        "dockerfile": False,
+        "expose_port": False,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "novita": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "ray": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": False,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "runpod": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": False,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "safehouse": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": False,
+        "suspend_wake": False,
+        "snapshots": False,
+    },
+    "tensorlake": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        "suspend_wake": True,
+        "snapshots": True,
+    },
+}
+
+_BACKEND_GPUS: dict[str, frozenset[str]] = {
+    "modal": frozenset(
+        {
+            "T4",
+            "L4",
+            "A10G",
+            "A100",
+            "A100-40GB",
+            "A100-80GB",
+            "L40S",
+            "H100",
+            "H200",
+            "B200",
+        }
+    ),
+    "runpod": frozenset(
+        {
+            "T4",
+            "L4",
+            "A10G",
+            "A40",
+            "L40",
+            "L40S",
+            "RTX4090",
+            "A100",
+            "A100-80GB",
+            "H100",
+            "H200",
+            "B200",
+        }
+    ),
+    "tensorlake": frozenset(
+        {
+            "T4",
+            "L4",
+            "A10",
+            "A10G",
+            "A100",
+            "A100-80GB",
+            "H100",
+        }
+    ),
+}
+
+
+def _normalize_name(name: str) -> str:
+    return name.strip().lower()
+
+
+def _normalize_backend_tuple(values: Collection[str]) -> tuple[str, ...]:
+    seen: list[str] = []
+    for value in values:
+        normalized = _normalize_name(value)
+        if normalized and normalized not in seen:
+            seen.append(normalized)
+    return tuple(seen)
+
+
+@dataclass(frozen=True)
+class PlacementRequest:
+    """Workload requirements and preferences for backend placement."""
+
+    cpu: float = 1.0
+    memory_mb: int = 1024
+    disk_mb: int | None = None
+    gpu_class: str | None = None
+    gpu_count: int = 0
+    network_mode: str = "public"
+    requires_dockerfile: bool = False
+    requires_expose_port: bool = False
+    requires_suspend_wake: bool = False
+    requires_snapshots: bool = False
+    preferred_backends: tuple[str, ...] = ()
+    excluded_backends: tuple[str, ...] = ()
+    strategy: RoutingStrategy = "balanced"
+    requires_commands: bool = False
+
+    def __post_init__(self) -> None:
+        if self.cpu <= 0:
+            raise ValueError("cpu must be positive")
+        if self.memory_mb <= 0:
+            raise ValueError("memory_mb must be positive")
+        if self.disk_mb is not None and self.disk_mb <= 0:
+            raise ValueError("disk_mb must be positive when provided")
+        if self.gpu_count < 0:
+            raise ValueError("gpu_count must be non-negative")
+        network_mode = self.network_mode.strip().lower()
+        if network_mode not in _VALID_NETWORK_MODES:
+            raise ValueError(
+                f"Unknown network_mode {self.network_mode!r}; "
+                "expected 'public', 'none', or 'allowlist'"
+            )
+        strategy = self.strategy.strip().lower()
+        if strategy not in _VALID_STRATEGIES:
+            raise ValueError(
+                f"Unknown strategy {self.strategy!r}; "
+                "expected 'cost', 'preference', or 'balanced'"
+            )
+        object.__setattr__(self, "network_mode", network_mode)
+        object.__setattr__(self, "strategy", strategy)
+        object.__setattr__(
+            self,
+            "preferred_backends",
+            _normalize_backend_tuple(self.preferred_backends),
+        )
+        object.__setattr__(
+            self,
+            "excluded_backends",
+            _normalize_backend_tuple(self.excluded_backends),
+        )
+        if self.gpu_class is not None:
+            cleaned = self.gpu_class.strip()
+            object.__setattr__(self, "gpu_class", cleaned or None)
+
+
+@dataclass(frozen=True)
+class BackendCandidate:
+    """Static and runtime profile for one candidate sandbox backend."""
+
+    backend: str
+    healthy: bool = True
+    hourly_rate_usd: Decimal = Decimal("0")
+    capabilities: dict[str, Any] = field(default_factory=dict)
+    supported_gpus: frozenset[str] = frozenset()
+    priority: int = 0
+    vcpu_hourly_rate_usd: Decimal | None = None
+    ram_gib_hourly_rate_usd: Decimal | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "backend", _normalize_name(self.backend))
+        if not isinstance(self.hourly_rate_usd, Decimal):
+            object.__setattr__(
+                self, "hourly_rate_usd", Decimal(str(self.hourly_rate_usd))
+            )
+        if self.vcpu_hourly_rate_usd is not None and not isinstance(
+            self.vcpu_hourly_rate_usd, Decimal
+        ):
+            object.__setattr__(
+                self,
+                "vcpu_hourly_rate_usd",
+                Decimal(str(self.vcpu_hourly_rate_usd)),
+            )
+        if self.ram_gib_hourly_rate_usd is not None and not isinstance(
+            self.ram_gib_hourly_rate_usd, Decimal
+        ):
+            object.__setattr__(
+                self,
+                "ram_gib_hourly_rate_usd",
+                Decimal(str(self.ram_gib_hourly_rate_usd)),
+            )
+        if not isinstance(self.supported_gpus, frozenset):
+            object.__setattr__(
+                self, "supported_gpus", frozenset(self.supported_gpus)
+            )
+
+    def estimate_hourly_rate(
+        self, *, cpu: float = 1.0, memory_mb: int = 1024
+    ) -> Decimal:
+        """Estimate hourly USD rate for the requested CPU and memory."""
+        if (
+            self.vcpu_hourly_rate_usd is not None
+            or self.ram_gib_hourly_rate_usd is not None
+        ):
+            vcpu_rate = self.vcpu_hourly_rate_usd or Decimal("0")
+            ram_rate = self.ram_gib_hourly_rate_usd or Decimal("0")
+            ram_gib = Decimal(memory_mb) / Decimal(1024)
+            return vcpu_rate * Decimal(str(cpu)) + ram_rate * ram_gib
+        return self.hourly_rate_usd
+
+
+@dataclass(frozen=True)
+class PlacementDecision:
+    """Result of backend placement selection."""
+
+    selected_backend: str
+    fallback_backends: tuple[str, ...]
+    rejected: dict[str, str]
+    strategy: str
+
+    @property
+    def ordered_backends(self) -> tuple[str, ...]:
+        """Return selected backend followed by ordered fallbacks."""
+        return (self.selected_backend, *self.fallback_backends)
+
+
+@dataclass(frozen=True)
+class FailoverAttempt:
+    """Outcome of one backend provisioning attempt during failover."""
+
+    backend: str
+    succeeded: bool
+    error: Exception | None = None
+    failover_triggered: bool = False
+
+
+class NoEligibleBackendError(ControlPlaneError):
+    """Raised when no configured backend satisfies a placement request."""
+
+    def __init__(
+        self,
+        rejected: Mapping[str, str],
+        *,
+        message: str | None = None,
+        request: PlacementRequest | None = None,
+    ) -> None:
+        self.rejected: dict[str, str] = dict(sorted(rejected.items()))
+        self.request = request
+        if message is None:
+            if self.rejected:
+                details = ", ".join(
+                    f"{backend}: {reason}"
+                    for backend, reason in self.rejected.items()
+                )
+                message = f"No eligible backend found ({details})."
+            else:
+                message = "No eligible backend found."
+        super().__init__(message)
+
+    def payload(self) -> dict[str, Any]:
+        """Return a structured, JSON-serializable error payload."""
+        return {
+            "message": str(self),
+            "code": "no_eligible_backend",
+            "retryable": False,
+            "rejected": dict(self.rejected),
+        }
+
+
+def is_retryable_placement_error(exc: Exception) -> bool:
+    """Return True only when *exc* is a safe, retryable placement failure.
+
+    Failover is permitted only when the provider call is proven not to have
+    created a resource (``ErrorOutcome.FAILED``) and failed due to a transient
+    transport/timeout issue or capacity/quota/rate-limit exhaustion.
+    Configuration, authentication, validation, unsupported-feature, and
+    ambiguous ``ErrorOutcome.UNKNOWN`` failures never trigger failover.
+    """
+    if not isinstance(exc, SandboxError):
+        return False
+    if exc.outcome is ErrorOutcome.UNKNOWN:
+        return False
+    if exc.code in _NON_FAILOVER_ERROR_CODES:
+        return False
+    if exc.code in {ErrorCode.TIMEOUT, ErrorCode.CONNECTION}:
+        return True
+    if exc.code is ErrorCode.CREATION_FAILED:
+        if exc.retryable:
+            return True
+        status = exc.context.get("provider_status")
+        if (
+            isinstance(status, int)
+            and not isinstance(status, bool)
+            and status in _FAILOVER_HTTP_STATUSES
+        ):
+            return True
+        text_parts = [exc.message]
+        provider_code = exc.context.get("provider_code")
+        if isinstance(provider_code, str):
+            text_parts.append(provider_code)
+        combined = " ".join(text_parts).lower()
+        return any(keyword in combined for keyword in _FAILOVER_ERROR_KEYWORDS)
+    return False
+
+
+def default_backend_profiles() -> dict[str, BackendCandidate]:
+    """Build default backend profiles from ``BACKENDS`` and ``pricing.py``.
+
+    Does not import any optional cloud provider SDKs.
+    """
+    profiles: dict[str, BackendCandidate] = {}
+    for name, client_cls in sorted(BACKENDS.items()):
+        normalized = _normalize_name(name)
+        pricing = get_backend_pricing(normalized) or {}
+        vcpu_rate = Decimal(str(pricing.get("vcpu_per_hour_usd", 0.0)))
+        ram_rate = Decimal(str(pricing.get("ram_gib_per_hour_usd", 0.0)))
+        base_hourly = vcpu_rate + ram_rate
+
+        raw_modes = getattr(client_cls, "network_modes", None)
+        network_modes = (
+            frozenset(_normalize_name(m) for m in raw_modes)
+            if raw_modes is not None
+            else frozenset({"public"})
+        )
+        static_caps = _BACKEND_CAPABILITIES.get(normalized, {})
+        capabilities: dict[str, Any] = {
+            "sessions": bool(getattr(client_cls, "supports_sessions", True)),
+            "commands": bool(static_caps.get("commands", True)),
+            "dockerfile": bool(static_caps.get("dockerfile", False)),
+            "expose_port": bool(static_caps.get("expose_port", False)),
+            "suspend_wake": bool(static_caps.get("suspend_wake", False)),
+            "snapshots": bool(static_caps.get("snapshots", False)),
+            "network_modes": network_modes,
+        }
+        profiles[normalized] = BackendCandidate(
+            backend=normalized,
+            healthy=True,
+            hourly_rate_usd=base_hourly,
+            capabilities=capabilities,
+            supported_gpus=_BACKEND_GPUS.get(normalized, frozenset()),
+            priority=0,
+            vcpu_hourly_rate_usd=vcpu_rate,
+            ram_gib_hourly_rate_usd=ram_rate,
+        )
+    return profiles
+
+
+def _gpu_supported(candidate: BackendCandidate, gpu_class: str) -> bool:
+    if not candidate.supported_gpus:
+        return False
+    normalized_supported = {g.strip().upper() for g in candidate.supported_gpus}
+    if "*" in normalized_supported:
+        return True
+    requested = gpu_class.strip().upper()
+    if requested in normalized_supported:
+        return True
+    base_gpu = requested.split(":", 1)[0].strip()
+    return base_gpu in normalized_supported
+
+
+def _health_tier(
+    candidate: BackendCandidate,
+    health_by_backend: Mapping[str, str] | None,
+) -> tuple[bool, int]:
+    """Return ``(eligible, health_rank)`` where rank 0 is healthy, 1 degraded."""
+    if not candidate.healthy:
+        return False, 2
+    if health_by_backend is None:
+        return True, 0
+    raw_status = health_by_backend.get(candidate.backend)
+    if raw_status is None:
+        return True, 0
+    status = raw_status.strip().lower()
+    if status in _UNHEALTHY_STATUSES:
+        return False, 2
+    if status in _DEGRADED_STATUSES:
+        return True, 1
+    return True, 0
+
+
+def _rejection_reason(
+    candidate: BackendCandidate,
+    request: PlacementRequest,
+    *,
+    allowed: frozenset[str],
+    org_allowed: frozenset[str] | None,
+    excluded: frozenset[str],
+    health_by_backend: Mapping[str, str] | None,
+) -> tuple[str | None, int]:
+    """Return ``(reason, health_rank)``; ``reason`` is ``None`` if eligible."""
+    name = candidate.backend
+    if name not in allowed:
+        return "not_allowed", 2
+    if org_allowed is not None and name not in org_allowed:
+        return "not_allowed", 2
+    if name in excluded:
+        return "excluded", 2
+
+    healthy, health_rank = _health_tier(candidate, health_by_backend)
+    if not healthy:
+        return "unhealthy", 2
+
+    caps = candidate.capabilities
+    if not caps.get("sessions", True):
+        return "missing_capability:sessions", 2
+    if request.requires_commands and not caps.get("commands", True):
+        return "missing_capability:commands", 2
+    if request.requires_dockerfile and not caps.get("dockerfile", False):
+        return "missing_capability:dockerfile", 2
+    if request.requires_expose_port and not caps.get("expose_port", False):
+        return "missing_capability:expose_port", 2
+    if request.requires_suspend_wake and not caps.get("suspend_wake", False):
+        return "missing_capability:suspend_wake", 2
+    if request.requires_snapshots and not caps.get("snapshots", False):
+        return "missing_capability:snapshots", 2
+
+    raw_modes = caps.get("network_modes")
+    supported_modes = (
+        frozenset(_normalize_name(m) for m in raw_modes)
+        if raw_modes is not None
+        else frozenset({"public"})
+    )
+    if request.network_mode not in supported_modes:
+        return f"unsupported_network_mode:{request.network_mode}", 2
+
+    if request.gpu_class is not None:
+        if not _gpu_supported(candidate, request.gpu_class):
+            return f"unsupported_gpu:{request.gpu_class}", 2
+    elif request.gpu_count > 0:
+        if not candidate.supported_gpus:
+            return "unsupported_gpu:any", 2
+
+    return None, health_rank
+
+
+class BackendRouter:
+    """Multi-cloud placement and failover router for sandbox backends."""
+
+    def __init__(
+        self,
+        profiles: Mapping[str, BackendCandidate] | None = None,
+    ) -> None:
+        source = (
+            default_backend_profiles() if profiles is None else dict(profiles)
+        )
+        self._profiles: dict[str, BackendCandidate] = {
+            _normalize_name(name): candidate
+            for name, candidate in source.items()
+        }
+
+    @property
+    def profiles(self) -> dict[str, BackendCandidate]:
+        """Return a shallow copy of registered backend profiles."""
+        return dict(self._profiles)
+
+    def select(
+        self,
+        request: PlacementRequest,
+        *,
+        allowed_backends: Collection[str],
+        org_allowed_backends: Collection[str] | None = None,
+        health_by_backend: Mapping[str, str] | None = None,
+    ) -> PlacementDecision:
+        """Select the best backend and ordered fallbacks for *request*."""
+        allowed = frozenset(_normalize_name(b) for b in allowed_backends)
+        org_allowed = (
+            frozenset(_normalize_name(b) for b in org_allowed_backends)
+            if org_allowed_backends is not None
+            else None
+        )
+        excluded = frozenset(request.excluded_backends)
+        normalized_health: dict[str, str] | None = (
+            {_normalize_name(k): v for k, v in health_by_backend.items()}
+            if health_by_backend is not None
+            else None
+        )
+
+        rejected: dict[str, str] = {}
+        eligible: list[tuple[BackendCandidate, int, Decimal]] = []
+
+        for name in sorted(self._profiles):
+            candidate = self._profiles[name]
+            reason, health_rank = _rejection_reason(
+                candidate,
+                request,
+                allowed=allowed,
+                org_allowed=org_allowed,
+                excluded=excluded,
+                health_by_backend=normalized_health,
+            )
+            if reason is not None:
+                rejected[name] = reason
+            else:
+                rate = candidate.estimate_hourly_rate(
+                    cpu=request.cpu, memory_mb=request.memory_mb
+                )
+                eligible.append((candidate, health_rank, rate))
+
+        if not eligible:
+            raise NoEligibleBackendError(rejected, request=request)
+
+        ordered = self._rank(eligible, request)
+        selected = ordered[0].backend
+        fallbacks = tuple(c.backend for c in ordered[1:])
+        return PlacementDecision(
+            selected_backend=selected,
+            fallback_backends=fallbacks,
+            rejected=rejected,
+            strategy=request.strategy,
+        )
+
+    def execute_with_failover(
+        self,
+        decision: PlacementDecision,
+        provision_fn: Callable[[str], T],
+        *,
+        is_failover_error: Callable[[Exception], bool] | None = None,
+        attempts: list[FailoverAttempt] | None = None,
+        on_attempt: Callable[[FailoverAttempt], None] | None = None,
+    ) -> tuple[str, T]:
+        """Execute *provision_fn* across *decision*'s ordered backends.
+
+        Fails over to the next candidate only when *is_failover_error* (by
+        default :func:`is_retryable_placement_error`) returns ``True``.
+        Per-backend attempt outcomes are appended to *attempts* and/or passed
+        to *on_attempt* when supplied.
+        """
+        predicate = (
+            is_retryable_placement_error
+            if is_failover_error is None
+            else is_failover_error
+        )
+        candidates = decision.ordered_backends
+        last_index = len(candidates) - 1
+
+        for index, backend in enumerate(candidates):
+            try:
+                result = provision_fn(backend)
+            except Exception as exc:
+                should_failover = index < last_index and bool(predicate(exc))
+                record = FailoverAttempt(
+                    backend=backend,
+                    succeeded=False,
+                    error=exc,
+                    failover_triggered=should_failover,
+                )
+                if attempts is not None:
+                    attempts.append(record)
+                if on_attempt is not None:
+                    on_attempt(record)
+                if not should_failover:
+                    raise
+            else:
+                record = FailoverAttempt(
+                    backend=backend,
+                    succeeded=True,
+                    error=None,
+                    failover_triggered=False,
+                )
+                if attempts is not None:
+                    attempts.append(record)
+                if on_attempt is not None:
+                    on_attempt(record)
+                return backend, result
+
+        # Unreachable because PlacementDecision always has selected_backend.
+        raise RuntimeError("No backend candidates available for failover.")
+
+    @staticmethod
+    def _rank(
+        eligible: list[tuple[BackendCandidate, int, Decimal]],
+        request: PlacementRequest,
+    ) -> list[BackendCandidate]:
+        pref_order = {
+            name: idx for idx, name in enumerate(request.preferred_backends)
+        }
+        pref_count = len(request.preferred_backends)
+
+        if request.strategy == "preference":
+            ranked = sorted(
+                eligible,
+                key=lambda item: (
+                    item[1],  # health tier (0=healthy/unchecked, 1=degraded)
+                    pref_order.get(item[0].backend, pref_count),
+                    -item[0].priority,
+                    item[2],  # hourly cost
+                    item[0].backend,
+                ),
+            )
+            return [item[0] for item in ranked]
+
+        if request.strategy == "cost":
+            ranked = sorted(
+                eligible,
+                key=lambda item: (
+                    item[1],  # health tier
+                    item[2],  # hourly cost
+                    pref_order.get(item[0].backend, pref_count),
+                    -item[0].priority,
+                    item[0].backend,
+                ),
+            )
+            return [item[0] for item in ranked]
+
+        # Balanced strategy: health tier first, then deterministic Decimal
+        # composite combining preference, normalized hourly cost, and priority.
+        min_rate = min(item[2] for item in eligible)
+        max_rate = max(item[2] for item in eligible)
+        rate_span = max_rate - min_rate
+
+        min_prio = min(item[0].priority for item in eligible)
+        max_prio = max(item[0].priority for item in eligible)
+        prio_span = max_prio - min_prio
+
+        def balanced_key(
+            item: tuple[BackendCandidate, int, Decimal],
+        ) -> tuple[int, Decimal, Decimal, int, int, str]:
+            candidate, health_rank, rate = item
+            cost_norm = (
+                (rate - min_rate) / rate_span if rate_span > 0 else Decimal("0")
+            )
+            prio_norm = (
+                Decimal(max_prio - candidate.priority) / Decimal(prio_span)
+                if prio_span > 0
+                else Decimal("0")
+            )
+            if pref_count > 0:
+                if candidate.backend in pref_order:
+                    pref_norm = Decimal(
+                        pref_order[candidate.backend]
+                    ) / Decimal(pref_count)
+                else:
+                    pref_norm = Decimal("1")
+                score = (
+                    Decimal("0.55") * pref_norm
+                    + Decimal("0.35") * cost_norm
+                    + Decimal("0.10") * prio_norm
+                )
+            else:
+                score = (
+                    Decimal("0.75") * cost_norm + Decimal("0.25") * prio_norm
+                )
+            return (
+                health_rank,
+                score,
+                rate,
+                pref_order.get(candidate.backend, pref_count),
+                -candidate.priority,
+                candidate.backend,
+            )
+
+        ranked = sorted(eligible, key=balanced_key)
+        return [item[0] for item in ranked]
