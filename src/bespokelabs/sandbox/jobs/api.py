@@ -98,7 +98,7 @@ class HostedJobConfiguration:
     submit_bindings: dict[str, int]
     hmac_secret: bytes = field(repr=False)
     admit: Callable[[Principal, JobBinding, JobSpec], bool] = field(repr=False)
-    #: Return each dispatched job's provider resource name to its own
+    #: Return each verified job's provider resource name to its own
     #: organization, as ``provider_resource_id``. The name carries the
     #: binding's project and region, so it is withheld unless enabled.
     expose_provider_resource_id: bool = False
@@ -215,11 +215,12 @@ def _job_response(record: HostedJob, expose_resource: bool = False) -> dict:
         r"[a-zA-Z0-9_.:-]{1,255}", record.region
     ):
         response["region"] = record.region
-    # Only when the host enabled it, and only for a job that was dispatched:
-    # a name reserved for a job that never left this service names nothing.
+    # Only when the host enabled it, and only once the job was verified at
+    # the provider (its UID is pinned): a name that was reserved, or sent in
+    # a submission whose outcome is unknown, may name nothing there.
     if (
         expose_resource
-        and (record.submit_deadline is not None or record.uid is not None)
+        and record.uid is not None
         and isinstance(record.resource_name, str)
         and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,1024}", record.resource_name)
     ):

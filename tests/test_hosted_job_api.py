@@ -1204,6 +1204,13 @@ def test_provider_resource_id_is_returned_only_when_enabled(h):
     ).json()
     assert cancelled["result"]["reason"] == "cancelled_before_dispatch"
     assert "provider_resource_id" not in cancelled
+    # Nor has one whose submission was authorized but never verified: the
+    # process may have died before the provider was called.
+    h.backend.submit_error = RuntimeError("Rejected")
+    unverified = h.post(client=client, key="unverified").json()
+    h.backend.submit_error = None
+    assert unverified["phase"] in {"submitting", "uncertain"}
+    assert "provider_resource_id" not in unverified
     # A stored value that is not a resource name never reaches a response.
     with h.store.connect() as connection:
         connection.execute(
@@ -1215,5 +1222,6 @@ def test_provider_resource_id_is_returned_only_when_enabled(h):
 
 
 def test_provider_resource_id_setting_must_be_a_boolean(h):
-    with pytest.raises(ValueError):
-        h.config(expose_provider_resource_id="yes")
+    for value in ("yes", 1, None):
+        with pytest.raises(ValueError):
+            h.config(expose_provider_resource_id=value)
