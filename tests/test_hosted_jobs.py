@@ -1789,11 +1789,23 @@ def test_sweep_visits_each_due_job_once_per_pass(h):
         return job_status(job_id)
 
     h.backend.job_status = slow_status
+    claims = []
+    claim_stale = h.repository.claim_stale
+
+    def recording_claim(*arguments):
+        claimed = claim_stale(*arguments)
+        claims.append(claimed and claimed.id)
+        return claimed
+
     # With no staleness asked for, every job is due at once, but none is
-    # due again in the pass that just observed it.
-    swept = service.sweep_once(stale_after_secs=0, limit=50)
+    # due again in the pass that just observed it: the fourth claim finds
+    # nothing, rather than the first job a second time.
+    with patch.object(h.repository, "claim_stale", recording_claim):
+        swept = service.sweep_once(stale_after_secs=0, limit=50)
     assert swept["claimed"] == 3 and swept["active"] == 3
     assert h.backend.reads == reads + 3
+    assert sorted(claims[:3]) == sorted(r.id for r in records)
+    assert claims[3:] == [None]
     # A deadline that cannot be acted on keeps its job due. The job fails
     # once, the others still get their turn, and the pass ends.
     h.now += 100
