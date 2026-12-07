@@ -60,6 +60,11 @@ def sdk_harness(tmp_path):
     h.backend = GcpBatchClient()
     # Test-only injection at the existing direct client's transport boundary.
     h.backend._client = rpc
+    compute = pytest.importorskip("google.cloud.compute_v1")
+    h.backend._images_client = create_autospec(
+        compute.ImagesClient, instance=True, spec_set=True
+    )
+    h.backend._images_client.get.return_value = compute.Image(disk_size_gb=50)
     adapter = GcpBatchHostedAdapter(
         h.binding,
         lambda: h.backend,
@@ -136,6 +141,33 @@ def test_real_batch_request_carries_the_new_options(sdk_harness):
         "pool": "gpu",
         **marker,
     }
+
+
+def test_real_batch_request_fits_the_boot_disk_to_its_image(sdk_harness):
+    h, rpc, _ = sdk_harness
+    image = "projects/example-project/global/images/fit-check"
+    h.backend._images_client.get.return_value.disk_size_gb = 150
+    h.spec = replace(
+        h.spec, disk_mb=60 * 1024, backend_options={"boot_disk_image": image}
+    )
+    assert h.submit().phase is JobPhase.ACTIVE
+    request = rpc.create_job.call_args.kwargs["request"]
+    assert request.job.allocation_policy.instances[0].policy.boot_disk == (
+        batch.AllocationPolicy.Disk(size_gb=150, image=image)
+    )
+    h.spec = replace(
+        h.spec,
+        backend_options={
+            "boot_disk_image": image,
+            "boot_disk_fit_image": False,
+        },
+    )
+    assert h.submit(key="strict").phase is JobPhase.ACTIVE
+    request = rpc.create_job.call_args.kwargs["request"]
+    assert (
+        request.job.allocation_policy.instances[0].policy.boot_disk.size_gb
+        == 60
+    )
 
 
 def test_real_batch_request_blocks_project_ssh_keys(sdk_harness):
