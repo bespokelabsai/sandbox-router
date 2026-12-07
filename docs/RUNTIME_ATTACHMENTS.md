@@ -323,6 +323,10 @@ when simulating a crash or expecting resources to remain available for restart.
 
 ## Repository setup
 
+The descriptor and binding-version tables exist only in SQLite. The
+[PostgreSQL sandbox record store](CONTROL_PLANE_OPERATIONS.md#postgresql-sandbox-records)
+does not hold them yet, so it refuses to publish a descriptor.
+
 Inject a **connection factory**, not a database filename or a store's private
 attributes. `SQLiteStore.connect()` is the supported connection boundary, and
 `store.attachment_repository` is initialized alongside the store schema, even

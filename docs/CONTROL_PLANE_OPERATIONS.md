@@ -10,7 +10,10 @@ Terminate TLS at a trusted reverse proxy and forward only to a loopback or
 private listener. Preserve the original HTTPS scheme, restrict request-body
 size, and do not cache `/dashboard` or `/v1/*`. Run one control-plane process
 for each SQLite database; multiple API replicas need a shared runtime registry
-and a transactional shared store rather than this SQLite implementation.
+and a transactional shared store rather than this SQLite implementation. The
+first part of that store exists; see
+[PostgreSQL sandbox records](#postgresql-sandbox-records) for what it covers
+and why the service cannot run on it yet.
 
 Required server-owned values are:
 
@@ -86,6 +89,87 @@ Schema migrations are ordered, transactional, and applied automatically when
 Release validation must include formatting, lint, the complete offline suite,
 fresh and legacy migration tests, wheel build/install, and a production-session
 dashboard smoke test. See `PHASE5_VERIFICATION.md` for the recorded evidence.
+
+## PostgreSQL sandbox records
+
+`ControlPlane` and the API are written against the `SandboxStore` protocol in
+`control_plane/interfaces.py`, which lists every store method they call.
+`SQLiteStore` implements all of it. The protocol's `SandboxRecordStore` part,
+which is the sandbox rows, their lifecycle transitions, and the claims that
+service instances race for, also has a PostgreSQL implementation that several
+instances can share:
+
+```python
+from psycopg_pool import ConnectionPool
+
+from bespokelabs.sandbox.control_plane.store_postgres import (
+    PostgresAuthorityStore,
+    PostgresSandboxRecordStore,
+)
+
+pool = ConnectionPool(dsn, open=True)
+authority = PostgresAuthorityStore(pool, key_pepper=key_pepper)
+records = PostgresSandboxRecordStore(pool, key_pepper=key_pepper)
+```
+
+Install the `postgres` extra. Both stores take a `psycopg_pool` pool or a
+zero-argument function returning a new `psycopg` connection, read nothing from
+the environment, and expect the default READ COMMITTED isolation. Construct the
+authority store first: the record store refuses a database without the
+`organizations` table. Use the pepper the deployment already has; key digests
+and creation fingerprints are computed as in SQLite. Each store applies its own
+ordered migrations in one transaction under an advisory lock, journaled in
+`authority_schema_migrations` and `sandbox_schema_migrations`, so instances
+that start together migrate once. There is no tool that copies an existing
+SQLite database into PostgreSQL.
+
+**There is no way yet to start the sandboxes API on PostgreSQL**, and no
+environment variable selects it: `bespokelabs-sandbox-api` always opens
+`BESPOKE_CONTROL_PLANE_DB` as SQLite. `ControlPlane` needs the whole
+`SandboxStore`, and these parts exist only in SQLite:
+
+- organization policies and policy denials (so `claim_sandbox_creation`
+  refuses `enforce_policy=True` instead of skipping the check);
+- runtime-attachment descriptors and provider-binding versions (so
+  `complete_sandbox_creation` refuses `publish_attachment`, and lifecycle
+  transitions do not yet invalidate a descriptor);
+- executions and their idempotent replay, usage events and ledgers, lifecycle
+  cost, agent usage, and resource samples;
+- provider observations, reconciliation, and provider health;
+- alerts, retention, dashboard sessions, API-key listing and revocation, audit
+  reads, and CSV exports.
+
+What the record store guarantees between instances:
+
+| Operation | Guarantee |
+|---|---|
+| Creation with an `Idempotency-Key` | One sandbox row and one attempt, whichever instances receive the request; a different request with the same key is a conflict |
+| Begin termination, completion, failure, lifecycle marks, network update | One transaction that locks the sandbox row; the `version` check and the state checks see the latest committed row |
+| Expired and idle claims | `FOR UPDATE SKIP LOCKED`: a sandbox is claimed by one instance; rows another instance is deciding are skipped and picked up on a later pass |
+| Activity records | Wait for a claim on the same row and then do not apply, so activity never revives a claimed sandbox |
+| Orphan cleanup claims | One claim per provider resource; a failed or stale claim is taken over by exactly one instance |
+
+What a second instance can and cannot do with a sandbox the first one created,
+once the service does run on a shared store:
+
+- It can read and list the record, record activity, begin termination, and
+  claim it when expired or idle. It can then destroy the provider resource
+  from the stored `provider_resource_id`, but only for backends with a
+  configured provider terminator; otherwise termination from an instance
+  without the live handle is the existing `409`.
+- It cannot execute, transfer files, or change the network on its own: live
+  provider handles exist only in the process that created or attached them.
+  For backends configured for [runtime attachment](RUNTIME_ATTACHMENTS.md)
+  (the SDK adapters for Daytona, E2B, Modal, and Tensorlake), an instance
+  reconnects from the stored descriptor, which needs the descriptor tables in
+  the shared database. Every other backend returns the existing `409`
+  "sandbox runtime is unavailable after a control-plane restart" from any
+  instance but the creator, so those backends need requests for a sandbox
+  routed to the instance that created it.
+- The idle heartbeat and the watchdog's exclusion of in-flight operations are
+  per process. Other instances see an operation only through its recorded
+  activity, exactly as described under
+  [Idle sandbox reaping](#idle-sandbox-reaping).
 
 ## Supervisor and reconciler operation
 

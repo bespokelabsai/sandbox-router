@@ -1,27 +1,43 @@
-"""PostgreSQL authority store: organizations, API keys, and audit records.
+"""PostgreSQL stores shared by several service instances.
 
-This is the part of the control-plane store the hosted-job path needs. Key
-digests use the same keyed scheme as the SQLite store, so a deployment keeps
-its pepper when it changes databases. Sandbox, dashboard-session, attachment,
-and billing tables are not provided here.
+``PostgresAuthorityStore`` holds organizations, API keys, and audit records:
+the part of the control-plane store the hosted-job path needs.
+``PostgresSandboxRecordStore`` holds sandbox records, their lifecycle
+transitions, and the supervision claims instances race for. Key digests and
+request fingerprints use the same keyed scheme as the SQLite store, so a
+deployment keeps its pepper when it changes databases. Dashboard-session,
+policy, attachment, execution, and billing tables are not provided here.
 """
 
 from __future__ import annotations
 
+import hmac
 import json
 import secrets
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from datetime import datetime, timedelta
+from decimal import Decimal
+from typing import Any
 
 from bespokelabs.sandbox.common.postgres import (
     ConnectionSource,
     apply_migrations,
+    sql_module,
     transaction,
 )
 
-from .errors import AuthenticationError, NotFoundError
-from .models import IssuedAPIKey, Principal
+from .errors import AuthenticationError, ConflictError, NotFoundError
+from .labels import labels_match
+from .models import IssuedAPIKey, Principal, SandboxRecord
 from .security import redact_payload
-from .store import _id, _normalize_expiration, _now, api_key_digest
+from .store import (
+    SQLiteStore,
+    _id,
+    _normalize_expiration,
+    _now,
+    api_key_digest,
+    request_fingerprint,
+)
 
 _JOURNAL = "authority_schema_migrations"
 # Arbitrary fixed key for the advisory lock that serializes organization seeding.
@@ -265,3 +281,826 @@ class PostgresAuthorityStore:
                 ),
             )
         return audit_id
+
+
+_SANDBOX_JOURNAL = "sandbox_schema_migrations"
+
+# Timestamps are ISO-8601 text, as in the SQLite store, and are compared as
+# text. COLLATE "C" makes that comparison bytewise whatever the database's
+# locale, which is what orders them correctly.
+_SANDBOX_MIGRATIONS = (
+    (
+        1,
+        (
+            """CREATE TABLE sandboxes (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                backend TEXT NOT NULL,
+                status TEXT NOT NULL,
+                config_json TEXT NOT NULL,
+                labels_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT COLLATE "C" NOT NULL,
+                destroyed_at TEXT COLLATE "C",
+                error TEXT,
+                idempotency_key TEXT,
+                request_fingerprint TEXT,
+                provider_resource_id TEXT,
+                latest_error_json TEXT,
+                retry_status TEXT NOT NULL DEFAULT 'not_applicable',
+                cleanup_status TEXT,
+                requested_at TEXT COLLATE "C",
+                provisioning_at TEXT COLLATE "C",
+                running_at TEXT COLLATE "C",
+                stopping_at TEXT COLLATE "C",
+                terminated_at TEXT COLLATE "C",
+                failed_at TEXT COLLATE "C",
+                last_provider_observed_at TEXT COLLATE "C",
+                hourly_rate_usd TEXT NOT NULL DEFAULT '0',
+                currency TEXT NOT NULL DEFAULT 'USD',
+                pricing_source TEXT NOT NULL DEFAULT 'bundled',
+                cost_state TEXT NOT NULL DEFAULT 'estimated',
+                provider_missing INTEGER NOT NULL DEFAULT 0,
+                creator_api_key_id TEXT REFERENCES api_keys(id),
+                version BIGINT NOT NULL DEFAULT 1,
+                expires_at TEXT COLLATE "C",
+                terminated_by_api_key_id TEXT REFERENCES api_keys(id),
+                termination_reason TEXT,
+                supervision_owner TEXT,
+                supervision_claimed_at TEXT COLLATE "C",
+                supervision_reason TEXT,
+                resource_hold INTEGER NOT NULL DEFAULT 0
+                    CHECK(resource_hold IN (0, 1)),
+                last_activity_at TEXT COLLATE "C",
+                idle_timeout_secs INTEGER,
+                UNIQUE(organization_id, idempotency_key)
+            )""",
+            "CREATE INDEX sandboxes_org_status_idx "
+            "ON sandboxes(organization_id, status, created_at)",
+            "CREATE INDEX sandboxes_expiry_idx ON sandboxes(expires_at, status)",
+            """CREATE TABLE sandbox_creation_attempts (
+                id TEXT PRIMARY KEY,
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                attempt_number INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                error_json TEXT,
+                retry_status TEXT NOT NULL,
+                cleanup_status TEXT,
+                provider_resource_id TEXT,
+                started_at TEXT COLLATE "C" NOT NULL,
+                completed_at TEXT COLLATE "C",
+                UNIQUE(sandbox_id, attempt_number)
+            )""",
+            """CREATE TABLE orphan_cleanups (
+                backend TEXT NOT NULL,
+                provider_resource_id TEXT NOT NULL,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                status TEXT NOT NULL,
+                observed_at TEXT COLLATE "C" NOT NULL,
+                completed_at TEXT COLLATE "C",
+                claimed_at TEXT COLLATE "C",
+                claim_id TEXT,
+                PRIMARY KEY(backend, provider_resource_id)
+            )""",
+        ),
+    ),
+)
+
+# Complete statements, repeated rather than assembled from parts.
+_SANDBOX_BY_ID = """
+    SELECT s.*,
+           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+            WHERE a.sandbox_id = s.id) AS attempt_count,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+    FROM sandboxes s
+    WHERE s.id=%s
+"""
+
+_SANDBOX_BY_TENANT_AND_ID = """
+    SELECT s.*,
+           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+            WHERE a.sandbox_id = s.id) AS attempt_count,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+    FROM sandboxes s
+    WHERE s.id=%s AND s.organization_id=%s
+"""
+
+_SANDBOXES_BY_TENANT = """
+    SELECT s.*,
+           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+            WHERE a.sandbox_id = s.id) AS attempt_count,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+           (SELECT name FROM api_keys k
+            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+    FROM sandboxes s
+    WHERE s.organization_id=%s ORDER BY s.created_at DESC
+"""
+
+_UNSUPPORTED = (
+    "{} not stored in PostgreSQL yet; see docs/CONTROL_PLANE_OPERATIONS.md"
+)
+
+
+class PostgresSandboxRecordStore:
+    """Sandbox records and supervision claims, safe for several instances.
+
+    Build it on the database a ``PostgresAuthorityStore`` owns, with the same
+    ``key_pepper``. Every transition is one transaction that locks the
+    sandbox's row, so instances never apply conflicting transitions, and a
+    claim skips rows another instance is deciding (``FOR UPDATE SKIP
+    LOCKED``), so two instances never claim the same sandbox. Connections are
+    expected at the default READ COMMITTED level.
+
+    Organization policies and runtime-attachment descriptors are not stored
+    here yet: ``enforce_policy`` and ``publish_attachment`` are refused
+    rather than ignored.
+    """
+
+    def __init__(
+        self, connections: ConnectionSource, *, key_pepper: str
+    ) -> None:
+        if not key_pepper:
+            raise ValueError("key_pepper must not be empty")
+        self._connections = connections
+        self._pepper = key_pepper.encode()
+        apply_migrations(
+            connections,
+            _SANDBOX_JOURNAL,
+            _SANDBOX_MIGRATIONS,
+            requires_table="organizations",
+            missing_message=(
+                "Sandbox records require the organization authority database"
+            ),
+        )
+
+    @staticmethod
+    def _load(
+        cursor: Any, sandbox_id: str, organization_id: str | None = None
+    ) -> SandboxRecord:
+        """Load one record, tenant-scoped when an organization is given."""
+        if organization_id is None:
+            cursor.execute(_SANDBOX_BY_ID, (sandbox_id,))
+        else:
+            cursor.execute(
+                _SANDBOX_BY_TENANT_AND_ID, (sandbox_id, organization_id)
+            )
+        row = cursor.fetchone()
+        if row is None:
+            raise NotFoundError("sandbox not found")
+        return SQLiteStore._sandbox_from_row(row)
+
+    def claim_sandbox_creation(
+        self,
+        organization_id: str,
+        backend: str,
+        config: dict,
+        *,
+        idempotency_key: str | None = None,
+        request_payload: dict | None = None,
+        timestamp: str | None = None,
+        hourly_rate_usd: Decimal = Decimal("0"),
+        currency: str = "USD",
+        pricing_source: str = "bundled",
+        creator_api_key_id: str | None = None,
+        enforce_policy: bool = False,
+        labels: dict[str, str] | None = None,
+    ) -> tuple[SandboxRecord, bool]:
+        """Atomically claim a logical create and its first provider attempt.
+
+        Returns ``(record, claimed)``. A repeated key returns the existing
+        record with ``claimed=False`` and never starts another attempt, also
+        when two instances send the same key at once.
+        """
+        if enforce_policy:
+            raise NotImplementedError(
+                _UNSUPPORTED.format("Organization policies are")
+            )
+        timestamp = timestamp or _now()
+        sandbox_id = _id("sbx")
+        fingerprint = request_fingerprint(
+            self._pepper,
+            request_payload
+            if request_payload is not None
+            else {"backend": backend, **config},
+        )
+        idle_timeout_secs = config.get("idle_timeout_secs")
+        requested_timeout = config.get("timeout_secs")
+        expires_at = None
+        if requested_timeout is not None:
+            expires_at = (
+                datetime.fromisoformat(timestamp)
+                + timedelta(seconds=int(requested_timeout))
+            ).isoformat()
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT 1 FROM organizations WHERE id=%s", (organization_id,)
+            )
+            if cursor.fetchone() is None:
+                raise NotFoundError("organization not found")
+            # A concurrent claim of this key blocks here until the other
+            # transaction ends, then inserts nothing; the read below runs in
+            # a new statement snapshot and so sees the winner's committed row.
+            cursor.execute(
+                """INSERT INTO sandboxes(
+                       id, organization_id, backend, status, config_json,
+                       created_at, idempotency_key, request_fingerprint,
+                       requested_at, provisioning_at, hourly_rate_usd,
+                       currency, pricing_source, creator_api_key_id,
+                       expires_at, last_activity_at, idle_timeout_secs,
+                       labels_json
+                   ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
+                             %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
+                (
+                    sandbox_id,
+                    organization_id,
+                    backend,
+                    json.dumps(config, sort_keys=True),
+                    timestamp,
+                    idempotency_key,
+                    fingerprint,
+                    timestamp,
+                    timestamp,
+                    str(hourly_rate_usd),
+                    currency,
+                    pricing_source,
+                    creator_api_key_id,
+                    expires_at,
+                    timestamp,
+                    int(idle_timeout_secs)
+                    if idle_timeout_secs is not None
+                    else None,
+                    json.dumps(labels or {}, sort_keys=True),
+                ),
+            )
+            claimed = cursor.rowcount == 1
+            if claimed:
+                cursor.execute(
+                    """INSERT INTO sandbox_creation_attempts(
+                           id, sandbox_id, attempt_number, status,
+                           retry_status, started_at
+                       ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s)""",
+                    (_id("att"), sandbox_id, timestamp),
+                )
+            else:
+                cursor.execute(
+                    """SELECT id, request_fingerprint FROM sandboxes
+                       WHERE organization_id=%s AND idempotency_key=%s""",
+                    (organization_id, idempotency_key),
+                )
+                existing = cursor.fetchone()
+                if existing is None:
+                    # Only reachable above READ COMMITTED; never invent one.
+                    raise ConflictError("sandbox creation claim is not visible")
+                if not hmac.compare_digest(
+                    existing["request_fingerprint"], fingerprint
+                ):
+                    raise ConflictError(
+                        "idempotency key was already used with a different request"
+                    )
+                sandbox_id = existing["id"]
+            record = self._load(cursor, sandbox_id, organization_id)
+        return record, claimed
+
+    def complete_sandbox_creation(
+        self,
+        sandbox_id: str,
+        *,
+        status: str,
+        error: dict | None = None,
+        retry_status: str = "not_applicable",
+        cleanup_status: str | None = None,
+        provider_resource_id: str | None = None,
+        timestamp: str | None = None,
+        hourly_rate_usd: Decimal | None = None,
+        publish_attachment: Callable[[Any], None] | None = None,
+    ) -> None:
+        """Finish creation without reversing a stop that happened meanwhile."""
+        if publish_attachment is not None:
+            raise NotImplementedError(
+                _UNSUPPORTED.format("Runtime-attachment descriptors are")
+            )
+        completed_at = timestamp or _now()
+        error_json = json.dumps(error, sort_keys=True) if error else None
+        attempt_status = "succeeded" if status == "running" else status
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT status FROM sandboxes WHERE id=%s FOR UPDATE",
+                (sandbox_id,),
+            )
+            current = cursor.fetchone()
+            if current is None or (
+                current["status"] != "creating"
+                and not (
+                    status == "failed"
+                    and current["status"] in {"stopping", "failed", "destroyed"}
+                )
+            ):
+                raise ConflictError("sandbox creation is no longer active")
+            cursor.execute(
+                """UPDATE sandbox_creation_attempts
+                   SET status=%s, error_json=%s, retry_status=%s,
+                       cleanup_status=%s, provider_resource_id=%s,
+                       completed_at=%s
+                   WHERE sandbox_id=%s AND attempt_number=1""",
+                (
+                    attempt_status,
+                    error_json,
+                    retry_status,
+                    cleanup_status,
+                    provider_resource_id,
+                    completed_at,
+                    sandbox_id,
+                ),
+            )
+            if current["status"] != "creating":
+                # A late allocation/failure must not reverse a stop or terminal
+                # observation, but its known identity still needs durable
+                # cleanup metadata. Never overwrite an authoritative identity.
+                cursor.execute(
+                    """UPDATE sandboxes SET
+                       provider_resource_id=COALESCE(provider_resource_id, %s),
+                       latest_error_json=%s, retry_status=%s,
+                       cleanup_status=%s, version=version+1 WHERE id=%s""",
+                    (
+                        provider_resource_id,
+                        error_json,
+                        retry_status,
+                        cleanup_status,
+                        sandbox_id,
+                    ),
+                )
+                return
+            running_at = completed_at if status == "running" else None
+            failed_at = completed_at if status == "failed" else None
+            cursor.execute(
+                """UPDATE sandboxes
+                   SET status=%s, latest_error_json=%s, retry_status=%s,
+                       cleanup_status=%s, provider_resource_id=%s, error=NULL,
+                       hourly_rate_usd=COALESCE(%s, hourly_rate_usd),
+                       running_at=COALESCE(%s, running_at),
+                       last_activity_at=COALESCE(%s, last_activity_at),
+                       failed_at=COALESCE(%s, failed_at),
+                       resource_hold=%s, version=version+1
+                   WHERE id=%s""",
+                (
+                    status,
+                    error_json,
+                    retry_status,
+                    cleanup_status,
+                    provider_resource_id,
+                    str(hourly_rate_usd)
+                    if hourly_rate_usd is not None
+                    else None,
+                    running_at,
+                    running_at,
+                    failed_at,
+                    int(
+                        status == "failed"
+                        and (
+                            cleanup_status == "unknown"
+                            or retry_status == "blocked_cleanup_unknown"
+                            or (
+                                provider_resource_id is not None
+                                and cleanup_status
+                                not in {"deleted", "not_found"}
+                            )
+                        )
+                    ),
+                    sandbox_id,
+                ),
+            )
+
+    def get_sandbox(
+        self, organization_id: str, sandbox_id: str
+    ) -> SandboxRecord:
+        with transaction(self._connections) as cursor:
+            return self._load(cursor, sandbox_id, organization_id)
+
+    def get_sandbox_internal(self, sandbox_id: str) -> SandboxRecord:
+        """Load a sandbox for trusted lifecycle workers without tenant input."""
+        with transaction(self._connections) as cursor:
+            return self._load(cursor, sandbox_id)
+
+    def list_sandboxes(
+        self, organization_id: str, *, labels: dict[str, str] | None = None
+    ) -> list[SandboxRecord]:
+        """List a tenant's sandboxes, optionally only those with all *labels*."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(_SANDBOXES_BY_TENANT, (organization_id,))
+            rows = cursor.fetchall()
+        records = [SQLiteStore._sandbox_from_row(row) for row in rows]
+        if not labels:
+            return records
+        return [
+            record for record in records if labels_match(record.labels, labels)
+        ]
+
+    def update_sandbox_network(
+        self, organization_id: str, sandbox_id: str, network: dict
+    ) -> None:
+        """Persist the last applied policy without changing the create fingerprint."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT config_json, status FROM sandboxes "
+                "WHERE id=%s AND organization_id=%s FOR UPDATE",
+                (sandbox_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] != "running":
+                raise ConflictError(f"sandbox is {row['status']}")
+            config = json.loads(row["config_json"])
+            config["network"] = network
+            config.pop("allow_internet", None)
+            cursor.execute(
+                "UPDATE sandboxes SET config_json=%s, version=version+1 "
+                "WHERE id=%s AND organization_id=%s",
+                (
+                    json.dumps(config, sort_keys=True),
+                    sandbox_id,
+                    organization_id,
+                ),
+            )
+
+    def touch_sandbox_activity(
+        self, sandbox_ids: Iterable[str], timestamp: str
+    ) -> None:
+        """Record that running sandboxes were used at ``timestamp``.
+
+        The clock never moves backwards, and the record version is unchanged so
+        activity does not invalidate a client's ``If-Match`` revision.
+        """
+        with transaction(self._connections) as cursor:
+            # One fixed order, so two instances touching the same sandboxes
+            # cannot wait on each other's row locks in a cycle.
+            for sandbox_id in sorted(set(sandbox_ids)):
+                cursor.execute(
+                    """UPDATE sandboxes SET last_activity_at=%s
+                       WHERE id=%s AND status='running'
+                       AND (last_activity_at IS NULL OR last_activity_at < %s)""",
+                    (timestamp, sandbox_id, timestamp),
+                )
+
+    def begin_termination(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        timestamp: str,
+        expected_version: int | None = None,
+    ) -> SandboxRecord:
+        """Atomically move a sandbox to stopping with optional revision check."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT status, version, resource_hold FROM sandboxes "
+                "WHERE id=%s AND organization_id=%s FOR UPDATE",
+                (sandbox_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] == "destroyed" or (
+                row["status"] == "failed" and not row["resource_hold"]
+            ):
+                raise ConflictError("sandbox is already terminal")
+            if (
+                expected_version is not None
+                and row["version"] != expected_version
+            ):
+                raise ConflictError(
+                    "sandbox changed; refresh before terminating"
+                )
+            if row["status"] == "stopping":
+                raise ConflictError(
+                    "sandbox termination is already in progress"
+                )
+            cursor.execute(
+                "UPDATE sandboxes SET status='stopping', stopping_at=%s, "
+                "version=version+1 WHERE id=%s AND organization_id=%s",
+                (timestamp, sandbox_id, organization_id),
+            )
+            return self._load(cursor, sandbox_id, organization_id)
+
+    def fail_termination(
+        self,
+        sandbox_id: str,
+        *,
+        timestamp: str,
+        error: dict,
+        expected_version: int | None = None,
+    ) -> None:
+        # An RPC error is not proof of termination, regardless of error code or
+        # message. Fence late callbacks against both closure and newer attempts.
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE sandboxes SET status='failed', failed_at=%s,
+                   latest_error_json=%s, retry_status='not_retryable',
+                   resource_hold=1, version=version+1
+                   WHERE id=%s AND (status IN ('creating', 'running', 'stopping')
+                                    OR resource_hold=1)
+                   AND terminated_at IS NULL AND destroyed_at IS NULL
+                   AND (%s::bigint IS NULL OR version=%s)""",
+                (
+                    timestamp,
+                    json.dumps(error, sort_keys=True),
+                    sandbox_id,
+                    expected_version,
+                    expected_version,
+                ),
+            )
+
+    def mark_lifecycle(
+        self,
+        sandbox_id: str,
+        status: str,
+        timestamp: str,
+        *,
+        actor_api_key_id: str | None = None,
+        reason: str | None = None,
+    ) -> None:
+        column = {
+            "stopping": "stopping_at",
+            "destroyed": "terminated_at",
+            "failed": "failed_at",
+        }.get(status)
+        if column is None:
+            raise ValueError("unsupported lifecycle status")
+        sql = sql_module()
+        terminal = status in {"destroyed", "failed"}
+        destroyed = status == "destroyed"
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT status, resource_hold FROM sandboxes "
+                "WHERE id=%s FOR UPDATE",
+                (sandbox_id,),
+            )
+            current = cursor.fetchone()
+            if current is None or (
+                current["status"] in {"destroyed", "failed"}
+                and not current["resource_hold"]
+            ):
+                return
+            cursor.execute(
+                sql.SQL(
+                    """UPDATE sandboxes SET status=%s, {}=%s,
+                       resource_hold=CASE WHEN %s THEN 0 ELSE resource_hold END,
+                       terminated_by_api_key_id=CASE WHEN %s
+                           THEN %s ELSE terminated_by_api_key_id END,
+                       termination_reason=CASE WHEN %s
+                           THEN %s ELSE termination_reason END,
+                       supervision_owner=NULL, supervision_claimed_at=NULL,
+                       version=version+1 WHERE id=%s"""
+                ).format(sql.Identifier(column)),
+                (
+                    status,
+                    timestamp,
+                    terminal,
+                    destroyed,
+                    actor_api_key_id,
+                    destroyed,
+                    reason,
+                    sandbox_id,
+                ),
+            )
+
+    def resource_is_held(self, sandbox_id: str) -> bool:
+        """Accounting uncertainty, never attachment or cleanup authority."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT resource_hold FROM sandboxes WHERE id=%s", (sandbox_id,)
+            )
+            row = cursor.fetchone()
+        return bool(row and row["resource_hold"])
+
+    def _claim(
+        self,
+        cursor: Any,
+        sandbox_ids: list[str],
+        *,
+        timestamp: str,
+        owner: str,
+        reason: str | None,
+    ) -> list[SandboxRecord]:
+        """Mark rows this transaction has locked as claimed by *owner*."""
+        cursor.execute(
+            """UPDATE sandboxes SET status='stopping',
+               stopping_at=COALESCE(stopping_at, %s),
+               supervision_owner=%s, supervision_claimed_at=%s,
+               supervision_reason=%s, version=version+1
+               WHERE id = ANY(%s)""",
+            (timestamp, owner, timestamp, reason, sandbox_ids),
+        )
+        return [self._load(cursor, sandbox_id) for sandbox_id in sandbox_ids]
+
+    def claim_expired_sandboxes(
+        self,
+        *,
+        timestamp: str,
+        owner: str,
+        stale_before: str,
+        exclude_ids: Iterable[str] = (),
+    ) -> list[SandboxRecord]:
+        """Claim expired resources, deferring active in-process lifecycle work.
+
+        Rows another instance has locked, because it is claiming or changing
+        them right now, are skipped and left to that instance.
+        """
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT id FROM sandboxes
+                   WHERE expires_at IS NOT NULL AND expires_at <= %s
+                   AND ((status IN ('creating', 'running')
+                         AND (supervision_claimed_at IS NULL
+                              OR supervision_claimed_at < %s))
+                        OR (status='stopping'
+                            AND COALESCE(supervision_claimed_at,
+                                         stopping_at, expires_at) < %s))
+                   AND NOT (id = ANY(%s))
+                   ORDER BY expires_at
+                   FOR UPDATE SKIP LOCKED""",
+                (timestamp, stale_before, stale_before, list(set(exclude_ids))),
+            )
+            ids = [row["id"] for row in cursor.fetchall()]
+            return self._claim(
+                cursor, ids, timestamp=timestamp, owner=owner, reason=None
+            )
+
+    def claim_idle_sandboxes(
+        self,
+        *,
+        timestamp: str,
+        owner: str,
+        stale_before: str,
+        default_idle_timeout_secs: float | None,
+        exclude_ids: Iterable[str] = (),
+    ) -> list[SandboxRecord]:
+        """Claim running sandboxes unused for longer than their idle timeout.
+
+        A sandbox's own ``idle_timeout_secs`` wins over the service default;
+        with neither it is never claimed, and neither is a row whose last
+        activity is unknown or unreadable. An idle claim that stalled, or whose
+        provider cleanup was recorded as failed, is claimed again once stale.
+        The row lock taken here makes a concurrent activity record wait and
+        then see a sandbox that is no longer running.
+        """
+        now = datetime.fromisoformat(timestamp)
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT id, status, last_activity_at, idle_timeout_secs
+                   FROM sandboxes
+                   WHERE ((status='running' AND last_activity_at IS NOT NULL)
+                   OR (supervision_reason='idle_timeout'
+                       AND terminated_at IS NULL AND destroyed_at IS NULL
+                       AND ((status='stopping'
+                             AND COALESCE(supervision_claimed_at,
+                                          stopping_at) < %s)
+                            OR (status='failed' AND resource_hold=1
+                                AND COALESCE(failed_at,
+                                             supervision_claimed_at) < %s))))
+                   AND NOT (id = ANY(%s))
+                   ORDER BY last_activity_at
+                   FOR UPDATE SKIP LOCKED""",
+                (stale_before, stale_before, list(set(exclude_ids))),
+            )
+            ids = []
+            for row in cursor.fetchall():
+                if row["status"] == "running":
+                    timeout = row["idle_timeout_secs"]
+                    if timeout is None:
+                        timeout = default_idle_timeout_secs
+                    if not timeout or timeout <= 0:
+                        continue
+                    try:
+                        idle_for = now - datetime.fromisoformat(
+                            row["last_activity_at"]
+                        )
+                    except (TypeError, ValueError):
+                        continue
+                    if idle_for < timedelta(seconds=timeout):
+                        continue
+                ids.append(row["id"])
+            return self._claim(
+                cursor,
+                ids,
+                timestamp=timestamp,
+                owner=owner,
+                reason="idle_timeout",
+            )
+
+    def list_organization_ids(self) -> list[str]:
+        with transaction(self._connections) as cursor:
+            cursor.execute("SELECT id FROM organizations ORDER BY id")
+            return [row["id"] for row in cursor.fetchall()]
+
+    def known_provider_resource_ids(
+        self, organization_id: str, backend: str
+    ) -> set[str]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT provider_resource_id FROM sandboxes
+                   WHERE organization_id=%s AND backend=%s
+                   AND provider_resource_id IS NOT NULL""",
+                (organization_id, backend),
+            )
+            return {row["provider_resource_id"] for row in cursor.fetchall()}
+
+    def claim_orphan_cleanup(
+        self,
+        *,
+        organization_id: str,
+        backend: str,
+        provider_resource_id: str,
+        observed_at: str,
+        claimed_at: str,
+        stale_before: str,
+    ) -> str | None:
+        """Claim one unowned provider resource for deletion, or return None.
+
+        A failed cleanup and a claim older than ``stale_before`` can be
+        claimed again. Each statement decides atomically, so of two instances
+        that see the same resource exactly one gets a claim.
+        """
+        claim_id = _id("clm")
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO orphan_cleanups(
+                       backend, provider_resource_id, organization_id,
+                       status, observed_at, claimed_at, claim_id)
+                   VALUES (%s, %s, %s, 'claimed', %s, %s, %s)
+                   ON CONFLICT (backend, provider_resource_id) DO NOTHING""",
+                (
+                    backend,
+                    provider_resource_id,
+                    organization_id,
+                    observed_at,
+                    claimed_at,
+                    claim_id,
+                ),
+            )
+            if cursor.rowcount == 1:
+                return claim_id
+            cursor.execute(
+                """UPDATE orphan_cleanups SET status='claimed',
+                       organization_id=%s, observed_at=%s, claimed_at=%s,
+                       claim_id=%s, completed_at=NULL
+                   WHERE backend=%s AND provider_resource_id=%s
+                   AND (status='failed'
+                        OR (status='claimed'
+                            AND (claimed_at IS NULL OR claimed_at < %s)))""",
+                (
+                    organization_id,
+                    observed_at,
+                    claimed_at,
+                    claim_id,
+                    backend,
+                    provider_resource_id,
+                    stale_before,
+                ),
+            )
+            return claim_id if cursor.rowcount == 1 else None
+
+    def renew_orphan_cleanup_claim(
+        self,
+        backend: str,
+        provider_resource_id: str,
+        *,
+        claim_id: str,
+        claimed_at: str,
+    ) -> bool:
+        """Renew a still-current claim immediately before provider deletion."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE orphan_cleanups SET claimed_at=%s
+                   WHERE backend=%s AND provider_resource_id=%s
+                   AND status='claimed' AND claim_id=%s""",
+                (claimed_at, backend, provider_resource_id, claim_id),
+            )
+            return cursor.rowcount == 1
+
+    def complete_orphan_cleanup(
+        self,
+        backend: str,
+        provider_resource_id: str,
+        *,
+        claim_id: str,
+        status: str,
+        completed_at: str,
+    ) -> bool:
+        if status not in {"deleted", "failed"}:
+            raise ValueError("invalid orphan cleanup status")
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE orphan_cleanups SET status=%s, completed_at=%s
+                   WHERE backend=%s AND provider_resource_id=%s
+                   AND status='claimed' AND claim_id=%s""",
+                (status, completed_at, backend, provider_resource_id, claim_id),
+            )
+            return cursor.rowcount == 1

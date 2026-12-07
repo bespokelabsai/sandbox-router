@@ -494,6 +494,14 @@ def api_key_digest(pepper: bytes, secret: str) -> str:
     return hmac.new(pepper, secret.encode(), hashlib.sha256).hexdigest()
 
 
+def request_fingerprint(pepper: bytes, payload: dict) -> str:
+    """Keyed digest of a canonical request, for every store."""
+    canonical = json.dumps(
+        payload, sort_keys=True, separators=(",", ":")
+    ).encode()
+    return hmac.new(pepper, canonical, hashlib.sha256).hexdigest()
+
+
 def _parse_time_bound(value: str | None, name: str) -> datetime | None:
     if value is None:
         return None
@@ -3283,10 +3291,7 @@ class SQLiteStore:
         return self._request_fingerprint(payload)
 
     def _request_fingerprint(self, payload: dict) -> str:
-        canonical = json.dumps(
-            payload, sort_keys=True, separators=(",", ":")
-        ).encode()
-        return hmac.new(self._pepper, canonical, hashlib.sha256).hexdigest()
+        return request_fingerprint(self._pepper, payload)
 
     @staticmethod
     def _sandbox_from_row(row: sqlite3.Row) -> SandboxRecord:
