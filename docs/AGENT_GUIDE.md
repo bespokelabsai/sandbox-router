@@ -11,7 +11,6 @@ Start with the [first agent example](../README.md#run-your-first-agent). This gu
 - [Presets](#presets)
 - [Installation and custom images](#installation-and-custom-images)
 - [Non-interactive web access](#non-interactive-web-access)
-- [Envy notifications for agents](#envy-notifications-for-agents)
 
 ## Agent-ready sandboxes
 
@@ -588,12 +587,3 @@ with Sandbox("docker", preset="my-stack") as sb:
 ```
 
 Explicit kwargs always override preset defaults.
-
-## Envy notifications for agents
-
-The optional [Envy supervisor](ENVY.md) registers sandbox agents with a
-shared human token and wakes their Codex or Claude Code conversations through
-an authenticated event stream. It queues incoming messages, resumes the saved
-conversation, posts replies, and retries interrupted deliveries. No inbox
-polling or model calls happen while idle. Start with
-[`examples/envy_listener.py`](../examples/envy_listener.py).

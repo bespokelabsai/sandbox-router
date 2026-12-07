@@ -24,25 +24,39 @@ from __future__ import annotations
 
 import asyncio
 import copy
-from collections.abc import Callable
+import logging
+import threading
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
 from bespokelabs.sandbox import _jobs
 from bespokelabs.sandbox._callbacks import CallbackScope
+from bespokelabs.sandbox.agents import (
+    AgentCapability,
+    AgentContext,
+    AgentSession,
+    AgentSpec,
+)
 from bespokelabs.sandbox.backends import BACKENDS
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
 from bespokelabs.sandbox.presets import SandboxPreset
 from bespokelabs.sandbox.protocols import SandboxBackendClient
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    AppListing,
+    AppStopResult,
     ExposedPort,
     ExternalFunctions,
     FileInfo,
     JobSpec,
     JobStatus,
     NetworkPolicy,
+    SandboxListing,
     SandboxResult,
     SandboxSessionState,
     SnapshotInfo,
@@ -54,6 +68,7 @@ if TYPE_CHECKING:
     from bespokelabs.sandbox.workspace import Manifest
 
 T = TypeVar("T")
+_logger = logging.getLogger(__name__)
 
 
 class AsyncSandbox:
@@ -225,6 +240,45 @@ class AsyncSandbox:
             inject_schema=inject_schema,
         )
 
+    @staticmethod
+    def parse_as(text: str, return_type: type[T]) -> T:
+        """Parse a string (e.g. file contents) as JSON into *return_type*."""
+        return Sandbox.parse_as(text, return_type)
+
+    async def resource_usage(self) -> dict:
+        """Async version of :meth:`Sandbox.resource_usage`."""
+        return await asyncio.to_thread(self._sandbox.resource_usage)
+
+    def estimate_compute_cost(self, elapsed_secs: float) -> float:
+        """Estimate this sandbox's compute cost for a measured interval.
+
+        Synchronous — computed from in-memory configuration and pricing
+        tables without any I/O.
+        """
+        return self._sandbox.estimate_compute_cost(elapsed_secs)
+
+    def agent(self, spec: AgentSpec) -> AgentSession:
+        """Bind an agent spec to this sandbox.
+
+        Synchronous — builds a lightweight wrapper around the underlying
+        :class:`Sandbox` without any I/O.  The returned
+        :class:`AgentSession` methods block, so call them off the event
+        loop (for example via ``asyncio.to_thread``).
+        """
+        return self._sandbox.agent(spec)
+
+    def agent_tools(
+        self, capabilities: list[AgentCapability] | None = None
+    ) -> AgentContext:
+        """Return a capability-checked context for an outside agent.
+
+        Synchronous — builds a lightweight wrapper around the underlying
+        :class:`Sandbox` without any I/O.  The returned
+        :class:`AgentContext` methods block, so call them off the event
+        loop (for example via ``asyncio.to_thread``).
+        """
+        return self._sandbox.agent_tools(capabilities)
+
     async def run_agent(
         self,
         prompt: str,
@@ -329,8 +383,18 @@ class AsyncSandbox:
     async def __aenter__(self) -> AsyncSandbox:
         return self
 
+    async def _destroy_best_effort(self) -> None:
+        try:
+            await self.destroy()
+        except Exception:
+            pass
+
     async def __aexit__(self, *exc: object) -> None:
-        await self.destroy()
+        # Context-manager cleanup remains best-effort for compatibility with
+        # Sandbox.__exit__: a transient destroy failure must not mask an
+        # exception raised inside the ``async with`` body.  Direct destroy()
+        # calls still surface provider failures.
+        await asyncio.shield(self._destroy_best_effort())
 
     # -- Properties --------------------------------------------------------
 
@@ -341,6 +405,11 @@ class AsyncSandbox:
     @property
     def is_alive(self) -> bool:
         return self._sandbox.is_alive
+
+    @property
+    def provider_resource_id(self) -> str | None:
+        """Return the backend resource identifier when it exposes one."""
+        return self._sandbox.provider_resource_id
 
     @property
     def native(self) -> Any:
@@ -419,32 +488,78 @@ class AsyncSandboxClient:
         Accepts the same keyword arguments as ``Sandbox(...)``.
         """
         backend_client = await self._get_backend_client()
-        sandbox = await asyncio.to_thread(
-            Sandbox,
-            self._backend_name,
-            preset=preset,
-            cpu=cpu,
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
-            gpu=gpu,
-            timeout_secs=timeout_secs,
-            image=image,
-            dockerfile=dockerfile,
-            context_dir=context_dir,
-            env_vars=env_vars,
-            allow_internet=allow_internet,
-            network=network,
-            app_name=app_name,
-            template=template,
-            snapshot_id=snapshot_id,
-            workdir=workdir,
-            backend_options=backend_options,
-            files=files,
-            git_repo=git_repo,
-            git_ref=git_ref,
-            workspace=workspace,
-            _backend_client=backend_client,
-        )
+        lock = threading.Lock()
+        cancelled = False
+        created: Sandbox | None = None
+
+        def _create() -> Sandbox | None:
+            nonlocal created
+            with lock:
+                if cancelled:
+                    return None
+            sb = Sandbox(
+                self._backend_name,
+                preset=preset,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                gpu=gpu,
+                timeout_secs=timeout_secs,
+                image=image,
+                dockerfile=dockerfile,
+                context_dir=context_dir,
+                env_vars=env_vars,
+                allow_internet=allow_internet,
+                network=network,
+                app_name=app_name,
+                template=template,
+                snapshot_id=snapshot_id,
+                workdir=workdir,
+                backend_options=backend_options,
+                files=files,
+                git_repo=git_repo,
+                git_ref=git_ref,
+                workspace=workspace,
+                _backend_client=backend_client,
+            )
+            with lock:
+                if not cancelled:
+                    created = sb
+                    return sb
+            try:
+                sb.destroy()
+            except Exception:
+                _logger.warning(
+                    "Failed to destroy orphaned %s sandbox after cancellation",
+                    self._backend_name,
+                    exc_info=True,
+                )
+            return None
+
+        try:
+            sandbox = await asyncio.to_thread(_create)
+        except BaseException:
+            orphan: Sandbox | None = None
+            with lock:
+                cancelled = True
+                orphan = created
+                created = None
+            if orphan is not None:
+
+                async def _destroy_orphan(sb: Sandbox) -> None:
+                    try:
+                        await asyncio.to_thread(sb.destroy)
+                    except Exception:
+                        _logger.warning(
+                            "Failed to destroy orphaned %s sandbox after"
+                            " cancellation",
+                            self._backend_name,
+                            exc_info=True,
+                        )
+
+                await asyncio.shield(_destroy_orphan(orphan))
+            raise
+        assert sandbox is not None
         return AsyncSandbox(sandbox)
 
     async def resume(self, state: SandboxSessionState) -> AsyncSandbox:
@@ -454,6 +569,81 @@ class AsyncSandboxClient:
             Sandbox._resume_with, self._backend_name, backend_client, state
         )
         return AsyncSandbox(sandbox)
+
+    async def list_sandboxes(
+        self, labels: Mapping[str, str]
+    ) -> list[SandboxListing]:
+        """Async version of :meth:`SandboxClient.list_sandboxes`."""
+        wanted = {str(k): str(v) for k, v in dict(labels or {}).items()}
+        if not wanted or any(not k or not v for k, v in wanted.items()):
+            raise SandboxConfigurationError(
+                "list_sandboxes needs at least one non-empty label to filter"
+                " by",
+                backend=self._backend_name,
+                op="list",
+            )
+        lister = await self._get_backend_method(
+            "list_sandboxes",
+            "list",
+            f"The '{self._backend_name}' backend cannot list sandboxes by"
+            " label",
+        )
+        return await asyncio.to_thread(lister, wanted)
+
+    async def list_snapshots(self) -> list[SnapshotInfo]:
+        """Async version of :meth:`SandboxClient.list_snapshots`."""
+        lister = await self._get_backend_method(
+            "list_snapshots",
+            "list_snapshots",
+            f"The '{self._backend_name}' backend cannot list snapshots",
+        )
+        return await asyncio.to_thread(lister)
+
+    async def delete_snapshot(self, snapshot_id: str) -> None:
+        """Async version of :meth:`SandboxClient.delete_snapshot`."""
+        if not isinstance(snapshot_id, str) or not snapshot_id:
+            raise SandboxConfigurationError(
+                "delete_snapshot needs a snapshot id",
+                backend=self._backend_name,
+                op="delete_snapshot",
+            )
+        deleter = await self._get_backend_method(
+            "delete_snapshot",
+            "delete_snapshot",
+            f"The '{self._backend_name}' backend cannot delete snapshots",
+        )
+        await asyncio.to_thread(deleter, snapshot_id)
+
+    async def stop_app(
+        self,
+        app_name: str,
+        *,
+        timeout_secs: float = 30.0,
+        allow_default_app: bool = False,
+    ) -> AppStopResult:
+        """Async version of :meth:`SandboxClient.stop_app`."""
+        stopper = await self._get_backend_method(
+            "stop_app",
+            "stop_app",
+            f"The '{self._backend_name}' backend has no apps to stop",
+        )
+        return await asyncio.to_thread(
+            stopper,
+            app_name,
+            timeout_secs=timeout_secs,
+            allow_default_app=allow_default_app,
+        )
+
+    async def list_apps(
+        self, *, timeout_secs: float = 30.0
+    ) -> list[AppListing]:
+        """Async version of :meth:`SandboxClient.list_apps`."""
+        lister = await self._get_backend_method(
+            "list_apps",
+            "list_apps",
+            f"The '{self._backend_name}' backend has no apps to list",
+        )
+        return await asyncio.to_thread(lister, timeout_secs=timeout_secs)
 
     # -- Jobs --------------------------------------------------------------
 
@@ -513,6 +703,28 @@ class AsyncSandboxClient:
         return await asyncio.to_thread(runner.cancel_job, job_id)
 
     # -- Internal ----------------------------------------------------------
+
+    async def _get_backend_method(
+        self, method_name: str, op: str, unsupported_message: str
+    ) -> Callable[..., Any]:
+        backend_cls = BACKENDS[self._backend_name]
+        if isinstance(backend_cls, type) and not callable(
+            getattr(backend_cls, method_name, None)
+        ):
+            raise FeatureNotSupportedError(
+                unsupported_message,
+                backend=self._backend_name,
+                op=op,
+            )
+        backend_client = await self._get_backend_client()
+        method = getattr(type(backend_client), method_name, None)
+        if not callable(method):
+            raise FeatureNotSupportedError(
+                unsupported_message,
+                backend=self._backend_name,
+                op=op,
+            )
+        return getattr(backend_client, method_name)
 
     async def _jobs(self, op: str) -> Any:
         # Before constructing the client, so a backend without jobs says so

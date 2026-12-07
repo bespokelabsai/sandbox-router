@@ -103,6 +103,10 @@ class HostedJobConfiguration:
     job_lifetime: Callable[[JobSpec], float | None] | None = field(
         default=None, repr=False
     )
+    #: Return each verified job's provider resource name to its own
+    #: organization, as ``provider_resource_id``. The name carries the
+    #: binding's project and region, so it is withheld unless enabled.
+    expose_provider_resource_id: bool = False
 
     def __post_init__(self) -> None:
         if (
@@ -115,6 +119,7 @@ class HostedJobConfiguration:
             or len(self.hmac_secret) < 32
             or not callable(self.admit)
             or not (self.job_lifetime is None or callable(self.job_lifetime))
+            or not isinstance(self.expose_provider_resource_id, bool)
         ):
             raise ValueError("Invalid hosted-job server configuration")
         bindings = tuple(self.bindings)
@@ -191,7 +196,7 @@ def _result_response(result: dict | None) -> dict | None:
     return response
 
 
-def _job_response(record: HostedJob) -> dict:
+def _job_response(record: HostedJob, expose_resource: bool = False) -> dict:
     # Deliberately not asdict/model_dump: provider identity and metadata never
     # cross this boundary, even if a future adapter adds fields to its snapshot.
     response = {
@@ -216,6 +221,16 @@ def _job_response(record: HostedJob) -> dict:
         r"[a-zA-Z0-9_.:-]{1,255}", record.region
     ):
         response["region"] = record.region
+    # Only when the host enabled it, and only once the job was verified at
+    # the provider (its UID is pinned): a name that was reserved, or sent in
+    # a submission whose outcome is unknown, may name nothing there.
+    if (
+        expose_resource
+        and record.uid is not None
+        and isinstance(record.resource_name, str)
+        and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,1024}", record.resource_name)
+    ):
+        response["provider_resource_id"] = record.resource_name
     return response
 
 
@@ -253,6 +268,11 @@ def install_job_routes(
     configured = {(b.binding.id, b.binding.version): b for b in bindings}
     secret = configuration.hmac_secret
     admit = configuration.admit
+    expose_resource = configuration.expose_provider_resource_id
+
+    def job_response(record: HostedJob) -> dict:
+        return _job_response(record, expose_resource)
+
     if repository is None:
         repository = HostedJobRepository(store.connect, hosted_job_hmac(secret))
     if audit is None and store is not None:
@@ -326,7 +346,7 @@ def install_job_routes(
                 allowed = False
             if allowed is not True:
                 raise AuthorizationError()
-            return _job_response(
+            return job_response(
                 service.submit(
                     principal,
                     spec,
@@ -350,14 +370,14 @@ def install_job_routes(
             raise HTTPException(
                 422, "A bounded Idempotency-Key header is required"
             )
-        return invoke(lambda: _job_response(service.find(principal, key)))
+        return invoke(lambda: job_response(service.find(principal, key)))
 
     @app.get("/v1/jobs/{job_id}")
     def get_job(job_id: str, request: Request):
         principal = authenticate(
             request.headers.get("authorization"), "jobs:read"
         )
-        return invoke(lambda: _job_response(service.get(principal, job_id)))
+        return invoke(lambda: job_response(service.get(principal, job_id)))
 
     @app.get("/v1/jobs/{job_id}/result")
     def result(job_id: str, request: Request):
@@ -387,7 +407,7 @@ def install_job_routes(
         principal = authenticate(
             request.headers.get("authorization"), "jobs:cancel"
         )
-        return invoke(lambda: _job_response(service.cancel(principal, job_id)))
+        return invoke(lambda: job_response(service.cancel(principal, job_id)))
 
     app.state.hosted_jobs = service
     return service
