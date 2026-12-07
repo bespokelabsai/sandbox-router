@@ -182,7 +182,9 @@ def reuse_cases(modules, namespace: dict, skip: dict[str, str]) -> list[str]:
                 added.extend(
                     f"{twin.__name__}.{name}"
                     for name in unittest.TestLoader().getTestCaseNames(twin)
-                    if runnable(getattr(twin, name))
+                    # A case skipped as a whole runs none of its methods.
+                    if not getattr(twin, "__unittest_skip__", False)
+                    and runnable(getattr(twin, name))
                 )
     return added
 

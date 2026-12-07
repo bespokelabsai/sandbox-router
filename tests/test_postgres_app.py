@@ -267,6 +267,11 @@ def test_costs_exports_and_detail_match_sqlite(tmp_path, seed):
                     outcomes[store] = (type(exc).__name__, str(exc))
             # A call PostgreSQL rejects must be one SQLite rejects as well.
             assert outcomes[sqlite] == outcomes[pg], description
+        # The history did something: cost was posted, so the views below
+        # compare real rows rather than two empty stores.
+        for store in (sqlite, pg):
+            assert store.ledger(sandboxes[store].id)
+            assert store.cost(sandboxes[store].id) is not None
         views = {}
         for store in (sqlite, pg):
             sandbox_id = sandboxes[store].id
