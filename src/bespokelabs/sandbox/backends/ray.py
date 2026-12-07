@@ -23,6 +23,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     FileInfo,
     SandboxConfig,
     SandboxResult,
@@ -37,6 +38,8 @@ class RayClient:
     initialized on first create() (Ray itself keeps that global) and
     shared by every session created through this client.
     """
+
+    capabilities = BackendCapabilities()
 
     def __init__(self) -> None:
         try:

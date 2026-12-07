@@ -14,12 +14,15 @@ from bespokelabs.sandbox import (
     FeatureNotSupportedError,
     Sandbox,
     SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxQuotaError,
+    SandboxRateLimitError,
     SandboxTimeoutError,
     WorkspaceError,
 )
@@ -109,6 +112,9 @@ class SubclassDefaultsTests(unittest.TestCase):
             (SandboxNotFoundError, ErrorCode.NOT_FOUND, False),
             (FeatureNotSupportedError, ErrorCode.FEATURE_NOT_SUPPORTED, False),
             (WorkspaceError, ErrorCode.WORKSPACE, False),
+            (SandboxQuotaError, ErrorCode.QUOTA_EXCEEDED, False),
+            (SandboxRateLimitError, ErrorCode.RATE_LIMITED, True),
+            (SandboxCapacityError, ErrorCode.CAPACITY_UNAVAILABLE, True),
         ]
         for cls, code, retryable in cases:
             err = cls("msg")
@@ -151,6 +157,217 @@ class IntegrationTests(unittest.TestCase):
         self.assertIn("exit_code", err.context)
         # Old code catching SandboxExecutionError still works.
         self.assertIsInstance(err, SandboxExecutionError)
+
+
+class BackendErrorClassificationTests(unittest.TestCase):
+    """Normalized multi-cloud error taxonomy across backend classifiers."""
+
+    def test_e2b_error_classification(self) -> None:
+        from bespokelabs.sandbox.backends.e2b import _classify_e2b_error
+
+        class _StatusError(Exception):
+
+            def __init__(self, msg: str, status_code: int) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+
+        cases = [
+            (_StatusError("bad key", 401), SandboxAuthenticationError),
+            (_StatusError("rate limited", 429), SandboxRateLimitError),
+            (RuntimeError("account quota exceeded"), SandboxQuotaError),
+            (_StatusError("no capacity", 503), SandboxCapacityError),
+            (_StatusError("missing", 404), SandboxNotFoundError),
+            (TimeoutError("timed out"), SandboxTimeoutError),
+            (ConnectionError("reset"), SandboxConnectionError),
+            (RuntimeError("boom"), SandboxCreationError),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=exc):
+                err = _classify_e2b_error(
+                    exc, op="create", default_msg=f"e2b: {exc}"
+                )
+                self.assertIs(type(err), expected)
+                self.assertEqual(err.backend, "e2b")
+                self.assertEqual(err.op, "create")
+
+    def test_modal_error_classification(self) -> None:
+        from bespokelabs.sandbox.backends.modal import _classify_modal_error
+
+        AuthError = type("AuthError", (Exception,), {})
+        NotFoundError = type("NotFoundError", (Exception,), {})
+        RateLimitError = type("RateLimitError", (Exception,), {})
+        QuotaExceededError = type("QuotaExceededError", (Exception,), {})
+        ResourceExhaustedError = type(
+            "ResourceExhaustedError", (Exception,), {}
+        )
+
+        cases = [
+            (AuthError("bad token"), SandboxAuthenticationError),
+            (
+                RuntimeError("insufficient permissions for workspace"),
+                SandboxAuthenticationError,
+            ),
+            (NotFoundError("sbx-1"), SandboxNotFoundError),
+            (RateLimitError("slow down"), SandboxRateLimitError),
+            (QuotaExceededError("limit"), SandboxQuotaError),
+            (ResourceExhaustedError("no H100"), SandboxCapacityError),
+            (
+                RuntimeError("insufficient capacity in region"),
+                SandboxCapacityError,
+            ),
+            (TimeoutError("deadline"), SandboxTimeoutError),
+            (ConnectionError("dropped"), SandboxConnectionError),
+            (RuntimeError("other"), SandboxExecutionError),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=exc):
+                err = _classify_modal_error(
+                    exc, op="execute_command", default_msg=str(exc)
+                )
+                self.assertIsInstance(err, expected)
+                self.assertEqual(err.backend, "modal")
+
+    def test_docker_error_classification(self) -> None:
+        from bespokelabs.sandbox.backends.docker import _classify_docker_error
+
+        NotFound = type("NotFound", (Exception,), {})
+
+        class _ApiError(Exception):
+
+            def __init__(self, msg: str, status_code: int) -> None:
+                super().__init__(msg)
+                self.status_code = status_code
+
+        cases = [
+            (NotFound("no such container"), "resume", SandboxNotFoundError),
+            (_ApiError("toomanyrequests", 429), "pull", SandboxRateLimitError),
+            (
+                RuntimeError("no space left on device"),
+                "create",
+                SandboxQuotaError,
+            ),
+            (
+                _ApiError("service unavailable", 503),
+                "create",
+                SandboxCapacityError,
+            ),
+            (
+                TimeoutError("read timed out"),
+                "execute_code",
+                SandboxTimeoutError,
+            ),
+            (RuntimeError("daemon down"), "connect", SandboxConnectionError),
+        ]
+        for exc, op, expected in cases:
+            with self.subTest(exc=exc, op=op):
+                err = _classify_docker_error(exc, op=op, default_msg=str(exc))
+                self.assertIsInstance(err, expected)
+                self.assertEqual(err.backend, "docker")
+
+    def test_runpod_error_classification(self) -> None:
+        from bespokelabs.sandbox.backends.runpod import (
+            _classify_runpod_error,
+            _RunpodApiError,
+        )
+
+        cases = [
+            (
+                _RunpodApiError("unauthorized", status_code=401),
+                SandboxAuthenticationError,
+            ),
+            (
+                _RunpodApiError("not found", status_code=404),
+                SandboxNotFoundError,
+            ),
+            (
+                _RunpodApiError("too many requests", status_code=429),
+                SandboxRateLimitError,
+            ),
+            (
+                _RunpodApiError("insufficient funds", status_code=400),
+                SandboxQuotaError,
+            ),
+            (
+                _RunpodApiError("no GPUs available", status_code=503),
+                SandboxCapacityError,
+            ),
+            (
+                _RunpodApiError("Could not connect to the RunPod API"),
+                SandboxConnectionError,
+            ),
+        ]
+        for exc, expected in cases:
+            with self.subTest(exc=exc):
+                err = _classify_runpod_error(
+                    exc, op="create", default_msg=str(exc)
+                )
+                self.assertIsInstance(err, expected)
+                self.assertEqual(err.backend, "runpod")
+
+    def test_gcp_batch_quota_rate_limit_and_capacity(self) -> None:
+        from bespokelabs.sandbox.backends.gcp_batch import _classify
+
+        TooManyRequests = type("TooManyRequests", (Exception,), {})
+        ResourceExhausted = type("ResourceExhausted", (Exception,), {})
+        ServiceUnavailable = type("ServiceUnavailable", (Exception,), {})
+
+        self.assertIsInstance(
+            _classify(TooManyRequests("429"), "submit_job"),
+            SandboxRateLimitError,
+        )
+        self.assertIsInstance(
+            _classify(ResourceExhausted("Quota CPUS exceeded"), "submit_job"),
+            SandboxQuotaError,
+        )
+        self.assertIsInstance(
+            _classify(ResourceExhausted("rate limit exceeded"), "submit_job"),
+            SandboxRateLimitError,
+        )
+        self.assertIsInstance(
+            _classify(
+                ResourceExhausted("zone does not have enough resources"),
+                "submit_job",
+            ),
+            SandboxCapacityError,
+        )
+        self.assertIsInstance(
+            _classify(ServiceUnavailable("503"), "submit_job"),
+            SandboxConnectionError,
+        )
+
+    def test_daytona_file_methods_classify_errors(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        from bespokelabs.sandbox.backends.daytona import DaytonaSession
+
+        sandbox = mock.MagicMock()
+        sandbox.fs.list_files.side_effect = TimeoutError("list timeout")
+        sandbox.fs.download_file.side_effect = ConnectionError("read reset")
+        sandbox.fs.upload_file.side_effect = RuntimeError("429 rate limit")
+        session = DaytonaSession(client=mock.MagicMock(), sandbox=sandbox)
+
+        with self.assertRaises(SandboxTimeoutError) as ctx_list:
+            session.list_files("/")
+        self.assertEqual(ctx_list.exception.backend, "daytona")
+        self.assertEqual(ctx_list.exception.op, "list_files")
+
+        with self.assertRaises(SandboxConnectionError) as ctx_read:
+            session.read_file("/a.txt")
+        self.assertEqual(ctx_read.exception.op, "read_file")
+
+        with self.assertRaises(SandboxRateLimitError) as ctx_write:
+            session.write_file("/a.txt", "hello")
+        self.assertEqual(ctx_write.exception.op, "write_file")
+
+        with tempfile.NamedTemporaryFile() as tmp:
+            with self.assertRaises(SandboxRateLimitError) as ctx_up:
+                session.upload_file(tmp.name, "/a.txt")
+            self.assertEqual(ctx_up.exception.op, "upload_file")
+
+            with self.assertRaises(SandboxConnectionError) as ctx_down:
+                session.download_file("/a.txt", tmp.name)
+            self.assertEqual(ctx_down.exception.op, "download_file")
 
 
 if __name__ == "__main__":

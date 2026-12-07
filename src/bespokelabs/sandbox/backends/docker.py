@@ -11,11 +11,20 @@ from typing import Any
 
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
+    SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxCreationError,
+    SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
+    SandboxQuotaError,
+    SandboxRateLimitError,
+    SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     SandboxConfig,
@@ -26,6 +35,65 @@ from bespokelabs.sandbox.types import (
 _DEFAULT_IMAGE = "python:3.12-slim"
 
 
+def _classify_docker_error(
+    exc: Exception, *, op: str, default_msg: str
+) -> SandboxError:
+    """Translate Docker SDK exceptions into the public error taxonomy."""
+    if isinstance(exc, SandboxError):
+        return exc
+    status_code = getattr(exc, "status_code", None)
+    name = type(exc).__name__
+    lower = str(exc).lower()
+    context: dict[str, Any] = {}
+    if isinstance(status_code, int):
+        context["provider_status"] = status_code
+    common: dict[str, Any] = {
+        "backend": "docker",
+        "op": op,
+        "context": context or None,
+    }
+    if (
+        status_code in (401, 403)
+        or "unauthorized" in lower
+        or "authentication required" in lower
+    ):
+        return SandboxAuthenticationError(default_msg, **common)
+    if name in {"NotFound", "ImageNotFound"} or status_code == 404:
+        return SandboxNotFoundError(default_msg, **common)
+    if (
+        status_code == 429
+        or "toomanyrequests" in lower
+        or "too many requests" in lower
+        or "rate limit" in lower
+    ):
+        return SandboxRateLimitError(default_msg, **common)
+    if "quota" in lower or "no space left" in lower:
+        return SandboxQuotaError(default_msg, **common)
+    if (
+        status_code == 503
+        or "out of memory" in lower
+        or "insufficient" in lower
+    ):
+        return SandboxCapacityError(default_msg, **common)
+    if (
+        isinstance(exc, TimeoutError)
+        or status_code in (408, 504)
+        or name in {"ReadTimeout", "ConnectTimeout"}
+        or "timed out" in lower
+    ):
+        return SandboxTimeoutError(default_msg, **common)
+    if (
+        isinstance(exc, ConnectionError)
+        or op == "connect"
+        or "connection refused" in lower
+        or "cannot connect" in lower
+    ):
+        return SandboxConnectionError(default_msg, **common)
+    if op in ("create", "resume", "build", "pull"):
+        return SandboxCreationError(default_msg, **common)
+    return SandboxExecutionError(default_msg, **common)
+
+
 class DockerClient:
     """Factory for Docker sandboxes.
 
@@ -33,12 +101,22 @@ class DockerClient:
     for every subsequent session created through this client.
     """
 
-    supports_dockerfile = True
     # "none" is enforced through the derived allow_internet flag.
-    network_modes = frozenset({"public", "none"})
-    # containers.run kwargs that would override the policy.
-    network_option_keys = frozenset(
-        {"network_mode", "network", "network_disabled", "networking_config"}
+    # network_option_keys are containers.run kwargs that would override the policy.
+    capabilities = BackendCapabilities(
+        dockerfile=True,
+        network_modes=frozenset({"public", "none"}),
+        network_option_keys=frozenset(
+            {
+                "network_mode",
+                "network",
+                "network_disabled",
+                "networking_config",
+            }
+        ),
+        expose_port=True,
+        resource_usage=True,
+        image_based=True,
     )
 
     def __init__(self) -> None:
@@ -62,8 +140,12 @@ class DockerClient:
                         client = self._docker.from_env()
                         client.ping()
                     except Exception as exc:
-                        raise SandboxCreationError(
-                            f"Cannot connect to Docker daemon. Is Docker running? {exc}"
+                        raise _classify_docker_error(
+                            exc,
+                            op="connect",
+                            default_msg=(
+                                f"Cannot connect to Docker daemon. Is Docker running? {exc}"
+                            ),
                         ) from exc
                     self._client = client
         return self._client
@@ -73,8 +155,12 @@ class DockerClient:
         try:
             container = client.containers.get(data["container_id"])
         except Exception as exc:
-            raise SandboxCreationError(
-                f"Cannot resume Docker sandbox '{data.get('container_id')}': {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="resume",
+                default_msg=(
+                    f"Cannot resume Docker sandbox '{data.get('container_id')}': {exc}"
+                ),
             ) from exc
         return DockerSession(
             container=container, timeout=int(data.get("timeout", 600))
@@ -111,8 +197,10 @@ class DockerClient:
         try:
             container = self._client.containers.run(**create_kwargs)
         except Exception as exc:
-            raise SandboxCreationError(
-                f"Failed to create Docker container: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="create",
+                default_msg=f"Failed to create Docker container: {exc}",
             ) from exc
 
         return DockerSession(container=container, timeout=config.timeout_secs)
@@ -124,8 +212,10 @@ class DockerClient:
             try:
                 self._client.images.pull(image)
             except Exception as exc:
-                raise SandboxCreationError(
-                    f"Failed to pull Docker image '{image}': {exc}"
+                raise _classify_docker_error(
+                    exc,
+                    op="pull",
+                    default_msg=f"Failed to pull Docker image '{image}': {exc}",
                 ) from exc
 
     def _build(self, dockerfile: str, context_dir: str | None) -> str:
@@ -140,8 +230,12 @@ class DockerClient:
                 path=context, dockerfile=dockerfile, rm=True, forcerm=True
             )
         except Exception as exc:
-            raise SandboxCreationError(
-                f"Failed to build Docker image from '{dockerfile}': {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="build",
+                default_msg=(
+                    f"Failed to build Docker image from '{dockerfile}': {exc}"
+                ),
             ) from exc
         return image.id
 
@@ -175,8 +269,10 @@ class DockerSession:
         except SandboxExecutionError:
             raise
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker code execution failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="execute_code",
+                default_msg=f"Docker code execution failed: {exc}",
             ) from exc
 
     def execute_command(
@@ -191,8 +287,10 @@ class DockerSession:
         except SandboxExecutionError:
             raise
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker command execution failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="execute_command",
+                default_msg=f"Docker command execution failed: {exc}",
             ) from exc
 
     def list_files(self, path: str = "/") -> list[FileInfo]:
@@ -271,8 +369,10 @@ class DockerSession:
         except SandboxExecutionError:
             raise
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker read_file failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="read_file",
+                default_msg=f"Docker read_file failed: {exc}",
             ) from exc
 
     def write_file(self, path: str, content: bytes | str) -> None:
@@ -280,8 +380,10 @@ class DockerSession:
             data = content if isinstance(content, bytes) else content.encode()
             self._put_file(path, data)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker write_file failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="write_file",
+                default_msg=f"Docker write_file failed: {exc}",
             ) from exc
 
     def upload_file(self, local_path: str, remote_path: str) -> None:
@@ -289,8 +391,10 @@ class DockerSession:
             data = pathlib.Path(local_path).read_bytes()
             self._put_file(remote_path, data)
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker upload_file failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="upload_file",
+                default_msg=f"Docker upload_file failed: {exc}",
             ) from exc
 
     def download_file(self, remote_path: str, local_path: str) -> None:
@@ -300,8 +404,10 @@ class DockerSession:
         except SandboxExecutionError:
             raise
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker download_file failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="download_file",
+                default_msg=f"Docker download_file failed: {exc}",
             ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:
@@ -310,8 +416,10 @@ class DockerSession:
             self._container.reload()
             bindings = (self._container.ports or {}).get(f"{port}/tcp")
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker port lookup failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="expose_port",
+                default_msg=f"Docker port lookup failed: {exc}",
             ) from exc
         if not bindings:
             raise SandboxConfigurationError(
@@ -339,8 +447,10 @@ class DockerSession:
                 backend="docker",
             )
         except Exception as exc:
-            raise SandboxExecutionError(
-                f"Docker snapshot failed: {exc}"
+            raise _classify_docker_error(
+                exc,
+                op="snapshot",
+                default_msg=f"Docker snapshot failed: {exc}",
             ) from exc
 
     def session_state(self) -> dict:

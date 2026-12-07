@@ -23,6 +23,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     SandboxConfig,
@@ -149,7 +150,10 @@ class NovitaClient:
     """Create Code Interpreter sessions without connecting at construction."""
 
     # Shared validation must not let provider options bypass NetworkPolicy.
-    network_option_keys = frozenset({"network", "allow_internet_access"})
+    capabilities = BackendCapabilities(
+        network_option_keys=frozenset({"network", "allow_internet_access"}),
+        expose_port=True,
+    )
 
     def __init__(self) -> None:
         try:

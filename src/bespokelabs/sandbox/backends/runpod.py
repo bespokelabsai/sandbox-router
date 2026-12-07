@@ -19,15 +19,20 @@ from typing import Any
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     FeatureNotSupportedError,
+    SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxQuotaError,
+    SandboxRateLimitError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     FileInfo,
     SandboxConfig,
     SandboxResult,
@@ -61,6 +66,79 @@ class _RunpodApiError(Exception):
     def __init__(self, message: str, *, status_code: int | None = None) -> None:
         super().__init__(message)
         self.status_code = status_code
+
+
+def _classify_runpod_error(
+    exc: Exception,
+    *,
+    op: str,
+    default_msg: str,
+    context: dict[str, Any] | None = None,
+) -> SandboxError:
+    """Translate RunPod REST API errors into the public error taxonomy."""
+    if isinstance(exc, SandboxError):
+        return exc
+    status_code = getattr(exc, "status_code", None)
+    lower = str(exc).lower()
+    ctx = dict(context) if context else {}
+    if isinstance(status_code, int):
+        ctx.setdefault("provider_status", status_code)
+    common: dict[str, Any] = {
+        "backend": "runpod",
+        "op": op,
+        "context": ctx or None,
+    }
+    if status_code in (401, 403):
+        return SandboxAuthenticationError(default_msg, **common)
+    if status_code == 404:
+        return SandboxNotFoundError(default_msg, **common)
+    if (
+        status_code == 429
+        or "rate limit" in lower
+        or "too many requests" in lower
+    ):
+        return SandboxRateLimitError(default_msg, **common)
+    if any(
+        token in lower
+        for token in (
+            "quota",
+            "insufficient funds",
+            "spending limit",
+            "insufficient balance",
+            "low balance",
+            "account balance",
+            "zero balance",
+            "negative balance",
+        )
+    ):
+        return SandboxQuotaError(default_msg, **common)
+    if status_code == 503 or any(
+        token in lower
+        for token in (
+            "no instances",
+            "no available",
+            "no gpus",
+            "capacity",
+            "out of stock",
+            "supply",
+        )
+    ):
+        return SandboxCapacityError(default_msg, **common)
+    if (
+        isinstance(exc, TimeoutError)
+        or status_code in (408, 504)
+        or "timed out" in lower
+    ):
+        return SandboxTimeoutError(default_msg, **common)
+    if (
+        isinstance(exc, ConnectionError)
+        or status_code in (500, 502)
+        or "could not connect" in lower
+    ):
+        return SandboxConnectionError(default_msg, **common)
+    if op in ("create", "resume"):
+        return SandboxCreationError(default_msg, retryable=True, **common)
+    return SandboxExecutionError(default_msg, **common)
 
 
 class _RunpodApi:
@@ -136,6 +214,10 @@ class _RunpodApi:
 class RunpodClient:
     """Factory for SSH-backed RunPod GPU Pods."""
 
+    capabilities = BackendCapabilities(
+        resource_usage=True,
+    )
+
     def __init__(self) -> None:
         ssh_path = shutil.which("ssh")
         if ssh_path is None:
@@ -176,11 +258,10 @@ class RunpodClient:
                 if cleanup_error is not None:
                     exc.context.setdefault("cleanup_error", str(cleanup_error))
                 raise
-            raise SandboxCreationError(
-                f"Failed to create RunPod Pod: {exc}",
-                backend="runpod",
+            raise _classify_runpod_error(
+                exc,
                 op="create",
-                retryable=True,
+                default_msg=f"Failed to create RunPod Pod: {exc}",
                 context={
                     **({"pod_id": pod_id} if pod_id is not None else {}),
                     **(
@@ -210,11 +291,10 @@ class RunpodClient:
                     backend="runpod",
                     op="resume",
                 ) from exc
-            raise SandboxCreationError(
-                f"Cannot resume RunPod Pod '{pod_id}': {exc}",
-                backend="runpod",
+            raise _classify_runpod_error(
+                exc,
                 op="resume",
-                retryable=True,
+                default_msg=f"Cannot resume RunPod Pod '{pod_id}': {exc}",
             ) from exc
 
         endpoint = _ssh_endpoint(pod)

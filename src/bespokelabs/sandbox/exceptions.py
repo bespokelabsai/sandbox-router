@@ -26,6 +26,9 @@ class ErrorCode(str, Enum):
     NOT_FOUND = "not_found"
     FEATURE_NOT_SUPPORTED = "feature_not_supported"
     WORKSPACE = "workspace"
+    QUOTA_EXCEEDED = "quota_exceeded"
+    RATE_LIMITED = "rate_limited"
+    CAPACITY_UNAVAILABLE = "capacity_unavailable"
 
 
 class ErrorOutcome(str, Enum):
@@ -200,3 +203,24 @@ class WorkspaceError(SandboxError):
     """Materializing a workspace manifest or transferring files failed."""
 
     code = ErrorCode.WORKSPACE
+
+
+class SandboxQuotaError(SandboxError):
+    """A provider quota or billing/account limit was exceeded."""
+
+    code = ErrorCode.QUOTA_EXCEEDED
+    retryable = False
+
+
+class SandboxRateLimitError(SandboxError):
+    """A provider rate limit (e.g. HTTP 429) throttled the request. Retryable."""
+
+    code = ErrorCode.RATE_LIMITED
+    retryable = True
+
+
+class SandboxCapacityError(SandboxError):
+    """The provider has no capacity available for the requested shape. Retryable."""
+
+    code = ErrorCode.CAPACITY_UNAVAILABLE
+    retryable = True
