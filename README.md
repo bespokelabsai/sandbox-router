@@ -247,7 +247,7 @@ before deploying.
 | [Installation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/INSTALLATION.md) | Python versions, provider extras, server installation, package compatibility |
 | [Backends and feature support](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/BACKENDS.md) | Provider requirements, Monty, feature matrix, environment variables |
 | [Python SDK reference](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/SDK_REFERENCE.md) | Creation options, execution, files, workspaces, networking, GPUs, jobs, snapshots, lifecycle, async, errors, telemetry |
-| [Running agents](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/AGENT_GUIDE.md) | Agent placement, CLI harnesses, presets, token usage, cost reporting, Envy |
+| [Running agents](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/AGENT_GUIDE.md) | Agent placement, CLI harnesses, presets, token usage, cost reporting |
 | [Control plane setup](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_GUIDE.md) | Server setup, product keys, remote execution, dashboard, policies |
 | [Control plane operations](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md) | Deployment, supervision, recovery, and operating limits |
 | [Jobs-only service deployment](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/JOBS_SERVICE_DEPLOYMENT.md) | Running the hosted-jobs API as a stateless container service on PostgreSQL |
