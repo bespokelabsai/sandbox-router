@@ -207,9 +207,10 @@ no other body limit on the sandboxes API to align with. A larger write is
 refused with `413` before any byte reaches the sandbox, whether or not
 `Content-Length` was sent, and a larger read returns `413` instead of a
 truncated file. Before a read the service lists the file's directory and
-refuses without fetching when the backend reports a size above the limit; on
-a backend that lists no size the file is fetched first and then refused, so
-there the limit does not bound the service's memory. Move larger data in
+refuses without fetching when the backend reports a size above the limit. On
+a backend that lists no size, or when a file grows between the listing and the
+read, the file is fetched first and then refused, so the limit is not a hard
+bound on the service's memory. Move larger data in
 pieces, or have the sandbox fetch or push it itself.
 
 **Snapshots.** The optional body is `{"kind": "filesystem"}` or
