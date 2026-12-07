@@ -18,16 +18,16 @@ from urllib.parse import quote
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.job_interfaces import (
-    SeedableAuthorityStore,
-)
-from bespokelabs.sandbox.control_plane.job_store import hosted_job_hmac
-from bespokelabs.sandbox.control_plane.job_store_postgres import (
-    PostgresHostedJobRepository,
-)
 from bespokelabs.sandbox.control_plane.models import Principal
 from bespokelabs.sandbox.control_plane.store_postgres import (
     PostgresAuthorityStore,
+)
+from bespokelabs.sandbox.jobs.interfaces import (
+    SeedableAuthorityStore,
+)
+from bespokelabs.sandbox.jobs.store import hosted_job_hmac
+from bespokelabs.sandbox.jobs.store_postgres import (
+    PostgresHostedJobRepository,
 )
 from bespokelabs.sandbox.types import JobSpec
 from tests import test_job_app as sqlite_suite
@@ -182,7 +182,7 @@ def test_readiness_fails_when_the_database_is_unreachable(pg):
     import psycopg
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.job_app import create_job_app
+    from bespokelabs.sandbox.jobs.app import create_job_app
 
     reachable = [True]
 
@@ -216,7 +216,7 @@ def test_readiness_fails_when_the_database_is_unreachable(pg):
 
 
 def test_seeding_from_two_processes_creates_one_organization(pg):
-    from bespokelabs.sandbox.control_plane.job_seed import seed_job_access
+    from bespokelabs.sandbox.jobs.seed import seed_job_access
 
     barrier = threading.Barrier(INSTANCES, timeout=10)
 
@@ -247,7 +247,7 @@ def test_example_host_module_serves_on_postgres(pg, monkeypatch):
     pytest.importorskip("psycopg_pool")
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.job_seed import seed_job_access
+    from bespokelabs.sandbox.jobs.seed import seed_job_access
 
     separator = "&" if "?" in pg.dsn else "?"
     environment = {

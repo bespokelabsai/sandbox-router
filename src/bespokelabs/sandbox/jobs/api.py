@@ -17,24 +17,28 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from bespokelabs.sandbox.control_plane.errors import (
+    AuthorizationError,
+    ConflictError,
+    NotFoundError,
+)
+from bespokelabs.sandbox.control_plane.models import Principal
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import JobSpec, JobState
 
-from .errors import AuthorizationError, ConflictError, NotFoundError
-from .job_interfaces import JobRepository
-from .job_models import (
+from .interfaces import JobRepository
+from .models import (
     ConfiguredJobBinding,
     HostedJob,
     JobBinding,
     JobPhase,
     bounded_task_summary,
 )
-from .job_service import HostedJobService
-from .job_store import HostedJobRepository, hosted_job_hmac
-from .models import Principal
+from .service import HostedJobService
+from .store import HostedJobRepository, hosted_job_hmac
 
 if TYPE_CHECKING:
-    from .store import SQLiteStore
+    from bespokelabs.sandbox.control_plane.store import SQLiteStore
 
 _MAX_REQUEST_BYTES = 64 * 1024
 _SAFE_REASONS = frozenset(

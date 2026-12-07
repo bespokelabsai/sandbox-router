@@ -3,7 +3,7 @@ r"""Operator seeding for a jobs-only deployment, without an HTTP admin route.
 Run it against the authority store your host module builds, so the key is
 digested with the same pepper the service uses::
 
-    python -m bespokelabs.sandbox.control_plane.job_seed my_host:authority \\
+    python -m bespokelabs.sandbox.jobs.seed my_host:authority \\
         --organization "Example" --key-name ci
 
 This creates access rows only. It does not enable the jobs API or any binding.
@@ -17,8 +17,9 @@ import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from .job_interfaces import SeedableAuthorityStore
-from .models import IssuedAPIKey
+from bespokelabs.sandbox.control_plane.models import IssuedAPIKey
+
+from .interfaces import SeedableAuthorityStore
 
 JOB_SCOPES = (
     "jobs:submit",
@@ -77,7 +78,7 @@ def _load(target: str) -> object:
 def main(argv: Sequence[str] | None = None) -> int:
     """Seed one organization and API key, printing a new key exactly once."""
     parser = argparse.ArgumentParser(
-        prog="python -m bespokelabs.sandbox.control_plane.job_seed",
+        prog="python -m bespokelabs.sandbox.jobs.seed",
         description=(
             "Idempotently create one organization and one API key on the "
             "authority store built by a host module."

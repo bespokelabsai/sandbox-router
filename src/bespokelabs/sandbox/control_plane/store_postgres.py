@@ -12,9 +12,14 @@ import json
 import secrets
 from collections.abc import Iterable
 
+from bespokelabs.sandbox.common.postgres import (
+    ConnectionSource,
+    apply_migrations,
+    transaction,
+)
+
 from .errors import AuthenticationError, NotFoundError
 from .models import IssuedAPIKey, Principal
-from .postgres_support import ConnectionSource, apply_migrations, transaction
 from .security import redact_payload
 from .store import _id, _normalize_expiration, _now, api_key_digest
 

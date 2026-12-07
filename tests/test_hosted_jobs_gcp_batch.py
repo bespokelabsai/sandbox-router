@@ -8,17 +8,17 @@ from unittest.mock import create_autospec, patch
 import pytest
 
 from bespokelabs.sandbox.control_plane.errors import ControlPlaneError
-from bespokelabs.sandbox.control_plane.job_adapters.gcp_batch import (
+from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
 )
-from bespokelabs.sandbox.control_plane.job_models import (
+from bespokelabs.sandbox.jobs.models import (
     MAX_LOG_BYTES,
     JobPhase,
     ObservationConfidence,
     OwnershipConflict,
 )
-from bespokelabs.sandbox.control_plane.job_service import HostedJobService
+from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.types import JobState
 from tests.test_hosted_jobs import Harness
 

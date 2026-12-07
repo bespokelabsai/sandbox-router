@@ -25,25 +25,25 @@ from bespokelabs.sandbox.control_plane.errors import (
     ConflictError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.job_interfaces import (
+from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.control_plane.store_postgres import (
+    PostgresAuthorityStore,
+)
+from bespokelabs.sandbox.jobs.interfaces import (
     AuthorityStore,
     JobRepository,
 )
-from bespokelabs.sandbox.control_plane.job_models import (
+from bespokelabs.sandbox.jobs.models import (
     JobPhase,
     ObservationConfidence,
 )
-from bespokelabs.sandbox.control_plane.job_store import (
+from bespokelabs.sandbox.jobs.store import (
     HostedJobRepository,
     canonical,
     hosted_job_hmac,
 )
-from bespokelabs.sandbox.control_plane.job_store_postgres import (
+from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
-)
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import (
-    PostgresAuthorityStore,
 )
 from tests import test_hosted_jobs as sqlite_suite
 
@@ -172,7 +172,7 @@ def test_postgres_modules_import_without_the_driver():
     script = (
         "import sys\n"
         "sys.modules['psycopg'] = None\n"
-        "from bespokelabs.sandbox.control_plane.job_store_postgres import "
+        "from bespokelabs.sandbox.jobs.store_postgres import "
         "PostgresHostedJobRepository\n"
         "from bespokelabs.sandbox.control_plane.store_postgres import "
         "PostgresAuthorityStore\n"
@@ -196,7 +196,7 @@ def test_job_routes_require_exactly_one_storage_source(tmp_path):
     pytest.importorskip("fastapi")
     from fastapi import FastAPI
 
-    from bespokelabs.sandbox.control_plane.job_api import (
+    from bespokelabs.sandbox.jobs.api import (
         HostedJobConfiguration,
         install_job_routes,
     )
@@ -547,7 +547,7 @@ def test_http_routes_on_two_instances_dispatch_once(pg):
     fastapi = pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.job_api import (
+    from bespokelabs.sandbox.jobs.api import (
         HostedJobConfiguration,
         install_job_routes,
     )

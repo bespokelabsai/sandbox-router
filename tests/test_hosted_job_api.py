@@ -12,10 +12,10 @@ from dataclasses import replace
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.job_models import ConfiguredJobBinding
-from bespokelabs.sandbox.control_plane.job_service import HostedJobService
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
+from bespokelabs.sandbox.jobs.service import HostedJobService
 from bespokelabs.sandbox.types import JobState
 from tests.test_hosted_jobs import Harness, logging_response
 
@@ -37,7 +37,7 @@ class HTTPHarness(Harness):
         self.client = self.restart()
 
     def config(self, **overrides):
-        from bespokelabs.sandbox.control_plane.job_api import (
+        from bespokelabs.sandbox.jobs.api import (
             HostedJobConfiguration,
         )
 
@@ -648,7 +648,7 @@ def test_binding_version_rotation_retains_reads_and_cancel(h):
     "organizations", ["org-string", None, {"org": True}, iter(["org"]), [1]]
 )
 def test_tenant_configuration_requires_real_containers(organizations):
-    from bespokelabs.sandbox.control_plane.job_models import JobBinding
+    from bespokelabs.sandbox.jobs.models import JobBinding
 
     binding = JobBinding(
         "batch", 1, "gcp_batch", "account", "project", "region"
@@ -688,7 +688,7 @@ import sys
 preloaded = set(sys.modules)  # SDK namespace .pth files can run at startup.
 import bespokelabs.sandbox
 assert 'fastapi' not in sys.modules
-assert 'bespokelabs.sandbox.control_plane.job_api' not in sys.modules
+assert 'bespokelabs.sandbox.jobs.api' not in sys.modules
 from bespokelabs.sandbox.control_plane.api import create_app
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
@@ -699,7 +699,7 @@ with tempfile.TemporaryDirectory() as d:
     create_app(ControlPlane(store, resource_sampling_interval_secs=0))
     with store.connect() as c:
         assert c.execute("SELECT 1 FROM sqlite_master WHERE name='hosted_jobs'").fetchone() is None
-assert 'bespokelabs.sandbox.control_plane.job_api' not in sys.modules
+assert 'bespokelabs.sandbox.jobs.api' not in sys.modules
 assert not any(n.split('.')[0] in {'google', 'daytona', 'modal', 'tensorlake', 'e2b_code_interpreter'} for n in set(sys.modules) - preloaded)
 """
     result = subprocess.run(
