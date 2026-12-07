@@ -987,7 +987,8 @@ class SubmitTests(GcpBatchTestCase):
         with mock.patch.object(
             gcp_batch.time, "monotonic", side_effect=[100.0, 101.0, 102.0]
         ):
-            self.backend._image_disk_gb(image, "proj")
+            # The older read finishes last and still answers with the newer.
+            self.assertEqual(self.backend._image_disk_gb(image, "proj"), 200)
             # The cache holds the newer read's answer, not the older one's.
             self.assertEqual(
                 self._submitted_disk(10 * 1024, boot_disk_image=image), 200

@@ -955,12 +955,12 @@ class GcpBatchClient:
         expires = started + _IMAGE_DISK_TTL_SECS
         with _IMAGE_DISK_LOCK:
             # Lookups of one image can overlap. The one that started last
-            # read the family most recently, so a slower, older read must
-            # not replace its answer.
+            # read the family most recently, so a slower, older read neither
+            # replaces its answer nor is used in its place.
             cached = _IMAGE_DISK_GB.get(key)
             if cached is None or cached[1] <= expires:
-                _IMAGE_DISK_GB[key] = (size, expires)
-        return size
+                cached = _IMAGE_DISK_GB[key] = (size, expires)
+            return cached[0]
 
     def _fit_boot_disk(self, job: Any, options: dict, project: str) -> None:
         """Raise a boot disk smaller than its image to the image's minimum.
