@@ -232,7 +232,12 @@ snapshot, an ID the service never recorded, and a snapshot of a different
 backend all return `404` with `"snapshot not found"`, so the response does not
 reveal which IDs exist, and no sandbox is recorded or created. Ownership never
 moves: if a provider returns a snapshot ID already recorded for another
-organization, the snapshot request fails with `409`. Records are kept after
+organization, the snapshot request fails with `409`. If the provider made
+the snapshot but the service could not record it, the request fails with `502`,
+`detail.outcome="unknown"` and the snapshot ID in
+`detail.context.provider_resource_id`: the snapshot exists but is not usable
+until an operator records it for the organization or deletes it at the
+provider. Records are kept after
 the source sandbox is terminated. The service does not bill or delete
 snapshots.
 

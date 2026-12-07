@@ -407,6 +407,32 @@ def test_unrecorded_snapshots_need_the_operator_setting(hosted):
     assert create_from(hosted, "snap-adopted", other_key).status_code == 404
 
 
+def test_a_snapshot_that_cannot_be_recorded_is_named_in_the_error(hosted):
+    service, client, key, _ = hosted
+    sandbox_id = create(hosted)
+    with mock.patch.object(
+        service.store,
+        "record_snapshot",
+        side_effect=RuntimeError("database down: secret-detail"),
+    ):
+        response = client.post(
+            f"/v1/sandboxes/{sandbox_id}/snapshots", headers=auth(key)
+        )
+    assert response.status_code == 502
+    detail = response.json()["detail"]
+    assert (detail["op"], detail["outcome"]) == ("snapshot", "unknown")
+    assert detail["context"] == {
+        "provider_resource_id": "snap-1",
+        "cleanup_status": "unknown",
+    }
+    assert "secret-detail" not in response.text
+    # Unrecorded, so nobody can create from it until an operator records it.
+    assert create_from(hosted, "snap-1").status_code == 404
+    assert client.get("/v1/snapshots", headers=auth(key)).json() == {
+        "items": []
+    }
+
+
 def test_a_snapshot_id_already_owned_elsewhere_is_never_reassigned(hosted):
     service, client, key, _ = hosted
     _, other_key = service.bootstrap_organization("Other tenant")

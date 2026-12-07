@@ -486,10 +486,12 @@ def test_a_snapshot_belongs_to_the_organization_that_recorded_it(h):
     source = h.create()
     foreign_source = h.create(h.other_org)
 
-    def record(store, org, sandbox_id, snapshot_id="snap-1", when=1):
+    def record(
+        store, org, sandbox_id, snapshot_id="snap-1", when=1, backend="local"
+    ):
         return store.record_snapshot(
             org,
-            backend="local",
+            backend=backend,
             snapshot_id=snapshot_id,
             sandbox_id=sandbox_id,
             kind="filesystem",
@@ -511,6 +513,9 @@ def test_a_snapshot_belongs_to_the_organization_that_recorded_it(h):
     assert h.records.snapshot_owner("local", "snap-1") == h.org
     # The same provider ID on another backend is a different snapshot.
     assert h.records.snapshot_owner("docker", "snap-1") is None
+    record(h.records, h.other_org, foreign_source.id, backend="docker")
+    assert h.records.snapshot_owner("docker", "snap-1") == h.other_org
+    assert h.records.snapshot_owner("local", "snap-1") == h.org
     assert h.records.snapshot_owner("local", "snap-missing") is None
 
     record(h.records, h.org, source.id, "snap-2", when=2)
@@ -520,8 +525,9 @@ def test_a_snapshot_belongs_to_the_organization_that_recorded_it(h):
         "snap-1",
     ]
     assert [
-        s["snapshot_id"] for s in h.records.list_snapshots(h.other_org)
-    ] == ["snap-3"]
+        (s["backend"], s["snapshot_id"])
+        for s in h.records.list_snapshots(h.other_org)
+    ] == [("local", "snap-3"), ("docker", "snap-1")]
 
 
 def _protocol_methods(protocol) -> dict:

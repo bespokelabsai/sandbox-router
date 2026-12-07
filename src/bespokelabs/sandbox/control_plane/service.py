@@ -70,6 +70,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxConfigurationError,
     SandboxCreationError,
     SandboxError,
+    SandboxExecutionError,
 )
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
@@ -1175,14 +1176,30 @@ class ControlPlane:
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
         # Ownership is what later lets this organization, and no other,
         # create a sandbox from the snapshot.
-        self.store.record_snapshot(
-            principal.organization_id,
-            backend=record.backend,
-            snapshot_id=str(snapshot.snapshot_id),
-            sandbox_id=sandbox_id,
-            kind=snapshot.kind,
-            created_at=self._now().isoformat(),
-        )
+        try:
+            self.store.record_snapshot(
+                principal.organization_id,
+                backend=record.backend,
+                snapshot_id=str(snapshot.snapshot_id),
+                sandbox_id=sandbox_id,
+                kind=snapshot.kind,
+                created_at=self._now().isoformat(),
+            )
+        except ConflictError:
+            raise
+        except Exception:
+            # The provider snapshot exists but nobody owns it. Name it in the
+            # error, so it can be recorded or deleted instead of being lost.
+            raise SandboxExecutionError(
+                "Snapshot was created but its ownership was not recorded.",
+                backend=record.backend,
+                op="snapshot",
+                outcome=ErrorOutcome.UNKNOWN,
+                context={
+                    "provider_resource_id": str(snapshot.snapshot_id),
+                    "cleanup_status": "unknown",
+                },
+            ) from None
         result = asdict(snapshot)
         result["details"] = redact_payload(result.get("details") or {})
         return result
