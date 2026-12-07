@@ -509,6 +509,14 @@ def api_key_digest(pepper: bytes, secret: str) -> str:
     return hmac.new(pepper, secret.encode(), hashlib.sha256).hexdigest()
 
 
+def session_csrf_value(pepper: bytes, session_id: str) -> str:
+    """Stable CSRF token derived from a dashboard session, for every store."""
+    digest = hmac.new(
+        pepper, f"dashboard-csrf:{session_id}".encode(), hashlib.sha256
+    ).hexdigest()
+    return f"csrf_{digest}"
+
+
 def request_fingerprint(pepper: bytes, payload: dict) -> str:
     """Keyed digest of a canonical request, for every store."""
     canonical = json.dumps(
@@ -3367,12 +3375,7 @@ class SQLiteStore:
         return api_key_digest(self._pepper, secret)
 
     def _session_csrf_value(self, session_id: str) -> str:
-        digest = hmac.new(
-            self._pepper,
-            f"dashboard-csrf:{session_id}".encode(),
-            hashlib.sha256,
-        ).hexdigest()
-        return f"csrf_{digest}"
+        return session_csrf_value(self._pepper, session_id)
 
     def fingerprint_execution_request(self, payload: dict) -> str:
         """Key an ordinary execution's canonical request digest with the store pepper."""

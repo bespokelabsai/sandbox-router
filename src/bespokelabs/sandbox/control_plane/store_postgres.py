@@ -38,7 +38,13 @@ from .attachments import (
 )
 from .errors import AuthenticationError, ConflictError, NotFoundError
 from .labels import labels_match
-from .models import IssuedAPIKey, Principal, SandboxRecord
+from .models import (
+    AlertConfiguration,
+    IssuedAPIKey,
+    Principal,
+    RetentionPolicy,
+    SandboxRecord,
+)
 from .security import redact_payload
 from .store import (
     SQLiteStore,
@@ -47,6 +53,7 @@ from .store import (
     _now,
     api_key_digest,
     request_fingerprint,
+    session_csrf_value,
     snapshot_from_row,
 )
 
@@ -1498,3 +1505,549 @@ class PostgresSandboxRecordStore:
                 (status, completed_at, backend, provider_resource_id, claim_id),
             )
             return cursor.rowcount == 1
+
+
+_CONTROL_PLANE_JOURNAL = "control_plane_schema_migrations"
+
+_CONTROL_PLANE_MIGRATIONS = (
+    (
+        1,
+        (
+            """CREATE TABLE web_sessions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                api_key_id TEXT NOT NULL REFERENCES api_keys(id),
+                token_digest TEXT NOT NULL UNIQUE,
+                csrf_digest TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                last_used_at TEXT COLLATE "C" NOT NULL,
+                expires_at TEXT COLLATE "C" NOT NULL,
+                revoked_at TEXT COLLATE "C"
+            )""",
+            "CREATE INDEX web_sessions_org_expiry_idx "
+            "ON web_sessions(organization_id, expires_at)",
+            """CREATE TABLE alert_configurations (
+                organization_id TEXT PRIMARY KEY REFERENCES organizations(id),
+                budget_threshold_percent INTEGER,
+                repeated_failures_count INTEGER,
+                repeated_failures_window_minutes INTEGER NOT NULL DEFAULT 60,
+                provider_degradation_enabled INTEGER NOT NULL DEFAULT 1,
+                long_running_secs INTEGER,
+                failed_cleanup_enabled INTEGER NOT NULL DEFAULT 1,
+                version BIGINT NOT NULL DEFAULT 1,
+                updated_at TEXT COLLATE "C" NOT NULL,
+                updated_by_api_key_id TEXT REFERENCES api_keys(id)
+            )""",
+            """CREATE TABLE alert_events (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                alert_type TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                message TEXT NOT NULL,
+                resource_type TEXT,
+                resource_id TEXT,
+                dedupe_key TEXT NOT NULL,
+                created_at TEXT COLLATE "C" NOT NULL,
+                UNIQUE(organization_id, dedupe_key)
+            )""",
+            "CREATE INDEX alert_events_org_created_idx "
+            "ON alert_events(organization_id, created_at DESC)",
+            """CREATE TABLE retention_policies (
+                organization_id TEXT PRIMARY KEY REFERENCES organizations(id),
+                operational_days INTEGER NOT NULL DEFAULT 90,
+                audit_days INTEGER NOT NULL DEFAULT 365,
+                version BIGINT NOT NULL DEFAULT 1,
+                updated_at TEXT COLLATE "C" NOT NULL,
+                updated_by_api_key_id TEXT REFERENCES api_keys(id)
+            )""",
+            """CREATE TABLE provider_health (
+                backend TEXT PRIMARY KEY,
+                status TEXT NOT NULL,
+                checked_at TEXT COLLATE "C" NOT NULL,
+                message TEXT NOT NULL,
+                checked_by_api_key_id TEXT REFERENCES api_keys(id)
+            )""",
+            # Written by policy enforcement and by reconciliation, which are
+            # not stored here yet; retention already purges both.
+            """CREATE TABLE policy_denials (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                api_key_id TEXT REFERENCES api_keys(id),
+                policy TEXT NOT NULL,
+                message TEXT NOT NULL,
+                backend TEXT,
+                gpu TEXT,
+                requested_timeout_secs INTEGER,
+                current_value TEXT,
+                limit_value TEXT,
+                created_at TEXT COLLATE "C" NOT NULL
+            )""",
+            "CREATE INDEX policy_denials_org_created_idx "
+            "ON policy_denials(organization_id, created_at)",
+            """CREATE TABLE provider_observations (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                sandbox_id TEXT NOT NULL REFERENCES sandboxes(id),
+                observation_id TEXT NOT NULL,
+                provider_resource_id TEXT,
+                status TEXT NOT NULL,
+                observed_at TEXT COLLATE "C" NOT NULL,
+                provider_cost_usd TEXT,
+                currency TEXT,
+                missing INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(sandbox_id, observation_id)
+            )""",
+            "CREATE INDEX provider_observations_sandbox_idx "
+            "ON provider_observations(sandbox_id, observed_at)",
+        ),
+    ),
+)
+
+
+class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
+    """One PostgreSQL database for organizations, keys, audit and sandboxes.
+
+    It shares the ``organizations``, ``api_keys`` and ``audit_log`` tables
+    with the hosted-job repository, which can be built on the same
+    connections. On top of the authority and sandbox-record stores it holds
+    dashboard sessions, alerts, retention and provider health. It does not
+    implement the whole ``SandboxStore`` protocol yet: policies, executions,
+    billing and reconciliation are still SQLite-only.
+    """
+
+    def __init__(
+        self, connections: ConnectionSource, *, key_pepper: str
+    ) -> None:
+        PostgresAuthorityStore.__init__(
+            self, connections, key_pepper=key_pepper
+        )
+        PostgresSandboxRecordStore.__init__(
+            self, connections, key_pepper=key_pepper
+        )
+        apply_migrations(
+            connections,
+            _CONTROL_PLANE_JOURNAL,
+            _CONTROL_PLANE_MIGRATIONS,
+            requires_table="sandboxes",
+            missing_message="The control plane requires the sandbox records",
+        )
+
+    def _digest(self, secret: str) -> str:
+        return api_key_digest(self._pepper, secret)
+
+    def revoke_api_key(self, organization_id: str, key_id: str) -> None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE api_keys SET revoked_at=%s
+                   WHERE id=%s AND organization_id=%s AND revoked_at IS NULL""",
+                (_now(), key_id, organization_id),
+            )
+            if cursor.rowcount == 0:
+                raise NotFoundError("API key not found")
+
+    def create_web_session(
+        self,
+        secret: str,
+        *,
+        ttl_seconds: int,
+        timestamp: str | None = None,
+    ) -> tuple[str, str, str, Principal]:
+        """Exchange an API key for an opaque, hashed browser session."""
+        if ttl_seconds < 1:
+            raise ValueError("session lifetime must be positive")
+        principal = self.authenticate(secret)
+        created_at = timestamp or _now()
+        expires_at = (
+            datetime.fromisoformat(created_at) + timedelta(seconds=ttl_seconds)
+        ).isoformat()
+        session_id = _id("ses")
+        token = "bss_" + secrets.token_urlsafe(32)
+        csrf_token = session_csrf_value(self._pepper, session_id)
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO web_sessions(
+                       id, organization_id, api_key_id, token_digest,
+                       csrf_digest, created_at, last_used_at, expires_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)""",
+                (
+                    session_id,
+                    principal.organization_id,
+                    principal.api_key_id,
+                    self._digest(token),
+                    self._digest(csrf_token),
+                    created_at,
+                    created_at,
+                    expires_at,
+                ),
+            )
+        return token, csrf_token, session_id, principal
+
+    def authenticate_web_session(
+        self, token: str, *, timestamp: str | None = None
+    ) -> tuple[Principal, str]:
+        """Authenticate a non-revoked browser session and its source key."""
+        when = timestamp or _now()
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT s.id AS session_id, s.organization_id,
+                          s.api_key_id, s.expires_at AS session_expires_at,
+                          s.revoked_at AS session_revoked_at, k.scopes_json,
+                          k.expires_at AS key_expires_at,
+                          k.revoked_at AS key_revoked_at
+                   FROM web_sessions s JOIN api_keys k ON k.id=s.api_key_id
+                   WHERE s.token_digest=%s""",
+                (self._digest(token),),
+            )
+            row = cursor.fetchone()
+            if (
+                row is None
+                or row["session_revoked_at"] is not None
+                or row["key_revoked_at"] is not None
+                or row["session_expires_at"] <= when
+                or (row["key_expires_at"] and row["key_expires_at"] <= when)
+            ):
+                raise AuthenticationError("invalid dashboard session")
+            cursor.execute(
+                "UPDATE web_sessions SET last_used_at=%s WHERE id=%s",
+                (when, row["session_id"]),
+            )
+        return (
+            Principal(
+                organization_id=row["organization_id"],
+                api_key_id=row["api_key_id"],
+                scopes=frozenset(json.loads(row["scopes_json"])),
+            ),
+            row["session_id"],
+        )
+
+    def validate_session_csrf(self, session_id: str, token: str | None) -> bool:
+        if token is None:
+            return False
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT csrf_digest FROM web_sessions WHERE id=%s",
+                (session_id,),
+            )
+            row = cursor.fetchone()
+        return row is not None and hmac.compare_digest(
+            row["csrf_digest"], self._digest(token)
+        )
+
+    def session_csrf_token(self, session_id: str) -> str:
+        """Return the stable, pepper-derived token for an active session."""
+        token = session_csrf_value(self._pepper, session_id)
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE web_sessions SET csrf_digest=%s
+                   WHERE id=%s AND revoked_at IS NULL""",
+                (self._digest(token), session_id),
+            )
+            if cursor.rowcount == 0:
+                raise AuthenticationError("invalid dashboard session")
+        return token
+
+    def revoke_web_session(
+        self, session_id: str, *, timestamp: str | None = None
+    ) -> None:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE web_sessions SET revoked_at=COALESCE(revoked_at, %s)
+                   WHERE id=%s""",
+                (timestamp or _now(), session_id),
+            )
+
+    def list_audit(
+        self, organization_id: str, *, offset: int, limit: int
+    ) -> tuple[list[dict], int | None]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT a.id, a.action, a.resource_type, a.resource_id,
+                          a.outcome, a.details_json, a.created_at,
+                          a.api_key_id,
+                          (SELECT k.name FROM api_keys k
+                           WHERE k.id=a.api_key_id) AS api_key_name
+                   FROM audit_log a WHERE a.organization_id=%s
+                   ORDER BY a.created_at COLLATE "C" DESC, a.id DESC
+                   LIMIT %s OFFSET %s""",
+                (organization_id, limit + 1, offset),
+            )
+            rows = cursor.fetchall()
+        has_more = len(rows) > limit
+        items = []
+        for row in rows[:limit]:
+            item = dict(row)
+            item["details"] = json.loads(item.pop("details_json"))
+            items.append(item)
+        return items, offset + limit if has_more else None
+
+    def get_alert_configuration(
+        self, organization_id: str
+    ) -> AlertConfiguration:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT * FROM alert_configurations WHERE organization_id=%s",
+                (organization_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return AlertConfiguration(organization_id=organization_id)
+        return AlertConfiguration(
+            organization_id=row["organization_id"],
+            budget_threshold_percent=row["budget_threshold_percent"],
+            repeated_failures_count=row["repeated_failures_count"],
+            repeated_failures_window_minutes=row[
+                "repeated_failures_window_minutes"
+            ],
+            provider_degradation_enabled=bool(
+                row["provider_degradation_enabled"]
+            ),
+            long_running_secs=row["long_running_secs"],
+            failed_cleanup_enabled=bool(row["failed_cleanup_enabled"]),
+            version=row["version"],
+            updated_at=row["updated_at"],
+            updated_by_api_key_id=row["updated_by_api_key_id"],
+        )
+
+    def set_alert_configuration(
+        self,
+        organization_id: str,
+        *,
+        actor_api_key_id: str,
+        budget_threshold_percent: int | None,
+        repeated_failures_count: int | None,
+        repeated_failures_window_minutes: int,
+        provider_degradation_enabled: bool,
+        long_running_secs: int | None,
+        failed_cleanup_enabled: bool,
+        timestamp: str | None = None,
+    ) -> AlertConfiguration:
+        with transaction(self._connections) as cursor:
+            # One statement: concurrent updates each add one to the version.
+            cursor.execute(
+                """INSERT INTO alert_configurations AS c (
+                       organization_id, budget_threshold_percent,
+                       repeated_failures_count,
+                       repeated_failures_window_minutes,
+                       provider_degradation_enabled, long_running_secs,
+                       failed_cleanup_enabled, version, updated_at,
+                       updated_by_api_key_id
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                   ON CONFLICT (organization_id) DO UPDATE SET
+                       budget_threshold_percent=excluded.budget_threshold_percent,
+                       repeated_failures_count=excluded.repeated_failures_count,
+                       repeated_failures_window_minutes=excluded.repeated_failures_window_minutes,
+                       provider_degradation_enabled=excluded.provider_degradation_enabled,
+                       long_running_secs=excluded.long_running_secs,
+                       failed_cleanup_enabled=excluded.failed_cleanup_enabled,
+                       version=c.version+1,
+                       updated_at=excluded.updated_at,
+                       updated_by_api_key_id=excluded.updated_by_api_key_id""",
+                (
+                    organization_id,
+                    budget_threshold_percent,
+                    repeated_failures_count,
+                    repeated_failures_window_minutes,
+                    int(provider_degradation_enabled),
+                    long_running_secs,
+                    int(failed_cleanup_enabled),
+                    timestamp or _now(),
+                    actor_api_key_id,
+                ),
+            )
+        return self.get_alert_configuration(organization_id)
+
+    def record_alert(
+        self,
+        organization_id: str,
+        *,
+        alert_type: str,
+        severity: str,
+        message: str,
+        dedupe_key: str,
+        created_at: str,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+    ) -> bool:
+        """Record an alert once per dedupe key, whichever instance raises it."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO alert_events(
+                       id, organization_id, alert_type, severity, message,
+                       resource_type, resource_id, dedupe_key, created_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (organization_id, dedupe_key) DO NOTHING""",
+                (
+                    _id("alt"),
+                    organization_id,
+                    alert_type,
+                    severity,
+                    message,
+                    resource_type,
+                    resource_id,
+                    dedupe_key,
+                    created_at,
+                ),
+            )
+            return cursor.rowcount == 1
+
+    def list_alerts(
+        self, organization_id: str, *, offset: int, limit: int
+    ) -> tuple[list[dict], int | None]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT id, alert_type, severity, message, resource_type,
+                          resource_id, created_at FROM alert_events
+                   WHERE organization_id=%s ORDER BY created_at DESC, id DESC
+                   LIMIT %s OFFSET %s""",
+                (organization_id, limit + 1, offset),
+            )
+            rows = cursor.fetchall()
+        has_more = len(rows) > limit
+        return [dict(row) for row in rows[:limit]], (
+            offset + limit if has_more else None
+        )
+
+    def failed_sandbox_count(self, organization_id: str, *, since: str) -> int:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT COUNT(*) AS failed FROM sandboxes
+                   WHERE organization_id=%s
+                   AND failed_at IS NOT NULL AND failed_at>=%s""",
+                (organization_id, since),
+            )
+            return cursor.fetchone()["failed"]
+
+    def long_running_sandboxes(
+        self, organization_id: str, *, started_before: str
+    ) -> list[str]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT s.id FROM sandboxes s WHERE s.organization_id=%s
+                   AND s.status IN ('creating', 'running', 'stopping')
+                   AND s.created_at<=%s ORDER BY s.created_at""",
+                (organization_id, started_before),
+            )
+            return [row["id"] for row in cursor.fetchall()]
+
+    def get_retention_policy(self, organization_id: str) -> RetentionPolicy:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT * FROM retention_policies WHERE organization_id=%s",
+                (organization_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return RetentionPolicy(organization_id=organization_id)
+        return RetentionPolicy(
+            organization_id=row["organization_id"],
+            operational_days=row["operational_days"],
+            audit_days=row["audit_days"],
+            version=row["version"],
+            updated_at=row["updated_at"],
+            updated_by_api_key_id=row["updated_by_api_key_id"],
+        )
+
+    def set_retention_policy(
+        self,
+        organization_id: str,
+        *,
+        actor_api_key_id: str,
+        operational_days: int,
+        audit_days: int,
+        timestamp: str | None = None,
+    ) -> RetentionPolicy:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO retention_policies AS r (
+                       organization_id, operational_days, audit_days, version,
+                       updated_at, updated_by_api_key_id
+                   ) VALUES (%s, %s, %s, 1, %s, %s)
+                   ON CONFLICT (organization_id) DO UPDATE SET
+                       operational_days=excluded.operational_days,
+                       audit_days=excluded.audit_days,
+                       version=r.version+1,
+                       updated_at=excluded.updated_at,
+                       updated_by_api_key_id=excluded.updated_by_api_key_id""",
+                (
+                    organization_id,
+                    operational_days,
+                    audit_days,
+                    timestamp or _now(),
+                    actor_api_key_id,
+                ),
+            )
+        return self.get_retention_policy(organization_id)
+
+    def apply_retention(
+        self, organization_id: str, *, timestamp: str
+    ) -> dict[str, int]:
+        """Delete one tenant's aged history, all in one transaction."""
+        policy = self.get_retention_policy(organization_id)
+        when = datetime.fromisoformat(timestamp)
+        operational_before = (
+            when - timedelta(days=policy.operational_days)
+        ).isoformat()
+        audit_before = (when - timedelta(days=policy.audit_days)).isoformat()
+        deleted: dict[str, int] = {}
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "DELETE FROM alert_events "
+                "WHERE organization_id=%s AND created_at<%s",
+                (organization_id, operational_before),
+            )
+            deleted["alerts_deleted"] = cursor.rowcount
+            cursor.execute(
+                "DELETE FROM policy_denials "
+                "WHERE organization_id=%s AND created_at<%s",
+                (organization_id, operational_before),
+            )
+            deleted["denials_deleted"] = cursor.rowcount
+            cursor.execute(
+                "DELETE FROM provider_observations "
+                "WHERE organization_id=%s AND observed_at<%s",
+                (organization_id, operational_before),
+            )
+            deleted["observations_deleted"] = cursor.rowcount
+            cursor.execute(
+                "DELETE FROM audit_log WHERE organization_id=%s "
+                'AND created_at COLLATE "C" < %s',
+                (organization_id, audit_before),
+            )
+            deleted["audit_deleted"] = cursor.rowcount
+        return deleted
+
+    def record_provider_health(
+        self,
+        backend: str,
+        *,
+        status: str,
+        checked_at: str,
+        message: str,
+        actor_api_key_id: str | None,
+    ) -> None:
+        if status not in {
+            "healthy",
+            "degraded",
+            "unchecked",
+            "unconfigured",
+        }:
+            raise ValueError("invalid provider health status")
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO provider_health(
+                       backend, status, checked_at, message,
+                       checked_by_api_key_id) VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (backend) DO UPDATE SET
+                       status=excluded.status, checked_at=excluded.checked_at,
+                       message=excluded.message,
+                       checked_by_api_key_id=excluded.checked_by_api_key_id""",
+                (backend, status, checked_at, message, actor_api_key_id),
+            )
+
+    def list_provider_health(self) -> dict[str, dict]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT backend, status, checked_at, message
+                   FROM provider_health ORDER BY backend"""
+            )
+            return {row["backend"]: dict(row) for row in cursor.fetchall()}
