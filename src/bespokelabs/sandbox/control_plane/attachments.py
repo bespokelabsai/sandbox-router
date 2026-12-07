@@ -16,12 +16,15 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from importlib.metadata import version as sdk_version
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from bespokelabs.sandbox.control_plane.errors import AuthorizationError
 from bespokelabs.sandbox.control_plane.models import Principal
 from bespokelabs.sandbox.types import SandboxSessionState
+
+if TYPE_CHECKING:
+    from bespokelabs.sandbox.control_plane.interfaces import AttachmentStorage
 
 _SUPPORTED = frozenset({"modal", "e2b", "daytona", "tensorlake"})
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,254}\Z")
@@ -232,7 +235,7 @@ class BindingRegistry:
         self._lock = threading.RLock()
         self._bindings: dict[str, ProviderBinding] = {}
         self._versions: dict[str, int] = {}
-        self._repository: AttachmentRepository | None = None
+        self._repository: AttachmentStorage | None = None
         for binding in bindings:
             self.configure(binding)
 
@@ -254,36 +257,14 @@ class BindingRegistry:
             hashlib.sha256(metadata.encode()).hexdigest(),
         )
 
-    @staticmethod
-    def _persist(conn: sqlite3.Connection, binding: ProviderBinding) -> None:
-        metadata = BindingRegistry._metadata(binding)
-        row = conn.execute(
-            "SELECT version, backend, account_scope, metadata_digest, state "
-            "FROM cp_provider_bindings_v1 WHERE id=?",
-            (binding.id,),
-        ).fetchone()
-        if row is not None and (
-            row[0] > binding.version
-            or (
-                row[0] == binding.version
-                and tuple(row) != (*metadata, "active")
-            )
-        ):
-            raise AttachmentError("Binding authority requires a newer version.")
-        conn.execute(
-            "INSERT INTO cp_provider_bindings_v1 VALUES (?, ?, ?, ?, ?, 'active') "
-            "ON CONFLICT(id) DO UPDATE SET version=excluded.version, "
-            "backend=excluded.backend, account_scope=excluded.account_scope, "
-            "metadata_digest=excluded.metadata_digest, state='active'",
-            (binding.id, *metadata),
-        )
-
-    def attach_repository(self, repository: AttachmentRepository) -> None:
+    def attach_repository(self, repository: AttachmentStorage) -> None:
         with repository.transaction() as conn, self._lock:
             if self._repository is not None:
                 raise AttachmentError("Binding authority is already attached.")
             for binding in self._bindings.values():
-                self._persist(conn, binding)
+                repository.save_binding(
+                    binding.id, self._metadata(binding), connection=conn
+                )
         self._repository = repository
 
     @contextmanager
@@ -301,17 +282,16 @@ class BindingRegistry:
                     "Binding updates require a newer version."
                 )
             if conn is not None:
-                self._persist(conn, binding)
+                self._repository.save_binding(
+                    binding.id, self._metadata(binding), connection=conn
+                )
             self._bindings[binding.id] = binding
             self._versions[binding.id] = binding.version
 
     def revoke(self, binding_id: str) -> None:
         with self._transaction() as conn, self._lock:
             if conn is not None:
-                conn.execute(
-                    "UPDATE cp_provider_bindings_v1 SET state='revoked' WHERE id=?",
-                    (binding_id,),
-                )
+                self._repository.revoke_binding(binding_id, connection=conn)
             self._bindings.pop(binding_id, None)
 
     def resolve(
@@ -319,7 +299,7 @@ class BindingRegistry:
         organization_id: str,
         descriptor: AttachmentDescriptor,
         *,
-        connection: sqlite3.Connection | None = None,
+        connection: Any = None,
     ) -> ProviderBinding:
         with self._transaction(connection) as conn, self._lock:
             binding = self._bindings.get(descriptor.binding_id)
@@ -333,15 +313,10 @@ class BindingRegistry:
                     "Provider binding is unavailable for this scope."
                 )
             if conn is not None:
-                row = conn.execute(
-                    "SELECT version, backend, account_scope, metadata_digest, state "
-                    "FROM cp_provider_bindings_v1 WHERE id=?",
-                    (binding.id,),
-                ).fetchone()
-                if row is None or tuple(row) != (
-                    *self._metadata(binding),
-                    "active",
-                ):
+                stored = self._repository.load_binding(
+                    binding.id, connection=conn
+                )
+                if stored != (*self._metadata(binding), "active"):
                     raise AttachmentError(
                         "Provider binding is unavailable for this scope."
                     )
@@ -593,6 +568,18 @@ class AttachmentRecord:
     descriptor: AttachmentDescriptor | None = None
 
 
+@dataclass(frozen=True)
+class SandboxAuthority:
+    """Minimal tenant-owned lifecycle snapshot loaded in the same transaction."""
+
+    organization_id: str
+    sandbox_id: str
+    backend: str
+    status: str
+    version: int
+    provider_resource_id: str | None
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS cp_runtime_attachments_v1 (
     organization_id TEXT NOT NULL,
@@ -606,10 +593,12 @@ CREATE TABLE IF NOT EXISTS cp_runtime_attachments_v1 (
 
 
 class AttachmentRepository:
-    """SQLite repository with injected connections and durable CAS tombstones.
+    """SQLite ``AttachmentStorage`` with injected connections and CAS tombstones.
 
-    A caller-supplied connection remains caller-owned: no begin, commit,
-    rollback or close. The caller must hold a write transaction when mutating.
+    The transaction handle is a ``sqlite3.Connection``; nothing outside this
+    class runs SQL on it. A caller-supplied connection remains caller-owned:
+    no begin, commit, rollback or close. The caller must hold a write
+    transaction when mutating.
     """
 
     def __init__(
@@ -665,6 +654,64 @@ class AttachmentRepository:
             raise
         finally:
             owned.close()
+
+    def load_authority(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        connection: sqlite3.Connection,
+    ) -> SandboxAuthority:
+        """Load the authoritative sandbox row in the caller's transaction."""
+        row = connection.execute(
+            """SELECT organization_id, id, backend, status, version, provider_resource_id
+               FROM sandboxes WHERE organization_id=? AND id=?""",
+            (organization_id, sandbox_id),
+        ).fetchone()
+        if row is None:
+            raise AttachmentError("Sandbox is unavailable for this scope.")
+        return SandboxAuthority(*row)
+
+    def load_binding(
+        self, binding_id: str, *, connection: sqlite3.Connection
+    ) -> tuple | None:
+        """Return ``(version, backend, account_scope, digest, state)``."""
+        row = connection.execute(
+            "SELECT version, backend, account_scope, metadata_digest, state "
+            "FROM cp_provider_bindings_v1 WHERE id=?",
+            (binding_id,),
+        ).fetchone()
+        return tuple(row) if row is not None else None
+
+    def save_binding(
+        self,
+        binding_id: str,
+        metadata: tuple,
+        *,
+        connection: sqlite3.Connection,
+    ) -> None:
+        """Record a binding as active; never accept an older or altered one."""
+        row = self.load_binding(binding_id, connection=connection)
+        if row is not None and (
+            row[0] > metadata[0]
+            or (row[0] == metadata[0] and row != (*metadata, "active"))
+        ):
+            raise AttachmentError("Binding authority requires a newer version.")
+        connection.execute(
+            "INSERT INTO cp_provider_bindings_v1 VALUES (?, ?, ?, ?, ?, 'active') "
+            "ON CONFLICT(id) DO UPDATE SET version=excluded.version, "
+            "backend=excluded.backend, account_scope=excluded.account_scope, "
+            "metadata_digest=excluded.metadata_digest, state='active'",
+            (binding_id, *metadata),
+        )
+
+    def revoke_binding(
+        self, binding_id: str, *, connection: sqlite3.Connection
+    ) -> None:
+        connection.execute(
+            "UPDATE cp_provider_bindings_v1 SET state='revoked' WHERE id=?",
+            (binding_id,),
+        )
 
     def load(
         self,
@@ -768,32 +815,6 @@ class AttachmentRepository:
 
 
 @dataclass(frozen=True)
-class SandboxAuthority:
-    """Minimal tenant-owned lifecycle snapshot loaded in the same transaction."""
-
-    organization_id: str
-    sandbox_id: str
-    backend: str
-    status: str
-    version: int
-    provider_resource_id: str | None
-
-
-def load_sandbox_authority(
-    connection: sqlite3.Connection, organization_id: str, sandbox_id: str
-) -> SandboxAuthority:
-    """Default loader for the control plane's authoritative sandbox table."""
-    row = connection.execute(
-        """SELECT organization_id, id, backend, status, version, provider_resource_id
-           FROM sandboxes WHERE organization_id=? AND id=?""",
-        (organization_id, sandbox_id),
-    ).fetchone()
-    if row is None:
-        raise AttachmentError("Sandbox is unavailable for this scope.")
-    return SandboxAuthority(*row)
-
-
-@dataclass(frozen=True)
 class _CachedRuntime:
     record: AttachmentRecord
     authority: SandboxAuthority
@@ -812,18 +833,14 @@ class AttachmentCoordinator:
 
     def __init__(
         self,
-        repository: AttachmentRepository,
+        repository: AttachmentStorage,
         bindings: BindingRegistry,
         *,
         adapter: SDKAttachmentAdapter | None = None,
-        load_authority: Callable[
-            [sqlite3.Connection, str, str], SandboxAuthority
-        ] = load_sandbox_authority,
     ) -> None:
         self.repository = repository
         self.bindings = bindings
         self.adapter = adapter or SDKAttachmentAdapter()
-        self.load_authority = load_authority
         self._cache: dict[tuple[str, str], _CachedRuntime] = {}
         self._cache_lock = threading.RLock()
 
@@ -833,9 +850,11 @@ class AttachmentCoordinator:
             raise AuthorizationError("Runtime attachment scope is required.")
 
     def _authority(
-        self, conn: sqlite3.Connection, organization_id: str, sandbox_id: str
+        self, conn: Any, organization_id: str, sandbox_id: str
     ) -> SandboxAuthority:
-        authority = self.load_authority(conn, organization_id, sandbox_id)
+        authority = self.repository.load_authority(
+            organization_id, sandbox_id, connection=conn
+        )
         if (
             authority.organization_id != organization_id
             or authority.sandbox_id != sandbox_id
@@ -869,7 +888,7 @@ class AttachmentCoordinator:
         remote_workdir: str | None = None,
         incarnation: str | None = None,
         scope: str = "sandboxes:create",
-        connection: sqlite3.Connection | None = None,
+        connection: Any = None,
     ) -> AttachmentRecord:
         """Publish a trusted created runtime after its running lifecycle write.
 

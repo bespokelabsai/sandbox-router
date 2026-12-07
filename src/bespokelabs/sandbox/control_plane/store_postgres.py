@@ -11,10 +11,12 @@ policy, attachment, execution, and billing tables are not provided here.
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import json
 import secrets
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any
@@ -26,6 +28,14 @@ from bespokelabs.sandbox.common.postgres import (
     transaction,
 )
 
+from .attachments import (
+    AttachmentConflict,
+    AttachmentDescriptor,
+    AttachmentError,
+    AttachmentRecord,
+    InvalidDescriptor,
+    SandboxAuthority,
+)
 from .errors import AuthenticationError, ConflictError, NotFoundError
 from .labels import labels_match
 from .models import IssuedAPIKey, Principal, SandboxRecord
@@ -283,6 +293,283 @@ class PostgresAuthorityStore:
         return audit_id
 
 
+_ATTACHMENT_JOURNAL = "attachment_schema_migrations"
+
+_ATTACHMENT_MIGRATIONS = (
+    (
+        1,
+        (
+            """CREATE TABLE cp_runtime_attachments_v1 (
+                organization_id TEXT NOT NULL,
+                sandbox_id TEXT NOT NULL,
+                generation BIGINT NOT NULL CHECK(generation > 0),
+                version BIGINT NOT NULL CHECK(version > 0),
+                descriptor_json TEXT,
+                PRIMARY KEY (organization_id, sandbox_id)
+            )""",
+            """CREATE TABLE cp_provider_bindings_v1 (
+                id TEXT PRIMARY KEY,
+                version BIGINT NOT NULL,
+                backend TEXT NOT NULL,
+                account_scope TEXT NOT NULL,
+                metadata_digest TEXT NOT NULL,
+                state TEXT NOT NULL CHECK(state IN ('active', 'revoked'))
+            )""",
+        ),
+    ),
+)
+
+
+class PostgresAttachmentRepository:
+    """PostgreSQL ``AttachmentStorage``, on the database that holds sandboxes.
+
+    The transaction handle is a cursor inside one transaction. SQLite gets
+    its consistency from a database-wide write lock; here each read takes the
+    lock that keeps what it read from changing until the transaction ends:
+
+    - ``load_authority`` share-locks the sandbox row, so no lifecycle
+      transition (all of which lock that row) can commit in between;
+    - ``load``, ``publish`` and ``invalidate`` take a transaction-scoped
+      advisory lock for the sandbox, which serializes them even before an
+      attachment row exists;
+    - ``load_binding`` share-locks the binding row against revocation and
+      replacement.
+
+    Locks are always taken in that order. A deadlock, serialization failure
+    or lock timeout is reported as ``AttachmentConflict``, like a busy SQLite
+    database.
+    """
+
+    def __init__(self, connections: ConnectionSource) -> None:
+        self._connections = connections
+
+    def initialize(self) -> None:
+        apply_migrations(
+            self._connections,
+            _ATTACHMENT_JOURNAL,
+            _ATTACHMENT_MIGRATIONS,
+            requires_table="sandboxes",
+            missing_message=(
+                "Runtime attachments require the sandbox record database"
+            ),
+        )
+
+    @contextmanager
+    def transaction(self, connection: Any = None) -> Iterator[Any]:
+        from psycopg import errors
+        from psycopg.pq import TransactionStatus
+
+        retryable = (
+            errors.DeadlockDetected,
+            errors.SerializationFailure,
+            errors.LockNotAvailable,
+        )
+        try:
+            if connection is not None:
+                status = connection.connection.info.transaction_status
+                if status != TransactionStatus.INTRANS:
+                    raise AttachmentError(
+                        "Caller connection requires an active transaction."
+                    )
+                yield connection
+                return
+            with transaction(self._connections) as cursor:
+                yield cursor
+        except retryable:
+            raise AttachmentConflict(
+                "Attachment transaction must be retried."
+            ) from None
+
+    @staticmethod
+    def _lock(connection: Any, organization_id: str, sandbox_id: str) -> None:
+        key = hashlib.sha256(
+            f"attachment\0{organization_id}\0{sandbox_id}".encode()
+        ).digest()[:8]
+        connection.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (int.from_bytes(key, "big", signed=True),),
+        )
+
+    def load_authority(
+        self, organization_id: str, sandbox_id: str, *, connection: Any
+    ) -> SandboxAuthority:
+        """Load the authoritative sandbox row and hold it against transitions."""
+        connection.execute(
+            """SELECT organization_id, id, backend, status, version,
+                      provider_resource_id
+               FROM sandboxes WHERE organization_id=%s AND id=%s FOR SHARE""",
+            (organization_id, sandbox_id),
+        )
+        row = connection.fetchone()
+        if row is None:
+            raise AttachmentError("Sandbox is unavailable for this scope.")
+        return SandboxAuthority(
+            row["organization_id"],
+            row["id"],
+            row["backend"],
+            row["status"],
+            row["version"],
+            row["provider_resource_id"],
+        )
+
+    def load_binding(self, binding_id: str, *, connection: Any) -> tuple | None:
+        """Return ``(version, backend, account_scope, digest, state)``."""
+        connection.execute(
+            """SELECT version, backend, account_scope, metadata_digest, state
+               FROM cp_provider_bindings_v1 WHERE id=%s FOR SHARE""",
+            (binding_id,),
+        )
+        row = connection.fetchone()
+        return tuple(row.values()) if row is not None else None
+
+    def save_binding(
+        self, binding_id: str, metadata: tuple, *, connection: Any
+    ) -> None:
+        """Record a binding as active; never accept an older or altered one.
+
+        One statement decides, so instances that configure the same binding
+        at the same time cannot replace a newer version with an older one.
+        """
+        connection.execute(
+            """INSERT INTO cp_provider_bindings_v1 AS b
+                   (id, version, backend, account_scope, metadata_digest, state)
+               VALUES (%s, %s, %s, %s, %s, 'active')
+               ON CONFLICT (id) DO UPDATE SET version=excluded.version,
+                   backend=excluded.backend,
+                   account_scope=excluded.account_scope,
+                   metadata_digest=excluded.metadata_digest, state='active'
+               WHERE b.version < excluded.version
+                  OR (b.version = excluded.version
+                      AND b.backend = excluded.backend
+                      AND b.account_scope = excluded.account_scope
+                      AND b.metadata_digest = excluded.metadata_digest
+                      AND b.state = 'active')""",
+            (binding_id, *metadata),
+        )
+        if connection.rowcount != 1:
+            raise AttachmentError("Binding authority requires a newer version.")
+
+    def revoke_binding(self, binding_id: str, *, connection: Any) -> None:
+        connection.execute(
+            "UPDATE cp_provider_bindings_v1 SET state='revoked' WHERE id=%s",
+            (binding_id,),
+        )
+
+    def load(
+        self, organization_id: str, sandbox_id: str, *, connection: Any
+    ) -> AttachmentRecord:
+        self._lock(connection, organization_id, sandbox_id)
+        connection.execute(
+            """SELECT generation, version, descriptor_json
+               FROM cp_runtime_attachments_v1
+               WHERE organization_id=%s AND sandbox_id=%s""",
+            (organization_id, sandbox_id),
+        )
+        row = connection.fetchone()
+        if row is None:
+            return AttachmentRecord(organization_id, sandbox_id)
+        return AttachmentRecord(
+            organization_id,
+            sandbox_id,
+            row["generation"],
+            row["version"],
+            AttachmentDescriptor.from_json(row["descriptor_json"])
+            if row["descriptor_json"] is not None
+            else None,
+        )
+
+    def _write(
+        self,
+        connection: Any,
+        organization_id: str,
+        sandbox_id: str,
+        generation: int,
+        version: int,
+        descriptor_json: str | None,
+    ) -> None:
+        connection.execute(
+            """INSERT INTO cp_runtime_attachments_v1
+                   (organization_id, sandbox_id, generation, version,
+                    descriptor_json)
+               VALUES (%s, %s, %s, %s, %s)
+               ON CONFLICT (organization_id, sandbox_id) DO UPDATE SET
+                   generation=excluded.generation, version=excluded.version,
+                   descriptor_json=excluded.descriptor_json""",
+            (organization_id, sandbox_id, generation, version, descriptor_json),
+        )
+
+    def publish(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        descriptor: AttachmentDescriptor,
+        *,
+        expected_generation: int,
+        connection: Any = None,
+    ) -> AttachmentRecord:
+        # Round-trip validation also rejects accidental descriptor subclasses.
+        if type(descriptor) is not AttachmentDescriptor:
+            raise InvalidDescriptor("Invalid attachment descriptor.")
+        if type(expected_generation) is not int or expected_generation < 0:
+            raise AttachmentConflict("Invalid expected attachment generation.")
+        encoded = descriptor.to_json()
+        AttachmentDescriptor.from_json(encoded)
+        with self.transaction(connection) as conn:
+            current = self.load(organization_id, sandbox_id, connection=conn)
+            if current.generation != expected_generation:
+                raise AttachmentConflict("Attachment generation changed.")
+            if current.descriptor == descriptor:
+                return current
+            generation, version = current.generation + 1, current.version + 1
+            self._write(
+                conn, organization_id, sandbox_id, generation, version, encoded
+            )
+            return AttachmentRecord(
+                organization_id, sandbox_id, generation, version, descriptor
+            )
+
+    def invalidate(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        expected_generation: int | None = None,
+        connection: Any = None,
+    ) -> bool:
+        """Tombstone in the lifecycle transaction, optionally generation-CAS."""
+        if expected_generation is not None and (
+            type(expected_generation) is not int or expected_generation < 0
+        ):
+            raise AttachmentConflict("Invalid expected attachment generation.")
+        with self.transaction(connection) as conn:
+            self._lock(conn, organization_id, sandbox_id)
+            # Invalidation must work even if a descriptor was corrupted. Read
+            # only CAS metadata, never decode a soon-to-be-discarded document.
+            conn.execute(
+                """SELECT generation, version FROM cp_runtime_attachments_v1
+                   WHERE organization_id=%s AND sandbox_id=%s""",
+                (organization_id, sandbox_id),
+            )
+            row = conn.fetchone()
+            generation, version = (
+                (row["generation"], row["version"]) if row else (0, 0)
+            )
+            if (
+                expected_generation is not None
+                and generation != expected_generation
+            ):
+                return False
+            self._write(
+                conn,
+                organization_id,
+                sandbox_id,
+                generation + 1,
+                version + 1,
+                None,
+            )
+            return True
+
+
 _SANDBOX_JOURNAL = "sandbox_schema_migrations"
 
 # Timestamps are ISO-8601 text, as in the SQLite store, and are compared as
@@ -417,9 +704,11 @@ class PostgresSandboxRecordStore:
     LOCKED``), so two instances never claim the same sandbox. Connections are
     expected at the default READ COMMITTED level.
 
-    Organization policies and runtime-attachment descriptors are not stored
-    here yet: ``enforce_policy`` and ``publish_attachment`` are refused
-    rather than ignored.
+    Runtime-attachment descriptors live in ``attachment_repository`` on the
+    same database: a descriptor is published in the creation transaction and
+    invalidated in the transaction of every transition that stops a sandbox.
+    Organization policies are not stored here yet, so ``enforce_policy`` is
+    refused rather than ignored.
     """
 
     def __init__(
@@ -438,6 +727,19 @@ class PostgresSandboxRecordStore:
                 "Sandbox records require the organization authority database"
             ),
         )
+        self.attachment_repository = PostgresAttachmentRepository(connections)
+        self.attachment_repository.initialize()
+
+    def _invalidate_attachment(self, cursor: Any, sandbox_id: str) -> None:
+        """Tombstone the descriptor in the transition's own transaction."""
+        cursor.execute(
+            "SELECT organization_id FROM sandboxes WHERE id=%s", (sandbox_id,)
+        )
+        row = cursor.fetchone()
+        if row is not None:
+            self.attachment_repository.invalidate(
+                row["organization_id"], sandbox_id, connection=cursor
+            )
 
     @staticmethod
     def _load(
@@ -581,11 +883,11 @@ class PostgresSandboxRecordStore:
         hourly_rate_usd: Decimal | None = None,
         publish_attachment: Callable[[Any], None] | None = None,
     ) -> None:
-        """Finish creation without reversing a stop that happened meanwhile."""
-        if publish_attachment is not None:
-            raise NotImplementedError(
-                _UNSUPPORTED.format("Runtime-attachment descriptors are")
-            )
+        """Finish creation, publishing optional metadata in the same transaction.
+
+        A publication failure rolls back the lifecycle and attempt writes too.
+        A stop that happened meanwhile is never reversed.
+        """
         completed_at = timestamp or _now()
         error_json = json.dumps(error, sort_keys=True) if error else None
         attempt_status = "succeeded" if status == "running" else status
@@ -636,6 +938,7 @@ class PostgresSandboxRecordStore:
                         sandbox_id,
                     ),
                 )
+                self._invalidate_attachment(cursor, sandbox_id)
                 return
             running_at = completed_at if status == "running" else None
             failed_at = completed_at if status == "failed" else None
@@ -676,6 +979,10 @@ class PostgresSandboxRecordStore:
                     sandbox_id,
                 ),
             )
+            if status != "running":
+                self._invalidate_attachment(cursor, sandbox_id)
+            if publish_attachment is not None:
+                publish_attachment(cursor)
 
     def get_sandbox(
         self, organization_id: str, sandbox_id: str
@@ -787,6 +1094,7 @@ class PostgresSandboxRecordStore:
                 "version=version+1 WHERE id=%s AND organization_id=%s",
                 (timestamp, sandbox_id, organization_id),
             )
+            self._invalidate_attachment(cursor, sandbox_id)
             return self._load(cursor, sandbox_id, organization_id)
 
     def fail_termination(
@@ -816,6 +1124,8 @@ class PostgresSandboxRecordStore:
                     expected_version,
                 ),
             )
+            if cursor.rowcount:
+                self._invalidate_attachment(cursor, sandbox_id)
 
     def mark_lifecycle(
         self,
@@ -870,6 +1180,7 @@ class PostgresSandboxRecordStore:
                     sandbox_id,
                 ),
             )
+            self._invalidate_attachment(cursor, sandbox_id)
 
     def resource_is_held(self, sandbox_id: str) -> bool:
         """Accounting uncertainty, never attachment or cleanup authority."""
@@ -898,6 +1209,9 @@ class PostgresSandboxRecordStore:
                WHERE id = ANY(%s)""",
             (timestamp, owner, timestamp, reason, sandbox_ids),
         )
+        # Sorted, so two transactions never take these locks in a cycle.
+        for sandbox_id in sorted(sandbox_ids):
+            self._invalidate_attachment(cursor, sandbox_id)
         return [self._load(cursor, sandbox_id) for sandbox_id in sandbox_ids]
 
     def claim_expired_sandboxes(

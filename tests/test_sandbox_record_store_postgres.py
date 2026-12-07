@@ -247,12 +247,6 @@ def test_what_is_not_stored_yet_is_refused_not_ignored(pg):
             pg.org, "local", {}, enforce_policy=True
         )
     assert pg.records.list_sandboxes(pg.org) == []
-    record, _ = pg.records.claim_sandbox_creation(pg.org, "local", {})
-    with pytest.raises(NotImplementedError, match="attachment"):
-        pg.records.complete_sandbox_creation(
-            record.id, status="running", publish_attachment=lambda _: None
-        )
-    assert pg.records.get_sandbox(pg.org, record.id).status == "creating"
     with pytest.raises(NotFoundError, match="organization"):
         pg.records.claim_sandbox_creation("org_missing", "local", {})
 

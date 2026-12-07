@@ -83,6 +83,7 @@ jobs:
           tests/test_hosted_jobs_postgres.py
           tests/test_job_app_postgres.py
           tests/test_sandbox_record_store_postgres.py
+          tests/test_attachment_storage_postgres.py
           -ra
 
   lint:

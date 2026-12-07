@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
-import sqlite3
 import threading
 import time
 import uuid
@@ -32,7 +31,6 @@ from bespokelabs.sandbox.control_plane.attachments import (
     BindingRegistry,
     ProviderBinding,
     SDKAttachmentAdapter,
-    load_sandbox_authority,
     release_owned_transport,
 )
 from bespokelabs.sandbox.control_plane.errors import (
@@ -502,8 +500,8 @@ class ControlPlane:
                 raise
             raise provider_error from exc
         with self.store.attachment_repository.transaction() as connection:
-            authority = load_sandbox_authority(
-                connection, principal.organization_id, record.id
+            authority = self.store.attachment_repository.load_authority(
+                principal.organization_id, record.id, connection=connection
             )
             if authority.status != "running":
                 raise ConflictError("sandbox stopped during creation")
@@ -628,13 +626,13 @@ class ControlPlane:
 
     def _validate_local_attachment(
         self,
-        connection: sqlite3.Connection,
+        connection: Any,
         organization_id: str,
         sandbox_id: str,
         local: tuple[AttachmentRecord, ProviderBinding],
     ) -> None:
-        authority = load_sandbox_authority(
-            connection, organization_id, sandbox_id
+        authority = self.store.attachment_repository.load_authority(
+            organization_id, sandbox_id, connection=connection
         )
         current = self.store.attachment_repository.load(
             organization_id, sandbox_id, connection=connection
