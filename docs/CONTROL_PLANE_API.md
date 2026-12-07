@@ -69,6 +69,7 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |
 | `PUT /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Write the raw request body to one file |
 | `POST /v1/sandboxes/{id}/snapshots` | `sandboxes:snapshot` | Save the sandbox's state; optional `kind` |
+| `GET /v1/snapshots` | `sandboxes:read` | Snapshots the organization took through this API |
 | `POST /v1/sandboxes/{id}/suspend` | `sandboxes:execute` | Pause the sandbox; returns the lifecycle record |
 | `POST /v1/sandboxes/{id}/wake` | `sandboxes:execute` | Start a suspended sandbox again |
 | `POST /v1/sandboxes/{id}/ports` | `sandboxes:network` | Expose a port; returns its URL and request headers |
@@ -219,11 +220,31 @@ A kind the backend cannot take on request is `feature_not_supported`, never a
 different kind of snapshot. The `201` response is the SDK's `SnapshotInfo`:
 `snapshot_id`, `backend`, `created_at`, `kind`, `state` and provider `details`
 (values under secret-looking keys are redacted). Create a sandbox from it by
-passing `snapshot_id` to `POST /v1/sandboxes` on the same backend. The service
-does not record, list, bill or delete snapshots, and does not tie a
-`snapshot_id` to the organization that made it: creation accepts any snapshot
-the deployment's provider account can read. Treat snapshot IDs as secrets in
-a multi-tenant deployment.
+passing `snapshot_id` to `POST /v1/sandboxes` on the same backend.
+
+The service records each snapshot taken through this route with its
+organization, backend, source sandbox, kind and time, and
+`GET /v1/snapshots` returns the caller's own, newest first, as
+`{"items": [{"snapshot_id", "backend", "sandbox_id", "kind", "created_at"}]}`.
+`POST /v1/sandboxes` accepts a `snapshot_id` only when the caller's
+organization owns that snapshot on that backend. Another organization's
+snapshot, an ID the service never recorded, and a snapshot of a different
+backend all return `404` with `"snapshot not found"`, so the response does not
+reveal which IDs exist, and no sandbox is recorded or created. Ownership never
+moves: if a provider returns a snapshot ID already recorded for another
+organization, the snapshot request fails with `409`. If the provider made
+the snapshot but the service could not record it, the request fails with `502`,
+`detail.outcome="unknown"` and the snapshot ID in
+`detail.context.provider_resource_id`: the snapshot exists but is not usable
+until an operator records it for the organization or deletes it at the
+provider. Records are kept after
+the source sandbox is terminated. The service does not bill or delete
+snapshots.
+
+Snapshot IDs that predate this record, or were made outside the service, are
+refused by default. An operator can either record one for a single
+organization, or accept all unrecorded IDs for every organization; see
+[Snapshot ownership](CONTROL_PLANE_OPERATIONS.md#snapshot-ownership).
 
 **Suspend and wake.** Both return the sandbox record. Its `status` stays
 `running`: the service does not track suspension, so a suspended sandbox still

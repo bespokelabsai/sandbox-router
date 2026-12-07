@@ -201,6 +201,27 @@ class SandboxRecordStore(Protocol):
     ) -> bool:
         ...
 
+    def record_snapshot(
+        self,
+        organization_id: str,
+        *,
+        backend: str,
+        snapshot_id: str,
+        sandbox_id: str,
+        kind: str | None,
+        created_at: str,
+    ) -> dict:
+        """Record the organization that owns a snapshot; never reassign one."""
+        ...
+
+    def snapshot_owner(self, backend: str, snapshot_id: str) -> str | None:
+        """Return the organization that owns a recorded snapshot, if any."""
+        ...
+
+    def list_snapshots(self, organization_id: str) -> list[dict]:
+        """List a tenant's recorded snapshots, newest first."""
+        ...
+
 
 @runtime_checkable
 class SandboxStore(SandboxRecordStore, Protocol):

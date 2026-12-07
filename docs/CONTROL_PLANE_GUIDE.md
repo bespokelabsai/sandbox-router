@@ -280,6 +280,7 @@ sandbox.upload_file("in.bin", "/work/in.bin")      # local file -> sandbox
 sandbox.download_file("/work/out.bin", "out.bin")  # sandbox -> local file
 snapshot = sandbox.snapshot()                      # SnapshotInfo
 restored = client.create("tensorlake", snapshot_id=snapshot.snapshot_id)
+client.list_snapshots()                            # only your organization's
 sandbox.suspend(); sandbox.wake()
 port = sandbox.expose_port(8080)                   # ExposedPort(url, headers)
 ```

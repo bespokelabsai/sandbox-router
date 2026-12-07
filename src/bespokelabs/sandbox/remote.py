@@ -156,6 +156,13 @@ class RemoteSandboxClient:
             "POST", "/v1/sandboxes/terminate", {"labels": dict(labels)}
         )["items"]
 
+    def list_snapshots(self) -> list[dict]:
+        """List the snapshots this organization took through the service.
+
+        Only these can be passed as ``snapshot_id`` to :meth:`create`.
+        """
+        return self._request("GET", "/v1/snapshots")["items"]
+
     def costs(
         self,
         *,

@@ -996,6 +996,13 @@ def create_app(
             principal, sandbox_id, body.kind if body else None
         )
 
+    @app.get("/v1/snapshots")
+    def list_snapshots(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:read")
+        return {"items": control_plane.list_snapshots(principal)}
+
     @app.post("/v1/sandboxes/{sandbox_id}/suspend")
     def suspend_sandbox(
         sandbox_id: str,
