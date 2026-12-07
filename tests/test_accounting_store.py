@@ -11,7 +11,10 @@ from decimal import Decimal
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
+from bespokelabs.sandbox.control_plane.errors import (
+    NotFoundError,
+    PolicyDeniedError,
+)
 from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import T0, at
@@ -174,9 +177,9 @@ def test_estimates_only_move_forward_and_post_their_deltas(h):
         "updated_at": at(100),
     }
     # A replayed identity, an older window and an equal window post nothing.
-    assert not h.estimate(sandbox, 100, "tick-1", store=h.store())
-    assert not h.estimate(sandbox, 50, "tick-old")
-    assert not h.estimate(sandbox, 100, "tick-same")
+    assert h.estimate(sandbox, 100, "tick-1", store=h.store()) is False
+    assert h.estimate(sandbox, 50, "tick-old") is False
+    assert h.estimate(sandbox, 100, "tick-same") is False
     assert h.estimate(sandbox, 250, "tick-2", store=h.store())
 
     cost = h.cost(sandbox.id)
@@ -188,7 +191,7 @@ def test_estimates_only_move_forward_and_post_their_deltas(h):
     assert total(ledger, 1) == Decimal(cost["effective_cost_usd"])
     assert total(ledger, 2) == Decimal(cost["customer_cost_usd"])
     assert h.records.get_sandbox_internal(sandbox.id).cost_state == "estimated"
-    with pytest.raises(Exception, match="sandbox not found"):
+    with pytest.raises(NotFoundError, match="sandbox not found"):
         h.estimate(sandbox, 300, "foreign", org=h.other_org)
 
 
@@ -256,9 +259,14 @@ def test_observations_are_fenced_by_identity_order_and_replay(h):
 
     # An exact replay, another resource, an older time and another backend's
     # evidence all change nothing and store no second observation.
-    assert not h.observe(sandbox, "seen-1", "running", 60, store=h.store())[0]
-    assert not h.observe(sandbox, "seen-2", "running", 70, resource="other")[0]
-    assert not h.observe(sandbox, "seen-3", "running", 30)[0]
+    assert (
+        h.observe(sandbox, "seen-1", "running", 60, store=h.store())[0] is False
+    )
+    assert (
+        h.observe(sandbox, "seen-2", "running", 70, resource="other")[0]
+        is False
+    )
+    assert h.observe(sandbox, "seen-3", "running", 30)[0] is False
     assert [row[0] for row in h.observations(sandbox.id)] == ["seen-1"]
     assert h.records.get_sandbox_internal(sandbox.id) == record
 
@@ -285,7 +293,7 @@ def test_terminal_evidence_closes_the_sandbox_and_stays_closed(h):
     assert (closed.status, closed.terminated_at) == ("destroyed", at(120))
     assert h.cost(sandbox.id)["billable_seconds"] == "120.0"
     # Later positives are kept for investigation but never reopen or bill.
-    assert not h.observe(sandbox, "back-1", "running", 300)[0]
+    assert h.observe(sandbox, "back-1", "running", 300)[0] is False
     assert h.records.get_sandbox_internal(sandbox.id) == closed
     assert h.cost(sandbox.id)["billable_seconds"] == "120.0"
     assert sorted(row[0] for row in h.observations(sandbox.id)) == [
@@ -295,7 +303,7 @@ def test_terminal_evidence_closes_the_sandbox_and_stays_closed(h):
         "seen-1",
     ]
     # A late local estimate is fenced to the closed window.
-    assert not h.estimate(sandbox, 500, "tick-late")
+    assert h.estimate(sandbox, 500, "tick-late") is False
 
 
 def test_a_missing_resource_fails_the_sandbox(h):

@@ -127,7 +127,9 @@ def _state(h, sandbox) -> dict:
         "cost": h.cost(sandbox.id),
         "ledger": sorted(h.ledger(sandbox.id)),
         "observations": sorted(
-            (row[0], "<resource>", *row[2:])
+            # The resource ID embeds the store-generated sandbox ID; compare
+            # it with that ID taken out, so a missing or wrong value differs.
+            (row[0], str(row[1]).replace(sandbox.id, "<sandbox>"), *row[2:])
             for row in h.observations(sandbox.id)
         ),
     }
