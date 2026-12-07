@@ -184,6 +184,7 @@ def test_alerts_are_recorded_once_per_dedupe_key(h):
     assert alert(h.ops, "b", 4)
     items, next_offset = h.ops.list_alerts(h.org, offset=0, limit=1)
     assert next_offset == 1
+    assert items[0]["id"].startswith("alt_") and len(items[0]["id"]) > 8
     assert items == [
         {
             "id": items[0]["id"],
@@ -327,6 +328,15 @@ def test_provider_health_keeps_the_latest_check(h):
             "message": "",
         },
     }
+    # A check that finished earlier but was written later changes nothing.
+    h.store().record_provider_health(
+        "daytona",
+        status="healthy",
+        checked_at=at(1.5),
+        message="late",
+        actor_api_key_id=None,
+    )
+    assert h.ops.list_provider_health()["daytona"]["status"] == "degraded"
     with pytest.raises(ValueError):
         h.ops.record_provider_health(
             "e2b",

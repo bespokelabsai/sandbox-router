@@ -160,20 +160,27 @@ def test_sessions_use_the_sqlite_digest_scheme(pg, tmp_path):
 
 
 def test_retention_also_purges_denials_and_observations(pg):
-    sandbox = pg.create()
+    sandboxes = {pg.org: pg.create(), pg.other_org: pg.create(pg.other_org)}
     with pg.connect() as connection:
-        for day in (0, 5):
-            connection.execute(
-                "INSERT INTO policy_denials(id, organization_id, policy, "
-                "message, created_at) VALUES (%s, %s, 'p', 'm', %s)",
-                (f"deny_{day}", pg.org, at(day * 86400)),
-            )
-            connection.execute(
-                "INSERT INTO provider_observations(id, organization_id, "
-                "sandbox_id, observation_id, status, observed_at) "
-                "VALUES (%s, %s, %s, %s, 'running', %s)",
-                (f"obs_{day}", pg.org, sandbox.id, f"o{day}", at(day * 86400)),
-            )
+        for name, org in (("", pg.org), ("other_", pg.other_org)):
+            for day in (0, 5):
+                connection.execute(
+                    "INSERT INTO policy_denials(id, organization_id, policy, "
+                    "message, created_at) VALUES (%s, %s, 'p', 'm', %s)",
+                    (f"{name}deny_{day}", org, at(day * 86400)),
+                )
+                connection.execute(
+                    "INSERT INTO provider_observations(id, organization_id, "
+                    "sandbox_id, observation_id, status, observed_at) "
+                    "VALUES (%s, %s, %s, %s, 'running', %s)",
+                    (
+                        f"{name}obs_{day}",
+                        org,
+                        sandboxes[org].id,
+                        f"o{day}",
+                        at(day * 86400),
+                    ),
+                )
     pg.ops.set_retention_policy(
         pg.org, actor_api_key_id=pg.key.id, operational_days=2, audit_days=2
     )
@@ -182,8 +189,17 @@ def test_retention_also_purges_denials_and_observations(pg):
         1,
         1,
     )
-    assert pg.rows("SELECT id FROM policy_denials") == [("deny_5",)]
-    assert pg.rows("SELECT id FROM provider_observations") == [("obs_5",)]
+    # The other organization's aged rows are untouched.
+    assert pg.rows("SELECT id FROM policy_denials ORDER BY id") == [
+        ("deny_5",),
+        ("other_deny_0",),
+        ("other_deny_5",),
+    ]
+    assert pg.rows("SELECT id FROM provider_observations ORDER BY id") == [
+        ("obs_5",),
+        ("other_obs_0",),
+        ("other_obs_5",),
+    ]
 
 
 def _race(count, call):

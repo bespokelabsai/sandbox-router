@@ -2034,13 +2034,14 @@ class PostgresStore(PostgresAuthorityStore, PostgresSandboxRecordStore):
             raise ValueError("invalid provider health status")
         with transaction(self._connections) as cursor:
             cursor.execute(
-                """INSERT INTO provider_health(
+                """INSERT INTO provider_health AS h (
                        backend, status, checked_at, message,
                        checked_by_api_key_id) VALUES (%s, %s, %s, %s, %s)
                    ON CONFLICT (backend) DO UPDATE SET
                        status=excluded.status, checked_at=excluded.checked_at,
                        message=excluded.message,
-                       checked_by_api_key_id=excluded.checked_by_api_key_id""",
+                       checked_by_api_key_id=excluded.checked_by_api_key_id
+                   WHERE h.checked_at <= excluded.checked_at""",
                 (backend, status, checked_at, message, actor_api_key_id),
             )
 

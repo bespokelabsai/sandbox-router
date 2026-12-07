@@ -1982,7 +1982,8 @@ class SQLiteStore:
                    ON CONFLICT(backend) DO UPDATE SET
                    status=excluded.status, checked_at=excluded.checked_at,
                    message=excluded.message,
-                   checked_by_api_key_id=excluded.checked_by_api_key_id""",
+                   checked_by_api_key_id=excluded.checked_by_api_key_id
+                   WHERE provider_health.checked_at <= excluded.checked_at""",
                 (
                     backend,
                     status,
