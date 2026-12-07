@@ -15,16 +15,19 @@ from decimal import Decimal
 from pathlib import Path
 
 from bespokelabs.sandbox.control_plane.accounting import LifecycleAccounting
-from bespokelabs.sandbox.control_plane.agent_usage import (
-    add_agent_usage,
-    empty_agent_summary,
-)
 from bespokelabs.sandbox.control_plane.attachments import AttachmentRepository
 from bespokelabs.sandbox.control_plane.errors import (
     AuthenticationError,
     ConflictError,
     NotFoundError,
     PolicyDeniedError,
+)
+from bespokelabs.sandbox.control_plane.executions import (
+    agent_run_from_row,
+    replay_cached_execution,
+    replay_claimed_execution,
+    summarize_agent_runs,
+    validate_agent_grouping,
 )
 from bespokelabs.sandbox.control_plane.labels import labels_match
 from bespokelabs.sandbox.control_plane.models import (
@@ -2428,19 +2431,7 @@ class SQLiteStore(LifecycleAccounting):
                 ).fetchone()
             if row is None:
                 raise
-            if row["request_fingerprint"] is None:
-                raise ConflictError(
-                    "execution has no request fingerprint; the prior payload "
-                    "cannot be verified and this key will not rerun it"
-                ) from None
-            if row["request_fingerprint"] != request_fingerprint:
-                raise ConflictError(
-                    "idempotency key was used for a different request"
-                ) from None
-            if row["status"] == "completed":
-                return row["id"], json.loads(row["response_json"])
-            detail = row["error"] or "execution is already in progress"
-            raise ConflictError(detail) from None
+            return row["id"], replay_claimed_execution(row, request_fingerprint)
 
     def finish_execution(
         self,
@@ -2514,30 +2505,7 @@ class SQLiteStore(LifecycleAccounting):
                 "WHERE organization_id=? AND sandbox_id=? AND request_id=?",
                 (organization_id, sandbox_id, request_id),
             ).fetchone()
-        if row is None:
-            return None
-        if not agent and row["request_fingerprint"] is None:
-            raise ConflictError(
-                "execution has no request fingerprint; the prior payload "
-                "cannot be verified and this key will not rerun it"
-            )
-        if row["request_fingerprint"] != fingerprint:
-            raise ConflictError(
-                "idempotency key was used for a different request"
-            ) from None
-        if row["status"] != "completed":
-            if not agent:
-                raise ConflictError(
-                    row["error"] or "execution is already in progress"
-                ) from None
-            kind = "agent execution"
-            raise ConflictError(
-                f"{kind} has no saved result (in progress, interrupted, "
-                "or failed); this key will not rerun it. Inspect the sandbox "
-                "and verify the prior run has stopped before deliberately "
-                "submitting a new request with a new idempotency key"
-            )
-        return json.loads(row["response_json"])
+        return replay_cached_execution(row, fingerprint, agent=agent)
 
     def record_resource_sample(
         self, organization_id: str, sandbox_id: str, sample: dict
@@ -2620,16 +2588,7 @@ class SQLiteStore(LifecycleAccounting):
                 + " ORDER BY a.created_at DESC, a.execution_id",
                 params,
             ).fetchall()
-        return [
-            {
-                "execution_id": row["execution_id"],
-                "sandbox_id": row["sandbox_id"],
-                "backend": row["backend"],
-                "created_at": row["created_at"],
-                **json.loads(row["usage_json"]),
-            }
-            for row in rows
-        ]
+        return [agent_run_from_row(row) for row in rows]
 
     def summarize_agent_usage(
         self,
@@ -2639,19 +2598,11 @@ class SQLiteStore(LifecycleAccounting):
         start: str | None = None,
         end: str | None = None,
     ) -> dict[str, dict]:
-        if group_by not in {"sandbox", "backend", "day"}:
-            raise ValueError("group_by must be sandbox, backend, or day")
-        totals = {}
-        for run in self.agent_runs(organization_id, start=start, end=end):
-            key = (
-                run["sandbox_id"]
-                if group_by == "sandbox"
-                else run["backend"]
-                if group_by == "backend"
-                else run["created_at"][:10]
-            )
-            add_agent_usage(totals.setdefault(key, empty_agent_summary()), run)
-        return totals
+        # Before the read, so an invalid grouping is reported first.
+        validate_agent_grouping(group_by)
+        return summarize_agent_runs(
+            self.agent_runs(organization_id, start=start, end=end), group_by
+        )
 
     def record_runtime_usage(
         self,
