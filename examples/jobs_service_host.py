@@ -31,22 +31,22 @@ import os
 
 from psycopg_pool import ConnectionPool
 
-from bespokelabs.sandbox.control_plane.job_adapters.gcp_batch import (
-    GcpBatchHostedAdapter,
-)
-from bespokelabs.sandbox.control_plane.job_api import HostedJobConfiguration
-from bespokelabs.sandbox.control_plane.job_app import create_job_app
-from bespokelabs.sandbox.control_plane.job_models import (
-    ConfiguredJobBinding,
-    JobBinding,
-)
-from bespokelabs.sandbox.control_plane.job_store import hosted_job_hmac
-from bespokelabs.sandbox.control_plane.job_store_postgres import (
-    PostgresHostedJobRepository,
-)
 from bespokelabs.sandbox.control_plane.models import Principal
 from bespokelabs.sandbox.control_plane.store_postgres import (
     PostgresAuthorityStore,
+)
+from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
+    GcpBatchHostedAdapter,
+)
+from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
+from bespokelabs.sandbox.jobs.app import create_job_app
+from bespokelabs.sandbox.jobs.models import (
+    ConfiguredJobBinding,
+    JobBinding,
+)
+from bespokelabs.sandbox.jobs.store import hosted_job_hmac
+from bespokelabs.sandbox.jobs.store_postgres import (
+    PostgresHostedJobRepository,
 )
 from bespokelabs.sandbox.types import JobSpec
 

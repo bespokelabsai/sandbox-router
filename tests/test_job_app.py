@@ -14,16 +14,16 @@ from unittest.mock import patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.job_interfaces import (
+from bespokelabs.sandbox.control_plane.service import ControlPlane
+from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.jobs.interfaces import (
     AuthorityStore,
     SeedableAuthorityStore,
 )
-from bespokelabs.sandbox.control_plane.job_store import (
+from bespokelabs.sandbox.jobs.store import (
     HostedJobRepository,
     hosted_job_hmac,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from tests.test_hosted_jobs import Harness
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +52,7 @@ class JobAppMixin:
         self.client = self.new_client()
 
     def configuration(self):
-        from bespokelabs.sandbox.control_plane.job_api import (
+        from bespokelabs.sandbox.jobs.api import (
             HostedJobConfiguration,
         )
 
@@ -72,7 +72,7 @@ class JobAppMixin:
         return self.new_authority(), self.repo()
 
     def new_app(self, **options):
-        from bespokelabs.sandbox.control_plane.job_app import create_job_app
+        from bespokelabs.sandbox.jobs.app import create_job_app
 
         authority, repository = self.instance_stores()
         return create_job_app(
@@ -411,7 +411,7 @@ def test_two_instances_share_one_database(h):
 def test_app_starts_no_thread_and_needs_no_control_plane(h):
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.job_app import create_job_app
+    from bespokelabs.sandbox.jobs.app import create_job_app
 
     closed = []
     # The host owns its stores (and any pool threads); only the app is checked.
@@ -447,7 +447,7 @@ def test_app_starts_no_thread_and_needs_no_control_plane(h):
 
 
 def test_seeding_is_idempotent_and_shows_the_key_once(h):
-    from bespokelabs.sandbox.control_plane.job_seed import (
+    from bespokelabs.sandbox.jobs.seed import (
         JOB_SCOPES,
         seed_job_access,
     )
@@ -499,7 +499,7 @@ def test_seeding_is_idempotent_and_shows_the_key_once(h):
 def test_seed_command_prints_a_new_key_exactly_once(
     tmp_path, monkeypatch, capsys
 ):
-    from bespokelabs.sandbox.control_plane import job_seed
+    from bespokelabs.sandbox.jobs import seed as job_seed
 
     database = tmp_path / "authority.sqlite"
     (tmp_path / "seed_host_example.py").write_text(
@@ -544,10 +544,10 @@ def test_default_readiness_makes_a_real_database_round_trip(tmp_path):
     pytest.importorskip("httpx")
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.job_api import (
+    from bespokelabs.sandbox.jobs.api import (
         HostedJobConfiguration,
     )
-    from bespokelabs.sandbox.control_plane.job_app import create_job_app
+    from bespokelabs.sandbox.jobs.app import create_job_app
 
     store = SQLiteStore(tmp_path / "authority.sqlite", key_pepper=PEPPER)
     assert isinstance(store, AuthorityStore)

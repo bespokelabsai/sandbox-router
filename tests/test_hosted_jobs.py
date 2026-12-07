@@ -21,11 +21,14 @@ from bespokelabs.sandbox.control_plane.errors import (
     ControlPlaneError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.job_adapters.gcp_batch import (
+from bespokelabs.sandbox.control_plane.models import Principal
+from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.exceptions import SandboxNotFoundError
+from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
 )
-from bespokelabs.sandbox.control_plane.job_models import (
+from bespokelabs.sandbox.jobs.models import (
     ConfiguredJobBinding,
     JobBinding,
     JobPhase,
@@ -33,11 +36,8 @@ from bespokelabs.sandbox.control_plane.job_models import (
     OwnershipConflict,
     ProviderMissing,
 )
-from bespokelabs.sandbox.control_plane.job_service import HostedJobService
-from bespokelabs.sandbox.control_plane.job_store import HostedJobRepository
-from bespokelabs.sandbox.control_plane.models import Principal
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import SandboxNotFoundError
+from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.store import HostedJobRepository
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
 
@@ -1066,7 +1066,7 @@ def test_crash_deadline_reconciliation_never_resubmits(h):
     "tail,expected", [(None, 1000), (1000000, 1000), (1, 1), (0, 0)]
 )
 def test_logs_have_bounded_provider_tail_and_utf8_response(h, tail, expected):
-    from bespokelabs.sandbox.control_plane.job_models import MAX_LOG_BYTES
+    from bespokelabs.sandbox.jobs.models import MAX_LOG_BYTES
 
     record = h.submit()
     seen = []
@@ -1202,7 +1202,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
 def test_update_rejects_a_change_key_that_is_not_a_column_name():
     import pytest
 
-    from bespokelabs.sandbox.control_plane.job_store import HostedJobRepository
+    from bespokelabs.sandbox.jobs.store import HostedJobRepository
 
     repository = HostedJobRepository.__new__(HostedJobRepository)
     with pytest.raises(ValueError, match="not a hosted_jobs column name"):

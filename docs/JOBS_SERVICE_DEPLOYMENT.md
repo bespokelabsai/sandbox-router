@@ -7,7 +7,7 @@ can serve one PostgreSQL database behind a load balancer on any container
 platform.
 
 It is built by `create_job_app` in
-`bespokelabs.sandbox.control_plane.job_app`. Compared with `create_app`, it
+`bespokelabs.sandbox.jobs.app`. Compared with `create_app`, it
 does **not**:
 
 - construct a sandbox `ControlPlane` or serve any `/v1/sandboxes` route;
@@ -47,10 +47,10 @@ complete module to copy. Its shape is:
 ```python
 from psycopg_pool import ConnectionPool
 
-from bespokelabs.sandbox.control_plane.job_api import HostedJobConfiguration
-from bespokelabs.sandbox.control_plane.job_app import create_job_app
-from bespokelabs.sandbox.control_plane.job_store import hosted_job_hmac
-from bespokelabs.sandbox.control_plane.job_store_postgres import (
+from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
+from bespokelabs.sandbox.jobs.app import create_job_app
+from bespokelabs.sandbox.jobs.store import hosted_job_hmac
+from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
 )
 from bespokelabs.sandbox.control_plane.store_postgres import (
@@ -104,7 +104,7 @@ operator shell that has the same configuration as the service, naming the
 authority store object in your host module:
 
 ```bash
-python -m bespokelabs.sandbox.control_plane.job_seed my_host:authority \
+python -m bespokelabs.sandbox.jobs.seed my_host:authority \
     --organization "Example" --key-name ci
 ```
 
@@ -123,7 +123,7 @@ grant fewer. Use a new `--key-name` to issue another key for the organization.
 The same operation is available as a function:
 
 ```python
-from bespokelabs.sandbox.control_plane.job_seed import seed_job_access
+from bespokelabs.sandbox.jobs.seed import seed_job_access
 
 seeded = seed_job_access(authority, organization="Example", key_name="ci")
 if seeded.issued is not None:

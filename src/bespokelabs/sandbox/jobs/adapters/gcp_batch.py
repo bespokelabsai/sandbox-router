@@ -26,7 +26,7 @@ from bespokelabs.sandbox.exceptions import (
 from bespokelabs.sandbox.protocols import SandboxJobBackend
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
-from ..job_models import (
+from ..models import (
     MAX_LOG_BYTES,
     MAX_LOG_TAIL,
     CancellationUnavailable,

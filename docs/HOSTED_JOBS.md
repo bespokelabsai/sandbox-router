@@ -80,10 +80,10 @@ no private native-client fields to discover SDK handles or credentials.
 Illustrative integration factory (all arguments supplied by the host):
 
 ```python
-from bespokelabs.sandbox.control_plane.job_models import ConfiguredJobBinding
-from bespokelabs.sandbox.control_plane.job_adapters.gcp_batch import GcpBatchHostedAdapter
-from bespokelabs.sandbox.control_plane.job_service import HostedJobService
-from bespokelabs.sandbox.control_plane.job_store import HostedJobRepository
+from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
+from bespokelabs.sandbox.jobs.adapters.gcp_batch import GcpBatchHostedAdapter
+from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.store import HostedJobRepository
 
 
 def make_hosted_jobs(connection_factory, hmac_function, binding,
@@ -119,8 +119,8 @@ imported only when a store is constructed.
 ```python
 from psycopg_pool import ConnectionPool
 
-from bespokelabs.sandbox.control_plane.job_store import hosted_job_hmac
-from bespokelabs.sandbox.control_plane.job_store_postgres import (
+from bespokelabs.sandbox.jobs.store import hosted_job_hmac
+from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
 )
 from bespokelabs.sandbox.control_plane.store_postgres import (
@@ -146,7 +146,7 @@ default READ COMMITTED isolation level. Construct the authority store first:
 the job repository refuses a database without an `organizations` table.
 
 `PostgresAuthorityStore` covers organizations, API keys, `authenticate`, and
-`record_audit` only (the `AuthorityStore` protocol in `job_interfaces.py`). API
+`record_audit` only (the `AuthorityStore` protocol in `jobs/interfaces.py`). API
 keys are stored under the same keyed digest as the SQLite store. It has no
 sandbox, dashboard-session, attachment, or billing tables, so it cannot back
 the full sandbox control plane or `create_app`. The audit `session_id` column
@@ -154,7 +154,7 @@ is a plain nullable value, not a reference.
 
 `HostedJobService` accepts any `JobRepository`. For HTTP, use
 `create_job_app(authority=..., repository=..., configuration=...)` from
-`job_app.py`, which serves only the job routes and health endpoints on either
+`jobs/app.py`, which serves only the job routes and health endpoints on either
 pair of stores; see
 [Deploying the jobs-only service](JOBS_SERVICE_DEPLOYMENT.md). It is built on
 `install_job_routes(app, None, configuration, authenticate,
@@ -164,7 +164,7 @@ repository=repository)`, which you can also call directly with your own
 
 Both authority stores also provide `ensure_organization` and `list_api_keys`
 (the `SeedableAuthorityStore` protocol), which the operator seeding helper in
-`job_seed.py` uses in place of an HTTP administration route.
+`jobs/seed.py` uses in place of an HTTP administration route.
 
 Migrations run when each store is constructed. Each store records applied
 versions in its own journal (`authority_schema_migrations` and
@@ -196,7 +196,7 @@ automatic provider choice, or default credential discovery is added.
 
 ```python
 from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.job_api import HostedJobConfiguration
+from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 
 
 def make_http_app(control_plane, configured_bindings, submission_versions,

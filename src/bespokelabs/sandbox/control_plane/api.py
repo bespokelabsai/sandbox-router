@@ -28,8 +28,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from bespokelabs.sandbox.control_plane.errors import AuthenticationError
-from bespokelabs.sandbox.control_plane.http_support import (
+from bespokelabs.sandbox.common.http import (
     add_security_headers,
     audit_outcome,
     bearer,
@@ -37,6 +36,7 @@ from bespokelabs.sandbox.control_plane.http_support import (
     job_route_action,
     path_job_mutation_action,
 )
+from bespokelabs.sandbox.control_plane.errors import AuthenticationError
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
@@ -47,7 +47,7 @@ from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import NetworkPolicy
 
 if TYPE_CHECKING:
-    from .job_api import HostedJobConfiguration
+    from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 
 _CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r", "\n")
 _CSV_NUMERIC_COLUMNS = frozenset(
@@ -391,7 +391,7 @@ def create_app(
         return principal
 
     if hosted_job_configuration is not None:
-        from .job_api import install_job_routes
+        from bespokelabs.sandbox.jobs.api import install_job_routes
 
         install_job_routes(
             app, control_plane.store, hosted_job_configuration, authenticate

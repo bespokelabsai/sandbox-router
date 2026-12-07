@@ -10,8 +10,9 @@ from __future__ import annotations
 from collections.abc import Iterable
 from typing import Protocol, runtime_checkable
 
-from .job_models import HostedJob, JobBinding, ObservationConfidence
-from .models import IssuedAPIKey, Principal
+from bespokelabs.sandbox.control_plane.models import IssuedAPIKey, Principal
+
+from .models import HostedJob, JobBinding, ObservationConfidence
 
 
 @runtime_checkable

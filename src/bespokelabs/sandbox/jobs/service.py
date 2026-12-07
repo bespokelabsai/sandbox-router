@@ -8,11 +8,16 @@ import uuid
 from dataclasses import asdict, replace
 from typing import Callable, Iterable
 
+from bespokelabs.sandbox.control_plane.errors import (
+    AuthorizationError,
+    ConflictError,
+    ControlPlaneError,
+)
+from bespokelabs.sandbox.control_plane.models import Principal
 from bespokelabs.sandbox.types import JobSpec, JobState
 
-from .errors import AuthorizationError, ConflictError, ControlPlaneError
-from .job_interfaces import JobRepository
-from .job_models import (
+from .interfaces import JobRepository
+from .models import (
     CancellationUnavailable,
     ConfiguredJobBinding,
     HostedJob,
@@ -26,7 +31,6 @@ from .job_models import (
     bounded_tail,
     bounded_task_summary,
 )
-from .models import Principal
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
 _SAFE_REASONS = {

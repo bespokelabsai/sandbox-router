@@ -18,8 +18,12 @@ from contextlib import contextmanager
 from dataclasses import asdict
 from typing import Any, Callable, Iterator
 
-from .errors import ConflictError, NotFoundError
-from .job_models import (
+from bespokelabs.sandbox.control_plane.errors import (
+    ConflictError,
+    NotFoundError,
+)
+
+from .models import (
     HostedJob,
     JobBinding,
     JobPhase,

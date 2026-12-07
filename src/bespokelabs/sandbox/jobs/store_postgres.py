@@ -12,15 +12,19 @@ import uuid
 from dataclasses import asdict
 from typing import Callable
 
-from .errors import ConflictError, NotFoundError
-from .job_models import HostedJob, JobBinding
-from .job_store import HostedJobRepositoryBase, canonical, check_column_names
-from .postgres_support import (
+from bespokelabs.sandbox.common.postgres import (
     ConnectionSource,
     apply_migrations,
     sql_module,
     transaction,
 )
+from bespokelabs.sandbox.control_plane.errors import (
+    ConflictError,
+    NotFoundError,
+)
+
+from .models import HostedJob, JobBinding
+from .store import HostedJobRepositoryBase, canonical, check_column_names
 
 _JOURNAL = "hosted_jobs_schema_migrations"
 
