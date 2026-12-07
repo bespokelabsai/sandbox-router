@@ -248,6 +248,7 @@ class ControlPlane:
             else ReapLimits()
         )
         self._orphan_first_seen: dict[tuple[str, str, str], datetime] = {}
+        self._orphan_first_seen_lock = threading.Lock()
         if idle_timeout_secs and idle_timeout_secs < _MIN_IDLE_TIMEOUT_SECS:
             raise ValueError(
                 "idle_timeout_secs must be 0 (disabled) or at least "
@@ -2370,11 +2371,12 @@ class ControlPlane:
                     continue
                 candidates: list[ReapCandidate] = []
                 observed_by_id: dict[str, str] = {}
-                seen_ids: set[str] = set()
-                for observation in observations:
-                    if not isinstance(observation, ProviderObservation):
+                for raw_observation in observations:
+                    observation = normalize_observation(
+                        raw_observation, now=now_utc
+                    )
+                    if observation is None:
                         continue
-                    seen_ids.add(observation.provider_resource_id)
                     obs_created = (
                         provider_timestamp(observation.created_at)
                         if isinstance(observation.created_at, str)
@@ -2391,12 +2393,17 @@ class ControlPlane:
                         observed_ts = provider_timestamp(
                             observation.observed_at
                         )
-                        if first_seen_key not in self._orphan_first_seen:
-                            if observed_ts is not None:
+                        with self._orphan_first_seen_lock:
+                            if (
+                                first_seen_key not in self._orphan_first_seen
+                                and observed_ts is not None
+                            ):
                                 self._orphan_first_seen[first_seen_key] = (
                                     observed_ts
                                 )
-                        created_at = self._orphan_first_seen.get(first_seen_key)
+                            created_at = self._orphan_first_seen.get(
+                                first_seen_key
+                            )
                     labels: dict[str, str] = {}
                     if observation.organization_id is not None:
                         labels["organization_id"] = observation.organization_id
@@ -2415,15 +2422,6 @@ class ControlPlane:
                         observed_by_id[observation.provider_resource_id] = (
                             observation.observed_at
                         )
-                stale_keys = [
-                    key
-                    for key in self._orphan_first_seen
-                    if key[0] == organization_id
-                    and key[1] == backend
-                    and key[2] not in seen_ids
-                ]
-                for key in stale_keys:
-                    self._orphan_first_seen.pop(key, None)
                 try:
                     known = self.store.known_provider_resource_ids(
                         organization_id, backend
@@ -2498,9 +2496,10 @@ class ControlPlane:
                     remaining_deletes -= 1
                     try:
                         terminator(resource_id)
-                        self._orphan_first_seen.pop(
-                            (organization_id, backend, resource_id), None
-                        )
+                        with self._orphan_first_seen_lock:
+                            self._orphan_first_seen.pop(
+                                (organization_id, backend, resource_id), None
+                            )
                     except Exception:
                         cleanup_status = "failed"
                     else:
