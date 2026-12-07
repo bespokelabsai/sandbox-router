@@ -521,6 +521,10 @@ accepted everywhere.
   `outbound_domain_allowlist`). `set_network()` uses Modal's experimental
   outbound policy API and supports `public` and `allowlist`, not `none`.
 - Docker and Tensorlake: `public` and `none` at creation.
+- Kubernetes: `public`, `none`, and `allowlist` with CIDRs, at creation, as a
+  per-pod NetworkPolicy. Domains are refused. Enforcement depends on the
+  cluster's network plugin; see the
+  [Kubernetes guide](BACKENDS.md#kubernetes-pods-on-your-own-cluster).
 - boxd: every mode, at creation and through `set_network()`, as an egress
   allow-list. HTTP and HTTPS are admitted by hostname and other traffic by
   address, so a CIDR does not open HTTPS to a bare IP in it. `none` admits
@@ -551,6 +555,10 @@ payload, and boxd `machines.create`; ignored by local, safehouse, and ray.
 with Sandbox("docker", backend_options={"hostname": "build-box"}) as sb:
     sb.execute_command("hostname")
 ```
+
+On Kubernetes the dict is not merged into the Pod: only the keys in the
+[Kubernetes guide](BACKENDS.md#kubernetes-pods-on-your-own-cluster) are
+accepted, and any other key is rejected.
 
 On Daytona, `env_vars` given here is merged over the `env_vars=` parameter
 rather than replacing it, and `create_timeout` (seconds) is consumed by the SDK
@@ -596,6 +604,7 @@ with Sandbox("docker") as sb:
 | `tensorlake` | Tensorlake SDK sandbox |
 | `docker` | docker SDK `Container` |
 | `ray` | Ray actor handle |
+| `kubernetes` | `kubernetes.client.CoreV1Api`; split `sb.provider_resource_id` (`<namespace>/<pod name>`) for its arguments |
 | `boxd` | The authenticated `boxd` client; pass `sb.provider_resource_id` as the machine id to `client.machines.*` |
 | `runpod`, `maritime`, `monty`, `local`, `safehouse` | Raises `FeatureNotSupportedError` (no provider object) |
 
@@ -647,6 +656,7 @@ destroying either affects the other.
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |
 | boxd | machine id (`machines.get`) | `machine_id`, workdir, env vars, org |
 | Maritime | sandbox id (`GET /v1/sandboxes/{id}`) | `sandbox_id`, workdir, env vars, command timeout |
+| Kubernetes | namespace and pod name (`read_namespaced_pod`) | `namespace`, `pod_name`, command timeout, `context` (when chosen) |
 | Local, Safehouse | host workdir | `workdir`, env overlay |
 | Ray | — (not supported) | raises `FeatureNotSupportedError` |
 
@@ -654,7 +664,7 @@ destroying either affects the other.
 
 `SandboxClient.list_sandboxes(labels)` returns the sandboxes that carry *all*
 of the given labels, on Daytona (resource labels), Modal (sandbox tags),
-and Maritime (sandbox metadata).
+Maritime (sandbox metadata), and Kubernetes (pod labels).
 Each `SandboxListing` has the provider id, the sandbox's own labels, the raw
 provider state, the creation time when the provider reports one (`None` on
 Modal), and a `session_state` to pass to `resume()`, for example to destroy a
@@ -669,7 +679,8 @@ for found in client.list_sandboxes({"team": "research", "run": "42"}):
 At least one non-empty label is required, so an unfiltered listing is
 refused. A provider failure raises; a partial list is never returned. Daytona
 lists sandboxes in any state (a stopped one's session can be destroyed, not run
-in, until it is started); Modal lists running ones only. On a Modal SDK that
+in, until it is started); Kubernetes lists sandbox pods in any phase; Modal
+lists running ones only. On a Modal SDK that
 cannot read tags back, `labels` is only the matched filter and
 `labels_complete` is `False`. Other backends raise `FeatureNotSupportedError`.
 

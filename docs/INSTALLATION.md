@@ -59,6 +59,7 @@ pip install 'bespokelabs-sandbox[novita]'      # Novita Code Interpreter
 pip install 'bespokelabs-sandbox[ray]'
 pip install 'bespokelabs-sandbox[boxd]'
 pip install 'bespokelabs-sandbox[gcp-batch]'   # detached jobs on Google Cloud Batch
+pip install 'bespokelabs-sandbox[kubernetes]'  # pods on your own Kubernetes cluster
 pip install 'bespokelabs-sandbox[all]'
 ```
 

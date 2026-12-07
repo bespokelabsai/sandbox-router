@@ -12,6 +12,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Maritime: cloud microVMs](#maritime-cloud-microvms)
 - [Monty: local Python execution](#monty-local-python-execution)
 - [Novita: Code Interpreter](#novita-code-interpreter)
+- [Kubernetes: pods on your own cluster](#kubernetes-pods-on-your-own-cluster)
 - [Feature Support Matrix](#feature-support-matrix)
 - [Environment Variables](#environment-variables)
 
@@ -43,6 +44,7 @@ the runtime requirements listed below.
 | [boxd](https://boxd.sh) | `[boxd]` | `BOXD_API_KEY` |
 | [Maritime](https://maritime.sh) | _(none)_ | `MARITIME_API_KEY` |
 | [Google Cloud Batch](https://cloud.google.com/batch) (jobs only) | `[gcp-batch]` | Application Default Credentials |
+| [Kubernetes](https://kubernetes.io) (your own cluster) | `[kubernetes]` | kubeconfig, or the pod's service account in-cluster |
 
 You only need to install the backend you use. The others are lazily imported.
 
@@ -334,6 +336,129 @@ See [Detached jobs](SDK_REFERENCE.md#detached-jobs-google-cloud-batch) for
 every key and its validation, and [Hosted jobs](HOSTED_JOBS.md) for which of
 them a remote caller of the hosted API may send.
 
+## Kubernetes: pods on your own cluster
+
+`Sandbox("kubernetes")` runs each sandbox as one single-container Pod on a
+cluster you operate. Install `bespokelabs-sandbox[kubernetes]` (the official
+`kubernetes` Python client, 26.1.0 or newer).
+
+```python
+from bespokelabs.sandbox import NetworkPolicy, Sandbox
+
+with Sandbox(
+    "kubernetes",
+    image="python:3.12-slim",
+    cpu=2,
+    memory_mb=4096,
+    timeout_secs=3600,
+    network=NetworkPolicy(mode="none"),
+    backend_options={
+        "namespace": "sandboxes",
+        "labels": {"team": "research"},
+        "runtime_class": "gvisor",
+    },
+) as sb:
+    print(sb.execute_command("python -V").stdout)
+```
+
+**Credentials.** Inside a pod the client uses that pod's service account.
+Anywhere else it reads your kubeconfig (`KUBECONFIG`, else `~/.kube/config`)
+and its current context. `backend_options["context"]` or `KUBERNETES_CONTEXT`
+picks another context, and always uses the kubeconfig. The namespace is
+`backend_options["namespace"]`, else `KUBERNETES_NAMESPACE`, else the
+namespace of the pod or of the kubeconfig context, else `default`.
+
+**How `Sandbox(...)` arguments map onto the Pod.**
+
+| Argument | Pod |
+|---|---|
+| `image` | Container image (default `python:3.12-slim`) |
+| `cpu`, `memory_mb`, `disk_mb` | `cpu`, `memory` and `ephemeral-storage`, as requests equal to limits |
+| `gpu` | A whole number of GPUs, e.g. `gpu="1"`, as an `nvidia.com/gpu` limit. Pick a GPU model with `node_selector` |
+| `env_vars` | Container environment |
+| `workdir` | Container working directory; commands start there |
+| `timeout_secs` | Per-command timeout. When you pass it explicitly it is also the pod's `activeDeadlineSeconds`: Kubernetes kills the pod that long after it starts. A preset or default timeout never caps the pod's lifetime |
+| `network` | See below |
+
+**`backend_options`.** An unknown key is rejected.
+
+| Key | Effect |
+|---|---|
+| `context`, `namespace` | Which cluster and namespace (see above) |
+| `labels` | Pod labels, which `list_sandboxes(labels)` matches. Characters a label cannot hold become `-`, and names and values are cut to 63 characters; listing applies the same mapping |
+| `annotations` | Pod annotations |
+| `command` | Container command in place of the idle keep-alive (`tail -f /dev/null`): an argv list, or a shell string run with `sh -c`. The sandbox is usable only while it keeps running |
+| `service_account` | Service account the pod runs as |
+| `automount_service_account_token` | Mount that account's API token into the pod. Default `False`: sandboxed code gets no cluster credentials |
+| `node_selector`, `tolerations` | Scheduling, in the Pod spec's own shapes |
+| `runtime_class` | `runtimeClassName`, e.g. a sandboxed runtime such as gVisor or Kata Containers |
+| `image_pull_secrets`, `image_pull_policy` | Names of pull Secrets; `Always`, `IfNotPresent` or `Never` |
+| `privileged` | Run the container privileged. Default `False` |
+| `gpu_resource` | Extended resource that `gpu` counts, instead of `nvidia.com/gpu` |
+| `create_timeout` | Seconds to wait for the pod to run (default 300) |
+
+`host_network` raises `FeatureNotSupportedError`: sandboxes never share the
+node's network namespace. Pods also get `enableServiceLinks: false`, so the
+namespace's Service addresses are not injected into the environment.
+
+**Creation failures.** A pod whose image cannot be pulled, or whose container
+cannot be created or exits at once, fails the create with the reason
+Kubernetes reports (for example `ImagePullBackOff: ...`). A pod that cannot be
+scheduled is given until `create_timeout`, since an autoscaler may still add a
+node; the timeout error then carries the scheduler's message and the pod's
+latest warning events. Either way the pod (and its NetworkPolicy) is deleted
+before the error is raised. The error's `context["cleanup"]` is `deleted`, or
+says why the delete failed, in which case `outcome` is `unknown`.
+
+**Commands and files.** `execute_command` and `execute_code` use the exec API
+and return the command's stdout, stderr and exit code. A shell string runs
+under `bash` when the image has it, else `sh`. A command still running after
+`timeout_secs` returns exit code 124; Kubernetes does not promise to stop a
+process whose exec connection closed, so it may keep running in the pod. File
+reads and writes stream a tar archive over exec, so they are binary-safe and
+need `tar`, `sh` and `head` in the image (BusyBox versions work).
+
+**Network.** `network=NetworkPolicy(mode="none")` creates a Kubernetes
+NetworkPolicy that selects only that pod and allows no egress; it is created
+before the pod and deleted after the pod is gone. `mode="allowlist"` with
+`cidrs` allows egress to those CIDRs only, so DNS lookups fail too unless a
+CIDR covers the cluster's DNS service; `domains` raise `FeatureNotSupportedError`, because a
+NetworkPolicy cannot name domains. `public` creates no policy. **Enforcement
+depends on the cluster's network plugin:** a cluster whose CNI does not
+implement NetworkPolicy accepts the object and enforces nothing. Check yours
+before relying on it. `set_network()` is not supported.
+
+**Ports.** `expose_port(port)` returns `http://<pod IP>:<port>`. It is
+reachable from inside the cluster network only, is not authenticated, and no
+Service, Ingress or load balancer is created. From outside the cluster use
+your own Service or `kubectl port-forward`.
+
+**Resume and listing.** Session state is the namespace and pod name (plus the
+kubeconfig context, when one was chosen). `resume` raises
+`SandboxNotFoundError` when the pod is gone. A pod that exists but no longer
+runs (it failed or passed its deadline) still resumes, so that it can be
+destroyed; commands on it raise with the pod's phase and reason.
+`list_sandboxes(labels)` lists this backend's sandbox pods in any phase, in
+the namespace and context the environment selects. A pod that reached its
+deadline stays in the cluster as `Failed` until it is destroyed.
+
+`sb.native` is the `kubernetes.client.CoreV1Api` in use; split
+`sb.provider_resource_id` (`<namespace>/<pod name>`) for the arguments its
+calls take.
+
+**RBAC.** The identity that creates sandboxes needs, in the sandbox namespace:
+
+| Resource | Verbs | Used for |
+|---|---|---|
+| `pods` | `create`, `get`, `delete` | Lifecycle, status, `expose_port` |
+| `pods` | `list` | `list_sandboxes` only |
+| `pods/exec` | `create`, `get` | Commands and file transfer (`get` for the websocket upgrade) |
+| `events` | `list` | Optional: adds warning events to a create-timeout error |
+| `networkpolicies` (`networking.k8s.io`) | `create`, `delete` | Only for `network` modes `none` and `allowlist` |
+
+**Not supported.** Snapshots, `set_network()`, domain allow-lists, building
+from a Dockerfile, and detached jobs.
+
 ## Feature Support Matrix
 
 This table describes the adapters in this repository, not every feature offered
@@ -344,28 +469,28 @@ Monty's Python-only capability set is described [above](#monty-local-python-exec
 Novita's reattachment limitations are covered in the
 [Novita section](#novita-code-interpreter).
 
-| Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | boxd | Maritime |
-|---|---|---|---|---|---|---|---|---|---|---|---| --- |
-| `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter | Interpreter |
-| `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell | Shell |
-| `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | File API |
-| `read_file` | Native | Native | `get_archive` | Native | Native SDK | via `cat` | Native SDK | via SSH | Native SDK | Binary SDK | Native SDK | Binary file API |
-| `write_file` | Native | Native | `put_archive` | Native | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | Binary file API |
-| `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
-| `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file |
-| `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) |
-| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected |
-| `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token |
-| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk |
-| `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes |
-| `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) |
-| `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata |
-| `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No |
-| `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes |
-| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM |
-| `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No |
-| `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No |
-| Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key |
+| Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | boxd | Maritime | Kubernetes |
+|---|---|---|---|---|---|---|---|---|---|---|---| --- |---|
+| `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter | Interpreter | Interpreter |
+| `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell | Shell | Shell |
+| `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | File API | `find` / `ls` |
+| `read_file` | Native | Native | `get_archive` | Native | Native SDK | via `cat` | Native SDK | via SSH | Native SDK | Binary SDK | Native SDK | Binary file API | tar over exec |
+| `write_file` | Native | Native | `put_archive` | Native | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | Binary file API | tar over exec |
+| `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
+| `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
+| `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) | No |
+| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected |
+| `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
+| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
+| `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes | Yes (NetworkPolicy) |
+| `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) | public, none, allowlist (CIDRs only) |
+| `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata | Labels |
+| `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No |
+| `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes | No |
+| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM | Container (or your `runtime_class`) |
+| `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No | `CoreV1Api` client |
+| `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | Yes (count) |
+| Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key | Cluster access |
 
 Daytona applies CPU/RAM/disk overrides when creating from `image`; the snapshot
 creation path uses the snapshot's resources. RunPod CPU/RAM values are minimums
@@ -429,6 +554,10 @@ export NOVITA_API_KEY=your_key
 # boxd
 export BOXD_API_KEY=your_key
 export BOXD_ORG=your_org      # optional; picks the org for a BOXD_TOKEN session
+
+# Kubernetes — kubeconfig, or the pod's service account when run in-cluster
+export KUBERNETES_CONTEXT=my-context      # optional; default is the current context
+export KUBERNETES_NAMESPACE=sandboxes     # optional
 
 # Google Cloud Batch (jobs) — Application Default Credentials
 gcloud auth application-default login
