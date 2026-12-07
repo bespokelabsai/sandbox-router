@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import posixpath
 import sqlite3
 import threading
 import time
@@ -37,6 +38,7 @@ from bespokelabs.sandbox.control_plane.attachments import (
 from bespokelabs.sandbox.control_plane.errors import (
     AuthorizationError,
     ConflictError,
+    FileTooLargeError,
     normalize_provider_error,
     provider_error_payload,
 )
@@ -60,11 +62,13 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
     STALE_SECONDS,
     ResourceMonitor,
 )
+from bespokelabs.sandbox.control_plane.security import redact_payload
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
+    SandboxError,
 )
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
@@ -92,6 +96,14 @@ _SANDBOX_CONFIG_FIELDS = {
     "git_repo",
     "git_ref",
 }
+
+# Backends whose exposed-port request header is the service's own provider API
+# key. Returning it would hand the caller the whole provider account.
+_PROVIDER_KEY_PORT_BACKENDS = frozenset({"tensorlake"})
+# Header names that carry an account credential rather than a per-port token.
+_ACCOUNT_CREDENTIAL_HEADERS = frozenset(
+    {"authorization", "proxy-authorization", "cookie", "x-api-key"}
+)
 
 # An idle timeout must comfortably exceed the in-flight heartbeat, so another
 # service instance always sees a running operation as recent activity.
@@ -1000,6 +1012,210 @@ class ControlPlane:
                     raise
                 raise provider_error from exc
 
+    def _call_runtime(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        scope: str,
+        op: str,
+        method: str,
+        args: tuple = (),
+    ) -> Any:
+        """Run one session operation on a running sandbox, metered as use.
+
+        The call counts as sandbox activity for its whole duration and records
+        its runtime like an execution. A backend without *method* reports the
+        operation as unsupported.
+        """
+        self.require(principal, scope)
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        if (
+            op == "expose_port"
+            and record.backend in _PROVIDER_KEY_PORT_BACKENDS
+        ):
+            raise FeatureNotSupportedError(
+                "This backend authenticates exposed ports with the service's "
+                "provider credential, which is never returned to a caller.",
+                backend=record.backend,
+                op=op,
+            )
+        with self._sandbox_activity(sandbox_id):
+            with self._lifecycle_lock(sandbox_id):
+                runtime = self._resolve_runtime(
+                    principal, sandbox_id, scope=scope
+                )
+            started = time.monotonic()
+            try:
+                call = getattr(runtime, method, None)
+                if call is None:
+                    raise FeatureNotSupportedError(
+                        f"Backend does not support {op}",
+                        backend=record.backend,
+                        op=op,
+                    )
+                return call(*args)
+            except Exception as exc:
+                provider_error = normalize_provider_error(
+                    exc, backend=record.backend, op=op
+                )
+                if provider_error is exc:
+                    raise
+                raise provider_error from exc
+            finally:
+                self._record_usage(
+                    principal,
+                    record,
+                    runtime,
+                    None,
+                    f"op_{uuid.uuid4().hex}",
+                    time.monotonic() - started,
+                )
+
+    def list_files(
+        self, principal: Principal, sandbox_id: str, path: str = "/"
+    ) -> list[dict]:
+        files = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="list_files",
+            method="list_files",
+            args=(path,),
+        )
+        return [asdict(item) for item in files]
+
+    def _listed_file_size(
+        self, principal: Principal, sandbox_id: str, path: str
+    ) -> int | None:
+        """Return the size the backend lists for a file, when it lists one."""
+        try:
+            entries = self.list_files(
+                principal, sandbox_id, posixpath.dirname(path) or "."
+            )
+        except SandboxError:
+            return None
+        name = posixpath.basename(path)
+        for entry in entries:
+            if (
+                not entry["is_dir"]
+                and posixpath.basename(entry["path"]) == name
+                and isinstance(entry["size"], int)
+            ):
+                return entry["size"]
+        return None
+
+    def read_file(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        path: str,
+        *,
+        max_bytes: int | None = None,
+    ) -> bytes:
+        """Read a whole file, refusing one larger than *max_bytes*.
+
+        Sessions return a file in one piece, so the size is checked from a
+        directory listing first and the file is not fetched when the backend
+        reports it as too large. A backend that lists no size is only caught
+        after the read.
+        """
+        if max_bytes is not None:
+            size = self._listed_file_size(principal, sandbox_id, path)
+            if size is not None and size > max_bytes:
+                raise FileTooLargeError(path)
+        content = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="read_file",
+            method="read_file",
+            args=(path,),
+        )
+        content = content if isinstance(content, bytes) else content.encode()
+        if max_bytes is not None and len(content) > max_bytes:
+            raise FileTooLargeError(path)
+        return content
+
+    def write_file(
+        self, principal: Principal, sandbox_id: str, path: str, content: bytes
+    ) -> None:
+        self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="write_file",
+            method="write_file",
+            args=(path, content),
+        )
+
+    def snapshot_sandbox(
+        self, principal: Principal, sandbox_id: str, kind: str | None = None
+    ) -> dict:
+        """Save the sandbox's state and return the provider's snapshot info."""
+        snapshot = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:snapshot",
+            op="snapshot",
+            method="snapshot",
+            args=() if kind is None else (kind,),
+        )
+        result = asdict(snapshot)
+        result["details"] = redact_payload(result.get("details") or {})
+        return result
+
+    def suspend_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="suspend",
+            method="suspend",
+        )
+        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+
+    def wake_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="wake",
+            method="wake",
+        )
+        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+
+    def expose_port(
+        self, principal: Principal, sandbox_id: str, port: int
+    ) -> dict:
+        """Return a URL for *port* and the per-port headers it needs."""
+        exposed = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:network",
+            op="expose_port",
+            method="expose_port",
+            args=(port,),
+        )
+        headers = dict(exposed.headers or {})
+        if any(name.lower() in _ACCOUNT_CREDENTIAL_HEADERS for name in headers):
+            backend = self.store.get_sandbox(
+                principal.organization_id, sandbox_id
+            ).backend
+            raise FeatureNotSupportedError(
+                "This backend authenticates exposed ports with an account "
+                "credential, which is never returned to a caller.",
+                backend=backend,
+                op="expose_port",
+            )
+        return {"port": exposed.port, "url": exposed.url, "headers": headers}
+
     def destroy_sandbox(
         self,
         principal: Principal,
@@ -1863,7 +2079,7 @@ class ControlPlane:
         principal: Principal,
         record: SandboxRecord,
         runtime: SandboxRuntime,
-        execution_id: str,
+        execution_id: str | None,
         request_id: str,
         elapsed: float,
     ) -> dict[str, str]:
