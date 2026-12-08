@@ -44,6 +44,69 @@ this lane does not require external services or deploy anything.
 Ruff and Pyink check the full repository using `pyproject.toml`; formatting
 failures are errors, not exclusions or automatic rewrites.
 
+## Package Boundaries & Module Layout
+
+The repository separates the lean client SDK from the self-hosted server
+runtime while keeping shared primitives strictly layered:
+
+- **Package split:**
+  - `pyproject.toml` (`bespokelabs-sandbox`, Python 3.10+): lean SDK whose only
+    core dependency is `pydantic>=2.0`, with provider SDKs, `server`, and
+    `postgres` behind optional extras.
+  - `packages/server/pyproject.toml` (`bespokelabs-sandbox-server`, Python
+    3.11+): self-hosted control plane and hosted-jobs service depending on
+    `bespokelabs-sandbox`, `fastapi`, `uvicorn`, `psycopg`, and `psycopg-pool`,
+    and exposing `bespokelabs-sandbox-api` and `bespokelabs-sandbox-jobs-seed`.
+- **Shared authority layer (`src/bespokelabs/sandbox/authority/`):**
+  - Owns `Principal`, `IssuedAPIKey`, `api_key_digest`, `AuthorityStore`,
+    `SeedableAuthorityStore`, and shared error types (`ControlPlaneError`,
+    `AuthenticationError`, `AuthorizationError`, `ConflictError`,
+    `NotFoundError`, `PolicyDeniedError`, `FileTooLargeError`,
+    `provider_error_payload`).
+  - Both `control_plane/` and `jobs/` depend on `authority/` rather than
+    importing each other's internals.
+- **High-availability coordination (`src/bespokelabs/sandbox/common/coordination.py`):**
+  - Provides the `LeaseCoordinator` protocol with strictly monotonic
+    `fencing_token` leases and three backends: `LocalLeaseCoordinator`,
+    `SQLiteLeaseCoordinator`, and `PostgresLeaseCoordinator`.
+- **Control plane (`src/bespokelabs/sandbox/control_plane/`):**
+  - `router.py`: multi-cloud placement (`BackendRouter`, `PlacementRequest`,
+    `BackendCandidate`, `PlacementDecision`) and safe failover
+    (`is_retryable_placement_error`).
+  - `provider_ops.py`: concrete lazy-imported health-check, reconciliation, and
+    out-of-process terminator adapters (`build_provider_ops`,
+    `ProviderOpsBundle`, and reconcilers for Kubernetes, Modal, Daytona, E2B,
+    and Tensorlake).
+  - `provenance.py`: compact label-safe HMAC-SHA256 provenance tags
+    (`derive_provenance_key`, `sign_provenance`, `verify_provenance`) over
+    `(organization_id, backend, sandbox_id, incarnation_id)`.
+  - `reconciliation.py`: conservative provider observation normalization and
+    direct lookup (`ProviderObservation`, `ProviderReconciler`,
+    `ProviderResourceLookup`, `normalize_observation`, `lookup_resource`).
+  - `reaper.py`: fail-closed leak planning and execution (`plan_reap`,
+    `execute_reap_plan`, `LivenessReport`, `ReapLimits`).
+- **Hosted jobs (`src/bespokelabs/sandbox/jobs/`):**
+  - `adapters/gcp_batch.py` (`GcpBatchHostedAdapter`) and
+    `adapters/kubernetes.py` (`KubernetesHostedJobAdapter`) implement
+    `HostedJobAdapter` over the generalized `JobBinding` model.
+
+### Boundary & Parity Tests
+
+Changes touching package metadata, authority imports, or persistence must keep
+these guard tests green:
+
+- `tests/test_authority_boundary.py`: AST checks enforcing that `authority/`
+  and `jobs/` maintain clean import boundaries without coupling to
+  `control_plane/` internals.
+- `tests/test_package_split.py`: verifies `pyproject.toml` and
+  `packages/server/pyproject.toml` version alignment, dependency separation,
+  and console scripts.
+- `tests/test_sandbox_record_store.py` (and
+  `tests/test_sandbox_record_store_postgres.py` when PostgreSQL is configured):
+  verifies SQLite and PostgreSQL parity for sandbox lifecycle records,
+  `provider_uid` / `desired_state` / `observed_state` / `incarnation_id`, and
+  transactional state transitions.
+
 ## Stable Core API
 
 Keep the current `Sandbox` primitive stable. Existing users such as Curator

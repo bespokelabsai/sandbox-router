@@ -205,3 +205,29 @@ report is kept (`age_unknown`).
 - It does not record anything in the control-plane store or affect billing.
   Deleting a tracked sandbox this way still needs reconciliation to observe
   its absence.
+
+## Orphan quarantine, `provider_ops`, and HA coordination
+
+Use `reaper.py` alongside the control plane's operational primitives rather than
+replacing them:
+
+- **Orphan quarantine vs fenced reaping:** Control-plane reconciliation verifies
+  HMAC-SHA256 signed provenance (`bespokelabs.sandbox.control_plane.provenance`)
+  on unrecognized resources. Any resource with missing, incomplete, or invalid
+  provenance is placed in **orphan quarantine**
+  (`GET /v1/reconciliation/quarantine`, resolved via
+  `POST /v1/reconciliation/quarantine/{quarantine_id}/resolve`) rather than
+  auto-deleted. Use `plan_reap` / `execute_reap_plan` for explicit, fail-closed
+  cleanup jobs (such as stale Modal apps or out-of-band leaked resources) where
+  your caller supplies ownership proofs (`required_labels` or `is_owned`) and a
+  trusted `LivenessReport`.
+- **Concrete provider adapters:** For Kubernetes, Modal, Daytona, E2B, and
+  Tensorlake, `build_provider_ops(...)` in
+  `bespokelabs.sandbox.control_plane.provider_ops` supplies concrete
+  reconcilers and out-of-process terminators whose observations and delete
+  callables can feed your operational workflows.
+- **HA lease fencing:** When running scheduled reap loops across multiple
+  replicas, acquire a fenced lease from
+  `bespokelabs.sandbox.common.coordination` (`PostgresLeaseCoordinator`,
+  `SQLiteLeaseCoordinator`, or `LocalLeaseCoordinator`) and renew with its
+  monotonic `fencing_token` so only one replica plans and deletes at a time.

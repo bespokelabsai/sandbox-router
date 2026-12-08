@@ -31,9 +31,10 @@ Use this guide to deploy the self-hosted service and run a sandbox through its A
 | Start here | [Local quickstart](../README.md#quickstart) | [Server setup](#hosted-control-plane) |
 
 The direct SDK works independently of the server; its runs are not automatically
-uploaded to the dashboard. Both paths use explicit backend selection. You can
-change providers through the same interface, subject to their supported features;
-automatic failover and cheapest-provider routing are not implemented.
+uploaded to the dashboard. The direct SDK uses explicit backend selection, while
+the control plane supports both explicit backends and service-side multi-cloud
+placement with safe failover (`backend="auto"` and `placement` constraints in
+`POST /v1/sandboxes`).
 
 ## Visibility and control, across providers
 
@@ -82,13 +83,15 @@ to your own metrics tooling when you want execution telemetry in an existing sta
 | Cost attribution | Organization and sandbox compute metering, plus token/cost records from hosted agent runs |
 | Control over provisioning | Scoped keys, concurrency and compute-spend checks, provider/GPU allowlists, and lifetime limits |
 | An operational trail | Creation attempts, executions, errors, cleanup state, alerts, audit events, and CSV exports |
-| Flexibility across providers | Common execution and file APIs, with explicit backend selection and provider-specific options |
+| Flexibility across providers | Common execution and file APIs, explicit backend selection or service-side `backend="auto"` placement & failover |
 
 The control plane is a service **you operate**. Live resource metrics require a
 compatible image; model usage is captured through hosted `run_agent` calls.
-Provider reconciliation and cleanup after a server restart require
-deployment-supplied adapters. Compute budget checks apply at creation and do not
-include model spend. See the [setup and operating details](#hosted-control-plane).
+Concrete health-check, reconciliation, and out-of-process termination adapters
+ship in `bespokelabs.sandbox.control_plane.provider_ops` (`build_provider_ops`)
+for Kubernetes, Modal, Daytona, E2B, and Tensorlake. Compute budget checks apply
+at creation and do not include model spend. See the
+[setup and operating details](#hosted-control-plane).
 
 ## Hosted control plane
 
@@ -151,41 +154,52 @@ export E2B_API_KEY='your-e2b-api-key'
 bespokelabs-sandbox-api
 ```
 
-Verify that it is running:
+Verify that it is running and ready:
 
 ```bash
 curl http://127.0.0.1:8000/healthz
 # {"status":"ok"}
+
+curl http://127.0.0.1:8000/readyz
+# {"status":"ready"}
 ```
 
-`BESPOKE_API_KEY_PEPPER` and `BESPOKE_CONTROL_PLANE_DB` are persistent server
-identity. Keep both values unchanged across restarts. Changing the pepper or
-pointing at another database makes previously issued product keys invalid.
-The backend allowlist is also read at startup, so restart the server after
-changing `BESPOKE_ALLOWED_BACKENDS`. If omitted, all registered backends are
-allowed; set an explicit list for your deployment. `HOST` and `PORT` default to
-`127.0.0.1` and `8000`. The CLI serves HTTP; terminate HTTPS at a reverse proxy
-for the secure dashboard cookie.
+`/healthz` confirms the HTTP process is up; `/readyz` probes database readiness
+and returns `503 {"status":"unavailable"}` if the store is unreachable or times
+out.
+
+`BESPOKE_API_KEY_PEPPER`, `BESPOKE_CONTROL_PLANE_ADMIN_TOKEN`, and
+`BESPOKE_ALLOWED_BACKENDS` are required at startup. `BESPOKE_ALLOWED_BACKENDS`
+fails closed: if unset or empty, `bespokelabs-sandbox-api` exits instead of
+enabling all backends. Keep `BESPOKE_API_KEY_PEPPER` and
+`BESPOKE_CONTROL_PLANE_DB` (or `BESPOKE_CONTROL_PLANE_DATABASE_URL` for
+PostgreSQL) unchanged across restarts; changing the pepper invalidates existing
+product keys and sessions. Restart the server after changing
+`BESPOKE_ALLOWED_BACKENDS`. Set `BESPOKE_DESTROY_ON_CLOSE=0` if you do not want
+graceful shutdown to destroy attached sandboxes (enabled by default, `"1"`).
+`HOST` and `PORT` default to `127.0.0.1` and `8000`. The CLI serves HTTP;
+terminate HTTPS at a reverse proxy for the secure dashboard cookie.
 
 <details>
 <summary>Provider configuration, health checks, and restart recovery</summary>
 
 Provider configuration is server-owned. The control plane reads the standard
-Daytona, E2B, Modal, Runpod, Tensorlake, and boxd credential variables into memory;
-it never returns their names or values through the product API. Scoped
-provider-health responses expose only the backend, configured state, health
-state, check time, and a fixed safe message. A configured provider remains
-`unchecked` unless a deployment-supplied health checker actually runs; only a
-successful check is reported as `healthy`.
+Daytona, E2B, Modal, Runpod, Tensorlake, boxd, and Maritime credential variables
+into memory; it never returns their names or values through the product API.
+Scoped provider-health responses expose only the backend, configured state,
+health state, check time, and a fixed safe message. A configured provider
+remains `unchecked` until a health checker actually runs; only a successful
+check is reported as `healthy`.
 
 The stock `bespokelabs-sandbox-api` CLI wires provider settings for safe
-configuration visibility only. It does **not** construct provider health
-checkers, reconcilers, or out-of-process terminators. Consequently, stock-CLI
-provider health remains `unchecked`, reconciliation is unavailable, and a
-restarted process cannot reclaim a real cloud resource whose in-memory runtime
-was lost. A production deployment requiring those capabilities must instantiate
-`ControlPlane` in deployment code and inject provider-specific health-check,
-reconciler, and terminator adapters after testing them against that provider.
+configuration visibility and derives the signed-provenance key from
+`BESPOKE_API_KEY_PEPPER` (`derive_provenance_key`), but it does **not** attach
+live cloud health checkers, reconcilers, or out-of-process terminators
+automatically. Deployments that need verified health, restart recovery, and
+reconciliation should wire `build_provider_ops(...)` from
+`bespokelabs.sandbox.control_plane.provider_ops` (which ships concrete adapters
+for Kubernetes, Modal, Daytona, E2B, and Tensorlake) into `ControlPlane(...)`
+after testing them against staging.
 
 </details>
 
@@ -312,10 +326,19 @@ Cost amounts and durations arrive as decimal strings; `group_by` accepts
 Provider failures expose a stable error contract in both HTTP responses and
 `RemoteSandboxError`: `code`, `backend`, `op`, `retryable`, `outcome`, and a
 small, redacted `context`. Sandbox responses include `attempt_count`,
-`latest_error`, `retry_status`, `cleanup_status`, and `provider_resource_id`.
-An ambiguous create has `outcome="unknown"` and
+`latest_error`, `retry_status`, `cleanup_status`, `provider_resource_id`,
+`provider_uid`, `desired_state`, `observed_state`, `incarnation_id`, and
+`resource_hold`. An ambiguous create has `outcome="unknown"` and
 `retry_status="blocked_cleanup_unknown"`; do not issue a new provider create
 until the possible orphan has been reconciled manually.
+
+For multi-cloud routing, send `backend="auto"` (or omit `backend`) to
+`POST /v1/sandboxes` with optional `placement` preferences (`strategy`,
+`preferred_backends`, `excluded_backends`, capability flags, GPU/network
+requirements). The service selects an eligible healthy backend within both the
+server and organization allowlists and fails over only on proven non-mutating
+transient/capacity errors; see
+[Multi-cloud placement and failover](CONTROL_PLANE_API.md#multi-cloud-placement-and-failover).
 
 Sandbox records also expose requested, provisioning, running, stopping,
 terminated, failed, and last-provider-observation timestamps. Lifecycle cost
@@ -324,11 +347,14 @@ accrues across the whole provider-billable window, including failed setup and
 cleanup. `GET /v1/reconciliation` returns tenant-scoped health; an operator can
 run a configured provider reconciler with
 `POST /v1/reconciliation/{backend}` when the deployment injected that backend's
-reconciler. Provider-reported cost replaces the
-estimate through an idempotent delta ledger, so repeated observations do not
-double-count spend. Billable-time deltas are split at UTC day boundaries, so
-refreshes and later provider-cost adjustments do not move historical usage
-between reporting days.
+reconciler. Unrecognized or unverified provider resources are placed in orphan
+quarantine rather than auto-deleted; operators inspect them via
+`GET /v1/reconciliation/quarantine` and resolve them with explicit evidence via
+`POST /v1/reconciliation/quarantine/{quarantine_id}/resolve`. Provider-reported
+cost replaces the estimate through an idempotent delta ledger, so repeated
+observations do not double-count spend. Billable-time deltas are split at UTC
+day boundaries, so refreshes and later provider-cost adjustments do not move
+historical usage between reporting days.
 
 Sandbox responses also include the creating API-key ID/name and a numeric
 `version`. `GET /v1/sandboxes/{id}/detail` returns the tenant-scoped creation

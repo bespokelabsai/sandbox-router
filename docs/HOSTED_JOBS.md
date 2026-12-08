@@ -14,11 +14,19 @@ For the opt-in, provider-free `RemoteJobClient` over these existing HTTP routes,
 see [Remote hosted-job SDK](REMOTE_JOBS.md). It leaves native job methods and
 existing remote sandbox clients unchanged and does not deploy or activate a host.
 
-The supplied adapter supports Google Cloud Batch through the public
-`GcpBatchClient` submission/status methods and explicitly supplied public
-Google SDK clients for CancelJob and bounded Cloud Logging reads. This is not
-a claim that every sandbox provider supports native jobs, nor a claim of
-exactly-once execution.
+Two hosted job adapters are supplied:
+
+- **Google Cloud Batch** (`bespokelabs.sandbox.jobs.adapters.gcp_batch.GcpBatchHostedAdapter`)
+  through the public `GcpBatchClient` submission/status methods and explicitly
+  supplied public Google SDK clients for CancelJob and bounded Cloud Logging
+  reads.
+- **Kubernetes `batch/v1` Jobs**
+  (`bespokelabs.sandbox.jobs.adapters.kubernetes.KubernetesHostedJobAdapter`)
+  through an explicitly supplied lazy `SandboxJobBackend` client factory bound
+  to a namespace (and optional cluster/context).
+
+This is not a claim that every sandbox provider supports native jobs, nor a
+claim of exactly-once execution.
 
 ## Configuration boundary
 
@@ -38,17 +46,19 @@ changing the HMAC function silently would break that property.
 
 `ConfiguredJobBinding` is server-only configuration. It contains:
 
-- An immutable `JobBinding(id, version, backend, account, project, region)`.
+- An immutable `JobBinding(id, version, backend, account, project=None, region=None, cluster=None, namespace=None, target=None)`.
+  Cloud Batch bindings use `project` and `region`; Kubernetes bindings use
+  `namespace` (and optional `cluster`); other adapters may also use `target`.
 - An explicit organization allowlist.
 - A lazy adapter factory that closes over server-managed credentials.
 
 The binding's account is a non-secret identity, **not** a token or credential
 file. Never repoint an existing binding version to another account, project,
-region, or credential principal. Retain old versions while their jobs need
-observation or cancellation. The factory must authenticate as the configured
-account; the Batch job status does not prove which credential principal made
-an RPC. A task's runtime service account is not the orchestration credential
-binding.
+region, cluster, namespace, target, or credential principal. Retain old versions
+while their jobs need observation or cancellation. The factory must authenticate
+as the configured account; provider job status does not prove which credential
+principal made an RPC. A task's runtime service account is not the orchestration
+credential binding.
 
 Adapter factories, pure `validate(spec, binding)`, and resource-name reservation
 must not perform network I/O or construct provider clients. Provider SDK imports
@@ -101,6 +111,55 @@ def make_hosted_jobs(connection_factory, hmac_function, binding,
     )
     return HostedJobService(repository, [configured])
 ```
+
+### Kubernetes hosted jobs (`KubernetesHostedJobAdapter`)
+
+`bespokelabs.sandbox.jobs.adapters.kubernetes.KubernetesHostedJobAdapter`
+implements `HostedJobAdapter` for Kubernetes `batch/v1` Jobs using a
+generalized `JobBinding` with `backend="kubernetes"`, a validated
+`namespace`, and an optional `cluster` identifier:
+
+```python
+from bespokelabs.sandbox.jobs.adapters.kubernetes import (
+    KubernetesHostedJobAdapter,
+)
+from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding, JobBinding
+
+binding = JobBinding(
+    id="k8s-prod",
+    version=1,
+    backend="kubernetes",
+    account="k8s-jobs-sa",
+    cluster="prod-us-central1",
+    namespace="ml-jobs",
+)
+configured = ConfiguredJobBinding(
+    binding=binding,
+    organizations=frozenset(allowed_organizations),
+    adapter_factory=lambda: KubernetesHostedJobAdapter(
+        binding,
+        client_factory=bound_k8s_client_factory,
+        context="prod-us-central1",
+    ),
+)
+```
+
+Key guarantees of `KubernetesHostedJobAdapter`:
+
+- **Trusted lazy client factory:** Cluster access is supplied exclusively by
+  `client_factory` (returning a bound `SandboxJobBackend`). The adapter never
+  loads a kubeconfig on its own and performs zero network I/O during import,
+  resource naming, or `validate()`.
+- **Reserved options and labels:** Callers cannot override `context`,
+  `namespace`, `job_id`, or `job_id_prefix` (in addition to
+  `COMMON_RESERVED_OPTIONS`), nor can they spoof `hosted-job-owner` or managed
+  Kubernetes pod/job labels.
+- **Safe cancellation:** Cancellation verifies ownership and suspends/annotates
+  the `batch/v1` Job rather than blindly deleting it, preserving status and log
+  visibility.
+- **Allowlisted failure reasons:** In addition to `COMMON_FAILURE_REASONS`, the
+  adapter maps terminal pod/job failures to `pod_failed`, `out_of_memory`,
+  `evicted`, `preempted`, `image_pull_failed`, and `job_failed`.
 
 ### Choosing a region within a binding
 
@@ -445,6 +504,13 @@ HTTP/SDK tests are not evidence of live credential identity, service acceptance,
 billing/quota readiness, or external review approval.
 
 ## Integration hooks and authorization
+
+Hosted jobs share the `bespokelabs.sandbox.authority` layer (`Principal`,
+`IssuedAPIKey`, `AuthorityStore`, `SeedableAuthorityStore`, and shared error
+classes) with the control plane rather than importing `control_plane/`
+internals. This separation lets the jobs-only service (`create_job_app`) and
+the combined control-plane service share one tenant/API-key/audit database
+without coupling their runtimes (enforced by `tests/test_authority_boundary.py`).
 
 The service accepts an already authenticated `Principal` and exposes:
 

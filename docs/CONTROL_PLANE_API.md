@@ -51,6 +51,8 @@ snapshot (`sandboxes:snapshot`).
 
 | Method and path | Scope | Contract |
 |---|---|---|
+| `GET /healthz` | public | Process liveness probe (`{"status": "ok"}`) |
+| `GET /readyz` | public | Store readiness probe (`200 {"status": "ready"}` or `503 {"status": "unavailable"}`) |
 | `POST /v1/dashboard/session` | valid product key | Create browser session; returns CSRF and expiry |
 | `DELETE /v1/dashboard/session` | session | Revoke and delete cookie |
 | `GET /v1/session` | authenticated | Identity role, scopes, capabilities, session CSRF |
@@ -80,6 +82,8 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/providers` | `providers:read` | Redacted configuration/health |
 | `POST /v1/providers/{backend}/health-check` | `providers:write` | Run configured checker |
 | `GET /v1/reconciliation` | `sandboxes:read` | Reconciliation summary |
+| `GET /v1/reconciliation/quarantine` | `providers:reconcile` | List quarantined provider resources (`status`, `backend`, `limit`, `offset`) |
+| `POST /v1/reconciliation/quarantine/{quarantine_id}/resolve` | `providers:reconcile` | Resolve quarantined resource (`terminate` or `dismiss`) with operator evidence |
 | `POST /v1/reconciliation/{backend}` | `providers:reconcile` | Apply provider observations |
 | `GET/PUT /v1/alerts/configuration` | alert scope | Thresholds and feature toggles |
 | `GET /v1/alerts` | `alerts:read` | Cursor-paginated durable events |
@@ -92,6 +96,96 @@ Creation and execution accept `Idempotency-Key`. Reusing a creation key with an
 identical request returns the same logical sandbox; changing the request returns
 `409`. Termination accepts a positive version in `If-Match` and rejects a stale
 revision with `409`, while an already completed termination remains idempotent.
+
+## Health and readiness probes
+
+`GET /healthz` returns `200 {"status": "ok"}` whenever the HTTP server is
+accepting requests. `GET /readyz` runs a bounded database readiness check
+(`store.ping` by default), coalescing concurrent probes into a single in-flight
+check so an unresponsive database cannot exhaust worker threads. It returns
+`200 {"status": "ready"}` when the check succeeds within the deadline and
+`503 {"status": "unavailable"}` on failure or timeout.
+
+## Multi-cloud placement and failover
+
+`POST /v1/sandboxes` accepts either an explicit `backend` name or
+`"backend": "auto"` (or omitted `backend`) together with an optional
+`placement` object:
+
+```json
+{
+  "backend": "auto",
+  "cpu": 2,
+  "memory_mb": 4096,
+  "gpu": "T4",
+  "placement": {
+    "strategy": "balanced",
+    "preferred_backends": ["modal", "tensorlake"],
+    "excluded_backends": ["local"],
+    "requires_expose_port": true
+  }
+}
+```
+
+Supported `placement` fields:
+
+- `strategy`: `"balanced"` (default), `"cost"`, or `"preference"`.
+- `preferred_backends`: ordered list of preferred backends.
+- `excluded_backends`: backends to exclude from this request.
+- `gpu_class`, `gpu_count`: GPU requirements (also inferred from top-level `gpu`).
+- `network_mode`, `network_domains`, `network_cidrs`: egress requirements (also
+  inferred from top-level `network` or `allow_internet`).
+- Capability requirements: `requires_dockerfile`, `requires_expose_port`,
+  `requires_suspend_wake`, `requires_snapshots`, `requires_commands`.
+
+`BackendRouter` (`control_plane/router.py`) intersects the server's
+`BESPOKE_ALLOWED_BACKENDS` with the organization's policy allowlist, filters out
+unhealthy/unconfigured backends and capability mismatches, and ranks eligible
+candidates. If no backend satisfies the request, `POST /v1/sandboxes` returns
+`422` with `NoEligibleBackendError`'s structured rejection reasons in `detail`.
+Creating from a `snapshot_id` requires an explicit `backend` and is rejected
+with `backend="auto"`.
+
+During provisioning, the service attempts the selected backend and fails over to
+ordered fallbacks **only** when a failure is proven non-mutating
+(`outcome="failed"`) and retryable across providers (such as
+`SandboxRateLimitError`, `SandboxCapacityError`, `SandboxQuotaError`, or
+transient `429`/`502`/`503`/`504` transport errors). Ambiguous errors with
+`outcome="unknown"` never trigger automatic failover.
+
+## Sandbox identity, intent, and orphan quarantine
+
+Each persisted `SandboxRecord` returned by the sandboxes API records both
+desired intent and provider-side identity:
+
+- `provider_resource_id`: provider handle or name for the sandbox.
+- `provider_uid`: immutable provider-assigned UID (for example a Kubernetes Pod
+  UID) used to fence against resource-name reuse.
+- `desired_state`: intended lifecycle state (default `"running"`).
+- `observed_state`: most recent normalized state observed from the provider.
+- `incarnation_id`: unique identifier stamped into signed provenance metadata
+  for each creation attempt.
+- `resource_hold`: whether a failed termination or ambiguous allocation is still
+  holding capacity and billing until confirmed closure.
+
+During reconciliation, unrecognized provider resources are classified using
+HMAC-SHA256 signed provenance (`bespokelabs.sandbox/sandbox-id`,
+`bespokelabs.sandbox/incarnation-id`, `bespokelabs.sandbox/provenance`).
+Resources with missing, incomplete, or invalid provenance—or classified as
+`ambiguous`—are quarantined instead of auto-deleted:
+
+- `GET /v1/reconciliation/quarantine` (scope `providers:reconcile`) lists
+  tenant-scoped quarantined resources with optional `status`
+  (`quarantined`, `terminating`, `resolved_terminated`, `resolved_dismissed`),
+  `backend`, `limit` (1–500, default 100), and `offset` (default 0).
+- `POST /v1/reconciliation/quarantine/{quarantine_id}/resolve` (scope
+  `providers:reconcile`) resolves an entry with
+  `{"action": "terminate" | "dismiss", "evidence": "<operator note>"}` (1–2000
+  characters). `"terminate"` claims the entry, invokes the configured provider
+  terminator, transitions to `resolved_terminated`, and writes a
+  `reconciliation.quarantine.terminate` audit event; `"dismiss"` marks it
+  `resolved_dismissed` without calling the provider and writes a
+  `reconciliation.quarantine.dismiss` audit event.
 
 ## Labels
 

@@ -12,6 +12,59 @@ filtering.
 Deciding which listed resources are safe to delete, and deleting them, is a
 separate library with its own guards: see the [reaper planner](RESOURCE_REAPER.md).
 
+## Concrete `provider_ops` reconcilers
+
+`bespokelabs.sandbox.control_plane.provider_ops` ships concrete
+`ProviderReconciler` + `ProviderResourceLookup` adapters for five providers:
+`KubernetesReconciler`, `ModalReconciler`, `DaytonaReconciler`,
+`E2BReconciler`, and `TensorlakeReconciler`, assembled together with matching
+health checks and out-of-process terminators via `build_provider_ops(...)`.
+Each adapter normalizes provider status and timestamps via
+`normalize_observation`, scopes listings by tenant ownership
+(`bespokelabs.sandbox/organization-id` on label-supporting backends, or
+`<organization_id>-` name prefix on Tensorlake), and surfaces immutable
+provider UIDs (`provider_uid`) where available to fence against resource-name
+reuse.
+
+## Signed provenance and orphan quarantine
+
+On **label-supporting backends**—Kubernetes (`labels`), Modal (`tags`), Daytona
+(`labels`), and E2B (`metadata`)—control-plane created sandboxes stamp a
+compact, label-safe 32-hex-char HMAC-SHA256 provenance tag
+(`bespokelabs.sandbox.control_plane.provenance`: `derive_provenance_key`,
+`sign_provenance`, `verify_provenance`) over
+`(organization_id, backend, sandbox_id, incarnation_id)` using three labels:
+
+- `bespokelabs.sandbox/sandbox-id`
+- `bespokelabs.sandbox/incarnation-id`
+- `bespokelabs.sandbox/provenance`
+
+**Tensorlake** does not support arbitrary labels/tags on create, so
+`apply_tenant_ownership` scopes Tensorlake sandboxes by name prefix
+(`<organization_id>-...`) only. Because prefix matching alone cannot prove
+cryptographic provenance, unrecognized Tensorlake resources are classified as
+`ambiguous` and quarantined for operator review rather than auto-deleted or
+auto-adopted by prefix.
+
+When reconciliation encounters an unrecognized provider resource, it classifies
+the resource without guessing ownership:
+
+- `response_loss`: valid provenance signature matching a persisted creation
+  attempt incarnation (`incarnation_id` + `sandbox_id`).
+- `verified_orphan`: valid provenance signature for the expected tenant and
+  backend, with no matching active sandbox record.
+- `ambiguous`: incomplete/missing labels, missing provenance key, missing
+  provenance metadata, or invalid signature.
+
+Ambiguous resources are **quarantined** rather than auto-deleted or adopted.
+Operators with `providers:reconcile` inspect them via
+`GET /v1/reconciliation/quarantine` and resolve each entry with explicit
+evidence (`{"action": "terminate" | "dismiss", "evidence": "..."}`) via
+`POST /v1/reconciliation/quarantine/{quarantine_id}/resolve`. In multi-replica
+deployments, pair reconciliation and supervisor loops with
+`bespokelabs.sandbox.common.coordination` (`LeaseCoordinator`) so only the
+current fenced leader drives background sweeps.
+
 ## Evidence and timestamps
 
 Provider timestamps must contain a timezone offset and convert safely to UTC.

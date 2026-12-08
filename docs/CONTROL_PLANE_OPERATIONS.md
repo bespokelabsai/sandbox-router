@@ -22,7 +22,7 @@ Required server-owned values are:
 | `BESPOKE_API_KEY_PEPPER` | Stable HMAC pepper for API keys and sessions |
 | `BESPOKE_CONTROL_PLANE_ADMIN_TOKEN` | Organization bootstrap only |
 | `BESPOKE_CONTROL_PLANE_DB` | Absolute persistent SQLite database path; unused when `BESPOKE_CONTROL_PLANE_DATABASE_URL` is set |
-| `BESPOKE_ALLOWED_BACKENDS` | Comma-separated provider allowlist |
+| `BESPOKE_ALLOWED_BACKENDS` | Required comma-separated provider allowlist (fails closed if unset or empty) |
 
 Optional operational values are:
 
@@ -31,6 +31,8 @@ Optional operational values are:
 | `BESPOKE_CONTROL_PLANE_DATABASE_URL` | unset | PostgreSQL connection URL. When set, the service stores everything in that database instead of SQLite. See [PostgreSQL](#postgresql) |
 | `BESPOKE_CUSTOMER_MARKUP` | `1` | Customer/provider cost multiplier |
 | `BESPOKE_SUPERVISION_INTERVAL_SECS` | `30` | TTL, idle, cleanup, orphan, and alert scan interval; `0` disables the loop |
+| `BESPOKE_RESOURCE_SAMPLING_INTERVAL_SECS` | `15` | Live cgroup/GPU probe interval in seconds; `0` disables sampling |
+| `BESPOKE_DESTROY_ON_CLOSE` | `1` | Destroy attached sandboxes on graceful shutdown; set `0` to preserve live sandboxes across restarts |
 | `BESPOKE_IDLE_TIMEOUT_SECS` | `0` | Destroy a sandbox unused for this many seconds; `0` disables idle reaping. See [Idle sandbox reaping](#idle-sandbox-reaping) |
 | `BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS` | `0` | `1` lets any organization create from a snapshot ID the service never recorded. See [Snapshot ownership](#snapshot-ownership) |
 | `BESPOKE_SESSION_COOKIE_SECURE` | `1` | Keep `1` behind HTTPS |
@@ -57,29 +59,51 @@ cleanup, ambiguous-create cleanup, list/reconcile, reported cost, and credential
 failure behavior in a staging tenant. Limit the allowlist until those checks
 pass.
 
-### Stock CLI adapter boundary
+### Concrete `provider_ops` adapters and stock CLI boundary
 
-`bespokelabs-sandbox-api` reads provider settings but does not register real
-provider health checkers, reconcilers, or out-of-process terminators. With the
-stock CLI, configured providers therefore remain `unchecked`; reconciliation
-cannot run; and after an API restart the supervisor cannot terminate a real
-cloud resource whose Python runtime object was lost. The supervisor will record
-failed cleanup when no terminator is available, but that is detection—not
-provider cleanup.
+`bespokelabs.sandbox.control_plane.provider_ops` ships concrete, lazy-imported
+health-check, reconciliation (listing + direct lookup), and out-of-process
+terminator adapters for five cloud providers (`SUPPORTED_PROVIDERS`):
+**Kubernetes**, **Modal**, **Daytona**, **E2B**, and **Tensorlake**
+(`KubernetesReconciler`, `ModalReconciler`, `DaytonaReconciler`,
+`E2BReconciler`, `TensorlakeReconciler`). Build and wire them with
+`build_provider_ops(...)`, which returns a `ProviderOpsBundle(health_checks,
+reconcilers, terminators)` ready to pass into `ControlPlane(...)`:
 
-Production deployments that require verified health, provider-reported cost,
-or restart/orphan cleanup must supply deployment code that constructs
-`ControlPlane` with provider-specific `provider_health_checks`,
-`provider_reconcilers`, and `provider_terminators`. The repository currently
-ships tested interfaces and deterministic fakes, not stock real-provider
-implementations for those three adapter roles. Do not claim restart recovery or
-reconciliation readiness for a provider until its injected adapters pass the
-staging checklist above.
+```python
+from bespokelabs.sandbox.control_plane.provider_ops import build_provider_ops
+from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
+from bespokelabs.sandbox.control_plane.service import ControlPlane
+
+ops = build_provider_ops(["kubernetes", "modal", "daytona", "e2b", "tensorlake"])
+control_plane = ControlPlane(
+    store,
+    allowed_backends=["kubernetes", "modal", "daytona", "e2b", "tensorlake"],
+    provider_health_checks=ops.health_checks,
+    provider_reconcilers=ops.reconcilers,
+    provider_terminators=ops.terminators,
+    provenance_key=derive_provenance_key(key_pepper),
+)
+```
+
+All provider SDK imports stay lazy inside the default client factories so the
+module loads with zero optional provider packages installed and tests can inject
+deterministic fakes without network I/O.
+
+The stock `bespokelabs-sandbox-api` CLI reads provider settings and derives
+`provenance_key` from `BESPOKE_API_KEY_PEPPER`, but does **not** automatically
+attach live provider health checkers, reconcilers, or out-of-process
+terminators. With the stock CLI alone, configured providers remain `unchecked`,
+reconciliation cannot run, and a restarted process cannot terminate a cloud
+resource whose in-memory runtime was lost. Production deployments requiring
+verified health, restart recovery, and orphan reconciliation should construct
+`ControlPlane` in deployment code with `build_provider_ops(...)` (or custom
+adapters) after passing the staging checklist above.
 
 ## Migrations and releases
 
 Schema migrations are ordered, transactional, and applied automatically when
-`SQLiteStore` opens. The current schema version is 14. Before upgrading:
+`SQLiteStore` opens. The current schema version is 15. Before upgrading:
 
 1. Stop the API cleanly and confirm no supervisor process still owns the DB.
 2. Checkpoint the WAL and take a consistent backup of the database.
@@ -200,6 +224,28 @@ What the record store guarantees between instances:
 | Activity records | Wait for a claim on the same row and then do not apply, so activity never revives a claimed sandbox |
 | Orphan cleanup claims | One claim per provider resource; a failed or stale claim is taken over by exactly one instance |
 
+### High-availability lease coordination
+
+For multi-replica deployments that need leader election or single-writer
+background loops, `bespokelabs.sandbox.common.coordination` provides a
+storage-agnostic `LeaseCoordinator` protocol returning time-bounded, fenced
+`Lease(name, owner_id, fencing_token, expires_at)` objects whose
+`fencing_token` increases strictly monotonically across acquisitions and
+failovers:
+
+- `LocalLeaseCoordinator`: thread-safe in-memory coordinator for single-process
+  deployments and deterministic unit tests.
+- `SQLiteLeaseCoordinator`: durable SQLite coordinator using `BEGIN IMMEDIATE`
+  transactions (`service_leases`, `service_lease_tokens`) for single-writer
+  deployments.
+- `PostgresLeaseCoordinator`: multi-replica PostgreSQL coordinator using atomic
+  `INSERT ... ON CONFLICT ... DO UPDATE`, sequence-backed monotonic tokens
+  (`service_leases`, `service_leases_token_seq`,
+  `coordination_schema_migrations`), and fenced `UPDATE`/`DELETE` operations.
+
+Callers pass the lease's `fencing_token` to `renew()` and `release()`, and can
+fence downstream writes against stale leaders.
+
 ### What a second instance can and cannot do
 
 With a sandbox another instance created:
@@ -279,14 +325,21 @@ restart still requires an injected provider terminator, and orphan detection
 requires an injected reconciler. Keep exactly one active supervisor per SQLite
 database.
 
-Reconciliation is provider-specific and is unavailable in the stock CLI.
-`GET /v1/reconciliation` reports tenant state; an authorized
-`POST /v1/reconciliation/{backend}` lists provider resources only when the
-deployment injected a reconciler, applies status and cost observations, detects
-missing resources, and reports resources not represented by tenant sandbox
-records. A later supervisor pass performs orphan cleanup only when both a
-reconciler and provider terminator are injected. Repeating an observation does
-not duplicate ledger cost.
+Reconciliation is provider-specific and requires injected reconcilers (for
+example from `build_provider_ops`). `GET /v1/reconciliation` reports tenant
+state; an authorized `POST /v1/reconciliation/{backend}` lists provider
+resources, applies status and cost observations, detects missing resources, and
+classifies unrecognized resources using HMAC-SHA256 signed provenance
+(`bespokelabs.sandbox.control_plane.provenance`). Only resources with a valid
+signature for the expected tenant and backend are classified as `response_loss`
+or `verified_orphan`; resources with missing, incomplete, or invalid provenance
+are quarantined rather than auto-deleted. Operators inspect quarantined items
+with `GET /v1/reconciliation/quarantine` and resolve them with explicit
+evidence (`terminate` or `dismiss`) via
+`POST /v1/reconciliation/quarantine/{quarantine_id}/resolve`. A later
+supervisor pass performs verified-orphan cleanup only when both a reconciler
+and provider terminator are injected. Repeating an observation does not
+duplicate ledger cost.
 Schedule reconciliation at a frequency compatible with provider rate limits
 and billing freshness. Treat a missing checker or reconciler as `unchecked`,
 not healthy.
@@ -396,7 +449,9 @@ query. For suspected credential disclosure, disable ingress, rotate the affected
 credential/key, revoke product keys, terminate unrecognized resources, export
 audit/ledger evidence, and reconcile all providers.
 
-Health checks: `/healthz` proves process availability only. Operational health
+Health checks: `/healthz` proves process availability only; `/readyz` verifies
+database connectivity with a single-flight bounded probe (`200 {"status":"ready"}`
+or `503 {"status":"unavailable"}`). Operational health
 also requires database writes, supervisor progress, current provider checks,
 reconciliation freshness, absence of failed-cleanup alerts, and expected audit
 events. Escalate growing WAL size, repeated 5xx responses, stale observations,

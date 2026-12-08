@@ -28,12 +28,17 @@ your team needs a shared dashboard, usage tracking, and provisioning policies.
 
 ## Install
 
-Use Python **3.10+** for the SDK. Install only the provider extras you need;
-the core package requires only Pydantic.
+Use Python **3.10+** for the lean SDK (`bespokelabs-sandbox`). Install only the
+provider extras you need; the core package requires only Pydantic.
 
 ```bash
 pip install bespokelabs-sandbox
 ```
+
+For the self-hosted control plane and hosted-jobs service (Python **3.11+**),
+the repository also ships the `bespokelabs-sandbox-server` package under
+[`packages/server`](https://github.com/bespokelabsai/sandbox-router/blob/main/packages/server/pyproject.toml)
+(or install `bespokelabs-sandbox[server]` / `bespokelabs-sandbox[server,postgres]`).
 
 See [installation options](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/INSTALLATION.md) for provider extras, the
 server (Python 3.11+), and using Sandbox alongside other Bespoke packages.
@@ -202,10 +207,43 @@ See the [feature matrix](https://github.com/bespokelabsai/sandbox-router/blob/ma
 [Novita guide](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/BACKENDS.md#novita-code-interpreter) for adapter details
 (including Novita's native connect lifecycle and protected-service authentication).
 
-## Hosted control plane
+## Hosted control plane & architecture
 
-Add the self-hosted control plane when a team needs shared visibility and
-policies. Provider credentials stay on your server; applications connect with
+The repository is split cleanly between the lean client SDK
+(`bespokelabs-sandbox`) and the self-hosted service package
+(`bespokelabs-sandbox-server` in `packages/server`), connected by a shared
+`bespokelabs.sandbox.authority` layer for tenant authentication, scopes, and
+error contracts.
+
+Key platform capabilities:
+
+- **Explicit capabilities & error taxonomy:** Every backend declares a
+  class-level `BackendCapabilities` contract (`bespokelabs.sandbox.types`), and
+  provider failures normalize into typed exceptions including
+  `SandboxQuotaError`, `SandboxRateLimitError`, and `SandboxCapacityError` with
+  structured `code`, `retryable`, and `outcome` fields.
+- **Service-side placement & failover router:** `POST /v1/sandboxes` supports
+  `backend="auto"` with `placement` constraints (capabilities, GPU class,
+  network mode, `preferred_backends` / `excluded_backends`, and `cost`,
+  `preference`, or `balanced` strategies) powered by
+  `control_plane/router.py` (`BackendRouter`), retrying only on proven
+  non-mutating transient/capacity errors.
+- **Concrete provider operational adapters:** `control_plane/provider_ops.py`
+  (`build_provider_ops`) ships lazy-imported health checks, reconcilers, and
+  out-of-process terminators for **Kubernetes**, **Modal**, **Daytona**,
+  **E2B**, and **Tensorlake**, paired with HMAC-SHA256 signed provenance
+  (`control_plane/provenance.py`) and orphan quarantine.
+- **Hosted native jobs:** Durable, tenant-scoped hosted jobs support both
+  **Google Cloud Batch** (`jobs/adapters/gcp_batch.py`) and **Kubernetes
+  `batch/v1` Jobs** (`jobs/adapters/kubernetes.py` — `KubernetesHostedJobAdapter`)
+  over the shared `authority` boundary.
+- **PostgreSQL & SQLite parity with HA coordination:** Both the control plane
+  and hosted jobs run on SQLite (single process) or PostgreSQL (multi-replica),
+  backed by fenced lease coordination in `common/coordination.py`
+  (`LocalLeaseCoordinator`, `SQLiteLeaseCoordinator`,
+  `PostgresLeaseCoordinator`).
+
+Provider credentials stay on your server; applications connect with
 organization-scoped product keys through `RemoteSandboxClient` or HTTP.
 The direct SDK works independently, and its runs are not automatically uploaded.
 
@@ -233,11 +271,11 @@ Follow the [control plane setup guide](https://github.com/bespokelabsai/sandbox-
 the server, configure a provider, issue a product key, run a client job, and
 open the dashboard.
 
-This is a service you operate. Run one API process per SQLite database;
-execution handles do not survive a server restart. Resource metrics require a
-compatible image, and restart reconciliation and cleanup require
-deployment-supplied adapters. Compute budget checks apply at creation and
-exclude model spend. See the [operations runbook](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md)
+This is a service you operate. Run one API process per SQLite database, or use
+PostgreSQL for multi-replica deployments. Live execution handles live in the
+creating process (or reconnect via runtime attachments where configured).
+Compute budget checks apply at creation and exclude model spend. See the
+[operations runbook](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md)
 before deploying.
 
 ## Documentation
@@ -248,10 +286,13 @@ before deploying.
 | [Backends and feature support](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/BACKENDS.md) | Provider requirements, Monty, feature matrix, environment variables |
 | [Python SDK reference](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/SDK_REFERENCE.md) | Creation options, execution, files, workspaces, networking, GPUs, jobs, snapshots, lifecycle, async, errors, telemetry |
 | [Running agents](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/AGENT_GUIDE.md) | Agent placement, CLI harnesses, presets, token usage, cost reporting |
-| [Control plane setup](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_GUIDE.md) | Server setup, product keys, remote execution, dashboard, policies |
-| [Control plane operations](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md) | Deployment, supervision, recovery, and operating limits |
+| [Control plane setup](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_GUIDE.md) | Server setup, product keys, auto-placement, remote execution, dashboard, policies |
+| [Control plane operations](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md) | Deployment, PostgreSQL, provider ops adapters, HA coordination, supervision, recovery |
+| [Provider reconciliation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/PROVIDER_RECONCILIATION.md) | Conservative reconciliation, signed provenance, orphan quarantine, billing ledger |
+| [Resource reaper](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/RESOURCE_REAPER.md) | Fail-closed orphan/leak planning and fenced deletion library |
+| [Hosted native jobs](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/HOSTED_JOBS.md) | Durable tenant-scoped Cloud Batch and Kubernetes jobs over shared authority |
 | [Jobs-only service deployment](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/JOBS_SERVICE_DEPLOYMENT.md) | Running the hosted-jobs API as a stateless container service on PostgreSQL |
-| [HTTP API contract](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md) | Endpoints, authentication, request semantics, and exports |
+| [HTTP API contract](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md) | Endpoints, authentication, placement, quarantine resolution, exports |
 
 ## Examples
 
