@@ -2513,6 +2513,7 @@ class ControlPlane:
         self.require(principal, "providers:reconcile")
         if status is not None and status not in {
             "quarantined",
+            "terminating",
             "resolved_terminated",
             "resolved_dismissed",
         }:
@@ -2547,24 +2548,34 @@ class ControlPlane:
         cleaned_evidence = evidence.strip() if isinstance(evidence, str) else ""
         if not cleaned_evidence:
             raise ValueError("evidence must not be empty")
-        entry = self.store.get_quarantined_resource(
-            principal.organization_id, quarantine_id
-        )
-        if entry["status"] != "quarantined":
-            raise ConflictError("quarantined resource is already resolved")
         if action == "terminate":
-            terminator = self._provider_terminators.get(entry["backend"])
-            if terminator is None:
-                raise ValueError(
-                    f"provider terminator is not configured: {entry['backend']}"
-                )
-            _invoke_terminator(
-                terminator,
-                principal.organization_id,
-                entry["provider_resource_id"],
+            entry = self.store.claim_quarantine_termination(
+                principal.organization_id, quarantine_id
             )
+            try:
+                terminator = self._provider_terminators.get(entry["backend"])
+                if terminator is None:
+                    raise ValueError(
+                        "provider terminator is not configured: "
+                        f"{entry['backend']}"
+                    )
+                _invoke_terminator(
+                    terminator,
+                    principal.organization_id,
+                    entry["provider_resource_id"],
+                )
+            except Exception:
+                self.store.release_quarantine_termination(
+                    principal.organization_id, quarantine_id
+                )
+                raise
             target_status = "resolved_terminated"
         else:
+            entry = self.store.get_quarantined_resource(
+                principal.organization_id, quarantine_id
+            )
+            if entry["status"] != "quarantined":
+                raise ConflictError("quarantined resource is already resolved")
             target_status = "resolved_dismissed"
         resolved_at = self._now().isoformat()
         resolved = self.store.resolve_quarantined_resource(

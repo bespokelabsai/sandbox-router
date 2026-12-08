@@ -502,6 +502,8 @@ _MIGRATIONS = (
         (
             "ALTER TABLE sandboxes ADD COLUMN provider_uid TEXT",
             "ALTER TABLE sandboxes ADD COLUMN desired_state TEXT NOT NULL DEFAULT 'running'",
+            "UPDATE sandboxes SET desired_state = 'terminated' "
+            "WHERE status IN ('stopping', 'destroyed', 'terminated')",
             "ALTER TABLE sandboxes ADD COLUMN observed_state TEXT",
             "ALTER TABLE sandboxes ADD COLUMN incarnation_id TEXT",
             "ALTER TABLE sandbox_creation_attempts ADD COLUMN incarnation_id TEXT",
@@ -519,7 +521,7 @@ _MIGRATIONS = (
                 incarnation_id TEXT,
                 provenance_status TEXT NOT NULL,
                 status TEXT NOT NULL DEFAULT 'quarantined'
-                    CHECK(status IN ('quarantined', 'resolved_terminated', 'resolved_dismissed')),
+                    CHECK(status IN ('quarantined', 'terminating', 'resolved_terminated', 'resolved_dismissed')),
                 first_seen_at TEXT NOT NULL,
                 last_seen_at TEXT NOT NULL,
                 operator_evidence TEXT,
@@ -2266,6 +2268,50 @@ class SQLiteStore(LifecycleAccounting):
             raise NotFoundError("quarantined resource not found")
         return dict(row)
 
+    def claim_quarantine_termination(
+        self, organization_id: str, quarantine_id: str
+    ) -> dict:
+        """Atomically transition a quarantined entry to terminating before RPC."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT status FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("quarantined resource not found")
+            if row["status"] != "quarantined":
+                raise ConflictError(
+                    "quarantined resource is already resolved or terminating"
+                )
+            connection.execute(
+                """UPDATE orphan_quarantine
+                   SET status = 'terminating'
+                   WHERE id = ? AND organization_id = ?
+                     AND status = 'quarantined'""",
+                (quarantine_id, organization_id),
+            )
+            claimed = connection.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+        return dict(claimed)
+
+    def release_quarantine_termination(
+        self, organization_id: str, quarantine_id: str
+    ) -> None:
+        """Return a terminating quarantine entry to quarantined after RPC failure."""
+        with self._connect() as connection:
+            connection.execute(
+                """UPDATE orphan_quarantine
+                   SET status = 'quarantined'
+                   WHERE id = ? AND organization_id = ?
+                     AND status = 'terminating'""",
+                (quarantine_id, organization_id),
+            )
+
     def resolve_quarantined_resource(
         self,
         organization_id: str,
@@ -2282,6 +2328,11 @@ class SQLiteStore(LifecycleAccounting):
         cleaned_evidence = evidence.strip() if isinstance(evidence, str) else ""
         if not cleaned_evidence:
             raise ValueError("operator evidence must not be empty")
+        allowed_from = (
+            {"quarantined", "terminating"}
+            if status == "resolved_terminated"
+            else {"quarantined"}
+        )
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
@@ -2291,7 +2342,7 @@ class SQLiteStore(LifecycleAccounting):
             ).fetchone()
             if row is None:
                 raise NotFoundError("quarantined resource not found")
-            if row["status"] != "quarantined":
+            if row["status"] not in allowed_from:
                 raise ConflictError("quarantined resource is already resolved")
             connection.execute(
                 """UPDATE orphan_quarantine

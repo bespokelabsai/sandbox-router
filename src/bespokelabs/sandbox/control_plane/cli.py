@@ -6,6 +6,7 @@ import os
 from collections.abc import Mapping
 from decimal import Decimal
 
+from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
 
@@ -108,6 +109,7 @@ def main() -> None:
         )
         == "1",
         destroy_on_close=destroy_on_close,
+        provenance_key=derive_provenance_key(pepper),
     )
     app = create_app(
         control_plane,

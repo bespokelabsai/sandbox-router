@@ -10,9 +10,11 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 
 from bespokelabs.sandbox.control_plane.api import create_app
+from bespokelabs.sandbox.control_plane.errors import ConflictError
 from bespokelabs.sandbox.control_plane.interfaces import (
     SandboxRecordStore,
     SandboxStore,
@@ -30,9 +32,13 @@ from bespokelabs.sandbox.control_plane.provider_ops import (
     KubernetesReconciler,
     TensorlakeReconciler,
     apply_tenant_ownership,
+    build_provider_ops,
 )
 from bespokelabs.sandbox.control_plane.reaper import ReapLimits
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
+from bespokelabs.sandbox.control_plane.reconciliation import (
+    ProviderObservation,
+    normalize_observation,
+)
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import _SCHEMA, SQLiteStore
 from bespokelabs.sandbox.control_plane.store_postgres import (
@@ -794,9 +800,195 @@ def test_postgres_store_declares_all_quarantine_and_incarnation_methods():
         "upsert_quarantined_resource",
         "list_quarantined_resources",
         "get_quarantined_resource",
+        "claim_quarantine_termination",
+        "release_quarantine_termination",
         "resolve_quarantined_resource",
     ):
         assert hasattr(SandboxRecordStore, method_name)
         assert hasattr(SandboxStore, method_name)
         assert hasattr(PostgresSandboxRecordStore, method_name)
         assert hasattr(PostgresStore, method_name)
+
+
+def test_tenant_label_cannot_collide_with_provenance_labels():
+    for reserved in (SANDBOX_ID_LABEL, INCARNATION_ID_LABEL, PROVENANCE_LABEL):
+        with pytest.raises(ValueError, match="reserved provenance label"):
+            apply_tenant_ownership(
+                "kubernetes", "org_1", {}, tenant_label=reserved
+            )
+        with pytest.raises(ValueError, match="reserved provenance label"):
+            build_provider_ops(("kubernetes",), tenant_label=reserved)
+
+
+def test_verify_provenance_rejects_non_ascii_signatures_without_raising():
+    key = derive_provenance_key("test-pepper-ascii")
+    non_ascii_32 = "é" * 32
+    assert (
+        verify_provenance(
+            key,
+            organization_id="org_1",
+            backend="kubernetes",
+            sandbox_id="sbx_1",
+            incarnation_id="inc_1",
+            signature=non_ascii_32,
+        )
+        is False
+    )
+
+
+def test_normalize_observation_rejects_non_string_labels():
+    bad_value = ProviderObservation(
+        observation_id="obs-bad-val",
+        provider_resource_id="default/pod-1",
+        status="running",
+        observed_at=T0.isoformat(),
+        organization_id="org_1",
+        backend="kubernetes",
+        labels={"ok": 123},  # type: ignore[dict-item]
+    )
+    bad_key = ProviderObservation(
+        observation_id="obs-bad-key",
+        provider_resource_id="default/pod-2",
+        status="running",
+        observed_at=T0.isoformat(),
+        organization_id="org_1",
+        backend="kubernetes",
+        labels={123: "ok"},  # type: ignore[dict-item]
+    )
+    assert normalize_observation(bad_value, now=T0) is None
+    assert normalize_observation(bad_key, now=T0) is None
+
+
+def test_legacy_migration_backfills_desired_state_for_terminal_sandboxes(
+    tmp_path,
+):
+    db_path = tmp_path / "legacy_backfill.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript(_SCHEMA)
+        conn.execute(
+            "INSERT INTO organizations VALUES (?, ?, ?)",
+            ("org_bf", "Backfill Org", T0.isoformat()),
+        )
+        for sbx_id, status in (
+            ("sbx_run", "running"),
+            ("sbx_stop", "stopping"),
+            ("sbx_dead", "destroyed"),
+        ):
+            conn.execute(
+                """INSERT INTO sandboxes(
+                       id, organization_id, backend, status, config_json,
+                       created_at, destroyed_at, error
+                   ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)""",
+                (
+                    sbx_id,
+                    "org_bf",
+                    "local",
+                    status,
+                    json.dumps({}),
+                    T0.isoformat(),
+                ),
+            )
+
+    store = SQLiteStore(db_path, key_pepper="test-pepper")
+    assert store.get_sandbox("org_bf", "sbx_run").desired_state == "running"
+    assert store.get_sandbox("org_bf", "sbx_stop").desired_state == "terminated"
+    assert store.get_sandbox("org_bf", "sbx_dead").desired_state == "terminated"
+
+
+def test_quarantine_termination_claims_before_rpc_and_releases_on_failure(
+    tmp_path,
+):
+    store, org, key = _make_store_and_org(tmp_path)
+    clock = _Clock(T0)
+    principal = store.authenticate(key.secret)
+
+    entry = store.upsert_quarantined_resource(
+        organization_id=org["id"],
+        backend="kubernetes",
+        provider_resource_id="default/pod-race",
+        classification="ambiguous",
+        reason="missing provenance",
+        provenance_status="missing",
+        observed_at=T0.isoformat(),
+    )
+
+    seen_conflict_during_rpc: list[bool] = []
+    should_fail = [True]
+
+    def flaky_terminator(organization_id: str, provider_resource_id: str):
+        # While terminator is running, status is 'terminating', so concurrent
+        # dismiss or second terminate must fail with ConflictError.
+        with pytest.raises(ConflictError):
+            cp.resolve_quarantined_resource(
+                principal,
+                entry["id"],
+                action="dismiss",
+                evidence="concurrent dismiss",
+            )
+        with pytest.raises(ConflictError):
+            cp.resolve_quarantined_resource(
+                principal,
+                entry["id"],
+                action="terminate",
+                evidence="concurrent terminate",
+            )
+        seen_conflict_during_rpc.append(True)
+        if should_fail[0]:
+            raise RuntimeError("transient provider outage")
+
+    cp = ControlPlane(
+        store,
+        allowed_backends=("kubernetes",),
+        provider_terminators={"kubernetes": flaky_terminator},
+        now=clock,
+    )
+
+    # First attempt fails during RPC -> claim is released back to 'quarantined'.
+    with pytest.raises(RuntimeError, match="transient provider outage"):
+        cp.resolve_quarantined_resource(
+            principal,
+            entry["id"],
+            action="terminate",
+            evidence="first attempt",
+        )
+    assert seen_conflict_during_rpc == [True]
+    assert (
+        store.get_quarantined_resource(org["id"], entry["id"])["status"]
+        == "quarantined"
+    )
+
+    # Retry succeeds and transitions to 'resolved_terminated'.
+    should_fail[0] = False
+    resolved = cp.resolve_quarantined_resource(
+        principal,
+        entry["id"],
+        action="terminate",
+        evidence="retry succeeded",
+    )
+    assert resolved["status"] == "resolved_terminated"
+
+
+def test_tensorlake_reconciler_merges_metadata_and_labels():
+    tl_item = SimpleNamespace(
+        sandbox_id="tl-sbx-merged",
+        name="org_1-merged",
+        status="running",
+        labels={"env": "prod"},
+        metadata={
+            TENANT_ORG_LABEL: "org_1",
+            SANDBOX_ID_LABEL: "sbx_tl",
+            INCARNATION_ID_LABEL: "inc_tl",
+            PROVENANCE_LABEL: "c" * 32,
+        },
+    )
+    tl_client = SimpleNamespace(list=lambda: [tl_item], get=lambda _id: tl_item)
+    tl = TensorlakeReconciler(client_factory=lambda: tl_client)
+    listed = tl.list_resources("org_1")
+    assert len(listed) == 1
+    assert listed[0].labels_complete is True
+    assert listed[0].labels["env"] == "prod"
+    assert listed[0].labels[PROVENANCE_LABEL] == "c" * 32
+    looked_up = tl.get_resource("org_1", "tl-sbx-merged")
+    assert looked_up is not None
+    assert looked_up.labels["env"] == "prod"
+    assert looked_up.labels[PROVENANCE_LABEL] == "c" * 32

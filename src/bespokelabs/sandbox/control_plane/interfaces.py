@@ -376,6 +376,18 @@ class SandboxRecordStore(Protocol):
         """Load one tenant-scoped quarantined resource or raise NotFoundError."""
         ...
 
+    def claim_quarantine_termination(
+        self, organization_id: str, quarantine_id: str
+    ) -> dict:
+        """Atomically transition a quarantined entry to terminating before RPC."""
+        ...
+
+    def release_quarantine_termination(
+        self, organization_id: str, quarantine_id: str
+    ) -> None:
+        """Return a terminating quarantine entry to quarantined after RPC failure."""
+        ...
+
     def resolve_quarantined_resource(
         self,
         organization_id: str,

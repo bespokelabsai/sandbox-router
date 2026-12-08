@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 from bespokelabs.sandbox.common.postgres import ConnectionSource
 
+from .provenance import derive_provenance_key
 from .service import ControlPlane
 from .store_postgres import PostgresStore
 
@@ -50,7 +51,9 @@ def create_postgres_app(
     from .api import create_app
 
     store = PostgresStore(connections, key_pepper=key_pepper)
-    control_plane = ControlPlane(store, **(control_plane_options or {}))
+    cp_options = dict(control_plane_options or {})
+    cp_options.setdefault("provenance_key", derive_provenance_key(key_pepper))
+    control_plane = ControlPlane(store, **cp_options)
     job_repository = None
     if hosted_job_configuration is not None:
         from bespokelabs.sandbox.jobs.store import hosted_job_hmac

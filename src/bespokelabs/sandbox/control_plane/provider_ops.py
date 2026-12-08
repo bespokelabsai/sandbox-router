@@ -48,6 +48,9 @@ from bespokelabs.sandbox.exceptions import (
 )
 
 TENANT_ORG_LABEL = "bespokelabs.sandbox/organization-id"
+_RESERVED_PROVENANCE_LABELS = frozenset(
+    {SANDBOX_ID_LABEL, INCARNATION_ID_LABEL, PROVENANCE_LABEL}
+)
 TENANT_ORG_LABEL_ALIASES: tuple[str, ...] = (
     TENANT_ORG_LABEL,
     "bespokelabs.ai/organization-id",
@@ -1807,6 +1810,19 @@ def _tensorlake_org_matches(
     )
 
 
+def _tensorlake_labels(info: object) -> dict[str, str] | None:
+    labels = _extract_mapping(getattr(info, "labels", None))
+    metadata = _extract_mapping(getattr(info, "metadata", None))
+    if labels is None and metadata is None:
+        return None
+    merged: dict[str, str] = {}
+    if metadata:
+        merged.update(metadata)
+    if labels:
+        merged.update(labels)
+    return merged
+
+
 def _tensorlake_sandbox_id(info: object) -> str | None:
     value = getattr(info, "sandbox_id", None) or getattr(info, "id", None)
     return str(value) if value else None
@@ -1842,9 +1858,7 @@ class TensorlakeReconciler(ProviderReconcilerAdapter):
                 continue
             if not _tensorlake_org_matches(info, org_id, self._tenant_label):
                 continue
-            tl_labels = _extract_mapping(
-                getattr(info, "labels", None)
-            ) or _extract_mapping(getattr(info, "metadata", None))
+            tl_labels = _tensorlake_labels(info)
             observations.append(
                 _make_observation(
                     backend=self.backend,
@@ -1890,9 +1904,7 @@ class TensorlakeReconciler(ProviderReconcilerAdapter):
                 status="unknown",
                 observed_at=observed_at,
             )
-        tl_labels = _extract_mapping(
-            getattr(info, "labels", None)
-        ) or _extract_mapping(getattr(info, "metadata", None))
+        tl_labels = _tensorlake_labels(info)
         return _make_observation(
             backend=self.backend,
             op="lookup",
@@ -1969,6 +1981,20 @@ def _make_tensorlake_terminator(
 # ---------------------------------------------------------------------------
 
 
+def _validate_tenant_label(tenant_label: str) -> str:
+    label_key = (
+        tenant_label.strip()
+        if isinstance(tenant_label, str) and tenant_label.strip()
+        else TENANT_ORG_LABEL
+    )
+    if label_key in _RESERVED_PROVENANCE_LABELS:
+        raise ValueError(
+            "tenant_label cannot collide with reserved provenance label: "
+            f"{label_key!r}"
+        )
+    return label_key
+
+
 def apply_tenant_ownership(
     backend: str,
     organization_id: str,
@@ -1986,14 +2012,10 @@ def apply_tenant_ownership(
     so ControlPlane-created resources are visible to ``ProviderReconciler``
     and verifiable by ``ProviderTerminator``.
     """
+    label_key = _validate_tenant_label(tenant_label)
     normalized = backend.strip().lower()
     if normalized not in SUPPORTED_PROVIDERS:
         return config
-    label_key = (
-        tenant_label.strip()
-        if isinstance(tenant_label, str) and tenant_label.strip()
-        else TENANT_ORG_LABEL
-    )
     provenance_labels: dict[str, str] = {}
     if sandbox_id:
         provenance_labels[SANDBOX_ID_LABEL] = sandbox_id
@@ -2117,6 +2139,7 @@ def build_provider_ops(
     Supported backends: ``kubernetes``, ``modal``, ``daytona``, ``e2b``,
     ``tensorlake``.
     """
+    tenant_label = _validate_tenant_label(tenant_label)
     factories = dict(client_factories or {})
     health_checks: dict[str, ProviderHealthCheck] = {}
     reconcilers: dict[str, ProviderReconcilerAdapter] = {}

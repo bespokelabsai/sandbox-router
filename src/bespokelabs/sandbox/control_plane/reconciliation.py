@@ -104,7 +104,13 @@ def normalize_observation(
         or not isinstance(observation.labels_complete, bool)
         or (
             observation.labels is not None
-            and not isinstance(observation.labels, Mapping)
+            and (
+                not isinstance(observation.labels, Mapping)
+                or not all(
+                    isinstance(k, str) and isinstance(v, str)
+                    for k, v in observation.labels.items()
+                )
+            )
         )
     ):
         return None

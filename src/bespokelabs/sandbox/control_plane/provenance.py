@@ -100,6 +100,8 @@ def verify_provenance(
     if (
         not isinstance(signature, str)
         or len(signature) != _PROVENANCE_HEX_LENGTH
+        or not signature.isascii()
+        or any(ch not in "0123456789abcdef" for ch in signature)
     ):
         return False
     try:
