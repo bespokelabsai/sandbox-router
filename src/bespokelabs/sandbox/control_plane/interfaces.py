@@ -130,6 +130,29 @@ class SandboxRecordStore(Protocol):
         """Atomically claim a logical create and its first provider attempt."""
         ...
 
+    def find_idempotent_sandbox(
+        self,
+        organization_id: str,
+        idempotency_key: str,
+        request_payload: dict,
+    ) -> SandboxRecord | None:
+        """Return an existing sandbox for *idempotency_key* or raise on conflict."""
+        ...
+
+    def advance_sandbox_creation_failover(
+        self,
+        sandbox_id: str,
+        *,
+        next_backend: str,
+        next_hourly_rate_usd: Decimal,
+        error: dict | None = None,
+        retry_status: str = "safe_to_retry",
+        cleanup_status: str | None = None,
+        timestamp: str | None = None,
+    ) -> None:
+        """Record a failed attempt and atomically switch to *next_backend*."""
+        ...
+
     def complete_sandbox_creation(
         self,
         sandbox_id: str,

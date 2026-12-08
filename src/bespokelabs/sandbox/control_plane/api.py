@@ -47,6 +47,7 @@ from bespokelabs.sandbox.control_plane.labels import (
     validate_labels,
 )
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
+from bespokelabs.sandbox.control_plane.router import NoEligibleBackendError
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
     encode_cursor,
@@ -116,7 +117,8 @@ class NetworkPolicyRequest(BaseModel):
 
 
 class SandboxCreate(BaseModel):
-    backend: str
+    backend: str | None = None
+    placement: dict[str, Any] | None = None
     preset: str | None = None
     cpu: float | None = Field(default=None, gt=0)
     memory_mb: int | None = Field(default=None, gt=0)
@@ -443,6 +445,12 @@ def create_app(
             request_auth.reset(context_token)
 
     install_exception_handlers(app)
+
+    @app.exception_handler(NoEligibleBackendError)
+    async def no_eligible_backend_error(
+        _: Request, exc: NoEligibleBackendError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": exc.payload()})
 
     def current_principal(authorization: str | None) -> Principal:
         state = request_auth.get({})
@@ -850,7 +858,7 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
         values = body.model_dump(
-            exclude={"backend", "labels"}, exclude_none=True
+            exclude={"backend", "labels", "placement"}, exclude_none=True
         )
         if body.network is not None:
             values["network"] = body.network.to_policy()
@@ -861,6 +869,7 @@ def create_app(
                 values,
                 idempotency_key=idempotency_key,
                 labels=body.labels,
+                placement=body.placement,
             )
         )
 
