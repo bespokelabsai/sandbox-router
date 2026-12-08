@@ -52,6 +52,11 @@ class SandboxRecord:
     last_activity_at: str | None = None
     idle_timeout_secs: int | None = None
     labels: dict[str, str] = field(default_factory=dict)
+    provider_uid: str | None = None
+    desired_state: str = "running"
+    observed_state: str | None = None
+    incarnation_id: str | None = None
+    resource_hold: bool = False
 
 
 @dataclass(frozen=True)

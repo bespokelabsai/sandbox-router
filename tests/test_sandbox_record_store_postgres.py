@@ -174,7 +174,7 @@ def test_postgres_store_imports_without_the_driver():
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT * FROM sandbox_schema_migrations"
     applied = pg.rows(journal)
-    assert [row[0] for row in applied] == [1, 2]
+    assert [row[0] for row in applied] == [1, 2, 3]
     record = pg.create()
     pg.store()
     assert pg.rows(journal) == applied
@@ -223,7 +223,7 @@ def test_instances_starting_together_migrate_once(pg):
         with psycopg.connect(pg.dsn, options=options) as connection:
             assert connection.execute(
                 "SELECT version FROM sandbox_schema_migrations ORDER BY version"
-            ).fetchall() == [(1,), (2,)]
+            ).fetchall() == [(1,), (2,), (3,)]
     finally:
         with psycopg.connect(pg.dsn, autocommit=True) as connection:
             connection.execute(f"DROP SCHEMA {schema} CASCADE")

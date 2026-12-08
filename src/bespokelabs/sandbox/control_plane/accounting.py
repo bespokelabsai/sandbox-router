@@ -76,6 +76,8 @@ class LifecycleAccounting:
         observed_at: str,
         missing: bool,
         normalized: str | None,
+        observed_state: str | None = None,
+        provider_uid: str | None = None,
     ) -> int:
         """Move the watermark and lifecycle; return the rows changed."""
         raise NotImplementedError
@@ -199,6 +201,11 @@ class LifecycleAccounting:
                 or current["backend"] != backend
                 or current["provider_resource_id"]
                 != observation.provider_resource_id
+                or (
+                    current["provider_uid"] is not None
+                    and observation.provider_uid is not None
+                    and current["provider_uid"] != observation.provider_uid
+                )
                 or not observation.matches(organization_id, backend)
             ):
                 return False
@@ -285,6 +292,7 @@ class LifecycleAccounting:
                 status=status,
                 observed_at=observation.observed_at,
                 missing=status == "missing",
+                provider_uid=observation.provider_uid,
                 _connection=connection,
             ):
                 return False
@@ -351,6 +359,7 @@ class LifecycleAccounting:
         status: str,
         observed_at: str,
         missing: bool = False,
+        provider_uid: str | None = None,
         _connection: Any = None,
     ) -> bool:
         lifecycle_status = status.lower().strip()
@@ -417,6 +426,8 @@ class LifecycleAccounting:
                 observed_at=observed_at,
                 missing=missing,
                 normalized=normalized,
+                observed_state="missing" if missing else lifecycle_status,
+                provider_uid=provider_uid,
             )
             if changed != 1:
                 raise NotFoundError("sandbox not found")

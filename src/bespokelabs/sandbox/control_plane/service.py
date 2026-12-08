@@ -53,6 +53,13 @@ from bespokelabs.sandbox.control_plane.models import (
     RetentionPolicy,
     SandboxRecord,
 )
+from bespokelabs.sandbox.control_plane.provenance import (
+    INCARNATION_ID_LABEL,
+    PROVENANCE_LABEL,
+    SANDBOX_ID_LABEL,
+    sign_provenance,
+    verify_provenance,
+)
 from bespokelabs.sandbox.control_plane.provider_ops import (
     ProviderHealthCheck,
     ProviderTerminator,
@@ -219,9 +226,22 @@ class ControlPlane:
         router: BackendRouter | None = None,
         destroy_on_close: bool = True,
         orphan_reap_limits: ReapLimits | None = None,
+        provenance_key: str | bytes | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
+        if provenance_key is None:
+            self._provenance_key: bytes | None = None
+        elif isinstance(provenance_key, str):
+            if not provenance_key:
+                raise ValueError("provenance_key must not be empty")
+            self._provenance_key = provenance_key.encode("utf-8")
+        elif isinstance(provenance_key, (bytes, bytearray)):
+            if not provenance_key:
+                raise ValueError("provenance_key must not be empty")
+            self._provenance_key = bytes(provenance_key)
+        else:
+            raise TypeError("provenance_key must be str, bytes, or None")
         self._router = router if router is not None else BackendRouter()
         # Off: a create may only name a snapshot this service recorded for
         # the caller's organization.
@@ -581,9 +601,10 @@ class ControlPlane:
         candidates = decision.ordered_backends
         last_index = len(candidates) - 1
         attempt_index = 0
+        current_incarnation_id = record.incarnation_id
 
         def _provision_on_backend(chosen: str) -> SandboxRecord:
-            nonlocal attempt_index
+            nonlocal attempt_index, current_incarnation_id
             current_index = attempt_index
             attempt_index += 1
             runtime = None
@@ -596,18 +617,37 @@ class ControlPlane:
                 tenant_label = getattr(
                     reconciler, "tenant_label", None
                 ) or getattr(terminator, "tenant_label", None)
+                provenance_tag = (
+                    sign_provenance(
+                        self._provenance_key,
+                        organization_id=principal.organization_id,
+                        backend=chosen,
+                        sandbox_id=record.id,
+                        incarnation_id=current_incarnation_id,
+                    )
+                    if self._provenance_key is not None
+                    and current_incarnation_id
+                    else None
+                )
                 runtime_config = (
                     apply_tenant_ownership(
                         chosen,
                         principal.organization_id,
                         config,
+                        sandbox_id=record.id,
+                        incarnation_id=current_incarnation_id,
+                        provenance_tag=provenance_tag,
                         **(
                             {"tenant_label": tenant_label}
                             if isinstance(tenant_label, str) and tenant_label
                             else {}
                         ),
                     )
-                    if reconciler is not None or terminator is not None
+                    if (
+                        reconciler is not None
+                        or terminator is not None
+                        or self._provenance_key is not None
+                    )
                     else config
                 )
                 if chosen in self._attachment_backends:
@@ -680,6 +720,7 @@ class ControlPlane:
                     record.id,
                     status="running",
                     provider_resource_id=self._provider_resource_id(runtime),
+                    provider_uid=self._provider_uid(runtime),
                     timestamp=self._now().isoformat(),
                     hourly_rate_usd=dynamic_rate,
                     publish_attachment=publish if binding is not None else None,
@@ -720,6 +761,7 @@ class ControlPlane:
                     provider_error
                 ):
                     next_backend = candidates[current_index + 1]
+                    next_incarnation_id = f"inc_{uuid.uuid4().hex}"
                     self.store.advance_sandbox_creation_failover(
                         record.id,
                         next_backend=next_backend,
@@ -730,7 +772,9 @@ class ControlPlane:
                         retry_status=retry_status,
                         cleanup_status=cleanup_status,
                         timestamp=completed_at,
+                        next_incarnation_id=next_incarnation_id,
                     )
+                    current_incarnation_id = next_incarnation_id
                 else:
                     self.store.complete_sandbox_creation(
                         record.id,
@@ -2329,18 +2373,246 @@ class ControlPlane:
                 missing += 1
             elif status != "unknown":
                 updated += 1
+        # Classify unknown provider resources when provenance or incomplete labels apply.
+        unknown_resource_ids = sorted(set(by_resource) - known_resource_ids)
+        quarantined = 0
+        for resource_id in unknown_resource_ids:
+            obs = by_resource[resource_id]
+            if self._requires_provenance_classification(obs):
+                (
+                    classification,
+                    reason,
+                    sbx_id,
+                    inc_id,
+                    prov_status,
+                ) = self._classify_unknown_resource(
+                    organization_id=principal.organization_id,
+                    backend=backend,
+                    observation=obs,
+                )
+                if classification in {"ambiguous", "response_loss"}:
+                    self.store.upsert_quarantined_resource(
+                        organization_id=principal.organization_id,
+                        backend=backend,
+                        provider_resource_id=resource_id,
+                        classification=classification,
+                        reason=reason,
+                        sandbox_id=sbx_id,
+                        incarnation_id=inc_id,
+                        provenance_status=prov_status,
+                        observed_at=obs.observed_at,
+                    )
+                    quarantined += 1
         # Uncertainty retains both capacity and the billable window, including
         # the estimated tail after a cumulative provider cost observation.
         self._accrue_active(principal, timestamp=observed_at)
-        return {
+        summary = {
             "backend": backend,
             "status": "partial_outage" if unknown or rejected else "ok",
             "updated": updated,
             "missing": missing,
             "unknown": unknown,
             "rejected": rejected,
-            "orphans": len(set(by_resource) - known_resource_ids),
+            "orphans": len(unknown_resource_ids),
         }
+        if self._provenance_key is not None or quarantined > 0:
+            summary["quarantined"] = quarantined
+        return summary
+
+    def _requires_provenance_classification(
+        self, observation: ProviderObservation
+    ) -> bool:
+        if self._provenance_key is not None:
+            return True
+        if not observation.labels_complete:
+            return True
+        return bool(
+            observation.labels is not None
+            and PROVENANCE_LABEL in observation.labels
+        )
+
+    def _classify_unknown_resource(
+        self,
+        *,
+        organization_id: str,
+        backend: str,
+        observation: ProviderObservation,
+    ) -> tuple[str, str, str | None, str | None, str]:
+        """Classify an unknown provider resource without guessing ownership."""
+        if not observation.labels_complete or observation.labels is None:
+            return (
+                "ambiguous",
+                "incomplete or missing provider labels",
+                None,
+                None,
+                "incomplete",
+            )
+        sandbox_id = observation.labels.get(SANDBOX_ID_LABEL)
+        incarnation_id = observation.labels.get(INCARNATION_ID_LABEL)
+        signature = observation.labels.get(PROVENANCE_LABEL)
+        if self._provenance_key is None:
+            return (
+                "ambiguous",
+                "provenance key not configured to verify resource tag",
+                sandbox_id,
+                incarnation_id,
+                "unverifiable",
+            )
+        if not sandbox_id or not incarnation_id or not signature:
+            return (
+                "ambiguous",
+                "missing signed provenance metadata",
+                sandbox_id,
+                incarnation_id,
+                "missing",
+            )
+        if not verify_provenance(
+            self._provenance_key,
+            organization_id=organization_id,
+            backend=backend,
+            sandbox_id=sandbox_id,
+            incarnation_id=incarnation_id,
+            signature=signature,
+        ):
+            return (
+                "ambiguous",
+                "invalid provenance signature",
+                sandbox_id,
+                incarnation_id,
+                "invalid",
+            )
+        attempt = self.store.find_creation_attempt_by_incarnation(
+            organization_id, incarnation_id
+        )
+        if attempt is not None and attempt["sandbox_id"] == sandbox_id:
+            return (
+                "response_loss",
+                "matched known creation attempt incarnation",
+                sandbox_id,
+                incarnation_id,
+                "valid",
+            )
+        return (
+            "verified_orphan",
+            "verified signed provenance with no active sandbox",
+            sandbox_id,
+            incarnation_id,
+            "valid",
+        )
+
+    def list_quarantined_resources(
+        self,
+        principal: Principal,
+        *,
+        status: str | None = None,
+        backend: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        """List tenant-scoped quarantined provider resources."""
+        self.require(principal, "providers:reconcile")
+        if status is not None and status not in {
+            "quarantined",
+            "terminating",
+            "resolved_terminated",
+            "resolved_dismissed",
+        }:
+            raise ValueError(f"invalid quarantine status: {status}")
+        if limit < 1 or limit > 500:
+            raise ValueError("limit must be between 1 and 500")
+        if offset < 0:
+            raise ValueError("offset must be non-negative")
+        normalized_backend = (
+            backend.lower().strip() if isinstance(backend, str) else None
+        )
+        return self.store.list_quarantined_resources(
+            principal.organization_id,
+            status=status,
+            backend=normalized_backend,
+            limit=limit,
+            offset=offset,
+        )
+
+    def resolve_quarantined_resource(
+        self,
+        principal: Principal,
+        quarantine_id: str,
+        *,
+        action: str,
+        evidence: str,
+    ) -> dict:
+        """Resolve a quarantined provider resource with explicit operator evidence."""
+        self.require(principal, "providers:reconcile")
+        if action not in {"terminate", "dismiss"}:
+            raise ValueError("action must be 'terminate' or 'dismiss'")
+        cleaned_evidence = evidence.strip() if isinstance(evidence, str) else ""
+        if not cleaned_evidence:
+            raise ValueError("evidence must not be empty")
+        claim_token: str | None = None
+        if action == "terminate":
+            claim_now = self._now()
+            claim_token = uuid.uuid4().hex
+            entry = self.store.claim_quarantine_termination(
+                principal.organization_id,
+                quarantine_id,
+                claimed_at=claim_now.isoformat(),
+                stale_before=(claim_now - timedelta(seconds=300)).isoformat(),
+                claim_token=claim_token,
+            )
+            try:
+                terminator = self._provider_terminators.get(entry["backend"])
+                if terminator is None:
+                    raise ValueError(
+                        "provider terminator is not configured: "
+                        f"{entry['backend']}"
+                    )
+                _invoke_terminator(
+                    terminator,
+                    principal.organization_id,
+                    entry["provider_resource_id"],
+                )
+            except Exception:
+                self.store.release_quarantine_termination(
+                    principal.organization_id,
+                    quarantine_id,
+                    claim_token=claim_token,
+                )
+                raise
+            target_status = "resolved_terminated"
+        else:
+            entry = self.store.get_quarantined_resource(
+                principal.organization_id, quarantine_id
+            )
+            if entry["status"] != "quarantined":
+                raise ConflictError("quarantined resource is already resolved")
+            target_status = "resolved_dismissed"
+        resolved_at = self._now().isoformat()
+        resolved = self.store.resolve_quarantined_resource(
+            principal.organization_id,
+            quarantine_id,
+            status=target_status,
+            evidence=cleaned_evidence,
+            actor_api_key_id=principal.api_key_id,
+            resolved_at=resolved_at,
+            expected_claim_token=claim_token,
+        )
+        self.store.record_audit(
+            principal.organization_id,
+            action=f"reconciliation.quarantine.{action}",
+            outcome="succeeded",
+            created_at=resolved_at,
+            api_key_id=principal.api_key_id,
+            resource_type="orphan_quarantine",
+            resource_id=quarantine_id,
+            details={
+                "backend": entry["backend"],
+                "provider_resource_id": entry["provider_resource_id"],
+                "classification": entry["classification"],
+                "status": target_status,
+                "evidence": cleaned_evidence,
+            },
+        )
+        return resolved
 
     def reconciliation_summary(self, principal: Principal) -> dict:
         """Return tenant-scoped reconciliation health."""
@@ -2469,6 +2741,11 @@ class ControlPlane:
         value = getattr(runtime, "provider_resource_id", None)
         return str(value) if value is not None else None
 
+    @staticmethod
+    def _provider_uid(runtime: SandboxRuntime) -> str | None:
+        value = getattr(runtime, "provider_uid", None)
+        return str(value) if value is not None else None
+
     def _accrue_active(
         self, principal: Principal, *, timestamp: str | None = None
     ) -> None:
@@ -2548,6 +2825,7 @@ class ControlPlane:
             "idle_failed": 0,
             "orphans_deleted": 0,
             "orphan_failures": 0,
+            "orphans_quarantined": 0,
         }
         for record in expired:
             if self._supervised_destroy(
@@ -2587,6 +2865,23 @@ class ControlPlane:
                         organization_id,
                     )
                     continue
+                try:
+                    known: set[str] | None = (
+                        self.store.known_provider_resource_ids(
+                            organization_id, backend
+                        )
+                    )
+                except Exception:
+                    logger.exception(
+                        "Failed to read known provider resources for orphan "
+                        "cleanup (backend=%s, organization_id=%s)",
+                        backend,
+                        organization_id,
+                    )
+                    known = None
+                    liveness = LivenessReport.failed(
+                        "failed to load known provider resources"
+                    )
                 candidates: list[ReapCandidate] = []
                 observed_by_id: dict[str, str] = {}
                 for raw_observation in observations:
@@ -2595,6 +2890,38 @@ class ControlPlane:
                     )
                     if observation is None:
                         continue
+                    if (
+                        known is not None
+                        and observation.provider_resource_id not in known
+                        and self._requires_provenance_classification(
+                            observation
+                        )
+                    ):
+                        (
+                            classification,
+                            reason,
+                            sbx_id,
+                            inc_id,
+                            prov_status,
+                        ) = self._classify_unknown_resource(
+                            organization_id=organization_id,
+                            backend=backend,
+                            observation=observation,
+                        )
+                        if classification in {"ambiguous", "response_loss"}:
+                            self.store.upsert_quarantined_resource(
+                                organization_id=organization_id,
+                                backend=backend,
+                                provider_resource_id=observation.provider_resource_id,
+                                classification=classification,
+                                reason=reason,
+                                sandbox_id=sbx_id,
+                                incarnation_id=inc_id,
+                                provenance_status=prov_status,
+                                observed_at=observation.observed_at,
+                            )
+                            result["orphans_quarantined"] += 1
+                            continue
                     obs_created = (
                         provider_timestamp(observation.created_at)
                         if isinstance(observation.created_at, str)
@@ -2625,28 +2952,14 @@ class ControlPlane:
                             created_at=created_at,
                             state=observation.status,
                             labels=labels,
-                            labels_complete=True,
+                            labels_complete=observation.labels_complete,
                         )
                     )
                     if observation.provider_resource_id not in observed_by_id:
                         observed_by_id[observation.provider_resource_id] = (
                             observation.observed_at
                         )
-                try:
-                    known = self.store.known_provider_resource_ids(
-                        organization_id, backend
-                    )
-                except Exception:
-                    logger.exception(
-                        "Failed to read known provider resources for orphan "
-                        "cleanup (backend=%s, organization_id=%s)",
-                        backend,
-                        organization_id,
-                    )
-                    liveness = LivenessReport.failed(
-                        "failed to load known provider resources"
-                    )
-                else:
+                if known is not None:
                     unreferenced = {
                         candidate.resource_id
                         for candidate in candidates

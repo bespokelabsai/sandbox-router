@@ -704,6 +704,44 @@ _SANDBOX_MIGRATIONS = (
             "ON sandbox_snapshots(organization_id, created_at)",
         ),
     ),
+    (
+        3,
+        (
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS provider_uid TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS desired_state TEXT NOT NULL DEFAULT 'running'",
+            "UPDATE sandboxes SET desired_state = 'terminated' "
+            "WHERE status IN ('stopping', 'destroyed', 'terminated') "
+            "OR (status = 'failed' AND stopping_at IS NOT NULL)",
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS observed_state TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS incarnation_id TEXT",
+            "ALTER TABLE sandbox_creation_attempts ADD COLUMN IF NOT EXISTS incarnation_id TEXT",
+            "CREATE INDEX IF NOT EXISTS sandbox_creation_attempts_incarnation_idx "
+            "ON sandbox_creation_attempts(incarnation_id)",
+            """CREATE TABLE IF NOT EXISTS orphan_quarantine (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                backend TEXT NOT NULL,
+                provider_resource_id TEXT NOT NULL,
+                classification TEXT NOT NULL
+                    CHECK(classification IN ('verified_orphan', 'response_loss', 'ambiguous')),
+                reason TEXT NOT NULL,
+                sandbox_id TEXT,
+                incarnation_id TEXT,
+                provenance_status TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'quarantined'
+                    CHECK(status IN ('quarantined', 'terminating', 'resolved_terminated', 'resolved_dismissed')),
+                first_seen_at TEXT COLLATE "C" NOT NULL,
+                last_seen_at TEXT COLLATE "C" NOT NULL,
+                operator_evidence TEXT,
+                resolved_by_api_key_id TEXT REFERENCES api_keys(id),
+                resolved_at TEXT COLLATE "C",
+                claim_token TEXT,
+                UNIQUE(backend, provider_resource_id)
+            )""",
+            "CREATE INDEX IF NOT EXISTS orphan_quarantine_org_status_idx "
+            "ON orphan_quarantine(organization_id, status, last_seen_at)",
+        ),
+    ),
 )
 
 # Complete statements, repeated rather than assembled from parts.
@@ -845,6 +883,7 @@ class PostgresSandboxRecordStore:
         creator_api_key_id: str | None = None,
         enforce_policy: bool = False,
         labels: dict[str, str] | None = None,
+        incarnation_id: str | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt.
 
@@ -859,6 +898,7 @@ class PostgresSandboxRecordStore:
             )
         timestamp = timestamp or _now()
         sandbox_id = _id("sbx")
+        incarnation_token = incarnation_id or _id("inc")
         fingerprint = request_fingerprint(
             self._pepper,
             request_payload
@@ -914,9 +954,9 @@ class PostgresSandboxRecordStore:
                            requested_at, provisioning_at, hourly_rate_usd,
                            currency, pricing_source, creator_api_key_id,
                            expires_at, last_activity_at, idle_timeout_secs,
-                           labels_json
+                           labels_json, desired_state, incarnation_id
                        ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
-                                 %s, %s, %s, %s, %s, %s, %s, %s)
+                                 %s, %s, %s, %s, %s, %s, %s, %s, 'running', %s)
                        ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
                     (
                         sandbox_id,
@@ -938,6 +978,7 @@ class PostgresSandboxRecordStore:
                         if idle_timeout_secs is not None
                         else None,
                         json.dumps(labels or {}, sort_keys=True),
+                        incarnation_token,
                     ),
                 )
                 claimed = cursor.rowcount == 1
@@ -945,9 +986,9 @@ class PostgresSandboxRecordStore:
                     cursor.execute(
                         """INSERT INTO sandbox_creation_attempts(
                                id, sandbox_id, attempt_number, status,
-                               retry_status, started_at
-                           ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s)""",
-                        (_id("att"), sandbox_id, timestamp),
+                               retry_status, started_at, incarnation_id
+                           ) VALUES (%s, %s, 1, 'creating', 'not_applicable', %s, %s)""",
+                        (_id("att"), sandbox_id, timestamp, incarnation_token),
                     )
                 else:
                     cursor.execute(
@@ -1009,9 +1050,11 @@ class PostgresSandboxRecordStore:
         retry_status: str = "safe_to_retry",
         cleanup_status: str | None = None,
         timestamp: str | None = None,
+        next_incarnation_id: str | None = None,
     ) -> None:
         """Record a failed attempt and switch the sandbox to *next_backend*."""
         now = timestamp or _now()
+        incarnation_token = next_incarnation_id or _id("inc")
         error_json = json.dumps(error, sort_keys=True) if error else None
         with transaction(self._connections) as cursor:
             cursor.execute(
@@ -1047,17 +1090,17 @@ class PostgresSandboxRecordStore:
                 """
                 INSERT INTO sandbox_creation_attempts(
                     id, sandbox_id, attempt_number, status,
-                    retry_status, started_at
-                ) VALUES (%s, %s, %s, 'creating', 'not_applicable', %s)
+                    retry_status, started_at, incarnation_id
+                ) VALUES (%s, %s, %s, 'creating', 'not_applicable', %s, %s)
                 """,
-                (_id("att"), sandbox_id, latest + 1, now),
+                (_id("att"), sandbox_id, latest + 1, now, incarnation_token),
             )
             cursor.execute(
                 """
                 UPDATE sandboxes
                 SET backend = %s, hourly_rate_usd = %s,
                     latest_error_json = %s, retry_status = %s,
-                    cleanup_status = %s, version = version + 1
+                    cleanup_status = %s, incarnation_id = %s, version = version + 1
                 WHERE id = %s
                 """,
                 (
@@ -1066,6 +1109,7 @@ class PostgresSandboxRecordStore:
                     error_json,
                     retry_status,
                     cleanup_status,
+                    incarnation_token,
                     sandbox_id,
                 ),
             )
@@ -1103,6 +1147,7 @@ class PostgresSandboxRecordStore:
         retry_status: str = "not_applicable",
         cleanup_status: str | None = None,
         provider_resource_id: str | None = None,
+        provider_uid: str | None = None,
         timestamp: str | None = None,
         hourly_rate_usd: Decimal | None = None,
         publish_attachment: Callable[[Any], None] | None = None,
@@ -1158,10 +1203,12 @@ class PostgresSandboxRecordStore:
                 cursor.execute(
                     """UPDATE sandboxes SET
                        provider_resource_id=COALESCE(provider_resource_id, %s),
+                       provider_uid=COALESCE(provider_uid, %s),
                        latest_error_json=%s, retry_status=%s,
                        cleanup_status=%s, version=version+1 WHERE id=%s""",
                     (
                         provider_resource_id,
+                        provider_uid,
                         error_json,
                         retry_status,
                         cleanup_status,
@@ -1175,7 +1222,8 @@ class PostgresSandboxRecordStore:
             cursor.execute(
                 """UPDATE sandboxes
                    SET status=%s, latest_error_json=%s, retry_status=%s,
-                       cleanup_status=%s, provider_resource_id=%s, error=NULL,
+                       cleanup_status=%s, provider_resource_id=%s,
+                       provider_uid=COALESCE(%s, provider_uid), error=NULL,
                        hourly_rate_usd=COALESCE(%s, hourly_rate_usd),
                        running_at=COALESCE(%s, running_at),
                        last_activity_at=COALESCE(%s, last_activity_at),
@@ -1188,6 +1236,7 @@ class PostgresSandboxRecordStore:
                     retry_status,
                     cleanup_status,
                     provider_resource_id,
+                    provider_uid,
                     str(hourly_rate_usd)
                     if hourly_rate_usd is not None
                     else None,
@@ -1329,8 +1378,8 @@ class PostgresSandboxRecordStore:
                     "sandbox termination is already in progress"
                 )
             cursor.execute(
-                "UPDATE sandboxes SET status='stopping', stopping_at=%s, "
-                "version=version+1 WHERE id=%s AND organization_id=%s",
+                "UPDATE sandboxes SET status='stopping', desired_state='terminated', "
+                "stopping_at=%s, version=version+1 WHERE id=%s AND organization_id=%s",
                 (timestamp, sandbox_id, organization_id),
             )
             self._invalidate_attachment(cursor, sandbox_id)
@@ -1384,6 +1433,7 @@ class PostgresSandboxRecordStore:
             raise ValueError("unsupported lifecycle status")
         sql = sql_module()
         terminal = status in {"destroyed", "failed"}
+        stopping_or_destroyed = status in {"stopping", "destroyed"}
         destroyed = status == "destroyed"
         with transaction(self._connections) as cursor:
             cursor.execute(
@@ -1400,6 +1450,7 @@ class PostgresSandboxRecordStore:
             cursor.execute(
                 sql.SQL(
                     """UPDATE sandboxes SET status=%s, {}=%s,
+                       desired_state=CASE WHEN %s THEN 'terminated' ELSE desired_state END,
                        resource_hold=CASE WHEN %s THEN 0 ELSE resource_hold END,
                        terminated_by_api_key_id=CASE WHEN %s
                            THEN %s ELSE terminated_by_api_key_id END,
@@ -1411,6 +1462,7 @@ class PostgresSandboxRecordStore:
                 (
                     status,
                     timestamp,
+                    stopping_or_destroyed,
                     terminal,
                     destroyed,
                     actor_api_key_id,
@@ -1442,6 +1494,7 @@ class PostgresSandboxRecordStore:
         """Mark rows this transaction has locked as claimed by *owner*."""
         cursor.execute(
             """UPDATE sandboxes SET status='stopping',
+               desired_state='terminated',
                stopping_at=COALESCE(stopping_at, %s),
                supervision_owner=%s, supervision_claimed_at=%s,
                supervision_reason=%s, version=version+1
@@ -1720,6 +1773,283 @@ class PostgresSandboxRecordStore:
                 (status, completed_at, backend, provider_resource_id, claim_id),
             )
             return cursor.rowcount == 1
+
+    def find_creation_attempt_by_incarnation(
+        self, organization_id: str, incarnation_id: str
+    ) -> dict | None:
+        """Look up a creation attempt by its incarnation token within a tenant."""
+        if not incarnation_id:
+            return None
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT a.id, a.sandbox_id, a.attempt_number, a.status,
+                          a.provider_resource_id, a.incarnation_id,
+                          s.backend, s.status AS sandbox_status
+                   FROM sandbox_creation_attempts a
+                   JOIN sandboxes s ON s.id = a.sandbox_id
+                   WHERE s.organization_id = %s AND a.incarnation_id = %s
+                   ORDER BY a.attempt_number DESC
+                   LIMIT 1""",
+                (organization_id, incarnation_id),
+            )
+            row = cursor.fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_quarantined_resource(
+        self,
+        *,
+        organization_id: str,
+        backend: str,
+        provider_resource_id: str,
+        classification: str,
+        reason: str,
+        observed_at: str,
+        sandbox_id: str | None = None,
+        incarnation_id: str | None = None,
+        provenance_status: str = "missing",
+    ) -> dict:
+        """Record or refresh an ambiguous or response-loss provider resource."""
+        if classification not in {
+            "verified_orphan",
+            "response_loss",
+            "ambiguous",
+        }:
+            raise ValueError(
+                f"invalid quarantine classification: {classification}"
+            )
+        entry_id = _id("qur")
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO orphan_quarantine(
+                       id, organization_id, backend, provider_resource_id,
+                       classification, reason, sandbox_id, incarnation_id,
+                       provenance_status, status, first_seen_at, last_seen_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, 'quarantined', %s, %s)
+                   ON CONFLICT (backend, provider_resource_id) DO UPDATE SET
+                       last_seen_at = CASE
+                           WHEN orphan_quarantine.status = 'terminating'
+                           THEN orphan_quarantine.last_seen_at
+                           ELSE EXCLUDED.last_seen_at
+                       END,
+                       classification = CASE
+                           WHEN orphan_quarantine.status = 'quarantined'
+                           THEN EXCLUDED.classification
+                           ELSE orphan_quarantine.classification
+                       END,
+                       reason = CASE
+                           WHEN orphan_quarantine.status = 'quarantined'
+                           THEN EXCLUDED.reason
+                           ELSE orphan_quarantine.reason
+                       END,
+                       sandbox_id = COALESCE(
+                           orphan_quarantine.sandbox_id, EXCLUDED.sandbox_id
+                       ),
+                       incarnation_id = COALESCE(
+                           orphan_quarantine.incarnation_id,
+                           EXCLUDED.incarnation_id
+                       ),
+                       provenance_status = CASE
+                           WHEN orphan_quarantine.status = 'quarantined'
+                           THEN EXCLUDED.provenance_status
+                           ELSE orphan_quarantine.provenance_status
+                       END""",
+                (
+                    entry_id,
+                    organization_id,
+                    backend,
+                    provider_resource_id,
+                    classification,
+                    reason,
+                    sandbox_id,
+                    incarnation_id,
+                    provenance_status,
+                    observed_at,
+                    observed_at,
+                ),
+            )
+            cursor.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE backend = %s AND provider_resource_id = %s""",
+                (backend, provider_resource_id),
+            )
+            return dict(cursor.fetchone())
+
+    def list_quarantined_resources(
+        self,
+        organization_id: str,
+        *,
+        status: str | None = None,
+        backend: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        """List tenant-scoped quarantined provider resources."""
+        clauses = ["organization_id = %s"]
+        params: list[Any] = [organization_id]
+        if status is not None:
+            clauses.append("status = %s")
+            params.append(status)
+        if backend is not None:
+            clauses.append("backend = %s")
+            params.append(backend)
+        params.extend([limit, offset])
+        where = " AND ".join(clauses)
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                f"""SELECT * FROM orphan_quarantine
+                    WHERE {where}
+                    ORDER BY last_seen_at DESC, id DESC
+                    LIMIT %s OFFSET %s""",
+                params,
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def get_quarantined_resource(
+        self, organization_id: str, quarantine_id: str
+    ) -> dict:
+        """Load one tenant-scoped quarantined resource or raise NotFoundError."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = %s AND organization_id = %s""",
+                (quarantine_id, organization_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise NotFoundError("quarantined resource not found")
+        return dict(row)
+
+    def claim_quarantine_termination(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claimed_at: str,
+        stale_before: str,
+        claim_token: str,
+    ) -> dict:
+        """Atomically claim a quarantined or stale-terminating entry before RPC."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT status, last_seen_at FROM orphan_quarantine
+                   WHERE id = %s AND organization_id = %s FOR UPDATE""",
+                (quarantine_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("quarantined resource not found")
+            is_stale_terminating = (
+                row["status"] == "terminating"
+                and row["last_seen_at"] <= stale_before
+            )
+            if row["status"] != "quarantined" and not is_stale_terminating:
+                raise ConflictError(
+                    "quarantined resource is already resolved or terminating"
+                )
+            cursor.execute(
+                """UPDATE orphan_quarantine
+                   SET status = 'terminating', last_seen_at = %s,
+                       claim_token = %s
+                   WHERE id = %s AND organization_id = %s
+                     AND (
+                         status = 'quarantined'
+                         OR (status = 'terminating' AND last_seen_at <= %s)
+                     )""",
+                (
+                    claimed_at,
+                    claim_token,
+                    quarantine_id,
+                    organization_id,
+                    stale_before,
+                ),
+            )
+            cursor.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = %s AND organization_id = %s""",
+                (quarantine_id, organization_id),
+            )
+            return dict(cursor.fetchone())
+
+    def release_quarantine_termination(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claim_token: str,
+    ) -> bool:
+        """Return a terminating quarantine entry to quarantined if token matches."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE orphan_quarantine
+                   SET status = 'quarantined', claim_token = NULL
+                   WHERE id = %s AND organization_id = %s
+                     AND status = 'terminating' AND claim_token = %s""",
+                (quarantine_id, organization_id, claim_token),
+            )
+            return cursor.rowcount == 1
+
+    def resolve_quarantined_resource(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        status: str,
+        evidence: str,
+        actor_api_key_id: str | None = None,
+        resolved_at: str,
+        expected_claim_token: str | None = None,
+    ) -> dict:
+        """Mark a quarantined resource resolved with operator evidence."""
+        if status not in {"resolved_terminated", "resolved_dismissed"}:
+            raise ValueError(f"invalid quarantine resolution status: {status}")
+        cleaned_evidence = evidence.strip() if isinstance(evidence, str) else ""
+        if not cleaned_evidence:
+            raise ValueError("operator evidence must not be empty")
+        allowed_from = (
+            {"quarantined", "terminating"}
+            if status == "resolved_terminated"
+            else {"quarantined"}
+        )
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT status, claim_token FROM orphan_quarantine
+                   WHERE id = %s AND organization_id = %s FOR UPDATE""",
+                (quarantine_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("quarantined resource not found")
+            if expected_claim_token is not None:
+                if (
+                    row["status"] != "terminating"
+                    or row["claim_token"] != expected_claim_token
+                ):
+                    raise ConflictError(
+                        "quarantined resource termination claim was superseded"
+                    )
+            elif row["status"] not in allowed_from:
+                raise ConflictError("quarantined resource is already resolved")
+            cursor.execute(
+                """UPDATE orphan_quarantine
+                   SET status = %s, operator_evidence = %s,
+                       resolved_by_api_key_id = %s, resolved_at = %s,
+                       claim_token = NULL
+                   WHERE id = %s AND organization_id = %s""",
+                (
+                    status,
+                    cleaned_evidence,
+                    actor_api_key_id,
+                    resolved_at,
+                    quarantine_id,
+                    organization_id,
+                ),
+            )
+            cursor.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = %s AND organization_id = %s""",
+                (quarantine_id, organization_id),
+            )
+            return dict(cursor.fetchone())
 
 
 _CONTROL_PLANE_JOURNAL = "control_plane_schema_migrations"
@@ -2634,11 +2964,15 @@ class PostgresStore(
         observed_at: str,
         missing: bool,
         normalized: str | None,
+        observed_state: str | None = None,
+        provider_uid: str | None = None,
     ) -> int:
         tx.execute(
             """UPDATE sandboxes SET last_provider_observed_at=%(at)s,
                    provider_missing=%(missing)s,
                    status=COALESCE(%(to)s::text, status),
+                   observed_state=COALESCE(%(obs)s::text, observed_state),
+                   provider_uid=COALESCE(provider_uid, %(uid)s::text),
                    resource_hold=CASE
                        WHEN %(to)s::text IN ('destroyed', 'failed') THEN 0
                        ELSE resource_hold END,
@@ -2659,6 +2993,8 @@ class PostgresStore(
                 "at": observed_at,
                 "missing": int(missing),
                 "to": normalized,
+                "obs": observed_state,
+                "uid": provider_uid,
                 "id": sandbox_id,
                 "org": organization_id,
             },

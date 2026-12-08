@@ -497,6 +497,44 @@ _MIGRATIONS = (
             "CREATE INDEX sandbox_snapshots_org_idx ON sandbox_snapshots(organization_id, created_at)",
         ),
     ),
+    (
+        15,
+        (
+            "ALTER TABLE sandboxes ADD COLUMN provider_uid TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN desired_state TEXT NOT NULL DEFAULT 'running'",
+            "UPDATE sandboxes SET desired_state = 'terminated' "
+            "WHERE status IN ('stopping', 'destroyed', 'terminated') "
+            "OR (status = 'failed' AND stopping_at IS NOT NULL)",
+            "ALTER TABLE sandboxes ADD COLUMN observed_state TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN incarnation_id TEXT",
+            "ALTER TABLE sandbox_creation_attempts ADD COLUMN incarnation_id TEXT",
+            "CREATE INDEX sandbox_creation_attempts_incarnation_idx "
+            "ON sandbox_creation_attempts(incarnation_id)",
+            """CREATE TABLE orphan_quarantine (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                backend TEXT NOT NULL,
+                provider_resource_id TEXT NOT NULL,
+                classification TEXT NOT NULL
+                    CHECK(classification IN ('verified_orphan', 'response_loss', 'ambiguous')),
+                reason TEXT NOT NULL,
+                sandbox_id TEXT,
+                incarnation_id TEXT,
+                provenance_status TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'quarantined'
+                    CHECK(status IN ('quarantined', 'terminating', 'resolved_terminated', 'resolved_dismissed')),
+                first_seen_at TEXT NOT NULL,
+                last_seen_at TEXT NOT NULL,
+                operator_evidence TEXT,
+                resolved_by_api_key_id TEXT REFERENCES api_keys(id),
+                resolved_at TEXT,
+                claim_token TEXT,
+                UNIQUE(backend, provider_resource_id)
+            )""",
+            "CREATE INDEX orphan_quarantine_org_status_idx "
+            "ON orphan_quarantine(organization_id, status, last_seen_at)",
+        ),
+    ),
 )
 
 
@@ -1328,6 +1366,7 @@ class SQLiteStore(LifecycleAccounting):
         creator_api_key_id: str | None = None,
         enforce_policy: bool = False,
         labels: dict[str, str] | None = None,
+        incarnation_id: str | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt.
 
@@ -1335,6 +1374,7 @@ class SQLiteStore(LifecycleAccounting):
         record with ``claimed=False`` and never starts another attempt.
         """
         timestamp = timestamp or _now()
+        incarnation_token = incarnation_id or _id("inc")
         record = SandboxRecord(
             id=_id("sbx"),
             organization_id=organization_id,
@@ -1342,6 +1382,8 @@ class SQLiteStore(LifecycleAccounting):
             status="creating",
             config=config,
             created_at=timestamp,
+            desired_state="running",
+            incarnation_id=incarnation_token,
         )
         fingerprint = self._request_fingerprint(
             request_payload
@@ -1416,8 +1458,9 @@ class SQLiteStore(LifecycleAccounting):
                         created_at, idempotency_key, request_fingerprint,
                         requested_at, provisioning_at, hourly_rate_usd,
                         currency, pricing_source, creator_api_key_id, expires_at,
-                        last_activity_at, idle_timeout_secs, labels_json
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        last_activity_at, idle_timeout_secs, labels_json,
+                        desired_state, incarnation_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
                     """,
                     (
                         record.id,
@@ -1440,16 +1483,22 @@ class SQLiteStore(LifecycleAccounting):
                         if idle_timeout_secs is not None
                         else None,
                         json.dumps(labels or {}, sort_keys=True),
+                        incarnation_token,
                     ),
                 )
                 connection.execute(
                     """
                     INSERT INTO sandbox_creation_attempts(
                         id, sandbox_id, attempt_number, status,
-                        retry_status, started_at
-                    ) VALUES (?, ?, 1, 'creating', 'not_applicable', ?)
+                        retry_status, started_at, incarnation_id
+                    ) VALUES (?, ?, 1, 'creating', 'not_applicable', ?, ?)
                     """,
-                    (_id("att"), record.id, record.created_at),
+                    (
+                        _id("att"),
+                        record.id,
+                        record.created_at,
+                        incarnation_token,
+                    ),
                 )
         if existing_id is not None:
             return self.get_sandbox(organization_id, existing_id), False
@@ -1495,6 +1544,7 @@ class SQLiteStore(LifecycleAccounting):
         retry_status: str = "safe_to_retry",
         cleanup_status: str | None = None,
         timestamp: str | None = None,
+        next_incarnation_id: str | None = None,
     ) -> None:
         """Record a failed attempt and switch the sandbox to *next_backend*.
 
@@ -1502,6 +1552,7 @@ class SQLiteStore(LifecycleAccounting):
         preserving the original sandbox ID and idempotency key.
         """
         now = timestamp or _now()
+        incarnation_token = next_incarnation_id or _id("inc")
         error_json = json.dumps(error, sort_keys=True) if error else None
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -1535,17 +1586,17 @@ class SQLiteStore(LifecycleAccounting):
                 """
                 INSERT INTO sandbox_creation_attempts(
                     id, sandbox_id, attempt_number, status,
-                    retry_status, started_at
-                ) VALUES (?, ?, ?, 'creating', 'not_applicable', ?)
+                    retry_status, started_at, incarnation_id
+                ) VALUES (?, ?, ?, 'creating', 'not_applicable', ?, ?)
                 """,
-                (_id("att"), sandbox_id, latest + 1, now),
+                (_id("att"), sandbox_id, latest + 1, now, incarnation_token),
             )
             connection.execute(
                 """
                 UPDATE sandboxes
                 SET backend = ?, hourly_rate_usd = ?,
                     latest_error_json = ?, retry_status = ?,
-                    cleanup_status = ?, version = version + 1
+                    cleanup_status = ?, incarnation_id = ?, version = version + 1
                 WHERE id = ?
                 """,
                 (
@@ -1554,6 +1605,7 @@ class SQLiteStore(LifecycleAccounting):
                     error_json,
                     retry_status,
                     cleanup_status,
+                    incarnation_token,
                     sandbox_id,
                 ),
             )
@@ -1567,6 +1619,7 @@ class SQLiteStore(LifecycleAccounting):
         retry_status: str = "not_applicable",
         cleanup_status: str | None = None,
         provider_resource_id: str | None = None,
+        provider_uid: str | None = None,
         timestamp: str | None = None,
         hourly_rate_usd: Decimal | None = None,
         publish_attachment: Callable[[sqlite3.Connection], None] | None = None,
@@ -1622,10 +1675,12 @@ class SQLiteStore(LifecycleAccounting):
                 connection.execute(
                     """UPDATE sandboxes SET
                        provider_resource_id=COALESCE(provider_resource_id, ?),
+                       provider_uid=COALESCE(provider_uid, ?),
                        latest_error_json=?, retry_status=?, cleanup_status=?,
                        version=version+1 WHERE id=?""",
                     (
                         provider_resource_id,
+                        provider_uid,
                         error_json,
                         retry_status,
                         cleanup_status,
@@ -1639,6 +1694,7 @@ class SQLiteStore(LifecycleAccounting):
                 UPDATE sandboxes
                 SET status = ?, latest_error_json = ?, retry_status = ?,
                     cleanup_status = ?, provider_resource_id = ?,
+                    provider_uid = COALESCE(?, provider_uid),
                     error = NULL,
                     hourly_rate_usd = COALESCE(?, hourly_rate_usd),
                     running_at = CASE WHEN ? = 'running' THEN ? ELSE running_at END,
@@ -1654,6 +1710,7 @@ class SQLiteStore(LifecycleAccounting):
                     retry_status,
                     cleanup_status,
                     provider_resource_id,
+                    provider_uid,
                     str(hourly_rate_usd)
                     if hourly_rate_usd is not None
                     else None,
@@ -1711,6 +1768,7 @@ class SQLiteStore(LifecycleAccounting):
                 return
             connection.execute(
                 f"""UPDATE sandboxes SET status = ?, {column} = ?,
+                   desired_state=CASE WHEN ? IN ('stopping', 'destroyed') THEN 'terminated' ELSE desired_state END,
                    resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
                    terminated_by_api_key_id=CASE WHEN ? = 'destroyed'
                        THEN ? ELSE terminated_by_api_key_id END,
@@ -1721,6 +1779,7 @@ class SQLiteStore(LifecycleAccounting):
                 (
                     status,
                     timestamp,
+                    status,
                     status,
                     status,
                     actor_api_key_id,
@@ -1764,8 +1823,8 @@ class SQLiteStore(LifecycleAccounting):
                     "sandbox termination is already in progress"
                 )
             connection.execute(
-                """UPDATE sandboxes SET status='stopping', stopping_at=?,
-                   version=version+1 WHERE id=? AND organization_id=?""",
+                """UPDATE sandboxes SET status='stopping', desired_state='terminated',
+                   stopping_at=?, version=version+1 WHERE id=? AND organization_id=?""",
                 (timestamp, sandbox_id, organization_id),
             )
             self._invalidate_attachment(connection, sandbox_id)
@@ -1799,6 +1858,7 @@ class SQLiteStore(LifecycleAccounting):
             for sandbox_id in ids:
                 connection.execute(
                     """UPDATE sandboxes SET status='stopping',
+                       desired_state='terminated',
                        stopping_at=COALESCE(stopping_at, ?),
                        supervision_owner=?, supervision_claimed_at=?,
                        supervision_reason=NULL,
@@ -1884,6 +1944,7 @@ class SQLiteStore(LifecycleAccounting):
             for sandbox_id in ids:
                 connection.execute(
                     """UPDATE sandboxes SET status='stopping',
+                       desired_state='terminated',
                        stopping_at=COALESCE(stopping_at, ?),
                        supervision_owner=?, supervision_claimed_at=?,
                        supervision_reason='idle_timeout',
@@ -2069,6 +2130,282 @@ class SQLiteStore(LifecycleAccounting):
             )
         return cursor.rowcount == 1
 
+    def find_creation_attempt_by_incarnation(
+        self, organization_id: str, incarnation_id: str
+    ) -> dict | None:
+        """Look up a creation attempt by its incarnation token within a tenant."""
+        if not incarnation_id:
+            return None
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT a.id, a.sandbox_id, a.attempt_number, a.status,
+                          a.provider_resource_id, a.incarnation_id,
+                          s.backend, s.status AS sandbox_status
+                   FROM sandbox_creation_attempts a
+                   JOIN sandboxes s ON s.id = a.sandbox_id
+                   WHERE s.organization_id = ? AND a.incarnation_id = ?
+                   ORDER BY a.attempt_number DESC
+                   LIMIT 1""",
+                (organization_id, incarnation_id),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def upsert_quarantined_resource(
+        self,
+        *,
+        organization_id: str,
+        backend: str,
+        provider_resource_id: str,
+        classification: str,
+        reason: str,
+        observed_at: str,
+        sandbox_id: str | None = None,
+        incarnation_id: str | None = None,
+        provenance_status: str = "missing",
+    ) -> dict:
+        """Record or refresh an ambiguous or response-loss provider resource."""
+        if classification not in {
+            "verified_orphan",
+            "response_loss",
+            "ambiguous",
+        }:
+            raise ValueError(
+                f"invalid quarantine classification: {classification}"
+            )
+        entry_id = _id("qur")
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """INSERT INTO orphan_quarantine(
+                       id, organization_id, backend, provider_resource_id,
+                       classification, reason, sandbox_id, incarnation_id,
+                       provenance_status, status, first_seen_at, last_seen_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?)
+                   ON CONFLICT(backend, provider_resource_id) DO UPDATE SET
+                       last_seen_at = CASE
+                           WHEN orphan_quarantine.status = 'terminating'
+                           THEN orphan_quarantine.last_seen_at
+                           ELSE excluded.last_seen_at
+                       END,
+                       classification = CASE
+                           WHEN orphan_quarantine.status = 'quarantined'
+                           THEN excluded.classification
+                           ELSE orphan_quarantine.classification
+                       END,
+                       reason = CASE
+                           WHEN orphan_quarantine.status = 'quarantined'
+                           THEN excluded.reason
+                           ELSE orphan_quarantine.reason
+                       END,
+                       sandbox_id = COALESCE(
+                           orphan_quarantine.sandbox_id, excluded.sandbox_id
+                       ),
+                       incarnation_id = COALESCE(
+                           orphan_quarantine.incarnation_id,
+                           excluded.incarnation_id
+                       ),
+                       provenance_status = CASE
+                           WHEN orphan_quarantine.status = 'quarantined'
+                           THEN excluded.provenance_status
+                           ELSE orphan_quarantine.provenance_status
+                       END""",
+                (
+                    entry_id,
+                    organization_id,
+                    backend,
+                    provider_resource_id,
+                    classification,
+                    reason,
+                    sandbox_id,
+                    incarnation_id,
+                    provenance_status,
+                    observed_at,
+                    observed_at,
+                ),
+            )
+            row = connection.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE backend = ? AND provider_resource_id = ?""",
+                (backend, provider_resource_id),
+            ).fetchone()
+        return dict(row)
+
+    def list_quarantined_resources(
+        self,
+        organization_id: str,
+        *,
+        status: str | None = None,
+        backend: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        """List tenant-scoped quarantined provider resources."""
+        clauses = ["organization_id = ?"]
+        params: list[object] = [organization_id]
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if backend is not None:
+            clauses.append("backend = ?")
+            params.append(backend)
+        params.extend([limit, offset])
+        where = " AND ".join(clauses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT * FROM orphan_quarantine
+                    WHERE {where}
+                    ORDER BY last_seen_at DESC, id DESC
+                    LIMIT ? OFFSET ?""",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def get_quarantined_resource(
+        self, organization_id: str, quarantine_id: str
+    ) -> dict:
+        """Load one tenant-scoped quarantined resource or raise NotFoundError."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+        if row is None:
+            raise NotFoundError("quarantined resource not found")
+        return dict(row)
+
+    def claim_quarantine_termination(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claimed_at: str,
+        stale_before: str,
+        claim_token: str,
+    ) -> dict:
+        """Atomically claim a quarantined or stale-terminating entry before RPC."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT status, last_seen_at FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("quarantined resource not found")
+            is_stale_terminating = (
+                row["status"] == "terminating"
+                and row["last_seen_at"] <= stale_before
+            )
+            if row["status"] != "quarantined" and not is_stale_terminating:
+                raise ConflictError(
+                    "quarantined resource is already resolved or terminating"
+                )
+            connection.execute(
+                """UPDATE orphan_quarantine
+                   SET status = 'terminating', last_seen_at = ?,
+                       claim_token = ?
+                   WHERE id = ? AND organization_id = ?
+                     AND (
+                         status = 'quarantined'
+                         OR (status = 'terminating' AND last_seen_at <= ?)
+                     )""",
+                (
+                    claimed_at,
+                    claim_token,
+                    quarantine_id,
+                    organization_id,
+                    stale_before,
+                ),
+            )
+            claimed = connection.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+        return dict(claimed)
+
+    def release_quarantine_termination(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claim_token: str,
+    ) -> bool:
+        """Return a terminating quarantine entry to quarantined if token matches."""
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE orphan_quarantine
+                   SET status = 'quarantined', claim_token = NULL
+                   WHERE id = ? AND organization_id = ?
+                     AND status = 'terminating' AND claim_token = ?""",
+                (quarantine_id, organization_id, claim_token),
+            )
+        return cursor.rowcount == 1
+
+    def resolve_quarantined_resource(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        status: str,
+        evidence: str,
+        actor_api_key_id: str | None = None,
+        resolved_at: str,
+        expected_claim_token: str | None = None,
+    ) -> dict:
+        """Mark a quarantined resource resolved with operator evidence."""
+        if status not in {"resolved_terminated", "resolved_dismissed"}:
+            raise ValueError(f"invalid quarantine resolution status: {status}")
+        cleaned_evidence = evidence.strip() if isinstance(evidence, str) else ""
+        if not cleaned_evidence:
+            raise ValueError("operator evidence must not be empty")
+        allowed_from = (
+            {"quarantined", "terminating"}
+            if status == "resolved_terminated"
+            else {"quarantined"}
+        )
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                """SELECT status, claim_token FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("quarantined resource not found")
+            if expected_claim_token is not None:
+                if (
+                    row["status"] != "terminating"
+                    or row["claim_token"] != expected_claim_token
+                ):
+                    raise ConflictError(
+                        "quarantined resource termination claim was superseded"
+                    )
+            elif row["status"] not in allowed_from:
+                raise ConflictError("quarantined resource is already resolved")
+            connection.execute(
+                """UPDATE orphan_quarantine
+                   SET status = ?, operator_evidence = ?,
+                       resolved_by_api_key_id = ?, resolved_at = ?,
+                       claim_token = NULL
+                   WHERE id = ? AND organization_id = ?""",
+                (
+                    status,
+                    cleaned_evidence,
+                    actor_api_key_id,
+                    resolved_at,
+                    quarantine_id,
+                    organization_id,
+                ),
+            )
+            updated = connection.execute(
+                """SELECT * FROM orphan_quarantine
+                   WHERE id = ? AND organization_id = ?""",
+                (quarantine_id, organization_id),
+            ).fetchone()
+        return dict(updated)
+
     def record_provider_health(
         self,
         backend: str,
@@ -2218,10 +2555,14 @@ class SQLiteStore(LifecycleAccounting):
         observed_at: str,
         missing: bool,
         normalized: str | None,
+        observed_state: str | None = None,
+        provider_uid: str | None = None,
     ) -> int:
         return tx.execute(
             """UPDATE sandboxes SET last_provider_observed_at=?,
                provider_missing=?, status=COALESCE(?, status),
+               observed_state=COALESCE(?, observed_state),
+               provider_uid=COALESCE(provider_uid, ?),
                resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
                provisioning_at=CASE WHEN ? = 'creating' THEN COALESCE(provisioning_at, ?) ELSE provisioning_at END,
                running_at=CASE WHEN ? = 'running' THEN COALESCE(running_at, ?) ELSE running_at END,
@@ -2234,6 +2575,8 @@ class SQLiteStore(LifecycleAccounting):
                 observed_at,
                 int(missing),
                 normalized,
+                observed_state,
+                provider_uid,
                 normalized,
                 normalized,
                 observed_at,
@@ -2946,6 +3289,7 @@ class SQLiteStore(LifecycleAccounting):
 
     @staticmethod
     def _sandbox_from_row(row: sqlite3.Row) -> SandboxRecord:
+        keys = set(row.keys())
         return SandboxRecord(
             id=row["id"],
             organization_id=row["organization_id"],
@@ -2984,6 +3328,21 @@ class SQLiteStore(LifecycleAccounting):
             last_activity_at=row["last_activity_at"],
             idle_timeout_secs=row["idle_timeout_secs"],
             labels=json.loads(row["labels_json"]),
+            provider_uid=row["provider_uid"]
+            if "provider_uid" in keys
+            else None,
+            desired_state=row["desired_state"]
+            if "desired_state" in keys
+            else "running",
+            observed_state=row["observed_state"]
+            if "observed_state" in keys
+            else None,
+            incarnation_id=row["incarnation_id"]
+            if "incarnation_id" in keys
+            else None,
+            resource_hold=bool(row["resource_hold"])
+            if "resource_hold" in keys
+            else False,
         )
 
     def _policy_violation(
