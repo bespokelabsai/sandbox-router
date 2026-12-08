@@ -369,6 +369,7 @@ def test_the_command_line_selects_postgresql_from_the_environment():
     environment = {
         "BESPOKE_API_KEY_PEPPER": "pepper",
         "BESPOKE_CONTROL_PLANE_ADMIN_TOKEN": "admin",
+        "BESPOKE_ALLOWED_BACKENDS": "local",
         "BESPOKE_CONTROL_PLANE_DATABASE_URL": dsn,
         "BESPOKE_RESOURCE_SAMPLING_INTERVAL_SECS": "0",
     }

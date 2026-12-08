@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import dataclasses
 import io
@@ -268,6 +269,8 @@ def create_app(
     job_repository: JobRepository | None = None,
     on_shutdown: Callable[[], None] | None = None,
     max_file_bytes: int = MAX_FILE_BYTES,
+    readiness_check: Callable[[], None] | None = None,
+    readiness_timeout_secs: float = 5.0,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -495,6 +498,32 @@ def create_app(
     @app.get("/healthz")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    check_ready = readiness_check or control_plane.store.ping
+    probe: list[asyncio.Future] = []
+
+    def probe_finished(finished: asyncio.Future) -> None:
+        probe.clear()
+        if not finished.cancelled():
+            finished.exception()
+
+    @app.get("/readyz")
+    async def ready():
+        # A database that accepts a statement and never answers would
+        # otherwise park one worker per probe. All callers wait on a single
+        # check, and each stops waiting at the deadline.
+        if not probe:
+            probe.append(asyncio.ensure_future(run_in_threadpool(check_ready)))
+            probe[0].add_done_callback(probe_finished)
+        try:
+            await asyncio.wait_for(
+                asyncio.shield(probe[0]), readiness_timeout_secs
+            )
+        except Exception:
+            return JSONResponse(
+                status_code=503, content={"status": "unavailable"}
+            )
+        return {"status": "ready"}
 
     @app.post("/v1/dashboard/session")
     def create_dashboard_session(body: DashboardLogin) -> JSONResponse:

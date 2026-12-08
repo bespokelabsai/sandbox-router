@@ -9,7 +9,6 @@ the SQL differs. Connections are expected at the default READ COMMITTED level.
 from __future__ import annotations
 
 import uuid
-from dataclasses import asdict
 from typing import Callable
 
 from bespokelabs.sandbox.common.postgres import (
@@ -131,7 +130,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         marker: str,
     ) -> HostedJob:
         key_digest = self.digest("submit-key", key)
-        binding_json = canonical(asdict(binding))
+        binding_json = canonical(binding.to_dict())
         with transaction(self._connections) as cursor:
             cursor.execute(
                 "SELECT 1 FROM organizations WHERE id=%s", (organization_id,)
@@ -222,7 +221,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     record.version,
                     record.uid,
                     record.lease_token,
-                    canonical(asdict(record.binding)),
+                    canonical(record.binding.to_dict()),
                     record.resource_name,
                     record.phase.value,
                 ),

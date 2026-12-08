@@ -429,7 +429,8 @@ class _BatchV1Api:
             raise not_found("jobs.batch", name)
         assert isinstance(body, list), "a JSON patch is a list of operations"
         for operation in body:
-            assert operation["op"] == "add"
+            op = operation["op"]
+            assert op in ("add", "test")
             keys = [
                 key.replace("~1", "/").replace("~0", "~")
                 for key in operation["path"].split("/")[1:]
@@ -437,7 +438,22 @@ class _BatchV1Api:
             target = job
             for key in keys[:-1]:
                 target = target[key]  # A JSON patch needs the parent to exist.
-            target[keys[-1]] = operation["value"]
+            if op == "test":
+                if target.get(keys[-1]) != operation["value"]:
+                    raise ApiException(
+                        422,
+                        "Unprocessable Entity",
+                        json.dumps(
+                            {
+                                "message": (
+                                    f"JSON patch test failed at "
+                                    f"{operation['path']}"
+                                )
+                            }
+                        ),
+                    )
+            else:
+                target[keys[-1]] = operation["value"]
         return _raw(_preload_content, job)
 
 
