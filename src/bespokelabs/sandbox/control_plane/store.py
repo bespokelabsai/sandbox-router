@@ -535,7 +535,139 @@ _MIGRATIONS = (
             "ON orphan_quarantine(organization_id, status, last_seen_at)",
         ),
     ),
+    (
+        16,
+        (
+            "ALTER TABLE alert_configurations ADD COLUMN unexpected_exit_enabled INTEGER NOT NULL DEFAULT 1",
+            "ALTER TABLE alert_configurations ADD COLUMN stale_observation_secs INTEGER",
+            """CREATE TABLE webhook_subscriptions (
+                id TEXT PRIMARY KEY,
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                url TEXT NOT NULL,
+                signing_secret TEXT NOT NULL,
+                event_types_json TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                created_by_api_key_id TEXT REFERENCES api_keys(id),
+                deleted_at TEXT
+            )""",
+            "CREATE INDEX webhook_subscriptions_org_idx "
+            "ON webhook_subscriptions(organization_id, enabled, created_at)",
+            """CREATE TABLE webhook_deliveries (
+                id TEXT PRIMARY KEY,
+                subscription_id TEXT NOT NULL REFERENCES webhook_subscriptions(id),
+                organization_id TEXT NOT NULL REFERENCES organizations(id),
+                event_id TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK(status IN ('pending', 'delivering', 'delivered', 'dead_letter')),
+                attempt_count INTEGER NOT NULL DEFAULT 0,
+                next_attempt_at TEXT NOT NULL,
+                claim_token TEXT,
+                claimed_at TEXT,
+                lease_expires_at TEXT,
+                last_status_code INTEGER,
+                last_error TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                UNIQUE(subscription_id, event_id)
+            )""",
+            "CREATE INDEX webhook_deliveries_due_idx "
+            "ON webhook_deliveries(status, next_attempt_at, created_at)",
+            "CREATE INDEX webhook_deliveries_org_idx "
+            "ON webhook_deliveries(organization_id, created_at)",
+        ),
+    ),
 )
+
+_LIFECYCLE_ISSUE_TYPES = frozenset(
+    {
+        "unexpected_exit",
+        "stale_observation",
+        "failed_cleanup",
+        "provider_missing",
+        "resource_hold",
+    }
+)
+
+
+def _classify_lifecycle_issues(
+    record: SandboxRecord, *, stale_before: str | None
+) -> list[str]:
+    issues: list[str] = []
+    if (
+        (
+            record.running_at is not None
+            or record.last_provider_observed_at is not None
+        )
+        and record.status in {"failed", "terminated", "destroyed"}
+        and record.terminated_by_api_key_id is None
+        and record.termination_reason is None
+        and record.desired_state == "running"
+    ):
+        issues.append("unexpected_exit")
+    if stale_before is not None and record.status in {
+        "creating",
+        "running",
+        "stopping",
+    }:
+        last_seen = (
+            record.last_provider_observed_at
+            or record.running_at
+            or record.created_at
+        )
+        if last_seen < stale_before:
+            issues.append("stale_observation")
+    if record.cleanup_status == "failed" or (
+        record.status == "failed" and record.stopping_at is not None
+    ):
+        issues.append("failed_cleanup")
+    if record.provider_missing:
+        issues.append("provider_missing")
+    if record.resource_hold:
+        issues.append("resource_hold")
+    return issues
+
+
+def _redacted_error_summary(record: SandboxRecord) -> str | None:
+    raw = record.error
+    if raw is None and isinstance(record.latest_error, dict):
+        raw = record.latest_error.get("message") or record.latest_error.get(
+            "error"
+        )
+    if raw is None:
+        return None
+    return str(redact_payload(str(raw)))[:500]
+
+
+def _lifecycle_issue_item(
+    record: SandboxRecord,
+    issue_types: list[str],
+    *,
+    selected_issue_type: str | None,
+) -> dict:
+    primary = (
+        selected_issue_type
+        if selected_issue_type in issue_types
+        else issue_types[0]
+    )
+    return {
+        "sandbox_id": record.id,
+        "backend": record.backend,
+        "status": record.status,
+        "desired_state": record.desired_state,
+        "observed_state": record.observed_state,
+        "provider_resource_id": record.provider_resource_id,
+        "issue_type": primary,
+        "issue_types": issue_types,
+        "provider_missing": record.provider_missing,
+        "resource_hold": record.resource_hold,
+        "cleanup_status": record.cleanup_status,
+        "last_provider_observed_at": record.last_provider_observed_at,
+        "created_at": record.created_at,
+        "error_summary": _redacted_error_summary(record),
+    }
 
 
 def _now() -> str:
@@ -1079,6 +1211,8 @@ class SQLiteStore(LifecycleAccounting):
             ),
             long_running_secs=row["long_running_secs"],
             failed_cleanup_enabled=bool(row["failed_cleanup_enabled"]),
+            unexpected_exit_enabled=bool(row["unexpected_exit_enabled"]),
+            stale_observation_secs=row["stale_observation_secs"],
             version=row["version"],
             updated_at=row["updated_at"],
             updated_by_api_key_id=row["updated_by_api_key_id"],
@@ -1095,6 +1229,10 @@ class SQLiteStore(LifecycleAccounting):
         provider_degradation_enabled: bool,
         long_running_secs: int | None,
         failed_cleanup_enabled: bool,
+        unexpected_exit_enabled: bool = True,
+        stale_observation_secs: int | None = None,
+        update_unexpected_exit_enabled: bool = True,
+        update_stale_observation_secs: bool = True,
         timestamp: str | None = None,
     ) -> AlertConfiguration:
         updated_at = timestamp or _now()
@@ -1105,9 +1243,10 @@ class SQLiteStore(LifecycleAccounting):
                    organization_id, budget_threshold_percent,
                    repeated_failures_count, repeated_failures_window_minutes,
                    provider_degradation_enabled, long_running_secs,
-                   failed_cleanup_enabled, version, updated_at,
+                   failed_cleanup_enabled, unexpected_exit_enabled,
+                   stale_observation_secs, version, updated_at,
                    updated_by_api_key_id
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                    ON CONFLICT(organization_id) DO UPDATE SET
                    budget_threshold_percent=excluded.budget_threshold_percent,
                    repeated_failures_count=excluded.repeated_failures_count,
@@ -1115,6 +1254,14 @@ class SQLiteStore(LifecycleAccounting):
                    provider_degradation_enabled=excluded.provider_degradation_enabled,
                    long_running_secs=excluded.long_running_secs,
                    failed_cleanup_enabled=excluded.failed_cleanup_enabled,
+                   unexpected_exit_enabled=CASE
+                       WHEN ? THEN excluded.unexpected_exit_enabled
+                       ELSE alert_configurations.unexpected_exit_enabled
+                   END,
+                   stale_observation_secs=CASE
+                       WHEN ? THEN excluded.stale_observation_secs
+                       ELSE alert_configurations.stale_observation_secs
+                   END,
                    version=alert_configurations.version+1,
                    updated_at=excluded.updated_at,
                    updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -1126,8 +1273,12 @@ class SQLiteStore(LifecycleAccounting):
                     int(provider_degradation_enabled),
                     long_running_secs,
                     int(failed_cleanup_enabled),
+                    int(unexpected_exit_enabled),
+                    stale_observation_secs,
                     updated_at,
                     actor_api_key_id,
+                    int(update_unexpected_exit_enabled),
+                    int(update_stale_observation_secs),
                 ),
             )
         return self.get_alert_configuration(organization_id)
@@ -1164,6 +1315,72 @@ class SQLiteStore(LifecycleAccounting):
             )
         return cursor.rowcount == 1
 
+    def record_alert_with_webhooks(
+        self,
+        organization_id: str,
+        *,
+        alert_type: str,
+        severity: str,
+        message: str,
+        dedupe_key: str,
+        created_at: str,
+        webhook_payload_json: str,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+    ) -> bool:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO alert_events(
+                   id, organization_id, alert_type, severity, message,
+                   resource_type, resource_id, dedupe_key, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    _id("alt"),
+                    organization_id,
+                    alert_type,
+                    severity,
+                    message,
+                    resource_type,
+                    resource_id,
+                    dedupe_key,
+                    created_at,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            rows = connection.execute(
+                """SELECT id, event_types_json FROM webhook_subscriptions
+                   WHERE organization_id=? AND enabled=1
+                     AND deleted_at IS NULL""",
+                (organization_id,),
+            ).fetchall()
+            for row in rows:
+                subscribed = json.loads(row["event_types_json"])
+                if alert_type not in subscribed:
+                    continue
+                connection.execute(
+                    """INSERT OR IGNORE INTO webhook_deliveries(
+                           id, subscription_id, organization_id, event_id,
+                           event_type, payload_json, status, attempt_count,
+                           next_attempt_at, claim_token, claimed_at,
+                           lease_expires_at, last_status_code, last_error,
+                           created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)""",
+                    (
+                        _id("whd"),
+                        row["id"],
+                        organization_id,
+                        dedupe_key,
+                        alert_type,
+                        webhook_payload_json,
+                        created_at,
+                        created_at,
+                        created_at,
+                    ),
+                )
+        return True
+
     def list_alerts(
         self, organization_id: str, *, offset: int, limit: int
     ) -> tuple[list[dict], int | None]:
@@ -1199,6 +1416,356 @@ class SQLiteStore(LifecycleAccounting):
                 (organization_id, started_before),
             ).fetchall()
         return [row["id"] for row in rows]
+
+    def stale_observation_sandboxes(
+        self, organization_id: str, *, observed_before: str
+    ) -> list[SandboxRecord]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT s.*,
+                          (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                           WHERE a.sandbox_id = s.id) AS attempt_count,
+                          (SELECT name FROM api_keys k
+                           WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                          (SELECT name FROM api_keys k
+                           WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                   FROM sandboxes s
+                   WHERE s.organization_id=?
+                     AND s.status IN ('creating', 'running', 'stopping')
+                     AND COALESCE(
+                         s.last_provider_observed_at,
+                         s.running_at,
+                         s.created_at
+                     ) < ?
+                   ORDER BY COALESCE(
+                       s.last_provider_observed_at,
+                       s.running_at,
+                       s.created_at
+                   ), s.id""",
+                (organization_id, observed_before),
+            ).fetchall()
+        return [self._sandbox_from_row(row) for row in rows]
+
+    def list_lifecycle_issues(
+        self,
+        organization_id: str,
+        *,
+        issue_type: str | None = None,
+        backend: str | None = None,
+        stale_before: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[dict], int | None]:
+        if issue_type is not None and issue_type not in _LIFECYCLE_ISSUE_TYPES:
+            raise ValueError(f"unsupported lifecycle issue_type: {issue_type}")
+        normalized_backend = backend.lower().strip() if backend else None
+        clauses = ["s.organization_id=?"]
+        params: list[object] = [organization_id]
+        if normalized_backend is not None:
+            clauses.append("s.backend=?")
+            params.append(normalized_backend)
+        where = " AND ".join(clauses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT s.*,
+                           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                            WHERE a.sandbox_id = s.id) AS attempt_count,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                    FROM sandboxes s
+                    WHERE {where}
+                    ORDER BY COALESCE(
+                        s.last_provider_observed_at,
+                        s.failed_at,
+                        s.terminated_at,
+                        s.created_at
+                    ) DESC, s.id DESC""",
+                params,
+            ).fetchall()
+        matched: list[dict] = []
+        for row in rows:
+            record = self._sandbox_from_row(row)
+            issues = _classify_lifecycle_issues(
+                record, stale_before=stale_before
+            )
+            if not issues:
+                continue
+            if issue_type is not None and issue_type not in issues:
+                continue
+            matched.append(
+                _lifecycle_issue_item(
+                    record, issues, selected_issue_type=issue_type
+                )
+            )
+        page = matched[offset : offset + limit]
+        next_offset = offset + limit if len(matched) > offset + limit else None
+        return page, next_offset
+
+    def create_webhook_subscription(
+        self,
+        organization_id: str,
+        *,
+        url: str,
+        signing_secret: str,
+        event_types: Iterable[str],
+        actor_api_key_id: str | None = None,
+        created_at: str | None = None,
+    ) -> dict:
+        webhook_id = _id("whk")
+        now = created_at or _now()
+        events = sorted(set(event_types))
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO webhook_subscriptions(
+                       id, organization_id, url, signing_secret,
+                       event_types_json, enabled, created_at,
+                       created_by_api_key_id, deleted_at
+                   ) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL)""",
+                (
+                    webhook_id,
+                    organization_id,
+                    url,
+                    signing_secret,
+                    json.dumps(events),
+                    now,
+                    actor_api_key_id,
+                ),
+            )
+        return {
+            "id": webhook_id,
+            "url": url,
+            "event_types": events,
+            "enabled": True,
+            "signing_secret": signing_secret,
+            "created_at": now,
+        }
+
+    def list_webhook_subscriptions(self, organization_id: str) -> list[dict]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, url, event_types_json, enabled, created_at
+                   FROM webhook_subscriptions
+                   WHERE organization_id=? AND deleted_at IS NULL
+                   ORDER BY created_at DESC, id DESC""",
+                (organization_id,),
+            ).fetchall()
+        return [
+            {
+                "id": row["id"],
+                "url": row["url"],
+                "event_types": json.loads(row["event_types_json"]),
+                "enabled": bool(row["enabled"]),
+                "created_at": row["created_at"],
+            }
+            for row in rows
+        ]
+
+    def delete_webhook_subscription(
+        self,
+        organization_id: str,
+        webhook_id: str,
+        *,
+        deleted_at: str | None = None,
+    ) -> bool:
+        now = deleted_at or _now()
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE webhook_subscriptions
+                   SET enabled=0, deleted_at=?
+                   WHERE id=? AND organization_id=? AND deleted_at IS NULL""",
+                (now, webhook_id, organization_id),
+            )
+        return cursor.rowcount == 1
+
+    def enqueue_webhook_events(
+        self,
+        organization_id: str,
+        *,
+        event_id: str,
+        event_type: str,
+        payload_json: str,
+        created_at: str,
+    ) -> int:
+        inserted = 0
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT id, event_types_json FROM webhook_subscriptions
+                   WHERE organization_id=? AND enabled=1
+                     AND deleted_at IS NULL""",
+                (organization_id,),
+            ).fetchall()
+            for row in rows:
+                subscribed = json.loads(row["event_types_json"])
+                if event_type not in subscribed:
+                    continue
+                cursor = connection.execute(
+                    """INSERT OR IGNORE INTO webhook_deliveries(
+                           id, subscription_id, organization_id, event_id,
+                           event_type, payload_json, status, attempt_count,
+                           next_attempt_at, last_status_code, last_error,
+                           created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, ?, ?)""",
+                    (
+                        _id("whd"),
+                        row["id"],
+                        organization_id,
+                        event_id,
+                        event_type,
+                        payload_json,
+                        created_at,
+                        created_at,
+                        created_at,
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    inserted += 1
+        return inserted
+
+    def claim_due_webhook_deliveries(
+        self,
+        *,
+        now: str,
+        claim_token: str,
+        lease_expires_at: str,
+        max_attempts: int = 5,
+        limit: int = 50,
+    ) -> list[dict]:
+        claimed: list[dict] = []
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """UPDATE webhook_deliveries
+                   SET status='dead_letter',
+                       claim_token=NULL,
+                       claimed_at=NULL,
+                       lease_expires_at=NULL,
+                       last_error=COALESCE(
+                           last_error,
+                           'delivery lease expired after max attempts'
+                       ),
+                       updated_at=?
+                   WHERE status='delivering'
+                     AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+                     AND attempt_count>=?""",
+                (now, now, max_attempts),
+            )
+            rows = connection.execute(
+                """SELECT d.id AS delivery_id, d.subscription_id,
+                          d.organization_id, d.event_id, d.event_type,
+                          d.payload_json, d.attempt_count,
+                          s.url, s.signing_secret
+                   FROM webhook_deliveries d
+                   JOIN webhook_subscriptions s ON s.id = d.subscription_id
+                   WHERE d.attempt_count<?
+                     AND (
+                         (d.status='pending' AND d.next_attempt_at<=?)
+                         OR (
+                             d.status='delivering'
+                             AND (d.lease_expires_at IS NULL OR d.lease_expires_at<=?)
+                         )
+                     )
+                     AND s.enabled=1
+                     AND s.deleted_at IS NULL
+                   ORDER BY d.next_attempt_at, d.created_at, d.id
+                   LIMIT ?""",
+                (max_attempts, now, now, limit),
+            ).fetchall()
+            for row in rows:
+                cursor = connection.execute(
+                    """UPDATE webhook_deliveries
+                       SET status='delivering',
+                           attempt_count=attempt_count+1,
+                           claim_token=?,
+                           claimed_at=?,
+                           lease_expires_at=?,
+                           updated_at=?
+                       WHERE id=?
+                         AND attempt_count<?
+                         AND (
+                             (status='pending' AND next_attempt_at<=?)
+                             OR (
+                                 status='delivering'
+                                 AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+                             )
+                         )""",
+                    (
+                        claim_token,
+                        now,
+                        lease_expires_at,
+                        now,
+                        row["delivery_id"],
+                        max_attempts,
+                        now,
+                        now,
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    item = dict(row)
+                    item["attempt_count"] = int(row["attempt_count"]) + 1
+                    item["claim_token"] = claim_token
+                    claimed.append(item)
+        return claimed
+
+    def update_webhook_delivery(
+        self,
+        delivery_id: str,
+        *,
+        expected_claim_token: str,
+        status: str,
+        attempt_count: int,
+        next_attempt_at: str,
+        last_status_code: int | None = None,
+        last_error: str | None = None,
+        updated_at: str,
+    ) -> bool:
+        with self._connect() as connection:
+            cursor = connection.execute(
+                """UPDATE webhook_deliveries
+                   SET status=?, attempt_count=?, next_attempt_at=?,
+                       claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL,
+                       last_status_code=?, last_error=?, updated_at=?
+                   WHERE id=? AND status='delivering' AND claim_token=?""",
+                (
+                    status,
+                    attempt_count,
+                    next_attempt_at,
+                    last_status_code,
+                    last_error,
+                    updated_at,
+                    delivery_id,
+                    expected_claim_token,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def list_webhook_deliveries(
+        self,
+        organization_id: str,
+        *,
+        subscription_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
+        clauses = ["organization_id=?"]
+        params: list[object] = [organization_id]
+        if subscription_id is not None:
+            clauses.append("subscription_id=?")
+            params.append(subscription_id)
+        params.append(limit)
+        where = " AND ".join(clauses)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""SELECT id, subscription_id, event_id, event_type, status,
+                           attempt_count, next_attempt_at, last_status_code,
+                           last_error, created_at, updated_at
+                    FROM webhook_deliveries
+                    WHERE {where}
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?""",
+                params,
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def record_audit(
         self,

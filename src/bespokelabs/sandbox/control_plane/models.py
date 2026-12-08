@@ -86,6 +86,8 @@ class AlertConfiguration:
     provider_degradation_enabled: bool = True
     long_running_secs: int | None = None
     failed_cleanup_enabled: bool = True
+    unexpected_exit_enabled: bool = True
+    stale_observation_secs: int | None = None
     version: int = 1
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None

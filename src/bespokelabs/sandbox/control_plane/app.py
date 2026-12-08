@@ -21,6 +21,7 @@ from .store_postgres import PostgresStore
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
+    from bespokelabs.sandbox.common.coordination import LeaseCoordinator
     from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 
 
@@ -29,6 +30,7 @@ def create_postgres_app(
     *,
     key_pepper: str,
     hosted_job_configuration: HostedJobConfiguration | None = None,
+    lease_coordinator: LeaseCoordinator | None = None,
     control_plane_options: dict[str, Any] | None = None,
     on_shutdown: Callable[[], None] | None = None,
     **app_options: Any,
@@ -53,6 +55,8 @@ def create_postgres_app(
     store = PostgresStore(connections, key_pepper=key_pepper)
     cp_options = dict(control_plane_options or {})
     cp_options.setdefault("provenance_key", derive_provenance_key(key_pepper))
+    if lease_coordinator is not None:
+        cp_options.setdefault("lease_coordinator", lease_coordinator)
     control_plane = ControlPlane(store, **cp_options)
     job_repository = None
     if hosted_job_configuration is not None:
