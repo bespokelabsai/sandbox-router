@@ -12,6 +12,48 @@ filtering.
 Deciding which listed resources are safe to delete, and deleting them, is a
 separate library with its own guards: see the [reaper planner](RESOURCE_REAPER.md).
 
+## Concrete `provider_ops` reconcilers
+
+`bespokelabs.sandbox.control_plane.provider_ops` ships concrete
+`ProviderReconciler` + `ProviderResourceLookup` adapters for five providers:
+`KubernetesReconciler`, `ModalReconciler`, `DaytonaReconciler`,
+`E2BReconciler`, and `TensorlakeReconciler`, assembled together with matching
+health checks and out-of-process terminators via `build_provider_ops(...)`.
+Each adapter normalizes provider status and timestamps via
+`normalize_observation`, scopes listings by tenant ownership labels
+(`bespokelabs.sandbox/organization-id`), and surfaces immutable provider UIDs
+(`provider_uid`) where available to fence against resource-name reuse.
+
+## Signed provenance and orphan quarantine
+
+Control-plane created sandboxes stamp a compact, label-safe 32-hex-char
+HMAC-SHA256 provenance tag (`bespokelabs.sandbox.control_plane.provenance`:
+`derive_provenance_key`, `sign_provenance`, `verify_provenance`) over
+`(organization_id, backend, sandbox_id, incarnation_id)` using three labels:
+
+- `bespokelabs.sandbox/sandbox-id`
+- `bespokelabs.sandbox/incarnation-id`
+- `bespokelabs.sandbox/provenance`
+
+When reconciliation encounters an unrecognized provider resource, it classifies
+the resource without guessing ownership:
+
+- `response_loss`: valid provenance signature matching a persisted creation
+  attempt incarnation (`incarnation_id` + `sandbox_id`).
+- `verified_orphan`: valid provenance signature for the expected tenant and
+  backend, with no matching active sandbox record.
+- `ambiguous`: incomplete/missing labels, missing provenance key, missing
+  provenance metadata, or invalid signature.
+
+Ambiguous resources are **quarantined** rather than auto-deleted or adopted.
+Operators with `providers:reconcile` inspect them via
+`GET /v1/reconciliation/quarantine` and resolve each entry with explicit
+evidence (`{"action": "terminate" | "dismiss", "evidence": "..."}`) via
+`POST /v1/reconciliation/quarantine/{quarantine_id}/resolve`. In multi-replica
+deployments, pair reconciliation and supervisor loops with
+`bespokelabs.sandbox.common.coordination` (`LeaseCoordinator`) so only the
+current fenced leader drives background sweeps.
+
 ## Evidence and timestamps
 
 Provider timestamps must contain a timezone offset and convert safely to UTC.
