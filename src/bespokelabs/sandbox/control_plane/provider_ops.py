@@ -1013,9 +1013,12 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
         timeout_secs: float = DEFAULT_PROBE_TIMEOUT_SECS,
         now: Callable[[], datetime] = _utc_now,
     ) -> None:
+        normalized_label = _normalize_kubernetes_label_key(
+            _validate_tenant_label(tenant_label)
+        )
         super().__init__(
             client_factory=client_factory,
-            tenant_label=tenant_label,
+            tenant_label=normalized_label,
             timeout_secs=timeout_secs,
             now=now,
         )
@@ -1158,6 +1161,10 @@ def _make_kubernetes_terminator(
     timeout_secs: float = DEFAULT_PROBE_TIMEOUT_SECS,
     default_organization_id: str | None = None,
 ) -> ProviderTerminator:
+    normalized_label = _normalize_kubernetes_label_key(
+        _validate_tenant_label(tenant_label)
+    )
+
     def terminate(organization_id: str, resource_id: str) -> None:
         core = client_factory()
         ns, name = _k8s_split_resource_id(resource_id, namespace)
@@ -1173,7 +1180,7 @@ def _make_kubernetes_terminator(
             backend="kubernetes",
             organization_id=organization_id,
             provider_resource_id=resource_id,
-            actual_org=_extract_tenant_org(labels, tenant_label),
+            actual_org=_extract_tenant_org(labels, normalized_label),
         )
         pod_uid = meta.get("uid")
         if not isinstance(pod_uid, str) or not pod_uid.strip():
@@ -1196,7 +1203,7 @@ def _make_kubernetes_terminator(
         "kubernetes",
         terminate_fn=terminate,
         default_organization_id=default_organization_id,
-        tenant_label=tenant_label,
+        tenant_label=normalized_label,
     )
 
 
@@ -2005,33 +2012,37 @@ _K8S_LABEL_NAME_RE = re.compile(
 )
 
 
+def _normalize_kubernetes_label_key(raw_key: str) -> str:
+    """Validate and lowercase the DNS-subdomain prefix of a Kubernetes label key."""
+    key = str(raw_key)
+    prefix, slash, name = key.rpartition("/")
+    if slash:
+        prefix = prefix.lower()
+        if len(prefix) > 253 or not _K8S_LABEL_PREFIX_RE.fullmatch(prefix):
+            raise ValueError(
+                f"label key {key!r} has an invalid Kubernetes DNS "
+                "subdomain prefix"
+            )
+    if not name or not _K8S_LABEL_NAME_RE.fullmatch(name):
+        raise ValueError(
+            f"label key {key!r} is not a valid Kubernetes label name"
+        )
+    return f"{prefix}/{name}" if slash else name
+
+
 def _normalize_kubernetes_labels(
     labels: Mapping[str, str],
 ) -> dict[str, str]:
     """Validate and lowercase DNS-subdomain prefixes for Kubernetes label keys."""
     normalized: dict[str, str] = {}
     for raw_key, raw_value in labels.items():
-        key = str(raw_key)
-        value = str(raw_value)
-        prefix, slash, name = key.rpartition("/")
-        if slash:
-            prefix = prefix.lower()
-            if len(prefix) > 253 or not _K8S_LABEL_PREFIX_RE.fullmatch(prefix):
-                raise ValueError(
-                    f"label key {key!r} has an invalid Kubernetes DNS "
-                    "subdomain prefix"
-                )
-        if not name or not _K8S_LABEL_NAME_RE.fullmatch(name):
-            raise ValueError(
-                f"label key {key!r} is not a valid Kubernetes label name"
-            )
-        clean_key = f"{prefix}/{name}" if slash else name
+        clean_key = _normalize_kubernetes_label_key(raw_key)
         if clean_key in normalized:
             raise ValueError(
                 "label keys collide on Kubernetes after prefix normalization: "
                 f"{clean_key!r}"
             )
-        normalized[clean_key] = value
+        normalized[clean_key] = str(raw_value)
     return normalized
 
 
@@ -2101,6 +2112,8 @@ def apply_tenant_ownership(
     normalized = backend.strip().lower()
     if normalized not in SUPPORTED_PROVIDERS:
         return config
+    if normalized == "kubernetes":
+        label_key = _normalize_kubernetes_label_key(label_key)
     provenance_labels: dict[str, str] = {}
     if sandbox_id:
         provenance_labels[SANDBOX_ID_LABEL] = sandbox_id

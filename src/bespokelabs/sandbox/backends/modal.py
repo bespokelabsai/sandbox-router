@@ -268,6 +268,21 @@ class ModalClient:
             remaining_options = (
                 dict(config.backend_options) if config.backend_options else {}
             )
+            merged_tags: dict | None = None
+            option_tags = remaining_options.get("tags")
+            if config.labels and isinstance(option_tags, dict):
+                merged_tags = {**config.labels, **option_tags}
+            elif config.labels:
+                merged_tags = dict(config.labels)
+            elif isinstance(option_tags, dict):
+                merged_tags = dict(option_tags)
+            if merged_tags is not None and len(merged_tags) > 10:
+                raise SandboxConfigurationError(
+                    "Modal supports at most 10 tags per sandbox "
+                    f"(got {len(merged_tags)}).",
+                    backend="modal",
+                    op="create",
+                )
             resolved_image = self._resolve_create_image(
                 config, remaining_options
             )
@@ -312,23 +327,10 @@ class ModalClient:
                 _require_create_kwargs(modal, network_kwargs)
             create_kwargs.update(network_kwargs)
 
-            if config.labels:
-                create_kwargs["tags"] = dict(config.labels)
-
             if remaining_options:
-                option_tags = remaining_options.get("tags")
                 create_kwargs.update(remaining_options)
-                if config.labels and isinstance(option_tags, dict):
-                    create_kwargs["tags"] = {**config.labels, **option_tags}
-
-            merged_tags = create_kwargs.get("tags")
-            if isinstance(merged_tags, dict) and len(merged_tags) > 10:
-                raise SandboxConfigurationError(
-                    "Modal supports at most 10 tags per sandbox "
-                    f"(got {len(merged_tags)}).",
-                    backend="modal",
-                    op="create",
-                )
+            if merged_tags is not None:
+                create_kwargs["tags"] = merged_tags
 
             sandbox = modal.Sandbox.create(**create_kwargs)
         except SandboxError:

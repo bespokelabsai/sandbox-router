@@ -41,6 +41,8 @@ from bespokelabs.sandbox.control_plane.provenance import (
 )
 from bespokelabs.sandbox.control_plane.provider_ops import (
     TENANT_ORG_LABEL,
+    KubernetesReconciler,
+    _make_kubernetes_terminator,
     apply_provider_labels,
     apply_tenant_ownership,
 )
@@ -321,6 +323,7 @@ class PortableLabelsSDKTests(unittest.TestCase):
         with self.assertRaises(SandboxConfigurationError) as ctx:
             client.create(SandboxConfig(backend="modal", labels=too_many))
         self.assertIn("10", str(ctx.exception))
+        modal.App.lookup.assert_not_called()
         modal.Sandbox.create.assert_not_called()
 
     def test_kubernetes_merges_config_labels_into_pod_labels(self) -> None:
@@ -467,6 +470,57 @@ class ReservedLabelsAndOwnershipTests(unittest.TestCase):
             with self.subTest(bad_labels=bad_labels):
                 with self.assertRaises(ValueError):
                     apply_provider_labels("kubernetes", {}, bad_labels)
+
+    def test_kubernetes_custom_tenant_label_prefix_consistent_across_ops(
+        self,
+    ) -> None:
+        raw_tenant_label = "Team.Example/org"
+        tagged = apply_tenant_ownership(
+            "kubernetes",
+            "org-42",
+            {},
+            tenant_label=raw_tenant_label,
+        )
+        pod_labels = tagged["backend_options"]["labels"]
+        self.assertEqual(pod_labels, {"team.example/org": "org-42"})
+
+        pod = {
+            "metadata": {
+                "name": "sbx-pod-1",
+                "namespace": "default",
+                "uid": "uid-1",
+                "labels": dict(pod_labels),
+            },
+            "status": {"phase": "Running"},
+        }
+        core = mock.MagicMock()
+        core.list_namespaced_pod.return_value = {"items": [pod]}
+        core.read_namespaced_pod.return_value = pod
+
+        reconciler = KubernetesReconciler(
+            client_factory=lambda: core,
+            namespace="default",
+            tenant_label=raw_tenant_label,
+        )
+        self.assertEqual(reconciler.tenant_label, "team.example/org")
+        observations = reconciler.list_resources("org-42")
+        self.assertEqual(len(observations), 1)
+        self.assertEqual(
+            observations[0].provider_resource_id, "default/sbx-pod-1"
+        )
+        _, list_kwargs = core.list_namespaced_pod.call_args
+        self.assertEqual(
+            list_kwargs["label_selector"], "team.example/org=org-42"
+        )
+
+        terminator = _make_kubernetes_terminator(
+            client_factory=lambda: core,
+            namespace="default",
+            tenant_label=raw_tenant_label,
+        )
+        self.assertEqual(terminator.tenant_label, "team.example/org")
+        terminator.terminate("default/sbx-pod-1", organization_id="org-42")
+        core.delete_namespaced_pod.assert_called_once()
 
     def test_modal_provider_label_limit_enforced_with_ownership_tags(
         self,
