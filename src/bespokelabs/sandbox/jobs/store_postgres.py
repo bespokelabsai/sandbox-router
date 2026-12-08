@@ -8,6 +8,7 @@ the SQL differs. Connections are expected at the default READ COMMITTED level.
 
 from __future__ import annotations
 
+import time
 import uuid
 from typing import Callable
 
@@ -22,12 +23,13 @@ from bespokelabs.sandbox.common.postgres import (
     transaction,
 )
 
-from .models import HostedJob, JobBinding
+from .models import DEFAULT_LIST_LIMIT, HostedJob, JobBinding, JobPhase
 from .store import (
     STALE_JOB,
     HostedJobRepositoryBase,
     canonical,
     check_column_names,
+    validate_list_args,
 )
 
 _JOURNAL = "hosted_jobs_schema_migrations"
@@ -75,6 +77,15 @@ _MIGRATIONS = (
             "WHERE phase IN ('submitting','uncertain','active')",
         ),
     ),
+    (
+        4,
+        (
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN created_at DOUBLE PRECISION NOT NULL DEFAULT 0",
+            "CREATE INDEX hosted_jobs_org_created "
+            "ON hosted_jobs(organization_id, created_at DESC, id DESC)",
+        ),
+    ),
 )
 
 
@@ -120,6 +131,55 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 raise NotFoundError("Hosted job not found")
             return self._decode(row)
 
+    def list(
+        self,
+        organization_id: str,
+        *,
+        phase: JobPhase | None = None,
+        state: str | None = None,
+        backend: str | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        cursor: tuple[float, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[float, str] | None]:
+        phase_val, state_val, backend_val, limit, keyset = validate_list_args(
+            phase=phase,
+            state=state,
+            backend=backend,
+            limit=limit,
+            cursor=cursor,
+        )
+        clauses = ["organization_id=%s"]
+        params: list[object] = [organization_id]
+        if phase_val is not None:
+            clauses.append("phase=%s")
+            params.append(phase_val)
+        if state_val is not None:
+            clauses.append("state=%s")
+            params.append(state_val)
+        if backend_val is not None:
+            clauses.append("backend=%s")
+            params.append(backend_val)
+        if keyset is not None:
+            clauses.append("(created_at < %s OR (created_at = %s AND id < %s))")
+            params.extend((keyset[0], keyset[0], keyset[1]))
+        where = " AND ".join(clauses)
+        params.append(limit + 1)
+        with transaction(self._connections) as cursor_db:
+            cursor_db.execute(
+                f"SELECT * FROM hosted_jobs WHERE {where} "
+                "ORDER BY created_at DESC, id DESC LIMIT %s",
+                params,
+            )
+            rows = cursor_db.fetchall()
+        has_more = len(rows) > limit
+        items = [self._decode(row) for row in rows[:limit]]
+        next_cursor = (
+            (float(items[-1].created_at or 0.0), items[-1].id)
+            if has_more and items
+            else None
+        )
+        return items, next_cursor
+
     def reserve(
         self,
         organization_id: str,
@@ -144,8 +204,8 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name,
-                 ownership_marker, phase)
-                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved')
+                 ownership_marker, phase, created_at)
+                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s)
                 ON CONFLICT (organization_id, operation, key_digest)
                 DO NOTHING""",
                 (
@@ -158,6 +218,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     binding.account,
                     resource_name,
                     marker,
+                    time.time(),
                 ),
             )
             cursor.execute(

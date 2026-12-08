@@ -31,8 +31,10 @@ JOB_ROUTES = {
     ("POST", "/v1/jobs"),
     ("GET", "/v1/jobs"),
     ("GET", "/v1/jobs/{job_id}"),
+    ("GET", "/v1/jobs/{job_id}/wait"),
     ("GET", "/v1/jobs/{job_id}/result"),
     ("GET", "/v1/jobs/{job_id}/logs"),
+    ("GET", "/v1/jobs/{job_id}/logs/stream"),
     ("POST", "/v1/jobs/{job_id}/cancel"),
 }
 PEPPER = "stable-authority-key"
@@ -261,9 +263,9 @@ def test_job_is_found_by_its_idempotency_key(h):
     assert missing.status_code == 404
     assert missing.json() == {"detail": "Hosted job not found"}
     assert find("lookup-key-secret", h.scoped("jobs:submit")).status_code == 403
-    # The key is a header only: absent, malformed or in the URL is refused.
+    # The key is a header only: malformed or in the URL is refused.
     for response in (
-        h.client.get("/v1/jobs", headers=h.bearer()),
+        find(""),
         find("k" * 513),
         find("two words"),
         h.client.get(
@@ -272,9 +274,13 @@ def test_job_is_found_by_its_idempotency_key(h):
     ):
         assert response.status_code == 422
         assert "lookup-key-secret" not in response.text
+    # Without Idempotency-Key, GET /v1/jobs lists the caller's durable jobs.
+    listed = h.client.get("/v1/jobs", headers=h.bearer())
+    assert listed.status_code == 200
+    assert [item["id"] for item in listed.json()["items"]] == [job["id"]]
     assert h.backend.submits == 2
     actions = [(row[2], row[3]) for row in h.audit() if row[2] == "job.find"]
-    assert actions.count(("job.find", "success")) == 2
+    assert actions.count(("job.find", "success")) == 3
     assert ("job.find", "denied") in actions
     assert "lookup-key-secret" not in json.dumps(h.audit())
 
@@ -422,8 +428,10 @@ def test_only_job_and_health_routes_exist(h):
     ):
         response = h.client.request(method, path, headers=admin, json={})
         assert response.status_code in {404, 405}, (method, path)
-    # The one collection read is a lookup by key, never a listing.
-    assert h.client.get("/v1/jobs", headers=admin).status_code == 422
+    # Collection read returns the caller's durable job listing (empty here).
+    listing = h.client.get("/v1/jobs", headers=admin)
+    assert listing.status_code == 200
+    assert listing.json() == {"items": [], "next_cursor": None}
 
 
 def test_two_instances_share_one_database(h):

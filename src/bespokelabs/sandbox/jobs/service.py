@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import copy
+import inspect
+import json
 import logging
 import math
+import queue
 import threading
 import time
 import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from typing import Callable, Collection, Iterable
+from typing import Callable, Collection, Iterable, Iterator
 
 from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
@@ -23,6 +26,12 @@ from bespokelabs.sandbox.types import JobSpec, JobState
 from .interfaces import JobRepository
 from .models import (
     DEFAULT_FAILURE_REASONS,
+    DEFAULT_LIST_LIMIT,
+    DEFAULT_STREAM_MAX_DURATION_SECS,
+    MAX_LOG_BYTES,
+    MAX_SERVER_WAIT_SECS,
+    MAX_STREAM_DURATION_SECS,
+    STREAM_CHUNK_BYTES,
     CancellationUnavailable,
     ConfiguredJobBinding,
     HostedJob,
@@ -43,6 +52,45 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
+_STREAM_CHUNK = object()
+_STREAM_DONE = object()
+_STREAM_ERROR = object()
+_MAX_CONCURRENT_LOG_STREAMS = 64
+_LOG_STREAM_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_LOG_STREAMS)
+
+
+def _accepts_stop_event(streamer: object) -> bool:
+    """Return True if *streamer* accepts a ``stop_event`` keyword argument."""
+    try:
+        params = inspect.signature(streamer).parameters  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return False
+    stop_param = params.get("stop_event")
+    if stop_param is not None and stop_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _chunk_log_text(
+    text: str, max_bytes: int = STREAM_CHUNK_BYTES
+) -> Iterator[str]:
+    """Split text so each chunk's JSON-encoded SSE payload fits in max_bytes."""
+    pos = 0
+    length = len(text)
+    # Leave headroom for the `{"chunk": ""}` JSON wrapper.
+    budget = max(16, max_bytes - 32)
+    while pos < length:
+        end = min(pos + budget, length)
+        piece = text[pos:end]
+        # json.dumps() is ASCII by default, so len() equals encoded byte count.
+        while len(json.dumps(piece)) > budget and len(piece) > 1:
+            end = pos + max(1, (end - pos) // 2)
+            piece = text[pos:end]
+        yield piece
+        pos = end
 
 
 class HostedJobService:
@@ -53,6 +101,7 @@ class HostedJobService:
         bindings: Iterable[ConfiguredJobBinding],
         *,
         clock: Callable[[], float] = time.time,
+        sleep: Callable[[float], None] = time.sleep,
         observation_lease_secs: float = 30,
         submit_timeout_secs: float = 60,
         audit: Callable[..., object] | None = None,
@@ -77,6 +126,7 @@ class HostedJobService:
                 raise ValueError("Duplicate hosted-job binding version")
             self._bindings[key] = configured
         self._clock = clock
+        self._sleep = sleep
         self._lease_secs = observation_lease_secs
         # Called like ``AuthorityStore.record_audit``; a failure is logged and
         # never changes the outcome of the job operation that reported it.
@@ -313,6 +363,76 @@ class HostedJobService:
             self.repository.find(principal.organization_id, idempotency_key),
         )
 
+    def list(
+        self,
+        principal: Principal,
+        *,
+        phase: JobPhase | None = None,
+        state: str | None = None,
+        backend: str | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        cursor: tuple[float, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[float, str] | None]:
+        """List durable jobs for the caller's organization without provider RPCs."""
+        self._authorize(principal, "read")
+        if phase is not None and not isinstance(phase, JobPhase):
+            raise ValueError("Invalid hosted-job phase")
+        if state is not None and (
+            not isinstance(state, str)
+            or state not in {s.value for s in JobState}
+        ):
+            raise ValueError("Invalid hosted-job state")
+        if backend is not None and (
+            not isinstance(backend, str) or not 1 <= len(backend) <= 255
+        ):
+            raise ValueError("Invalid hosted-job backend")
+        return self.repository.list(
+            principal.organization_id,
+            phase=phase,
+            state=state,
+            backend=backend,
+            limit=limit,
+            cursor=cursor,
+        )
+
+    def wait(
+        self,
+        principal: Principal,
+        job_id: str,
+        *,
+        timeout_secs: float = 30.0,
+        poll_interval_secs: float = 1.0,
+    ) -> HostedJob:
+        """Poll ``_refresh`` until the job reaches TERMINAL or the deadline."""
+        self._authorize(principal, "read")
+        if (
+            isinstance(timeout_secs, bool)
+            or not isinstance(timeout_secs, (int, float))
+            or not 0 <= timeout_secs < math.inf
+        ):
+            raise ValueError("Wait timeout must be nonnegative and finite")
+        if (
+            isinstance(poll_interval_secs, bool)
+            or not isinstance(poll_interval_secs, (int, float))
+            or not 0 < poll_interval_secs < math.inf
+        ):
+            raise ValueError("Wait poll interval must be positive and finite")
+        effective_timeout = min(float(timeout_secs), MAX_SERVER_WAIT_SECS)
+        deadline = self._clock() + effective_timeout
+        record = self._refresh(
+            principal, self.repository.get(principal.organization_id, job_id)
+        )
+        while record.phase is not JobPhase.TERMINAL:
+            remaining = deadline - self._clock()
+            if remaining <= 0:
+                break
+            self._sleep(min(float(poll_interval_secs), remaining))
+            record = self._refresh(
+                principal,
+                self.repository.get(principal.organization_id, job_id),
+            )
+        return record
+
     def cancel(self, principal: Principal, job_id: str) -> HostedJob:
         self._authorize(principal, "cancel")
         # Persist before any provider RPC, even if the binding is unavailable.
@@ -358,6 +478,220 @@ class HostedJobService:
             # Keep the last verified status; return only a sanitized error.
             pass
         raise ControlPlaneError("Hosted-job logs are unavailable") from None
+
+    def stream_logs(
+        self,
+        principal: Principal,
+        job_id: str,
+        *,
+        tail: int | None = None,
+        follow: bool = False,
+        max_bytes: int = MAX_LOG_BYTES,
+        max_duration_secs: float = DEFAULT_STREAM_MAX_DURATION_SECS,
+    ) -> Iterator[str]:
+        """Stream log chunks for a verified job, bounded by bytes and duration.
+
+        Preflight authorization, lookup, ownership verification, and adapter
+        resolution run synchronously before returning the iterator so callers
+        receive 403/404/409/422 errors before any stream headers are sent.
+        """
+        self._authorize(principal, "logs")
+        if type(follow) is not bool:
+            raise ValueError("Log follow must be a boolean")
+        bounded_tail_val = bounded_tail(tail)
+        if (
+            isinstance(max_bytes, bool)
+            or not isinstance(max_bytes, int)
+            or not 1 <= max_bytes <= MAX_LOG_BYTES
+        ):
+            raise ValueError(
+                f"Log max_bytes must be between 1 and {MAX_LOG_BYTES}"
+            )
+        if (
+            isinstance(max_duration_secs, bool)
+            or not isinstance(max_duration_secs, (int, float))
+            or not 0 < max_duration_secs < math.inf
+        ):
+            raise ValueError(
+                "Log max_duration_secs must be positive and finite"
+            )
+        effective_duration = min(
+            float(max_duration_secs), MAX_STREAM_DURATION_SECS
+        )
+        record = self.repository.get(principal.organization_id, job_id)
+        record = self._refresh(principal, record)
+        if record.uid is None:
+            raise ConflictError("Hosted-job identity is not yet verified")
+        adapter = self._adapter(principal, record)
+
+        def _iter_chunks() -> Iterator[str]:
+            if not _LOG_STREAM_SLOTS.acquire(blocking=False):
+                raise ControlPlaneError(
+                    "Too many concurrent hosted-job log streams"
+                )
+            started = self._clock()
+            deadline = started + effective_duration
+            emitted_bytes = 0
+            q: queue.Queue[tuple[object, object]] = queue.Queue(maxsize=1)
+            request_next = threading.Event()
+            stop = threading.Event()
+
+            def _produce() -> None:
+                source: Iterator[str] | None = None
+                pending_iter: Iterator[str] | None = None
+                produced_bytes = 0
+                try:
+                    streamer = getattr(adapter, "stream_logs", None)
+                    if callable(streamer):
+                        kwargs: dict[str, object] = {
+                            "tail": bounded_tail_val,
+                            "follow": follow,
+                        }
+                        if _accepts_stop_event(streamer):
+                            kwargs["stop_event"] = stop
+                        source = iter(streamer(record, **kwargs))
+                    else:
+                        text = adapter.logs(record, bounded_tail_val)
+                        if not isinstance(text, str):
+                            raise ControlPlaneError(
+                                "Hosted-job logs are unavailable"
+                            )
+                        source = _chunk_log_text(text)
+                    while not stop.is_set():
+                        if not request_next.wait(0.05):
+                            continue
+                        request_next.clear()
+                        if stop.is_set() or produced_bytes >= max_bytes:
+                            if not stop.is_set():
+                                q.put((_STREAM_DONE, None))
+                            return
+                        piece: str | None = None
+                        while piece is None and not stop.is_set():
+                            if pending_iter is None:
+                                try:
+                                    raw_chunk = next(source)
+                                except StopIteration:
+                                    q.put((_STREAM_DONE, None))
+                                    return
+                                if not isinstance(raw_chunk, str):
+                                    raise ControlPlaneError(
+                                        "Hosted-job logs are unavailable"
+                                    )
+                                if not raw_chunk:
+                                    continue
+                                pending_iter = _chunk_log_text(raw_chunk)
+                            try:
+                                piece = next(pending_iter)
+                            except StopIteration:
+                                pending_iter = None
+                        if piece is None or stop.is_set():
+                            return
+                        produced_bytes += len(piece.encode("utf-8"))
+                        q.put((_STREAM_CHUNK, piece))
+                except BaseException as exc:
+                    if not stop.is_set():
+                        try:
+                            q.put_nowait((_STREAM_ERROR, exc))
+                        except queue.Full:
+                            pass
+                finally:
+                    close = getattr(source, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
+                    _LOG_STREAM_SLOTS.release()
+
+            producer = threading.Thread(
+                target=_produce, name="hosted-job-log-stream", daemon=True
+            )
+            slot_owned_by_producer = False
+            try:
+                producer.start()
+                slot_owned_by_producer = True
+                while True:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        break
+                    request_next.set()
+                    try:
+                        kind, payload = q.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if kind is _STREAM_DONE:
+                        break
+                    if kind is _STREAM_ERROR:
+                        assert isinstance(payload, BaseException)
+                        raise payload
+                    if self._clock() - started >= effective_duration:
+                        break
+                    chunk = payload
+                    if not isinstance(chunk, str):
+                        raise ControlPlaneError(
+                            "Hosted-job logs are unavailable"
+                        )
+                    if not chunk:
+                        continue
+                    remaining_bytes = max_bytes - emitted_bytes
+                    if remaining_bytes <= 0:
+                        break
+                    if len(chunk) > remaining_bytes:
+                        encoded = chunk[:remaining_bytes].encode("utf-8")
+                        clipped = encoded[:remaining_bytes].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        if clipped:
+                            yield clipped
+                        break
+                    encoded = chunk.encode("utf-8")
+                    if len(encoded) > remaining_bytes:
+                        clipped = encoded[:remaining_bytes].decode(
+                            "utf-8", errors="ignore"
+                        )
+                        if clipped:
+                            yield clipped
+                        break
+                    emitted_bytes += len(encoded)
+                    yield chunk
+                    if (
+                        emitted_bytes >= max_bytes
+                        or self._clock() - started >= effective_duration
+                    ):
+                        break
+            except ProviderMissing:
+                self._record_access_error(
+                    record, ObservationConfidence.MISSING, "provider_missing"
+                )
+                raise ControlPlaneError(
+                    "Hosted-job logs are unavailable"
+                ) from None
+            except OwnershipConflict:
+                self._record_access_error(
+                    record,
+                    ObservationConfidence.OWNERSHIP_CONFLICT,
+                    "ownership_conflict",
+                )
+                raise ControlPlaneError(
+                    "Hosted-job logs are unavailable"
+                ) from None
+            except ControlPlaneError:
+                raise
+            except Exception:
+                raise ControlPlaneError(
+                    "Hosted-job logs are unavailable"
+                ) from None
+            finally:
+                stop.set()
+                request_next.set()
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
+                if not slot_owned_by_producer:
+                    _LOG_STREAM_SLOTS.release()
+
+        return _iter_chunks()
 
     def _record_access_error(
         self,

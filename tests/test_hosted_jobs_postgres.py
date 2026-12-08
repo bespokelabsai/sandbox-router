@@ -224,7 +224,7 @@ def test_job_routes_require_exactly_one_storage_source(tmp_path):
 
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT version FROM hosted_jobs_schema_migrations ORDER BY 1"
-    assert pg.rows(journal) == [(1,), (2,), (3,)]
+    assert pg.rows(journal) == [(1,), (2,), (3,), (4,)]
     assert pg.rows("SELECT version FROM authority_schema_migrations") == [(1,)]
     applied = pg.rows("SELECT * FROM hosted_jobs_schema_migrations")
     record = pg.submit()
@@ -274,7 +274,7 @@ def test_instances_starting_together_migrate_once(pg):
         with psycopg.connect(pg.dsn, options=options) as connection:
             for journal, versions in (
                 ("authority_schema_migrations", [(1,)]),
-                ("hosted_jobs_schema_migrations", [(1,), (2,), (3,)]),
+                ("hosted_jobs_schema_migrations", [(1,), (2,), (3,), (4,)]),
             ):
                 assert (
                     connection.execute(
@@ -291,7 +291,8 @@ def test_rows_from_before_the_region_column_stay_observable(pg):
     record = pg.submit()
     with pg.connect() as connection:
         connection.execute("DROP INDEX hosted_jobs_unfinished")
-        for column in ("region", "deadline", "checked_at"):
+        connection.execute("DROP INDEX hosted_jobs_org_created")
+        for column in ("region", "deadline", "checked_at", "created_at"):
             connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(
             "DELETE FROM hosted_jobs_schema_migrations WHERE version>=2"
@@ -732,3 +733,47 @@ def test_http_routes_on_two_instances_dispatch_once(pg):
     assert first.get(f"/v1/jobs/{job_id}", headers=other).status_code == 404
     assert first.get(f"/v1/jobs/{job_id}", headers={}).status_code == 401
     assert pg.backend.submits == 1
+
+
+def test_postgres_list_ordering_filters_pagination_and_tenant_isolation(pg):
+    first = pg.submit(key="list-first")
+    second = pg.submit(key="list-second")
+    third = pg.submit(key="list-third")
+    pg.finish(second)
+    pg.service.get(pg.principal, second.id)
+    other_job = pg.submit(principal=pg.other, key="other-org-job")
+    # Deterministic created_at order for pagination assertions.
+    with pg.connect() as connection:
+        connection.execute(
+            "UPDATE hosted_jobs SET created_at=100.0 WHERE id=%s", (first.id,)
+        )
+        connection.execute(
+            "UPDATE hosted_jobs SET created_at=200.0 WHERE id=%s", (second.id,)
+        )
+        connection.execute(
+            "UPDATE hosted_jobs SET created_at=300.0 WHERE id=%s", (third.id,)
+        )
+    page1, next1 = pg.repository.list(pg.org, limit=2)
+    assert [r.id for r in page1] == [third.id, second.id]
+    assert next1 == (200.0, second.id)
+    # Inserting a newer job between pages must not duplicate page 1 items.
+    newest = pg.submit(key="list-newest")
+    with pg.connect() as connection:
+        connection.execute(
+            "UPDATE hosted_jobs SET created_at=400.0 WHERE id=%s", (newest.id,)
+        )
+    page2, next2 = pg.repository.list(pg.org, limit=2, cursor=next1)
+    assert [r.id for r in page2] == [first.id]
+    assert next2 is None
+    # Filters: phase, state, backend.
+    term_items, term_next = pg.repository.list(pg.org, phase=JobPhase.TERMINAL)
+    assert [r.id for r in term_items] == [second.id] and term_next is None
+    run_items, _ = pg.repository.list(pg.org, state="running")
+    assert {r.id for r in run_items} == {first.id, third.id, newest.id}
+    backend_items, _ = pg.repository.list(pg.org, backend=pg.binding.backend)
+    assert len(backend_items) == 4
+    empty_items, empty_next = pg.repository.list(pg.org, backend="nonexistent")
+    assert empty_items == [] and empty_next is None
+    # Tenant isolation: other org only sees its own job.
+    other_items, other_next = pg.repository.list(pg.other_org)
+    assert [r.id for r in other_items] == [other_job.id] and other_next is None

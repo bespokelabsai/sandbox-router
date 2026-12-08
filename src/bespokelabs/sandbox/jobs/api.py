@@ -6,15 +6,18 @@ imported or selected here. Admission is mandatory, server-owned, and fail-closed
 
 from __future__ import annotations
 
+import base64
 import copy
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Callable, Collection, Protocol
+from typing import TYPE_CHECKING, Callable, Collection, Iterator, Protocol
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
 from bespokelabs.sandbox.authority.errors import (
@@ -31,6 +34,11 @@ from .interfaces import JobRepository
 from .models import (
     COMMON_RESERVED_OPTIONS,
     DEFAULT_FAILURE_REASONS,
+    DEFAULT_LIST_LIMIT,
+    MAX_LIST_LIMIT,
+    MAX_SERVER_WAIT_SECS,
+    MAX_WAIT_POLL_INTERVAL_SECS,
+    MIN_WAIT_POLL_INTERVAL_SECS,
     ConfiguredJobBinding,
     HostedJob,
     JobBinding,
@@ -50,6 +58,73 @@ if TYPE_CHECKING:
 
 
 _MAX_REQUEST_BYTES = 64 * 1024
+_LIST_QUERY_PARAMS = frozenset({"phase", "state", "backend", "cursor", "limit"})
+_STREAM_QUERY_PARAMS = frozenset({"tail", "follow"})
+_WAIT_QUERY_PARAMS = frozenset({"timeout_secs", "poll_interval_secs"})
+_VALID_STATES = frozenset(s.value for s in JobState)
+_STREAM_END = object()
+
+
+def _encode_cursor(cursor: tuple[float, str]) -> str:
+    raw = json.dumps(
+        {"created_at": float(cursor[0]), "id": cursor[1]},
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_cursor(cursor: str) -> tuple[float, str]:
+    if not isinstance(cursor, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{1,256}", cursor
+    ):
+        raise HTTPException(422, "Invalid pagination cursor")
+    try:
+        padded = cursor + "=" * (-len(cursor) % 4)
+
+        def reject_constant(_: str):
+            raise ValueError("Non-finite JSON number")
+
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded),
+            parse_constant=reject_constant,
+        )
+        if (
+            not isinstance(payload, dict)
+            or set(payload.keys()) != {"created_at", "id"}
+            or isinstance(payload["created_at"], bool)
+            or not isinstance(payload["created_at"], (int, float))
+            or not math.isfinite(payload["created_at"])
+            or not isinstance(payload["id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", payload["id"])
+        ):
+            raise ValueError()
+        decoded = (float(payload["created_at"]), payload["id"])
+        if _encode_cursor(decoded) != cursor:
+            raise ValueError()
+        return decoded
+    except Exception:
+        raise HTTPException(422, "Invalid pagination cursor") from None
+
+
+def _next_stream_chunk(iterator: Iterator[str]) -> str | object:
+    return next(iterator, _STREAM_END)
+
+
+def _parse_bounded_float(
+    raw: str, *, minimum: float, maximum: float, message: str
+) -> float:
+    if len(raw) > 32:
+        raise HTTPException(422, message)
+    try:
+        value = float(raw)
+    except ValueError:
+        raise HTTPException(422, message) from None
+    if not math.isfinite(value) or not minimum <= value <= maximum:
+        raise HTTPException(422, message)
+    return value
+
+
 _SAFE_ERRORS = frozenset(
     {
         "submit_unconfirmed",
@@ -139,6 +214,7 @@ class _Submission(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     binding_id: str = Field(min_length=1, max_length=255)
+    binding_version: int | None = Field(default=None, ge=1)
     spec: _Spec
 
 
@@ -327,15 +403,43 @@ def install_job_routes(
                 raise ValueError()
         except Exception:
             raise HTTPException(422, "Invalid hosted-job request") from None
-        version = versions.get(body.binding_id)
-        binding = configured.get((body.binding_id, version))
+        active_version = versions.get(body.binding_id)
+        pinned_replay = False
         if (
-            binding is None
-            or principal.organization_id not in binding.organizations
+            body.binding_version is None
+            or body.binding_version == active_version
         ):
-            raise HTTPException(403, "Hosted-job binding not allowed")
+            version = active_version
+            binding = configured.get((body.binding_id, version))
+            if (
+                binding is None
+                or principal.organization_id not in binding.organizations
+            ):
+                raise HTTPException(403, "Hosted-job binding not allowed")
+        else:
+            version = body.binding_version
+            binding = configured.get((body.binding_id, version))
+            if binding is None:
+                raise HTTPException(422, "Invalid hosted-job binding version")
+            if principal.organization_id not in binding.organizations:
+                raise HTTPException(403, "Hosted-job binding not allowed")
+            pinned_replay = True
 
         def dispatch():
+            if pinned_replay:
+                try:
+                    existing = repository.find(principal.organization_id, key)
+                except NotFoundError:
+                    raise ValueError(
+                        "Retired binding version is only allowed for replay"
+                    ) from None
+                if (
+                    existing.binding.id != body.binding_id
+                    or existing.binding.version != version
+                ):
+                    raise ConflictError(
+                        "Idempotency key has a different request"
+                    )
             try:
                 allowed = admit(principal, binding.binding, copy.deepcopy(spec))
             except Exception:
@@ -356,19 +460,152 @@ def install_job_routes(
         return await run_in_threadpool(invoke, dispatch)
 
     @app.get("/v1/jobs")
-    def find_job(request: Request):
+    def find_or_list_jobs(request: Request):
         principal = authenticate(
             request.headers.get("authorization"), "jobs:read"
         )
-        # The key travels as on submit, in a header: never in a URL, where
-        # access logs and proxies would record it.
-        key = request.headers.get("idempotency-key", "")
-        if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
-            raise HTTPException(
-                422, "A bounded Idempotency-Key header is required"
+        # When Idempotency-Key is present, preserve lookup-by-key unchanged:
+        # the key travels only in a header, never in a URL.
+        if "idempotency-key" in request.headers:
+            key = request.headers.get("idempotency-key", "")
+            if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
+                raise HTTPException(
+                    422, "A bounded Idempotency-Key header is required"
+                )
+            return invoke(
+                lambda: job_response(principal, service.find(principal, key))
             )
-        return invoke(
-            lambda: job_response(principal, service.find(principal, key))
+        if set(request.query_params.keys()) - _LIST_QUERY_PARAMS:
+            raise HTTPException(422, "Invalid hosted-job query parameters")
+        raw_phase = request.query_params.get("phase")
+        phase: JobPhase | None = None
+        if raw_phase is not None:
+            try:
+                phase = JobPhase(raw_phase)
+            except ValueError:
+                raise HTTPException(422, "Invalid hosted-job phase") from None
+        state = request.query_params.get("state")
+        if state is not None and state not in _VALID_STATES:
+            raise HTTPException(422, "Invalid hosted-job state")
+        backend = request.query_params.get("backend")
+        if backend is not None and not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,255}", backend
+        ):
+            raise HTTPException(422, "Invalid hosted-job backend")
+        raw_limit = request.query_params.get("limit", str(DEFAULT_LIST_LIMIT))
+        if (
+            not re.fullmatch(r"[0-9]{1,3}", raw_limit)
+            or not 1 <= int(raw_limit) <= MAX_LIST_LIMIT
+        ):
+            raise HTTPException(
+                422, f"List limit must be between 1 and {MAX_LIST_LIMIT}"
+            )
+        limit = int(raw_limit)
+        raw_cursor = request.query_params.get("cursor")
+        keyset = _decode_cursor(raw_cursor) if raw_cursor is not None else None
+
+        def list_page():
+            items, next_keyset = service.list(
+                principal,
+                phase=phase,
+                state=state,
+                backend=backend,
+                limit=limit,
+                cursor=keyset,
+            )
+            return {
+                "items": [job_response(principal, rec) for rec in items],
+                "next_cursor": _encode_cursor(next_keyset)
+                if next_keyset is not None
+                else None,
+            }
+
+        return invoke(list_page)
+
+    @app.get("/v1/jobs/{job_id}/wait")
+    async def wait_job(job_id: str, request: Request):
+        principal = authenticate(
+            request.headers.get("authorization"), "jobs:read"
+        )
+        if set(request.query_params.keys()) - _WAIT_QUERY_PARAMS:
+            raise HTTPException(422, "Invalid hosted-job query parameters")
+        timeout_secs = _parse_bounded_float(
+            request.query_params.get("timeout_secs", "30"),
+            minimum=0.0,
+            maximum=MAX_SERVER_WAIT_SECS,
+            message=f"timeout_secs must be between 0 and {int(MAX_SERVER_WAIT_SECS)}",
+        )
+        poll_interval_secs = _parse_bounded_float(
+            request.query_params.get("poll_interval_secs", "1"),
+            minimum=MIN_WAIT_POLL_INTERVAL_SECS,
+            maximum=MAX_WAIT_POLL_INTERVAL_SECS,
+            message=(
+                f"poll_interval_secs must be between "
+                f"{MIN_WAIT_POLL_INTERVAL_SECS} and {MAX_WAIT_POLL_INTERVAL_SECS}"
+            ),
+        )
+        return await run_in_threadpool(
+            invoke,
+            lambda: job_response(
+                principal,
+                service.wait(
+                    principal,
+                    job_id,
+                    timeout_secs=timeout_secs,
+                    poll_interval_secs=poll_interval_secs,
+                ),
+            ),
+        )
+
+    @app.get("/v1/jobs/{job_id}/logs/stream")
+    async def stream_logs(job_id: str, request: Request):
+        principal = authenticate(
+            request.headers.get("authorization"), "jobs:logs"
+        )
+        if set(request.query_params.keys()) - _STREAM_QUERY_PARAMS:
+            raise HTTPException(422, "Invalid hosted-job query parameters")
+        raw_tail = request.query_params.get("tail", "1000")
+        if not re.fullmatch(r"[0-9]{1,4}", raw_tail) or int(raw_tail) > 1000:
+            raise HTTPException(422, "Log tail must be between 0 and 1000")
+        raw_follow = request.query_params.get("follow", "false").lower()
+        if raw_follow in {"true", "1"}:
+            follow = True
+        elif raw_follow in {"false", "0"}:
+            follow = False
+        else:
+            raise HTTPException(422, "Log follow must be a boolean")
+        chunks = await run_in_threadpool(
+            invoke,
+            lambda: service.stream_logs(
+                principal, job_id, tail=int(raw_tail), follow=follow
+            ),
+        )
+
+        async def event_stream():
+            try:
+                while True:
+                    chunk = await run_in_threadpool(_next_stream_chunk, chunks)
+                    if chunk is _STREAM_END:
+                        yield f"event: done\ndata: {json.dumps({'done': True})}\n\n"
+                        return
+                    yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+            except Exception:
+                yield f"event: error\ndata: {json.dumps({'error': 'logs_unavailable'})}\n\n"
+            finally:
+                close = getattr(chunks, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
+
+        return StreamingResponse(
+            event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
         )
 
     @app.get("/v1/jobs/{job_id}")
