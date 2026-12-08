@@ -13,6 +13,14 @@ from bespokelabs.sandbox.types import JobSpec, JobStatus
 DEFAULT_LOG_TAIL = 1000
 MAX_LOG_TAIL = 1000
 MAX_LOG_BYTES = 1024 * 1024
+DEFAULT_STREAM_MAX_DURATION_SECS = 300.0
+MAX_STREAM_DURATION_SECS = 300.0
+STREAM_CHUNK_BYTES = 16 * 1024
+MAX_SERVER_WAIT_SECS = 60.0
+MIN_WAIT_POLL_INTERVAL_SECS = 0.1
+MAX_WAIT_POLL_INTERVAL_SECS = 10.0
+DEFAULT_LIST_LIMIT = 50
+MAX_LIST_LIMIT = 200
 #: Most failed tasks a multi-task result describes; more set ``truncated``.
 MAX_TASK_FAILURES = 20
 _MAX_TASKS = 2**31
@@ -280,6 +288,8 @@ class HostedJob:
     deadline: float | None = None
     #: Last time an observation of the job was claimed or recorded.
     checked_at: float | None = None
+    #: Epoch seconds when the job row was reserved (0 for pre-migration rows).
+    created_at: float | None = None
 
 
 @dataclass(frozen=True)

@@ -12,6 +12,7 @@ import hmac
 import json
 import re
 import sqlite3
+import time
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -23,6 +24,8 @@ from bespokelabs.sandbox.authority.errors import (
 )
 
 from .models import (
+    DEFAULT_LIST_LIMIT,
+    MAX_LIST_LIMIT,
     HostedJob,
     JobBinding,
     JobPhase,
@@ -62,6 +65,7 @@ _SCHEMA = (
         region TEXT,
         deadline REAL,
         checked_at REAL,
+        created_at REAL NOT NULL DEFAULT 0,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
     )""",
@@ -71,6 +75,10 @@ _SWEEP_INDEX = (
     "CREATE INDEX IF NOT EXISTS hosted_jobs_unfinished "
     "ON hosted_jobs(checked_at) "
     "WHERE phase IN ('submitting','uncertain','active')"
+)
+_LIST_INDEX = (
+    "CREATE INDEX IF NOT EXISTS hosted_jobs_org_created "
+    "ON hosted_jobs(organization_id, created_at DESC, id)"
 )
 # One due job, oldest check first. Parameters: now, stale_before, now.
 STALE_JOB = (
@@ -100,6 +108,44 @@ def check_column_names(changes: dict) -> None:
     for key in changes:
         if not _COLUMN_NAME.fullmatch(key):
             raise ValueError(f"not a hosted_jobs column name: {key!r}")
+
+
+def validate_list_args(
+    *,
+    phase: JobPhase | None,
+    state: str | None,
+    backend: str | None,
+    limit: int,
+    offset: int,
+) -> tuple[str | None, str | None, str | None, int, int]:
+    """Validate pagination and filter arguments shared by SQLite and Postgres."""
+    if phase is not None and not isinstance(phase, JobPhase):
+        raise ValueError("Invalid hosted-job phase")
+    if state is not None and (
+        not isinstance(state, str) or not 1 <= len(state) <= 64
+    ):
+        raise ValueError("Invalid hosted-job state")
+    if backend is not None and (
+        not isinstance(backend, str) or not 1 <= len(backend) <= 255
+    ):
+        raise ValueError("Invalid hosted-job backend")
+    if (
+        isinstance(limit, bool)
+        or not isinstance(limit, int)
+        or not 1 <= limit <= MAX_LIST_LIMIT
+    ):
+        raise ValueError(
+            f"List limit must be an integer between 1 and {MAX_LIST_LIMIT}"
+        )
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise ValueError("List offset must be a nonnegative integer")
+    return (
+        phase.value if phase is not None else None,
+        state,
+        backend,
+        limit,
+        offset,
+    )
 
 
 class HostedJobRepositoryBase:
@@ -152,6 +198,7 @@ class HostedJobRepositoryBase:
             region=row["region"],
             deadline=row["deadline"],
             checked_at=row["checked_at"],
+            created_at=row["created_at"],
         )
 
     def start_dispatch(
@@ -345,6 +392,15 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (4, CURRENT_TIMESTAMP)"
             )
+            if "created_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE hosted_jobs "
+                    "ADD COLUMN created_at REAL NOT NULL DEFAULT 0"
+                )
+            connection.execute(_LIST_INDEX)
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (5, CURRENT_TIMESTAMP)"
+            )
 
     @contextmanager
     def _transaction(
@@ -384,6 +440,46 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 raise NotFoundError("Hosted job not found")
             return self._decode(row)
 
+    def list(
+        self,
+        organization_id: str,
+        *,
+        phase: JobPhase | None = None,
+        state: str | None = None,
+        backend: str | None = None,
+        limit: int = DEFAULT_LIST_LIMIT,
+        offset: int = 0,
+    ) -> tuple[list[HostedJob], int | None]:
+        phase_val, state_val, backend_val, limit, offset = validate_list_args(
+            phase=phase,
+            state=state,
+            backend=backend,
+            limit=limit,
+            offset=offset,
+        )
+        clauses = ["organization_id=?"]
+        params: list[object] = [organization_id]
+        if phase_val is not None:
+            clauses.append("phase=?")
+            params.append(phase_val)
+        if state_val is not None:
+            clauses.append("state=?")
+            params.append(state_val)
+        if backend_val is not None:
+            clauses.append("backend=?")
+            params.append(backend_val)
+        where = " AND ".join(clauses)
+        params.extend((limit + 1, offset))
+        with self._transaction(write=False) as connection:
+            rows = connection.execute(
+                f"SELECT * FROM hosted_jobs WHERE {where} "
+                "ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+                params,
+            ).fetchall()
+        has_more = len(rows) > limit
+        items = [self._decode(row) for row in rows[:limit]]
+        return items, (offset + limit if has_more else None)
+
     def reserve(
         self,
         organization_id: str,
@@ -415,8 +511,9 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
-                 binding_json, backend, account, resource_name, ownership_marker, phase)
-                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved')""",
+                 binding_json, backend, account, resource_name, ownership_marker,
+                 phase, created_at)
+                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)""",
                 (
                     job_id,
                     organization_id,
@@ -427,6 +524,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     binding.account,
                     resource_name,
                     marker,
+                    time.time(),
                 ),
             )
             row = connection.execute(

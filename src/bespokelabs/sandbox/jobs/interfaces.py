@@ -25,6 +25,7 @@ from bespokelabs.sandbox.authority.models import (
 from .models import (
     HostedJob,
     JobBinding,
+    JobPhase,
     JobPlacement,
     ObservationConfidence,
 )
@@ -50,6 +51,19 @@ class JobRepository(Protocol):
         Raises ``NotFoundError`` when the organization has none, including
         when another organization used the same key.
         """
+        ...
+
+    def list(
+        self,
+        organization_id: str,
+        *,
+        phase: JobPhase | None = None,
+        state: str | None = None,
+        backend: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> tuple[list[HostedJob], int | None]:
+        """Return a page of durable jobs for ``organization_id``, newest first."""
         ...
 
     def reserve(

@@ -10,10 +10,11 @@ import http.client
 import json
 import math
 import re
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import asdict
 from datetime import datetime
 from typing import Annotated, Literal, TypeVar
@@ -25,7 +26,13 @@ from bespokelabs.sandbox.types import JobSpec, JobState
 
 _MAX_REQUEST_BYTES = 64 * 1024
 _MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # JSON escaping of a 1 MiB log tail.
+_MAX_SSE_LINE_BYTES = 128 * 1024
+_MAX_SSE_FRAME_BYTES = 256 * 1024
 _MAX_ERROR_BYTES = 4096
+_VALID_PHASES = frozenset(
+    {"reserved", "submitting", "uncertain", "active", "terminal"}
+)
+_VALID_STATES = frozenset(s.value for s in JobState)
 _ID_PATTERN = r"[A-Za-z0-9_-]{1,255}"
 _MAX_EXTRA_HEADERS = 32
 _MAX_HEADER_NAME_CHARS = 256
@@ -158,6 +165,13 @@ class RemoteJobStatus(_Response):
     @classmethod
     def _job_id(cls, value: str) -> str:
         return _identifier(value)
+
+
+class RemoteJobList(_Response):
+    """One cursor-paginated page of durable hosted jobs for this org."""
+
+    items: tuple[RemoteJobStatus, ...] = Field(max_length=200)
+    next_cursor: str | None = Field(default=None, max_length=128)
 
 
 class _ResultResponse(_Response):
@@ -333,24 +347,37 @@ class RemoteJobClient:
         )
 
     def submit(
-        self, spec: JobSpec, *, binding_id: str, idempotency_key: str
+        self,
+        spec: JobSpec,
+        *,
+        binding_id: str,
+        idempotency_key: str,
+        binding_version: int | None = None,
     ) -> RemoteJobStatus:
         """Submit once; caller MUST persist and reuse the key on uncertainty.
 
         The server scopes the key to the authenticated organization and rejects
         changed payloads/bindings with 409. No key is generated automatically.
-        Replays still require server admission and the original binding version.
+        Replays still require server admission and the original binding version;
+        pass ``binding_version`` to pin a replay across a binding rotation.
         """
         key = _header(idempotency_key, "idempotency_key", 512)
         if not isinstance(binding_id, str) or not 1 <= len(binding_id) <= 255:
             raise ValueError("binding_id must contain 1 to 255 characters")
+        if binding_version is not None and (
+            type(binding_version) is not int or binding_version < 1
+        ):
+            raise ValueError("binding_version must be a positive integer")
         if not isinstance(spec, JobSpec):
             raise ValueError("spec must be a JobSpec")
+        payload: dict[str, object] = {
+            "binding_id": binding_id,
+            "spec": asdict(spec),
+        }
+        if binding_version is not None:
+            payload["binding_version"] = binding_version
         try:
-            body = json.dumps(
-                {"binding_id": binding_id, "spec": asdict(spec)},
-                allow_nan=False,
-            ).encode("utf-8")
+            body = json.dumps(payload, allow_nan=False).encode("utf-8")
         except (TypeError, ValueError, OverflowError, RecursionError):
             raise ValueError("spec must contain finite JSON values") from None
         if len(body) > _MAX_REQUEST_BYTES:
@@ -363,6 +390,46 @@ class RemoteJobClient:
             key=key,
             expected=202,
         )
+
+    def list(
+        self,
+        *,
+        phase: str | None = None,
+        state: str | JobState | None = None,
+        backend: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> RemoteJobList:
+        """List durable jobs for the authenticated organization, newest first."""
+        if type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("limit must be an integer between 1 and 200")
+        params: dict[str, str] = {"limit": str(limit)}
+        if phase is not None:
+            if not isinstance(phase, str) or phase not in _VALID_PHASES:
+                raise ValueError("Invalid hosted-job phase")
+            params["phase"] = phase
+        if state is not None:
+            state_value = state.value if isinstance(state, JobState) else state
+            if (
+                not isinstance(state_value, str)
+                or state_value not in _VALID_STATES
+            ):
+                raise ValueError("Invalid hosted-job state")
+            params["state"] = state_value
+        if backend is not None:
+            if not isinstance(backend, str) or not re.fullmatch(
+                r"[A-Za-z0-9_.-]{1,255}", backend
+            ):
+                raise ValueError("Invalid hosted-job backend")
+            params["backend"] = backend
+        if cursor is not None:
+            if not isinstance(cursor, str) or not re.fullmatch(
+                r"[A-Za-z0-9_-]{1,128}", cursor
+            ):
+                raise ValueError("Invalid pagination cursor")
+            params["cursor"] = cursor
+        query = urllib.parse.urlencode(params)
+        return self._request("GET", f"/v1/jobs?{query}", RemoteJobList)
 
     def find(self, idempotency_key: str) -> RemoteJobStatus | None:
         """Return the job submitted under this key, or None if there is none.
@@ -402,6 +469,254 @@ class RemoteJobClient:
             "GET", f"/v1/jobs/{job_id}/logs?tail={tail}", _LogsResponse
         ).logs
 
+    def stream_logs(
+        self, job_id: str, *, tail: int = 1000, follow: bool = False
+    ) -> Iterator[str]:
+        """Stream log text chunks over SSE with bounded frame and total limits."""
+        job_id = _identifier(job_id)
+        if type(tail) is not int or not 0 <= tail <= 1000:
+            raise ValueError("tail must be an integer between 0 and 1000")
+        if type(follow) is not bool:
+            raise ValueError("follow must be a boolean")
+        headers = self._caller_headers()
+        headers.update(
+            {
+                "Authorization": f"Bearer {self._api_key}",
+                "Accept": "text/event-stream",
+            }
+        )
+        follow_param = "true" if follow else "false"
+        request = urllib.request.Request(
+            f"{self._base_url}/v1/jobs/{job_id}/logs/stream"
+            f"?tail={tail}&follow={follow_param}",
+            headers=headers,
+            method="GET",
+        )
+        try:
+            response = self._opener.open(request, timeout=self._timeout_secs)
+        except urllib.error.HTTPError as exc:
+            status = exc.code
+            try:
+                exc.read(_MAX_ERROR_BYTES)
+            except (OSError, http.client.HTTPException):
+                pass
+            finally:
+                exc.close()
+            raise RemoteJobError(
+                "Hosted-job HTTP request rejected",
+                status_code=status,
+                code="http_status",
+                op="stream_logs",
+            ) from None
+        except (OSError, urllib.error.URLError, http.client.HTTPException):
+            raise RemoteJobError(
+                "Hosted-job transport unavailable; remote outcome unknown",
+                code="connection",
+                op="stream_logs",
+                retryable=True,
+            ) from None
+        content_type = (response.headers.get("Content-Type") or "").lower()
+        if response.status != 200 or not content_type.startswith(
+            "text/event-stream"
+        ):
+            status = response.status
+            response.close()
+            if status != 200:
+                raise RemoteJobError(
+                    "Unexpected hosted-job HTTP status",
+                    status_code=status,
+                    code="http_status",
+                    op="stream_logs",
+                )
+            raise RemoteJobError(
+                "Invalid hosted-job log stream content type",
+                code="invalid_response",
+                op="stream_logs",
+            )
+
+        def _iter_events() -> Iterator[str]:
+            total_bytes = 0
+            event_name = "message"
+            data_lines: list[str] = []
+            frame_bytes = 0
+
+            def dispatch_frame() -> tuple[bool, str | None]:
+                nonlocal event_name, data_lines, frame_bytes
+                if not data_lines:
+                    event_name = "message"
+                    frame_bytes = 0
+                    return False, None
+                name = event_name
+                raw_data = "\n".join(data_lines)
+                event_name = "message"
+                data_lines = []
+                frame_bytes = 0
+                try:
+                    payload = json.loads(raw_data)
+                except ValueError:
+                    raise RemoteJobError(
+                        "Invalid hosted-job log stream frame",
+                        code="invalid_response",
+                        op="stream_logs",
+                    ) from None
+                if not isinstance(payload, dict):
+                    raise RemoteJobError(
+                        "Invalid hosted-job log stream frame",
+                        code="invalid_response",
+                        op="stream_logs",
+                    )
+                if name == "done":
+                    return True, None
+                if name == "error":
+                    raise RemoteJobError(
+                        "Hosted-job log stream failed",
+                        code="stream_error",
+                        op="stream_logs",
+                    )
+                if name == "message":
+                    chunk = payload.get("chunk")
+                    if not isinstance(chunk, str):
+                        raise RemoteJobError(
+                            "Invalid hosted-job log stream frame",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    return False, chunk
+                raise RemoteJobError(
+                    "Invalid hosted-job log stream event",
+                    code="invalid_response",
+                    op="stream_logs",
+                )
+
+            try:
+                while True:
+                    try:
+                        raw_line = response.readline(_MAX_SSE_LINE_BYTES + 1)
+                    except (
+                        OSError,
+                        urllib.error.URLError,
+                        http.client.HTTPException,
+                    ):
+                        raise RemoteJobError(
+                            "Hosted-job log stream interrupted",
+                            code="connection",
+                            op="stream_logs",
+                            retryable=True,
+                        ) from None
+                    if not raw_line:
+                        done, chunk = dispatch_frame()
+                        if chunk is not None:
+                            yield chunk
+                        return
+                    if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                        raise RemoteJobError(
+                            "Hosted-job log stream line limit exceeded",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    total_bytes += len(raw_line)
+                    if total_bytes > _MAX_RESPONSE_BYTES:
+                        raise RemoteJobError(
+                            "Hosted-job log stream size limit exceeded",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    try:
+                        line = raw_line.decode("utf-8")
+                    except UnicodeDecodeError:
+                        raise RemoteJobError(
+                            "Invalid UTF-8 in hosted-job log stream",
+                            code="invalid_response",
+                            op="stream_logs",
+                        ) from None
+                    stripped = line.rstrip("\r\n")
+                    if stripped == "":
+                        done, chunk = dispatch_frame()
+                        if chunk is not None:
+                            yield chunk
+                        if done:
+                            return
+                        continue
+                    if stripped.startswith(":"):
+                        continue
+                    field, sep, value = stripped.partition(":")
+                    if value.startswith(" "):
+                        value = value[1:]
+                    if not sep:
+                        continue
+                    if field == "event":
+                        event_name = value
+                    elif field == "data":
+                        frame_bytes += len(value.encode("utf-8"))
+                        if frame_bytes > _MAX_SSE_FRAME_BYTES:
+                            raise RemoteJobError(
+                                "Hosted-job log stream frame limit exceeded",
+                                code="invalid_response",
+                                op="stream_logs",
+                            )
+                        data_lines.append(value)
+            finally:
+                response.close()
+
+        return _iter_events()
+
+    def wait(
+        self,
+        job_id: str,
+        *,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 1.0,
+        request_wait_secs: float = 30.0,
+    ) -> RemoteJobStatus:
+        """Wait for a hosted job to reach terminal phase via server-side wait."""
+        job_id = _identifier(job_id)
+        if timeout_secs is not None and (
+            isinstance(timeout_secs, bool)
+            or not isinstance(timeout_secs, (int, float))
+            or not math.isfinite(timeout_secs)
+            or timeout_secs < 0
+        ):
+            raise ValueError("timeout_secs must be nonnegative and finite")
+        if (
+            isinstance(poll_interval_secs, bool)
+            or not isinstance(poll_interval_secs, (int, float))
+            or not math.isfinite(poll_interval_secs)
+            or not 0.1 <= poll_interval_secs <= 10.0
+        ):
+            raise ValueError("poll_interval_secs must be between 0.1 and 10.0")
+        if (
+            isinstance(request_wait_secs, bool)
+            or not isinstance(request_wait_secs, (int, float))
+            or not math.isfinite(request_wait_secs)
+            or not 0 < request_wait_secs <= 60.0
+        ):
+            raise ValueError("request_wait_secs must be between 0 and 60.0")
+        deadline = (
+            None if timeout_secs is None else time.monotonic() + timeout_secs
+        )
+        while True:
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                wait_for = min(float(request_wait_secs), remaining)
+            else:
+                wait_for = float(request_wait_secs)
+            query = urllib.parse.urlencode(
+                {
+                    "timeout_secs": f"{wait_for:g}",
+                    "poll_interval_secs": f"{float(poll_interval_secs):g}",
+                }
+            )
+            status = self._request(
+                "GET",
+                f"/v1/jobs/{job_id}/wait?{query}",
+                RemoteJobStatus,
+                timeout_secs=max(self._timeout_secs, wait_for + 15.0),
+            )
+            if status.phase == "terminal":
+                return status
+            if deadline is not None and time.monotonic() >= deadline:
+                return status
+
     def cancel(self, job_id: str) -> RemoteJobStatus:
         """Persist cancellation intent; response is not proof of cloud closure."""
         return self._request(
@@ -433,6 +748,7 @@ class RemoteJobClient:
         body: bytes | None = None,
         key: str | None = None,
         expected: int = 200,
+        timeout_secs: float | None = None,
     ) -> _ResponseT:
         headers = self._caller_headers()
         headers.update(
@@ -448,9 +764,12 @@ class RemoteJobClient:
         request = urllib.request.Request(
             self._base_url + path, data=body, headers=headers, method=method
         )
+        request_timeout = (
+            self._timeout_secs if timeout_secs is None else timeout_secs
+        )
         try:
             with self._opener.open(
-                request, timeout=self._timeout_secs
+                request, timeout=request_timeout
             ) as response:
                 if response.status != expected:
                     raise RemoteJobError(
@@ -461,7 +780,7 @@ class RemoteJobClient:
                     )
                 limit = (
                     _MAX_RESPONSE_BYTES
-                    if model is _LogsResponse
+                    if model in {_LogsResponse, RemoteJobList}
                     else _MAX_REQUEST_BYTES
                 )
                 raw = response.read(limit + 1)
