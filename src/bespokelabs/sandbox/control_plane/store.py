@@ -503,7 +503,8 @@ _MIGRATIONS = (
             "ALTER TABLE sandboxes ADD COLUMN provider_uid TEXT",
             "ALTER TABLE sandboxes ADD COLUMN desired_state TEXT NOT NULL DEFAULT 'running'",
             "UPDATE sandboxes SET desired_state = 'terminated' "
-            "WHERE status IN ('stopping', 'destroyed', 'terminated')",
+            "WHERE status IN ('stopping', 'destroyed', 'terminated') "
+            "OR (status = 'failed' AND stopping_at IS NOT NULL)",
             "ALTER TABLE sandboxes ADD COLUMN observed_state TEXT",
             "ALTER TABLE sandboxes ADD COLUMN incarnation_id TEXT",
             "ALTER TABLE sandbox_creation_attempts ADD COLUMN incarnation_id TEXT",
@@ -2180,7 +2181,11 @@ class SQLiteStore(LifecycleAccounting):
                        provenance_status, status, first_seen_at, last_seen_at
                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'quarantined', ?, ?)
                    ON CONFLICT(backend, provider_resource_id) DO UPDATE SET
-                       last_seen_at = excluded.last_seen_at,
+                       last_seen_at = CASE
+                           WHEN orphan_quarantine.status = 'terminating'
+                           THEN orphan_quarantine.last_seen_at
+                           ELSE excluded.last_seen_at
+                       END,
                        classification = CASE
                            WHEN orphan_quarantine.status = 'quarantined'
                            THEN excluded.classification
@@ -2269,28 +2274,40 @@ class SQLiteStore(LifecycleAccounting):
         return dict(row)
 
     def claim_quarantine_termination(
-        self, organization_id: str, quarantine_id: str
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claimed_at: str,
+        stale_before: str,
     ) -> dict:
-        """Atomically transition a quarantined entry to terminating before RPC."""
+        """Atomically claim a quarantined or stale-terminating entry before RPC."""
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                """SELECT status FROM orphan_quarantine
+                """SELECT status, last_seen_at FROM orphan_quarantine
                    WHERE id = ? AND organization_id = ?""",
                 (quarantine_id, organization_id),
             ).fetchone()
             if row is None:
                 raise NotFoundError("quarantined resource not found")
-            if row["status"] != "quarantined":
+            is_stale_terminating = (
+                row["status"] == "terminating"
+                and row["last_seen_at"] <= stale_before
+            )
+            if row["status"] != "quarantined" and not is_stale_terminating:
                 raise ConflictError(
                     "quarantined resource is already resolved or terminating"
                 )
             connection.execute(
                 """UPDATE orphan_quarantine
-                   SET status = 'terminating'
+                   SET status = 'terminating', last_seen_at = ?
                    WHERE id = ? AND organization_id = ?
-                     AND status = 'quarantined'""",
-                (quarantine_id, organization_id),
+                     AND (
+                         status = 'quarantined'
+                         OR (status = 'terminating' AND last_seen_at <= ?)
+                     )""",
+                (claimed_at, quarantine_id, organization_id, stale_before),
             )
             claimed = connection.execute(
                 """SELECT * FROM orphan_quarantine

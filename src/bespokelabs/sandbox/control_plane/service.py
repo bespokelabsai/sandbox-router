@@ -2549,8 +2549,12 @@ class ControlPlane:
         if not cleaned_evidence:
             raise ValueError("evidence must not be empty")
         if action == "terminate":
+            claim_now = self._now()
             entry = self.store.claim_quarantine_termination(
-                principal.organization_id, quarantine_id
+                principal.organization_id,
+                quarantine_id,
+                claimed_at=claim_now.isoformat(),
+                stale_before=(claim_now - timedelta(seconds=300)).isoformat(),
             )
             try:
                 terminator = self._provider_terminators.get(entry["backend"])

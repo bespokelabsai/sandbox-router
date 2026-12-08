@@ -862,23 +862,40 @@ def test_normalize_observation_rejects_non_string_labels():
 def test_legacy_migration_backfills_desired_state_for_terminal_sandboxes(
     tmp_path,
 ):
-    db_path = tmp_path / "legacy_backfill.db"
+    from bespokelabs.sandbox.control_plane.store import _MIGRATIONS
+
+    db_path = tmp_path / "legacy_v14_backfill.db"
     with sqlite3.connect(db_path) as conn:
         conn.executescript(_SCHEMA)
+        conn.execute(
+            "CREATE TABLE schema_migrations "
+            "(version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+        )
+        for version, statements in _MIGRATIONS:
+            if version >= 15:
+                break
+            for statement in statements:
+                conn.execute(statement)
+            conn.execute(
+                "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
+                (version, T0.isoformat()),
+            )
         conn.execute(
             "INSERT INTO organizations VALUES (?, ?, ?)",
             ("org_bf", "Backfill Org", T0.isoformat()),
         )
-        for sbx_id, status in (
-            ("sbx_run", "running"),
-            ("sbx_stop", "stopping"),
-            ("sbx_dead", "destroyed"),
+        for sbx_id, status, stopping_at in (
+            ("sbx_run", "running", None),
+            ("sbx_stop", "stopping", T0.isoformat()),
+            ("sbx_dead", "destroyed", T0.isoformat()),
+            ("sbx_create_fail", "failed", None),
+            ("sbx_term_fail", "failed", T0.isoformat()),
         ):
             conn.execute(
                 """INSERT INTO sandboxes(
                        id, organization_id, backend, status, config_json,
-                       created_at, destroyed_at, error
-                   ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL)""",
+                       created_at, stopping_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (
                     sbx_id,
                     "org_bf",
@@ -886,6 +903,7 @@ def test_legacy_migration_backfills_desired_state_for_terminal_sandboxes(
                     status,
                     json.dumps({}),
                     T0.isoformat(),
+                    stopping_at,
                 ),
             )
 
@@ -893,6 +911,14 @@ def test_legacy_migration_backfills_desired_state_for_terminal_sandboxes(
     assert store.get_sandbox("org_bf", "sbx_run").desired_state == "running"
     assert store.get_sandbox("org_bf", "sbx_stop").desired_state == "terminated"
     assert store.get_sandbox("org_bf", "sbx_dead").desired_state == "terminated"
+    assert (
+        store.get_sandbox("org_bf", "sbx_create_fail").desired_state
+        == "running"
+    )
+    assert (
+        store.get_sandbox("org_bf", "sbx_term_fail").desired_state
+        == "terminated"
+    )
 
 
 def test_quarantine_termination_claims_before_rpc_and_releases_on_failure(
@@ -966,6 +992,89 @@ def test_quarantine_termination_claims_before_rpc_and_releases_on_failure(
         evidence="retry succeeded",
     )
     assert resolved["status"] == "resolved_terminated"
+    assert seen_conflict_during_rpc == [True, True]
+
+
+def test_abandoned_quarantine_termination_claim_recovers_after_stale_window(
+    tmp_path,
+):
+    store, org, key = _make_store_and_org(tmp_path)
+    clock = _Clock(T0)
+    principal = store.authenticate(key.secret)
+    terminator = _RecordingTerminator()
+    cp = ControlPlane(
+        store,
+        allowed_backends=("kubernetes",),
+        provider_terminators={"kubernetes": terminator},
+        now=clock,
+    )
+
+    entry = store.upsert_quarantined_resource(
+        organization_id=org["id"],
+        backend="kubernetes",
+        provider_resource_id="default/pod-abandoned",
+        classification="ambiguous",
+        reason="missing provenance",
+        provenance_status="missing",
+        observed_at=T0.isoformat(),
+    )
+
+    # Simulate an abandoned claim left behind by a worker crash.
+    claimed = store.claim_quarantine_termination(
+        org["id"],
+        entry["id"],
+        claimed_at=T0.isoformat(),
+        stale_before=(T0 - timedelta(seconds=300)).isoformat(),
+    )
+    assert claimed["status"] == "terminating"
+
+    # Even if watchdog refreshes the quarantine entry while terminating,
+    # last_seen_at must not be bumped so the stale window still expires.
+    clock.advance(60)
+    store.upsert_quarantined_resource(
+        organization_id=org["id"],
+        backend="kubernetes",
+        provider_resource_id="default/pod-abandoned",
+        classification="ambiguous",
+        reason="missing provenance",
+        provenance_status="missing",
+        observed_at=clock().isoformat(),
+    )
+
+    # Still within the 5-minute window: both dismiss and terminate conflict.
+    with pytest.raises(ConflictError):
+        cp.resolve_quarantined_resource(
+            principal,
+            entry["id"],
+            action="terminate",
+            evidence="too early",
+        )
+    with pytest.raises(ConflictError):
+        cp.resolve_quarantined_resource(
+            principal,
+            entry["id"],
+            action="dismiss",
+            evidence="cannot dismiss while terminating",
+        )
+
+    # Advance past the 300s stale threshold: terminate recovers cleanly, while
+    # dismiss is still blocked.
+    clock.advance(245)
+    with pytest.raises(ConflictError):
+        cp.resolve_quarantined_resource(
+            principal,
+            entry["id"],
+            action="dismiss",
+            evidence="still cannot dismiss",
+        )
+    resolved = cp.resolve_quarantined_resource(
+        principal,
+        entry["id"],
+        action="terminate",
+        evidence="recovered stale terminating claim",
+    )
+    assert resolved["status"] == "resolved_terminated"
+    assert terminator.calls == [(org["id"], "default/pod-abandoned")]
 
 
 def test_tensorlake_reconciler_merges_metadata_and_labels():

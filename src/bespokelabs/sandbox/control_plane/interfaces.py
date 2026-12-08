@@ -377,9 +377,14 @@ class SandboxRecordStore(Protocol):
         ...
 
     def claim_quarantine_termination(
-        self, organization_id: str, quarantine_id: str
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claimed_at: str,
+        stale_before: str,
     ) -> dict:
-        """Atomically transition a quarantined entry to terminating before RPC."""
+        """Atomically claim a quarantined or stale-terminating entry before RPC."""
         ...
 
     def release_quarantine_termination(
