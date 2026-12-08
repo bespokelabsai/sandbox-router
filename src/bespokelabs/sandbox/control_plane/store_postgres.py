@@ -982,7 +982,7 @@ class PostgresSandboxRecordStore:
     ) -> SandboxRecord | None:
         """Return an existing sandbox for *idempotency_key* if one exists."""
         fingerprint = request_fingerprint(self._pepper, request_payload)
-        with self._transaction() as cursor:
+        with transaction(self._connections) as cursor:
             cursor.execute(
                 """SELECT id, request_fingerprint FROM sandboxes
                    WHERE organization_id=%s AND idempotency_key=%s""",
@@ -1013,7 +1013,7 @@ class PostgresSandboxRecordStore:
         """Record a failed attempt and switch the sandbox to *next_backend*."""
         now = timestamp or _now()
         error_json = json.dumps(error, sort_keys=True) if error else None
-        with self._transaction() as cursor:
+        with transaction(self._connections) as cursor:
             cursor.execute(
                 "SELECT status FROM sandboxes WHERE id=%s FOR UPDATE",
                 (sandbox_id,),
@@ -1134,7 +1134,12 @@ class PostgresSandboxRecordStore:
                    SET status=%s, error_json=%s, retry_status=%s,
                        cleanup_status=%s, provider_resource_id=%s,
                        completed_at=%s
-                   WHERE sandbox_id=%s AND attempt_number=1""",
+                   WHERE sandbox_id=%s
+                     AND attempt_number=(
+                         SELECT COALESCE(MAX(attempt_number), 1)
+                         FROM sandbox_creation_attempts
+                         WHERE sandbox_id=%s
+                     )""",
                 (
                     attempt_status,
                     error_json,
@@ -1142,6 +1147,7 @@ class PostgresSandboxRecordStore:
                     cleanup_status,
                     provider_resource_id,
                     completed_at,
+                    sandbox_id,
                     sandbox_id,
                 ),
             )

@@ -557,7 +557,12 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             "network_allowlist_domains": (
                 "allowlist" in network_modes and normalized != "kubernetes"
             ),
-            "network_allowlist_cidrs": "allowlist" in network_modes,
+            "network_allowlist_cidrs": (
+                "allowlist" in network_modes and normalized != "maritime"
+            ),
+            "network_allowlist_mixed": (
+                "allowlist" in network_modes and normalized != "daytona"
+            ),
         }
         profiles[normalized] = BackendCandidate(
             backend=normalized,
@@ -665,9 +670,15 @@ def _rejection_reason(
         ):
             return "unsupported_network_allowlist:domains", 2
         if request.network_cidrs and not caps.get(
-            "network_allowlist_cidrs", True
+            "network_allowlist_cidrs", name != "maritime"
         ):
             return "unsupported_network_allowlist:cidrs", 2
+        if (
+            request.network_domains
+            and request.network_cidrs
+            and not caps.get("network_allowlist_mixed", name != "daytona")
+        ):
+            return "unsupported_network_allowlist:mixed", 2
 
     if request.gpu_class is not None:
         if not _gpu_supported(candidate, request.gpu_class):
