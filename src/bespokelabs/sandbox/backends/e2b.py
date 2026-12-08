@@ -138,8 +138,13 @@ class E2BClient:
                 kwargs["template"] = config.template
             if config.env_vars:
                 kwargs["envs"] = config.env_vars
+            if config.labels:
+                kwargs["metadata"] = dict(config.labels)
             if config.backend_options:
+                option_metadata = config.backend_options.get("metadata")
                 kwargs.update(config.backend_options)
+                if config.labels and isinstance(option_metadata, dict):
+                    kwargs["metadata"] = {**config.labels, **option_metadata}
             sandbox = self._sandbox_cls.create(**kwargs)
         except Exception as exc:
             raise _classify_e2b_error(

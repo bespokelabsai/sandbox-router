@@ -230,6 +230,7 @@ class KubernetesClient:
         network_modes=frozenset({"public", "none", "allowlist"}),
         expose_port=True,
         image_based=True,
+        docker=True,
     )
 
     def __init__(self) -> None:

@@ -49,6 +49,7 @@ class BackendCapabilities:
     suspend_wake: bool = False
     resource_usage: bool = False
     image_based: bool = False
+    docker: bool = False
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):
@@ -144,6 +145,14 @@ class SandboxConfig:
                  Tensorlake, Daytona, RunPod, boxd (command working directory;
                  Tensorlake defaults to /tmp, RunPod to /workspace, boxd to
                  /home/boxd); Monty uses an absolute in-memory virtual path.
+      - docker: request Docker-in-sandbox support. Supported on Daytona
+        (Sysbox) and Kubernetes (sets ``privileged=True`` unless explicitly
+        overridden in ``backend_options``); rejected on backends without
+        ``BackendCapabilities.docker``.
+      - labels: portable caller key/value labels forwarded to provider-native
+        metadata on Daytona (``labels``), Modal (``tags``), Kubernetes
+        (``labels``), and E2B (``metadata``). Explicit ``backend_options``
+        entries merge on top of ``labels``.
       - backend_options: provider-specific escape hatch, merged last into the
         backend's underlying create call (Docker containers.run, Modal
         Sandbox.create, E2B Sandbox.create, Novita code_interpreter.create,
@@ -178,6 +187,8 @@ class SandboxConfig:
     dockerfile: str | None = None
     context_dir: str | None = None
     network: NetworkPolicy | None = None
+    docker: bool = False
+    labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass

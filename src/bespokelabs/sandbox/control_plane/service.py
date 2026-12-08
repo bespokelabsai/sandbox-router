@@ -65,6 +65,7 @@ from bespokelabs.sandbox.control_plane.provenance import (
 from bespokelabs.sandbox.control_plane.provider_ops import (
     ProviderHealthCheck,
     ProviderTerminator,
+    apply_provider_labels,
     apply_tenant_ownership,
 )
 from bespokelabs.sandbox.control_plane.reaper import (
@@ -134,6 +135,7 @@ _SANDBOX_CONFIG_FIELDS = {
     "template",
     "snapshot_id",
     "workdir",
+    "docker",
     "git_repo",
     "git_ref",
 }
@@ -499,6 +501,9 @@ class ControlPlane:
                 or config.get("preset") is not None
                 or config.get("git_repo") is not None
             ),
+            requires_docker=bool(
+                opts.get("requires_docker") or config.get("docker")
+            ),
             preferred_backends=tuple(opts.get("preferred_backends") or ()),
             excluded_backends=tuple(opts.get("excluded_backends") or ()),
             strategy=opts.get("strategy", "balanced"),
@@ -540,7 +545,9 @@ class ControlPlane:
         placement: dict[str, Any] | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
-        # Opaque to the service and never passed to the provider.
+        # Validated caller labels are persisted on the sandbox record and
+        # forwarded to label-supporting cloud providers; reserved system keys
+        # are rejected by validate_labels().
         labels = validate_labels(labels)
         auto_route = backend is None or backend.lower().strip() == "auto"
         normalized_backend = (
@@ -675,11 +682,16 @@ class ControlPlane:
                     and current_incarnation_id
                     else None
                 )
-                runtime_config = (
-                    apply_tenant_ownership(
+                runtime_config = apply_provider_labels(chosen, config, labels)
+                if (
+                    reconciler is not None
+                    or terminator is not None
+                    or self._provenance_key is not None
+                ):
+                    runtime_config = apply_tenant_ownership(
                         chosen,
                         principal.organization_id,
-                        config,
+                        runtime_config,
                         sandbox_id=record.id,
                         incarnation_id=current_incarnation_id,
                         provenance_tag=provenance_tag,
@@ -689,13 +701,6 @@ class ControlPlane:
                             else {}
                         ),
                     )
-                    if (
-                        reconciler is not None
-                        or terminator is not None
-                        or self._provenance_key is not None
-                    )
-                    else config
-                )
                 if chosen in self._attachment_backends:
                     binding = self._creation_binding(principal, chosen)
                     adapter = self._attachment_adapters.get(chosen)

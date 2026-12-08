@@ -312,8 +312,14 @@ class ModalClient:
                 _require_create_kwargs(modal, network_kwargs)
             create_kwargs.update(network_kwargs)
 
+            if config.labels:
+                create_kwargs["tags"] = dict(config.labels)
+
             if remaining_options:
+                option_tags = remaining_options.get("tags")
                 create_kwargs.update(remaining_options)
+                if config.labels and isinstance(option_tags, dict):
+                    create_kwargs["tags"] = {**config.labels, **option_tags}
 
             sandbox = modal.Sandbox.create(**create_kwargs)
         except SandboxError:

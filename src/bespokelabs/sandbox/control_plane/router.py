@@ -101,6 +101,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": True,
+        "docker": False,
     },
     "daytona": {
         "commands": True,
@@ -108,6 +109,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": True,
     },
     "docker": {
         "commands": True,
@@ -115,6 +117,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": True,
+        "docker": True,
     },
     "e2b": {
         "commands": True,
@@ -122,6 +125,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "gcp_batch": {
         "commands": True,
@@ -129,6 +133,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "kubernetes": {
         "commands": True,
@@ -136,6 +141,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": True,
     },
     "local": {
         "commands": True,
@@ -143,6 +149,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": True,
     },
     "maritime": {
         "commands": True,
@@ -150,6 +157,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": True,
+        "docker": False,
     },
     "modal": {
         "commands": True,
@@ -157,6 +165,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": True,
+        "docker": False,
     },
     "monty": {
         "commands": False,
@@ -164,6 +173,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "novita": {
         "commands": True,
@@ -171,6 +181,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "ray": {
         "commands": True,
@@ -178,6 +189,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "runpod": {
         "commands": True,
@@ -185,6 +197,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "safehouse": {
         "commands": True,
@@ -192,6 +205,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
+        "docker": False,
     },
     "tensorlake": {
         "commands": True,
@@ -199,6 +213,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": True,
         "snapshots": True,
+        "docker": False,
     },
 }
 
@@ -320,6 +335,7 @@ class PlacementRequest:
     excluded_backends: tuple[str, ...] = ()
     strategy: RoutingStrategy = "balanced"
     requires_commands: bool = False
+    requires_docker: bool = False
 
     def __post_init__(self) -> None:
         if self.cpu <= 0:
@@ -552,6 +568,8 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             "suspend_wake": backend_caps.suspend_wake,
             "snapshots": bool(backend_caps.snapshot_kinds)
             or bool(static_caps.get("snapshots", False)),
+            "docker": backend_caps.docker
+            or bool(static_caps.get("docker", False)),
             "disk": bool(static_caps.get("disk", normalized in _DISK_BACKENDS)),
             "network_modes": network_modes,
             "network_allowlist_domains": (
@@ -653,6 +671,8 @@ def _rejection_reason(
         return "missing_capability:suspend_wake", 2
     if request.requires_snapshots and not caps.get("snapshots", False):
         return "missing_capability:snapshots", 2
+    if request.requires_docker and not caps.get("docker", False):
+        return "missing_capability:docker", 2
     if request.disk_mb is not None and not caps.get("disk", True):
         return "missing_capability:disk", 2
 

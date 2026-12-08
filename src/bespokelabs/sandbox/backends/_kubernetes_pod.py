@@ -98,6 +98,7 @@ class PodOptions:
     automount_service_account_token: bool = False
     gpu_resource: str = DEFAULT_GPU_RESOURCE
     create_timeout: float = DEFAULT_CREATE_TIMEOUT
+    privileged_explicit: bool = False
 
 
 def _bad(message: str, op: str = "create") -> SandboxConfigurationError:
@@ -216,6 +217,7 @@ def parse_options(backend_options: dict) -> PodOptions:
         ),
         gpu_resource=_text(options, "gpu_resource") or DEFAULT_GPU_RESOURCE,
         create_timeout=_create_timeout(options),
+        privileged_explicit="privileged" in options,
     )
 
 
@@ -252,10 +254,16 @@ def sanitize_labels(labels: dict[str, str], op: str = "create") -> dict:
     return clean
 
 
-def pod_labels(name: str, options: PodOptions) -> dict[str, str]:
+def pod_labels(
+    name: str,
+    options: PodOptions,
+    *,
+    config_labels: dict[str, str] | None = None,
+) -> dict[str, str]:
     """Return the caller's labels plus the ones this backend owns."""
+    merged = {**(config_labels or {}), **options.labels}
     return {
-        **sanitize_labels(options.labels),
+        **sanitize_labels(merged),
         MANAGED_BY_LABEL: MANAGED_BY,
         KIND_LABEL: SANDBOX_KIND,
         ID_LABEL: name,
@@ -375,12 +383,17 @@ def pod_spec(
     command: list[str],
 ) -> dict:
     """Build the pod spec sandboxes and jobs share: one container, run once."""
+    privileged = (
+        options.privileged
+        if options.privileged_explicit
+        else (options.privileged or bool(getattr(config, "docker", False)))
+    )
     container: dict[str, Any] = {
         "name": container_name,
         "image": image,
         "command": command,
         "resources": resources(config, options),
-        "securityContext": {"privileged": options.privileged},
+        "securityContext": {"privileged": privileged},
     }
     if config.env_vars:
         container["env"] = [
@@ -442,7 +455,7 @@ def pod_manifest(
         annotations[POLICY_ANNOTATION] = policy_name
     metadata: dict[str, Any] = {
         "name": name,
-        "labels": pod_labels(name, options),
+        "labels": pod_labels(name, options, config_labels=config.labels),
     }
     if annotations:
         metadata["annotations"] = annotations

@@ -1995,6 +1995,45 @@ def _validate_tenant_label(tenant_label: str) -> str:
     return label_key
 
 
+_LABEL_CAPABLE_PROVIDERS = frozenset({"daytona", "kubernetes", "modal", "e2b"})
+
+
+def apply_provider_labels(
+    backend: str,
+    config: dict[str, Any],
+    labels: Mapping[str, str] | None,
+) -> dict[str, Any]:
+    """Return a copy of *config* with caller *labels* merged into provider options.
+
+    Forwards caller labels to provider-native metadata on label-supporting
+    backends (``daytona`` / ``kubernetes`` -> ``labels``, ``modal`` -> ``tags``,
+    ``e2b`` -> ``metadata``). Existing provider options win so system ownership
+    and provenance tags can never be overwritten by caller labels. No-op on
+    providers without portable label maps (e.g. ``tensorlake``, ``local``).
+    """
+    if not labels:
+        return config
+    normalized = backend.strip().lower()
+    if normalized not in _LABEL_CAPABLE_PROVIDERS:
+        return config
+
+    updated = dict(config)
+    options = dict(updated.get("backend_options") or {})
+    if normalized == "e2b":
+        option_key = "metadata"
+    elif normalized == "modal":
+        option_key = "tags"
+    else:
+        option_key = "labels"
+
+    existing = dict(options.get(option_key) or {})
+    merged = {str(key): str(value) for key, value in labels.items()}
+    merged.update(existing)
+    options[option_key] = merged
+    updated["backend_options"] = options
+    return updated
+
+
 def apply_tenant_ownership(
     backend: str,
     organization_id: str,

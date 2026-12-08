@@ -128,6 +128,8 @@ class Sandbox:
         template: str | None = None,
         snapshot_id: str | None = None,
         workdir: str | None = None,
+        docker: bool = False,
+        labels: dict[str, str] | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -189,6 +191,24 @@ class Sandbox:
                 backend=backend,
                 op="create",
             )
+        if docker and not caps.docker:
+            raise FeatureNotSupportedError(
+                f"Backend '{backend}' does not support Docker inside sandboxes",
+                backend=backend,
+                op="create",
+            )
+        normalized_labels: dict[str, str] = {}
+        if labels is not None:
+            if not isinstance(labels, Mapping) or not all(
+                isinstance(k, str) and isinstance(v, str)
+                for k, v in labels.items()
+            ):
+                raise SandboxConfigurationError(
+                    "labels must map strings to strings",
+                    backend=backend,
+                    op="create",
+                )
+            normalized_labels = dict(labels)
 
         # Pick the preset image for this backend: tensorlake uses a
         # project-scoped name (tensorlake_image), while RunPod uses its
@@ -239,6 +259,8 @@ class Sandbox:
             snapshot_id=snapshot_id,
             workdir=workdir,
             backend_options=backend_options or {},
+            docker=docker,
+            labels=normalized_labels,
         )
         self._preset = resolved_preset
         # Capabilities are class attributes, so check them before the
@@ -1166,6 +1188,8 @@ class SandboxClient:
         template: str | None = None,
         snapshot_id: str | None = None,
         workdir: str | None = None,
+        docker: bool = False,
+        labels: dict[str, str] | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -1194,6 +1218,8 @@ class SandboxClient:
             template=template,
             snapshot_id=snapshot_id,
             workdir=workdir,
+            docker=docker,
+            labels=labels,
             backend_options=backend_options,
             files=files,
             git_repo=git_repo,
