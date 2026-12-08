@@ -17,7 +17,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import Any, Callable, Iterator
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.authority.errors import (
     ConflictError,
     NotFoundError,
 )

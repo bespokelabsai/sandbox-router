@@ -9,7 +9,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.authority.errors import (
     AuthenticationError,
     AuthorizationError,
     ConflictError,

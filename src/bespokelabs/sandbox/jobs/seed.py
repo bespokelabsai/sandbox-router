@@ -17,9 +17,8 @@ import sys
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
-from bespokelabs.sandbox.control_plane.models import IssuedAPIKey
-
-from .interfaces import SeedableAuthorityStore
+from bespokelabs.sandbox.authority.interfaces import SeedableAuthorityStore
+from bespokelabs.sandbox.authority.models import IssuedAPIKey
 
 JOB_SCOPES = (
     "jobs:submit",

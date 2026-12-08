@@ -11,18 +11,19 @@ import json
 import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING, Callable, Collection
+from typing import TYPE_CHECKING, Callable, Collection, Protocol
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.models import Principal
+from bespokelabs.sandbox.authority.interfaces import AuthorityStore
+from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import JobSpec, JobState
 
@@ -40,7 +41,13 @@ from .service import HostedJobService
 from .store import HostedJobRepository, hosted_job_hmac
 
 if TYPE_CHECKING:
-    from bespokelabs.sandbox.control_plane.store import SQLiteStore
+    import sqlite3
+
+    class _SQLiteAuthorityStore(AuthorityStore, Protocol):
+
+        def connect(self) -> sqlite3.Connection:
+            ...
+
 
 _MAX_REQUEST_BYTES = 64 * 1024
 _SAFE_ERRORS = frozenset(
@@ -220,7 +227,7 @@ def _job_response(
 
 def install_job_routes(
     app: FastAPI,
-    store: SQLiteStore | None,
+    store: _SQLiteAuthorityStore | None,
     configuration: HostedJobConfiguration,
     authenticate: Callable[[str | None, str], Principal],
     *,
