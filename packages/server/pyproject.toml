@@ -1,0 +1,48 @@
+[project]
+name = "bespokelabs-sandbox-server"
+version = "0.6.0"
+description = "Self-hosted control plane and jobs service for bespokelabs-sandbox"
+license = "Apache-2.0"
+requires-python = ">=3.11"
+dependencies = [
+    "bespokelabs-sandbox==0.6.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "psycopg[binary]>=3.2,<4",
+    "psycopg-pool>=3.2,<4",
+]
+authors = [
+    { name = "Bespoke Labs" },
+]
+keywords = ["sandbox", "control-plane", "jobs", "fastapi", "bespokelabs"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Topic :: Software Development :: Libraries",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+]
+
+[project.scripts]
+bespokelabs-sandbox-api = "bespokelabs.sandbox.control_plane.cli:main"
+bespokelabs-sandbox-jobs-seed = "bespokelabs.sandbox.jobs.seed:main"
+
+[project.optional-dependencies]
+gcp-batch = [
+    "google-cloud-batch>=0.17.0",
+    "google-cloud-logging>=3.0.0",
+    "google-cloud-compute>=1.14.0",
+]
+dev = [
+    "httpx>=0.27.0,<1",
+    "pytest>=8.0",
+]
+
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools]
+packages = []
