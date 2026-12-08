@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Callable, Collection, Protocol
@@ -14,6 +16,99 @@ MAX_LOG_BYTES = 1024 * 1024
 #: Most failed tasks a multi-task result describes; more set ``truncated``.
 MAX_TASK_FAILURES = 20
 _MAX_TASKS = 2**31
+
+COMMON_RESERVED_OPTIONS: frozenset[str] = frozenset(
+    {
+        "credentials",
+        "binding",
+        "binding_id",
+        "binding_version",
+        "account",
+        "job_id",
+        "job_id_prefix",
+    }
+)
+DEFAULT_RESERVED_OPTIONS: frozenset[str] = frozenset(
+    {
+        "project",
+        "region",
+        "job_id",
+        "job_id_prefix",
+    }
+)
+COMMON_FAILURE_REASONS: frozenset[str] = frozenset(
+    {
+        "cancelled_before_dispatch",
+        "cancelled",
+        "timeout",
+        "quota_exceeded",
+        "capacity_unavailable",
+        "exit_code",
+    }
+)
+DEFAULT_FAILURE_REASONS: frozenset[str] = COMMON_FAILURE_REASONS | frozenset(
+    {
+        "batch_failed",
+        "vm_preempted",
+        "vm_lost",
+        "vm_rebooted",
+        "vm_unresponsive",
+        "vm_recreated",
+    }
+)
+_BINDING_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "version",
+        "backend",
+        "account",
+        "project",
+        "region",
+        "cluster",
+        "namespace",
+        "target",
+    }
+)
+
+
+def _valid_identifier(value: object) -> bool:
+    return isinstance(value, str) and bool(value) and len(value) <= 255
+
+
+def adapter_reserved_options(adapter: object) -> frozenset[str]:
+    """Return reserved backend_options for *adapter* plus common server keys."""
+    declared = getattr(adapter, "reserved_options", None)
+    if declared is None:
+        return COMMON_RESERVED_OPTIONS | DEFAULT_RESERVED_OPTIONS
+    if (
+        not isinstance(declared, Collection)
+        or isinstance(declared, (str, bytes))
+        or not all(isinstance(key, str) and key for key in declared)
+    ):
+        raise ValueError("Invalid adapter reserved_options")
+    return COMMON_RESERVED_OPTIONS | frozenset(declared)
+
+
+FAILURE_REASON_PATTERN = r"^[a-z][a-z0-9_]{0,63}$"
+_FAILURE_REASON_RE = re.compile(FAILURE_REASON_PATTERN)
+
+
+def adapter_failure_reasons(adapter: object) -> frozenset[str]:
+    """Return allowlisted terminal failure reasons for *adapter*."""
+    declared = getattr(adapter, "known_failure_reasons", None)
+    if declared is None:
+        return DEFAULT_FAILURE_REASONS
+    if (
+        not isinstance(declared, Collection)
+        or isinstance(declared, (str, bytes))
+        or not all(
+            isinstance(reason, str)
+            and bool(_FAILURE_REASON_RE.fullmatch(reason))
+            for reason in declared
+        )
+    ):
+        raise ValueError("Invalid adapter known_failure_reasons")
+    return COMMON_FAILURE_REASONS | frozenset(declared)
 
 
 def bounded_tail(tail: int | None) -> int:
@@ -99,26 +194,34 @@ class JobBinding:
     """Non-secret identity of an immutable server-configured credential binding.
 
     A version must never be repointed to another credential account, project,
-    or region. Credentials themselves belong only in the adapter factory.
+    region, cluster, namespace, or target. Credentials themselves belong only
+    in the adapter factory.
     """
 
     id: str
     version: int
     backend: str
     account: str
-    project: str
-    region: str
+    project: str | None = None
+    region: str | None = None
+    cluster: str | None = None
+    namespace: str | None = None
+    target: str | None = None
 
     def __post_init__(self) -> None:
         if (
             not all(
-                isinstance(v, str) and v and len(v) <= 255
+                _valid_identifier(v)
+                for v in (self.id, self.backend, self.account)
+            )
+            or not all(
+                v is None or _valid_identifier(v)
                 for v in (
-                    self.id,
-                    self.backend,
-                    self.account,
                     self.project,
                     self.region,
+                    self.cluster,
+                    self.namespace,
+                    self.target,
                 )
             )
             or isinstance(self.version, bool)
@@ -126,6 +229,28 @@ class JobBinding:
             or self.version < 1
         ):
             raise ValueError("Invalid hosted-job binding")
+
+    def to_dict(self) -> dict[str, str | int]:
+        """Canonical non-null mapping preserving legacy GCP binding_json."""
+        data: dict[str, str | int] = {
+            "id": self.id,
+            "version": self.version,
+            "backend": self.backend,
+            "account": self.account,
+        }
+        for key in ("project", "region", "cluster", "namespace", "target"):
+            value = getattr(self, key)
+            if value is not None:
+                data[key] = value
+        return data
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, object]) -> JobBinding:
+        if not isinstance(data, Mapping) or not set(data).issubset(
+            _BINDING_KEYS
+        ):
+            raise ValueError("Invalid hosted-job binding")
+        return cls(**data)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True)

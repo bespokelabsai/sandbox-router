@@ -10,7 +10,7 @@ import time
 import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from typing import Callable, Iterable
+from typing import Callable, Collection, Iterable
 
 from bespokelabs.sandbox.control_plane.errors import (
     AuthorizationError,
@@ -22,6 +22,7 @@ from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
 from .models import (
+    DEFAULT_FAILURE_REASONS,
     CancellationUnavailable,
     ConfiguredJobBinding,
     HostedJob,
@@ -32,6 +33,8 @@ from .models import (
     ObservationConfidence,
     OwnershipConflict,
     ProviderMissing,
+    adapter_failure_reasons,
+    adapter_reserved_options,
     bounded_log_text,
     bounded_tail,
     bounded_task_summary,
@@ -40,19 +43,6 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
-_SAFE_REASONS = {
-    "cancelled",
-    "timeout",
-    "batch_failed",
-    "quota_exceeded",
-    "capacity_unavailable",
-    "exit_code",
-    "vm_preempted",
-    "vm_lost",
-    "vm_rebooted",
-    "vm_unresponsive",
-    "vm_recreated",
-}
 
 
 class HostedJobService:
@@ -174,6 +164,24 @@ class HostedJobService:
                 "Hosted-job provider is unavailable"
             ) from None
 
+    def failure_reasons_for(
+        self, principal: Principal, record: HostedJob
+    ) -> frozenset[str]:
+        """Return the allowlisted terminal failure reasons for *record*."""
+        configured = self._bindings.get(
+            (record.binding.id, record.binding.version)
+        )
+        if (
+            configured is None
+            or configured.binding != record.binding
+            or principal.organization_id not in configured.organizations
+        ):
+            return DEFAULT_FAILURE_REASONS
+        try:
+            return adapter_failure_reasons(configured.adapter_factory())
+        except Exception:
+            return DEFAULT_FAILURE_REASONS
+
     def submit(
         self,
         principal: Principal,
@@ -202,7 +210,7 @@ class HostedJobService:
             fingerprint = self.repository.digest(
                 "submit-payload",
                 {
-                    "binding": asdict(configured.binding),
+                    "binding": configured.binding.to_dict(),
                     "spec": asdict(runtime_spec),
                 },
             )
@@ -219,6 +227,10 @@ class HostedJobService:
             ) from None
         # Invalid routing/ownership options must not burn an idempotency key.
         # Adapter validation is pure and must not construct a provider client.
+        if adapter_reserved_options(adapter).intersection(
+            runtime_spec.backend_options
+        ):
+            raise ValueError("Hosted resource routing is server-controlled")
         adapter.validate(runtime_spec, configured.binding)
         record = self.repository.reserve(
             principal.organization_id,
@@ -540,9 +552,12 @@ class HostedJobService:
             try:
                 observation = adapter.observe(claimed)
                 self._verify(claimed, observation)
+                safe_reasons = adapter_failure_reasons(adapter)
                 # Pin UID before a destructive call, and only with a live lease
                 # and unchanged row. The next observation checks it again.
-                applied = self._save(claimed, observation)
+                applied = self._save(
+                    claimed, observation, safe_reasons=safe_reasons
+                )
                 record = self.repository.get(
                     principal.organization_id, record.id
                 )
@@ -562,7 +577,9 @@ class HostedJobService:
                     # Intent alone must not erase a verified completion that
                     # raced it. Never rebase over a changed UID, lease, binding,
                     # provider observation, or already terminal snapshot.
-                    applied = self._save(record, observation)
+                    applied = self._save(
+                        record, observation, safe_reasons=safe_reasons
+                    )
                     record = self.repository.get(
                         principal.organization_id, record.id
                     )
@@ -607,10 +624,24 @@ class HostedJobService:
             claimed = None
         return self.repository.get(principal.organization_id, record.id)
 
-    def _save(self, record: HostedJob, observation: JobObservation) -> bool:
+    def _save(
+        self,
+        record: HostedJob,
+        observation: JobObservation,
+        *,
+        safe_reasons: Collection[str] | None = None,
+    ) -> bool:
         status = observation.status
         result = None
         if status.state in _TERMINAL:
+            reasons = (
+                DEFAULT_FAILURE_REASONS
+                if safe_reasons is None
+                else safe_reasons
+            )
+            provider_reasons = frozenset(reasons) - {
+                "cancelled_before_dispatch"
+            }
             # No raw provider message, labels, details or output in snapshots.
             result = {
                 "state": status.state.value,
@@ -618,7 +649,7 @@ class HostedJobService:
                 if isinstance(status.exit_code, int)
                 else None,
                 "reason": status.reason
-                if status.reason in _SAFE_REASONS
+                if status.reason in provider_reasons
                 else None,
                 "started_at": status.started_at.isoformat()
                 if status.started_at
@@ -630,7 +661,7 @@ class HostedJobService:
             # Present only for a multi-task job; a single-task result keeps
             # exactly the five keys above.
             tasks = bounded_task_summary(
-                status.details.get("tasks"), _SAFE_REASONS
+                status.details.get("tasks"), provider_reasons
             )
             if tasks is not None:
                 result["tasks"] = tasks
@@ -657,7 +688,11 @@ class HostedJobService:
             # Adapters must re-observe actual ownership/UID before cancellation.
             observation = adapter.cancel(claimed)
             self._verify(claimed, observation)
-            self._save(claimed, observation)
+            self._save(
+                claimed,
+                observation,
+                safe_reasons=adapter_failure_reasons(adapter),
+            )
         except ProviderMissing:
             self.repository.complete_observation(
                 claimed,

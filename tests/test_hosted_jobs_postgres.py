@@ -15,7 +15,6 @@ import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import asdict
 from unittest.mock import patch
 
 import pytest
@@ -427,7 +426,7 @@ def test_reservation_waits_for_an_uncommitted_holder_of_the_key(pg):
                 pg.org,
                 key_digest,
                 fingerprint,
-                canonical(asdict(pg.binding)),
+                canonical(pg.binding.to_dict()),
                 pg.binding.backend,
                 pg.binding.account,
             ),
