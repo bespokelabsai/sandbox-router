@@ -837,7 +837,7 @@ bounded control client (supported on `modal`; other backends raise
 - `read_file(sandbox_id, path, *, timeout=30.0) -> bytes`
 - `write_file(sandbox_id, path, data, *, timeout=30.0) -> None`
 - `list_files(sandbox_id, path="/", *, timeout=30.0) -> list[str]`
-- `execute_command(sandbox_id, command, *, args=None, timeout=30.0, capture_output=True) -> SandboxResult`
+- `execute_command(sandbox_id, command, *, args=None, timeout=30.0, capture_output=True, wait=True) -> SandboxResult`
 - `terminate(sandbox_id, *, timeout=30.0, wait=False) -> None`
 - `poll(sandbox_id, *, timeout=30.0) -> int | None`
 - `is_scheduled(sandbox_id, *, timeout=40.0, probe_timeout=10.0) -> bool | None`
@@ -858,10 +858,11 @@ Every call opens a fresh `modal.Client` using the parent client's configured
 credentials (without mutating `os.environ` or registering on Modal's global
 `on_shutdown` list), enforces `timeout` via `asyncio.wait_for`, and closes the
 fresh client in an outer `finally` block even if the operation times out. Pass
-`capture_output=False` to `execute_command` when launching background processes
-that inherit stdout/stderr pipes. Timeouts raise `SandboxTimeoutError` with
-`outcome=ErrorOutcome.UNKNOWN`, and missing sandboxes raise
-`SandboxNotFoundError`.
+`capture_output=False` to `execute_command` when running a wrapper command whose
+background child inherits stdout/stderr pipes, or `wait=False` to launch a
+process and return immediately without awaiting exit or reading output. Timeouts
+raise `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`, and missing
+sandboxes raise `SandboxNotFoundError`.
 
 ### Stopping a Modal app
 

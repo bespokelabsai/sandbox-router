@@ -322,7 +322,7 @@ class ImagePullSecret:
 
     name: str | None = None
     required_keys: tuple[str, ...] = ()
-    values: Mapping[str, str] | None = None
+    values: Mapping[str, str] | None = field(default=None, repr=False)
 
     __hash__ = None  # type: ignore[assignment]
 

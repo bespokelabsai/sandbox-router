@@ -1779,6 +1779,26 @@ async def _maybe_await(value: Any) -> Any:
     return value
 
 
+async def _close_file_handle(handle: Any, *, timeout: float) -> None:
+    """Close an async Modal file handle with a bounded timeout."""
+    close_fn = getattr(handle, "close", None)
+    if close_fn is None:
+        return
+    close_aio = getattr(close_fn, "aio", None)
+    if callable(close_aio):
+        coro = close_aio()
+    elif callable(close_fn):
+        coro = _maybe_await(close_fn())
+    else:
+        return
+    try:
+        await asyncio.wait_for(
+            coro, timeout=min(_CLOSE_CLIENT_TIMEOUT_SECS, timeout)
+        )
+    except (Exception, asyncio.CancelledError):
+        pass
+
+
 async def _close_client(client: Any) -> None:
     """Close a fresh Modal client, preferring the public async close API."""
     for attr in ("close", "_close"):
@@ -1995,12 +2015,7 @@ class AsyncModalControl:
                     read_aio() if callable(read_aio) else read_fn()
                 )
             finally:
-                close_fn = getattr(handle, "close", None)
-                close_aio = getattr(close_fn, "aio", None)
-                if callable(close_aio):
-                    await close_aio()
-                elif callable(close_fn):
-                    await _maybe_await(close_fn())
+                await _close_file_handle(handle, timeout=timeout)
             if isinstance(data, bytes):
                 return data
             if isinstance(data, str):
@@ -2033,12 +2048,7 @@ class AsyncModalControl:
                     else write_fn(payload)
                 )
             finally:
-                close_fn = getattr(handle, "close", None)
-                close_aio = getattr(close_fn, "aio", None)
-                if callable(close_aio):
-                    await close_aio()
-                elif callable(close_fn):
-                    await _maybe_await(close_fn())
+                await _close_file_handle(handle, timeout=timeout)
 
         await self._with_sandbox(
             sandbox_id, op="write_file", timeout=timeout, action=_action
@@ -2070,6 +2080,7 @@ class AsyncModalControl:
         args: list[str] | None = None,
         timeout: float = 30.0,
         capture_output: bool = True,
+        wait: bool = True,
     ) -> SandboxResult:
         cmd_parts = ["bash", "-c", command] if not args else [command, *args]
 
@@ -2081,6 +2092,8 @@ class AsyncModalControl:
                 if callable(exec_aio)
                 else exec_fn(*cmd_parts)
             )
+            if not wait:
+                return SandboxResult(stdout="", stderr="", exit_code=0)
             stdout_str = ""
             stderr_str = ""
             if capture_output:
@@ -2213,6 +2226,7 @@ class ModalControl:
         args: list[str] | None = None,
         timeout: float = 30.0,
         capture_output: bool = True,
+        wait: bool = True,
     ) -> SandboxResult:
         return _run_sync_coro(
             self._async.execute_command(
@@ -2221,6 +2235,7 @@ class ModalControl:
                 args=args,
                 timeout=timeout,
                 capture_output=capture_output,
+                wait=wait,
             )
         )
 

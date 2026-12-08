@@ -130,6 +130,7 @@ class _FakeControlSandbox:
             raise self._state["open_error"]
         files: dict[str, bytes] = self._state.setdefault("files", {})
         closed_handles: list[str] = self._state.setdefault("closed_handles", [])
+        state = self._state
 
         class _Handle:
 
@@ -139,12 +140,18 @@ class _FakeControlSandbox:
                 self.close = _AsyncMethod(self._close)
 
             async def _read(self) -> bytes:
+                read_delay = state.get("read_delay", 0.0)
+                if read_delay:
+                    await asyncio.sleep(read_delay)
                 return files.get(path, b"")
 
             async def _write(self, data: bytes) -> None:
                 files[path] = data
 
             async def _close(self) -> None:
+                close_delay = state.get("handle_close_delay", 0.0)
+                if close_delay:
+                    await asyncio.sleep(close_delay)
                 closed_handles.append(path)
 
         return _Handle()
@@ -187,6 +194,9 @@ class _FakeControlSandbox:
                 self.wait = _AsyncMethod(self._wait)
 
             async def _wait(self) -> int:
+                state.setdefault("wait_calls", []).append(cmd_parts)
+                if state.get("hang_on_wait"):
+                    await asyncio.sleep(30.0)
                 return self.returncode
 
         return _Proc()
@@ -488,6 +498,10 @@ class ImageTypeValidationTests(unittest.TestCase):
         self.assertEqual(
             dict(inline.values or {}), {"USERNAME": "bot", "TOKEN": "val"}
         )
+        # Inline credentials must not leak into repr().
+        self.assertNotIn("bot", repr(inline))
+        self.assertNotIn("val", repr(inline))
+        self.assertNotIn("TOKEN", repr(inline))
 
         # Neither provided
         with self.assertRaises(SandboxConfigurationError):
@@ -904,10 +918,17 @@ class ModalBoundedControlTests(unittest.TestCase):
 
                 data = await ctrl.read_file("sb-1", "/tmp/hello.txt")
                 self.assertEqual(data, b"hello")
+                self.assertEqual(
+                    control_state["closed_handles"], ["/tmp/hello.txt"]
+                )
 
                 await ctrl.write_file("sb-1", "/tmp/out.bin", b"\x00\x01")
                 self.assertEqual(
                     control_state["files"]["/tmp/out.bin"], b"\x00\x01"
+                )
+                self.assertEqual(
+                    control_state["closed_handles"],
+                    ["/tmp/hello.txt", "/tmp/out.bin"],
                 )
 
                 entries = await ctrl.list_files("sb-1", "/tmp")
@@ -928,21 +949,44 @@ class ModalBoundedControlTests(unittest.TestCase):
                     control_state["streams_read"], ["stdout", "stderr"]
                 )
 
-                # capture_output=False must NOT read stdout/stderr
+                # capture_output=False, wait=True awaits proc.wait() for real
+                # exit code without reading stdout/stderr.
                 control_state["streams_read"].clear()
                 control_state["hang_on_stream_read"] = True
+                control_state["exec_returncode"] = 7
+                wrapper_res = await ctrl.execute_command(
+                    "sb-1",
+                    "daemon &",
+                    timeout=1.0,
+                    capture_output=False,
+                    wait=True,
+                )
+                self.assertEqual(
+                    wrapper_res,
+                    SandboxResult(stdout="", stderr="", exit_code=7),
+                )
+                self.assertEqual(control_state["streams_read"], [])
+
+                # wait=False launches the process and returns immediately
+                # without awaiting proc.wait() or reading stdout/stderr.
+                control_state["wait_calls"].clear()
+                control_state["hang_on_wait"] = True
                 bg_res = await ctrl.execute_command(
                     "sb-1",
                     "python",
                     args=["-m", "http.server"],
-                    timeout=1.0,
+                    timeout=0.5,
                     capture_output=False,
+                    wait=False,
                 )
                 self.assertEqual(
                     bg_res, SandboxResult(stdout="", stderr="", exit_code=0)
                 )
                 self.assertEqual(control_state["streams_read"], [])
+                self.assertEqual(control_state["wait_calls"], [])
                 control_state["hang_on_stream_read"] = False
+                control_state["hang_on_wait"] = False
+                control_state["exec_returncode"] = 0
 
                 self.assertIsNone(await ctrl.poll("sb-1"))
                 self.assertTrue(await ctrl.is_scheduled("sb-1"))
@@ -971,8 +1015,16 @@ class ModalBoundedControlTests(unittest.TestCase):
         with mock.patch.dict(sys.modules, modules):
             asyncio.run(_run())
 
-        # Every control call opened and closed a fresh client with explicit creds.
-        self.assertGreaterEqual(len(state["created_clients"]), 9)
+        # Every control call opened and closed a fresh client with explicit creds,
+        # and each Sandbox.from_id attachment received its corresponding client.
+        self.assertGreaterEqual(len(state["created_clients"]), 10)
+        self.assertEqual(
+            len(state["sandbox_from_ids"]), len(state["created_clients"])
+        )
+        for (_, attached_client), created_client in zip(
+            state["sandbox_from_ids"], state["created_clients"], strict=True
+        ):
+            self.assertIs(attached_client, created_client)
         for c in state["created_clients"]:
             self.assertTrue(c.opened)
             self.assertTrue(c.closed)
@@ -982,6 +1034,29 @@ class ModalBoundedControlTests(unittest.TestCase):
         # Memory-leak regression: ZERO entries added to on_shutdown!
         self.assertEqual(state["on_shutdown"], [])
         self.assertEqual(os.environ, env_before)
+
+    def test_stalling_file_handle_close_still_respects_timeout(self) -> None:
+        control_state: dict[str, Any] = {
+            "files": {"/tmp/slow.txt": b"data"},
+            "read_delay": 10.0,
+            "handle_close_delay": 10.0,
+        }
+        modules, state = _install_fake_modal(control_state=control_state)
+
+        async def _run() -> None:
+            async with AsyncSandboxClient("modal") as aclient:
+                ctrl = await aclient.control()
+                with self.assertRaises(SandboxTimeoutError) as ctx:
+                    await ctrl.read_file("sb-1", "/tmp/slow.txt", timeout=0.05)
+                self.assertEqual(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
+                self.assertEqual(ctx.exception.op, "read_file")
+
+        with mock.patch.dict(sys.modules, modules):
+            asyncio.run(_run())
+
+        self.assertEqual(len(state["created_clients"]), 1)
+        self.assertTrue(state["created_clients"][0].closed)
+        self.assertEqual(state["on_shutdown"], [])
 
     def test_is_scheduled_probe_timeout_and_unavailable(self) -> None:
         # Case 1: probe times out -> False

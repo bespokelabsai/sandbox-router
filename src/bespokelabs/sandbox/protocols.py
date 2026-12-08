@@ -350,6 +350,7 @@ class SandboxControl(Protocol):
         args: list[str] | None = None,
         timeout: float = 30.0,
         capture_output: bool = True,
+        wait: bool = True,
     ) -> SandboxResult:
         ...
 
@@ -398,6 +399,7 @@ class AsyncSandboxControl(Protocol):
         args: list[str] | None = None,
         timeout: float = 30.0,
         capture_output: bool = True,
+        wait: bool = True,
     ) -> SandboxResult:
         ...
 
