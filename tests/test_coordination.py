@@ -51,25 +51,36 @@ class CoordinatorHarness:
         return self._factory(self.clock)
 
 
-@pytest.fixture(params=["local", "sqlite_path", "sqlite_factory"])
-def harness(request, tmp_path) -> CoordinatorHarness:
+@pytest.fixture(
+    params=["local", "sqlite_path", "sqlite_factory", "sqlite_memory"]
+)
+def harness(request, tmp_path):
     clock = FakeClock(1000.0)
     if request.param == "local":
         shared = LocalLeaseCoordinator(clock=clock)
-        return CoordinatorHarness(lambda _clock: shared, clock)
+        yield CoordinatorHarness(lambda _clock: shared, clock)
+        return
+    if request.param == "sqlite_memory":
+        shared_mem = SQLiteLeaseCoordinator(":memory:", clock=clock)
+        try:
+            yield CoordinatorHarness(lambda _clock: shared_mem, clock)
+        finally:
+            shared_mem.close()
+        return
     db_path = tmp_path / "leases.sqlite"
     if request.param == "sqlite_path":
-        return CoordinatorHarness(
+        yield CoordinatorHarness(
             lambda c: SQLiteLeaseCoordinator(db_path, clock=c),
             clock,
         )
+        return
 
     def connect() -> sqlite3.Connection:
         conn = sqlite3.connect(str(db_path), timeout=30.0)
         conn.execute("PRAGMA busy_timeout = 30000")
         return conn
 
-    return CoordinatorHarness(
+    yield CoordinatorHarness(
         lambda c: SQLiteLeaseCoordinator(connect, clock=c),
         clock,
     )
@@ -306,6 +317,7 @@ def test_release_enables_immediate_takeover_and_rejects_stale_tokens(
     lease_b = replica_b.try_acquire("reaper", "replica-b", ttl_secs=60.0)
     assert lease_b is not None
     assert lease_b.owner_id == "replica-b"
+    assert lease_b.fencing_token == 2
 
     # Stale release from replica-a cannot delete replica-b's lease.
     assert (
@@ -315,6 +327,68 @@ def test_release_enables_immediate_takeover_and_rejects_stale_tokens(
         is False
     )
     assert replica_b.current("reaper") == lease_b
+
+
+def test_reacquire_after_release_preserves_monotonic_fencing_token(
+    harness: CoordinatorHarness,
+) -> None:
+    coord = harness.coordinator
+    lease1 = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
+    assert lease1 is not None and lease1.fencing_token == 1
+
+    assert (
+        coord.release("reaper", "replica-a", fencing_token=lease1.fencing_token)
+        is True
+    )
+    assert coord.current("reaper") is None
+
+    # Reacquiring with the exact same owner_id must still increment the token.
+    lease2 = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
+    assert lease2 is not None
+    assert lease2.owner_id == "replica-a"
+    assert lease2.fencing_token == 2
+
+    # A stale holder with token 1 and the same owner_id cannot renew or release.
+    assert (
+        coord.renew(
+            "reaper",
+            "replica-a",
+            fencing_token=lease1.fencing_token,
+            ttl_secs=60.0,
+        )
+        is None
+    )
+    assert (
+        coord.release("reaper", "replica-a", fencing_token=lease1.fencing_token)
+        is False
+    )
+    assert coord.current("reaper") == lease2
+
+
+def test_sqlite_in_memory_coordinator_lifecycle_and_close() -> None:
+    clock = FakeClock(500.0)
+    coord = SQLiteLeaseCoordinator(":memory:", clock=clock)
+    lease = coord.try_acquire("reaper", "replica-a", ttl_secs=10.0)
+    assert lease == Lease(
+        name="reaper",
+        owner_id="replica-a",
+        fencing_token=1,
+        expires_at=510.0,
+    )
+    renewed = coord.renew("reaper", "replica-a", fencing_token=1, ttl_secs=25.0)
+    assert renewed == Lease(
+        name="reaper",
+        owner_id="replica-a",
+        fencing_token=1,
+        expires_at=525.0,
+    )
+    assert coord.release("reaper", "replica-a", fencing_token=1) is True
+    assert coord.current("reaper") is None
+    reacquired = coord.try_acquire("reaper", "replica-a", ttl_secs=10.0)
+    assert reacquired is not None and reacquired.fencing_token == 2
+    coord.close()
+    # Second close is a safe no-op.
+    coord.close()
 
 
 def test_input_validation(harness: CoordinatorHarness) -> None:

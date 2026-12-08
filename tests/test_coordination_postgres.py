@@ -186,7 +186,8 @@ def test_postgres_multi_replica_failover_and_stale_token_fencing(
     )
     assert replicas[0].current("control-plane-reaper") == second
 
-    # Clean release by the active holder enables immediate takeover.
+    # Clean release by the active holder enables immediate takeover with a
+    # strictly greater fencing token, even if the same owner_id reacquires.
     assert (
         replicas[0].release(
             "control-plane-reaper",
@@ -196,7 +197,26 @@ def test_postgres_multi_replica_failover_and_stale_token_fencing(
         is True
     )
     third = replicas[0].try_acquire(
-        "control-plane-reaper", "replica-fresh", ttl_secs=20.0
+        "control-plane-reaper", second.owner_id, ttl_secs=20.0
     )
     assert third is not None
-    assert third.owner_id == "replica-fresh"
+    assert third.owner_id == second.owner_id
+    assert third.fencing_token == 3
+    assert (
+        replicas[0].renew(
+            "control-plane-reaper",
+            second.owner_id,
+            fencing_token=second.fencing_token,
+            ttl_secs=20.0,
+        )
+        is None
+    )
+    assert (
+        replicas[0].release(
+            "control-plane-reaper",
+            second.owner_id,
+            fencing_token=second.fencing_token,
+        )
+        is False
+    )
+    assert replicas[0].current("control-plane-reaper") == third

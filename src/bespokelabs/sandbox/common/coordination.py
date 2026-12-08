@@ -137,6 +137,7 @@ class LocalLeaseCoordinator:
         self._clock = clock
         self._lock = threading.Lock()
         self._leases: dict[str, Lease] = {}
+        self._last_tokens: dict[str, int] = {}
 
     def try_acquire(
         self, name: str, owner_id: str, *, ttl_secs: float
@@ -148,22 +149,29 @@ class LocalLeaseCoordinator:
             now = float(self._clock())
             existing = self._leases.get(name)
             if existing is None:
+                next_token = self._last_tokens.get(name, 0) + 1
                 lease = Lease(
                     name=name,
                     owner_id=owner_id,
-                    fencing_token=1,
+                    fencing_token=next_token,
                     expires_at=now + ttl,
                 )
                 self._leases[name] = lease
+                self._last_tokens[name] = next_token
                 return lease
             if existing.expires_at <= now or existing.owner_id == owner_id:
+                next_token = (
+                    max(existing.fencing_token, self._last_tokens.get(name, 0))
+                    + 1
+                )
                 lease = Lease(
                     name=name,
                     owner_id=owner_id,
-                    fencing_token=existing.fencing_token + 1,
+                    fencing_token=next_token,
                     expires_at=now + ttl,
                 )
                 self._leases[name] = lease
+                self._last_tokens[name] = next_token
                 return lease
             return None
 
@@ -235,6 +243,8 @@ class SQLiteLeaseCoordinator:
         self._clock = clock
         self._path: str | None
         self._connector: Callable[[], sqlite3.Connection] | None
+        self._memory_lock: threading.Lock | None = None
+        self._memory_conn: sqlite3.Connection | None = None
         if callable(source):
             self._path = None
             self._connector = source
@@ -244,9 +254,24 @@ class SQLiteLeaseCoordinator:
                 raise ValueError("SQLite database path must not be empty")
             self._path = path_str
             self._connector = None
+            if path_str == ":memory:":
+                self._memory_lock = threading.Lock()
+                self._memory_conn = sqlite3.connect(
+                    ":memory:", timeout=30.0, check_same_thread=False
+                )
+                self._memory_conn.execute("PRAGMA busy_timeout = 30000")
         else:
             raise ValueError("A SQLite path or connection factory is required")
         self._initialize()
+
+    def close(self) -> None:
+        """Close the persistent connection for ``:memory:`` databases."""
+        if self._memory_lock is None or self._memory_conn is None:
+            return
+        with self._memory_lock:
+            if self._memory_conn is not None:
+                self._memory_conn.close()
+                self._memory_conn = None
 
     def _connect(self) -> sqlite3.Connection:
         if self._connector is not None:
@@ -257,6 +282,10 @@ class SQLiteLeaseCoordinator:
         return connection
 
     def _initialize(self) -> None:
+        if self._memory_lock is not None:
+            with self._immediate_tx() as connection:
+                connection.execute(_SQLITE_CREATE_TABLE)
+            return
         if (
             self._path is not None
             and self._path != ":memory:"
@@ -278,6 +307,19 @@ class SQLiteLeaseCoordinator:
 
     @contextmanager
     def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
+        if self._memory_lock is not None:
+            with self._memory_lock:
+                if self._memory_conn is None:
+                    raise RuntimeError("SQLiteLeaseCoordinator is closed")
+                connection = self._memory_conn
+                try:
+                    connection.execute("BEGIN IMMEDIATE")
+                    yield connection
+                    connection.commit()
+                except BaseException:
+                    connection.rollback()
+                    raise
+            return
         connection = self._connect()
         try:
             connection.execute("BEGIN IMMEDIATE")
@@ -319,7 +361,11 @@ class SQLiteLeaseCoordinator:
             existing_owner = str(row[0])
             existing_token = int(row[1])
             existing_expires_at = float(row[2])
-            if existing_expires_at <= now or existing_owner == owner_id:
+            if (
+                existing_owner == ""
+                or existing_expires_at <= now
+                or existing_owner == owner_id
+            ):
                 new_token = existing_token + 1
                 connection.execute(
                     "UPDATE service_leases "
@@ -372,33 +418,48 @@ class SQLiteLeaseCoordinator:
         _validate_non_empty(owner_id, "owner_id")
         token = _validate_fencing_token(fencing_token)
         with self._immediate_tx() as connection:
+            now = float(self._clock())
             cursor = connection.execute(
-                "DELETE FROM service_leases "
+                "UPDATE service_leases "
+                "SET owner_id = '', expires_at = 0.0, updated_at = ? "
                 "WHERE name = ? AND owner_id = ? AND fencing_token = ?",
-                (name, owner_id, token),
+                (now, name, owner_id, token),
             )
             return bool(cursor.rowcount and cursor.rowcount > 0)
 
     def current(self, name: str) -> Lease | None:
         _validate_non_empty(name, "name")
-        connection = self._connect()
-        try:
-            now = float(self._clock())
-            row = connection.execute(
-                "SELECT name, owner_id, fencing_token, expires_at "
-                "FROM service_leases WHERE name = ? AND expires_at > ?",
-                (name, now),
-            ).fetchone()
-            if row is None:
-                return None
-            return Lease(
-                name=str(row[0]),
-                owner_id=str(row[1]),
-                fencing_token=int(row[2]),
-                expires_at=float(row[3]),
-            )
-        finally:
-            connection.close()
+        if self._memory_lock is not None:
+            with self._memory_lock:
+                if self._memory_conn is None:
+                    raise RuntimeError("SQLiteLeaseCoordinator is closed")
+                now = float(self._clock())
+                row = self._memory_conn.execute(
+                    "SELECT name, owner_id, fencing_token, expires_at "
+                    "FROM service_leases "
+                    "WHERE name = ? AND owner_id != '' AND expires_at > ?",
+                    (name, now),
+                ).fetchone()
+        else:
+            connection = self._connect()
+            try:
+                now = float(self._clock())
+                row = connection.execute(
+                    "SELECT name, owner_id, fencing_token, expires_at "
+                    "FROM service_leases "
+                    "WHERE name = ? AND owner_id != '' AND expires_at > ?",
+                    (name, now),
+                ).fetchone()
+            finally:
+                connection.close()
+        if row is None:
+            return None
+        return Lease(
+            name=str(row[0]),
+            owner_id=str(row[1]),
+            fencing_token=int(row[2]),
+            expires_at=float(row[3]),
+        )
 
 
 class PostgresLeaseCoordinator:
@@ -432,7 +493,8 @@ class PostgresLeaseCoordinator:
                 "fencing_token = service_leases.fencing_token + 1, "
                 "expires_at = EXCLUDED.expires_at, "
                 "updated_at = EXCLUDED.updated_at "
-                "WHERE service_leases.expires_at <= %s "
+                "WHERE service_leases.owner_id = '' "
+                "OR service_leases.expires_at <= %s "
                 "OR service_leases.owner_id = %s "
                 "RETURNING name, owner_id, fencing_token, expires_at",
                 (name, owner_id, expires_at, now, now, owner_id),
@@ -484,11 +546,13 @@ class PostgresLeaseCoordinator:
         _validate_non_empty(name, "name")
         _validate_non_empty(owner_id, "owner_id")
         token = _validate_fencing_token(fencing_token)
+        now = float(self._clock())
         with transaction(self._source) as cursor:
             cursor.execute(
-                "DELETE FROM service_leases "
+                "UPDATE service_leases "
+                "SET owner_id = '', expires_at = 0.0, updated_at = %s "
                 "WHERE name = %s AND owner_id = %s AND fencing_token = %s",
-                (name, owner_id, token),
+                (now, name, owner_id, token),
             )
             return bool(cursor.rowcount and cursor.rowcount > 0)
 
@@ -498,7 +562,8 @@ class PostgresLeaseCoordinator:
         with transaction(self._source) as cursor:
             cursor.execute(
                 "SELECT name, owner_id, fencing_token, expires_at "
-                "FROM service_leases WHERE name = %s AND expires_at > %s",
+                "FROM service_leases "
+                "WHERE name = %s AND owner_id != '' AND expires_at > %s",
                 (name, now),
             )
             row = cursor.fetchone()
