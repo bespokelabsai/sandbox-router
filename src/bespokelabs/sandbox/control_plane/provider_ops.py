@@ -1871,6 +1871,32 @@ def _make_tensorlake_terminator(
 # ---------------------------------------------------------------------------
 
 
+def apply_tenant_ownership(
+    backend: str, organization_id: str, config: dict[str, Any]
+) -> dict[str, Any]:
+    """Return a copy of *config* tagged with *organization_id* for *backend*.
+
+    Propagates the canonical ``TENANT_ORG_LABEL`` into provider-native label
+    or metadata options so ControlPlane-created resources are visible to
+    ``ProviderReconciler`` and verifiable by ``ProviderTerminator``.
+    """
+    normalized = backend.strip().lower()
+    if normalized not in SUPPORTED_PROVIDERS:
+        return config
+    updated = dict(config)
+    options = dict(updated.get("backend_options") or {})
+    if normalized == "e2b":
+        metadata = dict(options.get("metadata") or {})
+        metadata[TENANT_ORG_LABEL] = organization_id
+        options["metadata"] = metadata
+    else:
+        labels = dict(options.get("labels") or {})
+        labels[TENANT_ORG_LABEL] = organization_id
+        options["labels"] = labels
+    updated["backend_options"] = options
+    return updated
+
+
 @dataclass(frozen=True)
 class ProviderOpsBundle:
     """Ready-to-wire operational adapters for ``ControlPlane``."""

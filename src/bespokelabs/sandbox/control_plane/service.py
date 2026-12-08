@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import posixpath
@@ -51,6 +52,10 @@ from bespokelabs.sandbox.control_plane.models import (
     Principal,
     RetentionPolicy,
     SandboxRecord,
+)
+from bespokelabs.sandbox.control_plane.provider_ops import (
+    ProviderTerminator,
+    apply_tenant_ownership,
 )
 from bespokelabs.sandbox.control_plane.reaper import (
     LivenessReport,
@@ -152,6 +157,33 @@ class SandboxRuntime(Protocol):
 
     def destroy(self) -> None:
         ...
+
+
+def _invoke_terminator(
+    terminator: Callable[..., None],
+    organization_id: str,
+    provider_resource_id: str,
+) -> None:
+    """Invoke a 2-arg tenant-aware terminator or a legacy 1-arg terminator."""
+    if isinstance(terminator, ProviderTerminator):
+        terminator(organization_id, provider_resource_id)
+        return
+    try:
+        params = [
+            p
+            for p in inspect.signature(terminator).parameters.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+        ]
+    except (TypeError, ValueError):
+        params = []
+    if len(params) >= 2:
+        terminator(organization_id, provider_resource_id)
+    else:
+        terminator(provider_resource_id)
 
 
 class ControlPlane:
@@ -459,7 +491,15 @@ class ControlPlane:
                         context={"cleanup_status": "unknown"},
                     )
             else:
-                runtime = self._sandbox_factory(backend, **config)
+                runtime_config = (
+                    apply_tenant_ownership(
+                        backend, principal.organization_id, config
+                    )
+                    if backend in self._provider_reconcilers
+                    or backend in self._provider_terminators
+                    else config
+                )
+                runtime = self._sandbox_factory(backend, **runtime_config)
                 runtime_verified = True
             dynamic_rate = None
             if backend not in {"docker", "local", "ray", "safehouse", "monty"}:
@@ -1406,7 +1446,11 @@ class ControlPlane:
             else:
                 assert terminator is not None
                 assert record.provider_resource_id is not None
-                terminator(record.provider_resource_id)
+                _invoke_terminator(
+                    terminator,
+                    principal.organization_id,
+                    record.provider_resource_id,
+                )
         except Exception as exc:
             failed_at = self._now().isoformat()
             provider_error = normalize_provider_error(
@@ -2487,7 +2531,9 @@ class ControlPlane:
                         continue
                     remaining_deletes -= 1
                     try:
-                        terminator(resource_id)
+                        _invoke_terminator(
+                            terminator, organization_id, resource_id
+                        )
                         with self._orphan_first_seen_lock:
                             self._orphan_first_seen.pop(
                                 (organization_id, backend, resource_id), None
@@ -2554,8 +2600,10 @@ class ControlPlane:
                 record.provider_resource_id
                 and record.backend in self._provider_terminators
             ):
-                self._provider_terminators[record.backend](
-                    record.provider_resource_id
+                _invoke_terminator(
+                    self._provider_terminators[record.backend],
+                    record.organization_id,
+                    record.provider_resource_id,
                 )
             else:
                 raise RuntimeError("provider terminator is unavailable")
