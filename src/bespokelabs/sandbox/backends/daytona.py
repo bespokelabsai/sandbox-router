@@ -21,6 +21,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxAuthenticationError,
     SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxConflictError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
@@ -91,6 +92,10 @@ def _classify_daytona_error(
 
     context: dict[str, str | int] = {}
     provider_status = getattr(exc, "status_code", None)
+    if not isinstance(provider_status, int):
+        status_attr = getattr(exc, "status", None)
+        if isinstance(status_attr, int):
+            provider_status = status_attr
     provider_code = getattr(exc, "code", None)
     if isinstance(provider_status, int):
         context["provider_status"] = provider_status
@@ -113,9 +118,23 @@ def _classify_daytona_error(
         "outcome": outcome,
     }
     lower = str(exc).lower()
-    if isinstance(exc, (DaytonaAuthenticationError, DaytonaForbiddenError)):
+    if isinstance(
+        exc, (DaytonaAuthenticationError, DaytonaForbiddenError)
+    ) or provider_status in (401, 403):
         return SandboxAuthenticationError(
             "Daytona authentication failed.", **common
+        )
+    if (
+        provider_status == 409
+        or "already exists" in lower
+        or "conflict" in lower
+    ):
+        return SandboxConflictError(
+            f"Daytona {op} conflicted with an existing resource.", **common
+        )
+    if isinstance(exc, DaytonaNotFoundError) or provider_status == 404:
+        return SandboxNotFoundError(
+            f"Daytona resource was not found during {op}.", **common
         )
     if (
         isinstance(exc, DaytonaRateLimitError)
@@ -136,23 +155,21 @@ def _classify_daytona_error(
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
-    if isinstance(exc, DaytonaTimeoutError) or isinstance(exc, TimeoutError):
+    if isinstance(
+        exc, (DaytonaTimeoutError, TimeoutError)
+    ) or provider_status in (408, 504):
         return SandboxTimeoutError(
             f"Daytona {op} timed out.",
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
-    if isinstance(exc, DaytonaConnectionError) or isinstance(
-        exc, ConnectionError
+    if isinstance(exc, (DaytonaConnectionError, ConnectionError)) or (
+        isinstance(provider_status, int) and 500 <= provider_status < 600
     ):
         return SandboxConnectionError(
             f"Daytona {op} connection failed.",
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
-        )
-    if isinstance(exc, DaytonaNotFoundError):
-        return SandboxNotFoundError(
-            f"Daytona resource was not found during {op}.", **common
         )
     if op == "create":
         # Preserve the historical local-library message for opaque/older SDK
@@ -182,7 +199,17 @@ class DaytonaClient:
         image_based=True,
     )
 
-    def __init__(self) -> None:
+    _api_key: str | None = None
+    _api_url: str | None = None
+    _target: str | None = None
+
+    def __init__(
+        self,
+        *,
+        api_key: str | None = None,
+        api_url: str | None = None,
+        target: str | None = None,
+    ) -> None:
         try:
             from daytona import (  # type: ignore[import-untyped]
                 Daytona,
@@ -192,6 +219,22 @@ class DaytonaClient:
             raise BackendNotInstalledError(
                 "Daytona SDK not installed. Run: pip install bespokelabs-sandbox[daytona]"
             ) from exc
+        for field_name, val in (
+            ("api_key", api_key),
+            ("api_url", api_url),
+            ("target", target),
+        ):
+            if val is not None and (
+                not isinstance(val, str) or not val.strip()
+            ):
+                raise SandboxConfigurationError(
+                    f"Daytona {field_name} must be a non-empty string",
+                    backend="daytona",
+                    op="init",
+                )
+        self._api_key = api_key
+        self._api_url = api_url
+        self._target = target
         self._daytona_cls = Daytona
         self._daytona_config_cls = DaytonaConfig
         self._client: object = None
@@ -199,24 +242,47 @@ class DaytonaClient:
         # guard the one-time authenticated client construction.
         self._connect_lock = threading.Lock()
 
+    def close(self) -> None:
+        """Close the underlying Daytona SDK client if one was initialized."""
+        with self._connect_lock:
+            client, self._client = self._client, None
+        if client is not None:
+            closer = getattr(client, "close", None)
+            if callable(closer):
+                closer()
+
     def _ensure_client(self, op: str = "create") -> object:
         if self._client is None:
             with self._connect_lock:
                 if self._client is None:
-                    api_key = os.environ.get("DAYTONA_API_KEY")
+                    api_key = (
+                        self._api_key
+                        if self._api_key is not None
+                        else os.environ.get("DAYTONA_API_KEY")
+                    )
                     if not api_key:
                         raise SandboxAuthenticationError(
                             "DAYTONA_API_KEY environment variable is not set",
                             backend="daytona",
                             op=op,
                         )
+                    api_url = (
+                        self._api_url
+                        if self._api_url is not None
+                        else os.environ.get(
+                            "DAYTONA_API_URL", "https://app.daytona.io/api"
+                        )
+                    )
+                    target = (
+                        self._target
+                        if self._target is not None
+                        else os.environ.get("DAYTONA_TARGET", "us")
+                    )
                     self._client = self._daytona_cls(
                         self._daytona_config_cls(
                             api_key=api_key,
-                            api_url=os.environ.get(
-                                "DAYTONA_API_URL", "https://app.daytona.io/api"
-                            ),
-                            target=os.environ.get("DAYTONA_TARGET", "us"),
+                            api_url=api_url,
+                            target=target,
                         )
                     )
         return self._client
@@ -295,6 +361,211 @@ class DaytonaClient:
                 )
             )
         return listings
+
+    def list_snapshots(self) -> list[SnapshotInfo]:
+        """List every Daytona snapshot across all pages."""
+        client = self._ensure_client(op="list_snapshots")
+        snapshot_api = getattr(client, "snapshot", None)
+        if snapshot_api is None or not callable(
+            getattr(snapshot_api, "list", None)
+        ):
+            raise FeatureNotSupportedError(
+                "This Daytona SDK version cannot list snapshots",
+                backend="daytona",
+                op="list_snapshots",
+            )
+        snapshots: list[SnapshotInfo] = []
+        page = 1
+        limit = 100
+        max_pages = 1000
+        while True:
+            if page > max_pages:
+                raise SandboxExecutionError(
+                    "Daytona snapshot pagination exceeded safety limit.",
+                    backend="daytona",
+                    op="list_snapshots",
+                )
+            try:
+                response = snapshot_api.list(page=page, limit=limit)
+            except Exception as exc:
+                raise _classify_daytona_error(exc, op="list_snapshots") from exc
+            if isinstance(response, list):
+                items = response
+                total_pages: int | None = 1
+            else:
+                items = list(getattr(response, "items", None) or [])
+                raw_total_pages = getattr(response, "total_pages", None)
+                total_pages = (
+                    raw_total_pages
+                    if isinstance(raw_total_pages, int) and raw_total_pages > 0
+                    else None
+                )
+            for item in items:
+                snapshots.append(_snapshot_info(item, op="list_snapshots"))
+            if total_pages is not None:
+                if page >= total_pages:
+                    break
+            elif not items or len(items) < limit:
+                break
+            if not items:
+                break
+            page += 1
+        return snapshots
+
+    def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+        """Fetch one Daytona snapshot by name or id."""
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise SandboxConfigurationError(
+                "get_snapshot needs a snapshot id",
+                backend="daytona",
+                op="get_snapshot",
+            )
+        client = self._ensure_client(op="get_snapshot")
+        snapshot_api = getattr(client, "snapshot", None)
+        if snapshot_api is None or not callable(
+            getattr(snapshot_api, "get", None)
+        ):
+            raise FeatureNotSupportedError(
+                "This Daytona SDK version cannot get snapshots",
+                backend="daytona",
+                op="get_snapshot",
+            )
+        try:
+            item = snapshot_api.get(snapshot_id)
+        except Exception as exc:
+            raise _classify_daytona_error(exc, op="get_snapshot") from exc
+        return _snapshot_info(item, op="get_snapshot")
+
+    def create_snapshot(
+        self,
+        name: str,
+        *,
+        image: str | None = None,
+        cpu: int | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        entrypoint: list[str] | None = None,
+        backend_options: dict[str, Any] | None = None,
+    ) -> SnapshotInfo:
+        """Create a new Daytona snapshot from an OCI image."""
+        if not isinstance(name, str) or not name.strip():
+            raise SandboxConfigurationError(
+                "create_snapshot requires a non-empty name",
+                backend="daytona",
+                op="create_snapshot",
+            )
+        if not isinstance(image, str) or not image.strip():
+            raise SandboxConfigurationError(
+                "Daytona create_snapshot requires a non-empty image",
+                backend="daytona",
+                op="create_snapshot",
+            )
+        if entrypoint is not None:
+            if (
+                isinstance(entrypoint, str)
+                or not isinstance(entrypoint, (list, tuple))
+                or not all(isinstance(part, str) for part in entrypoint)
+            ):
+                raise SandboxConfigurationError(
+                    "entrypoint must be a list of strings",
+                    backend="daytona",
+                    op="create_snapshot",
+                )
+
+        options = dict(backend_options or {})
+        resources_kwargs = _snapshot_resources_kwargs(
+            cpu=cpu,
+            memory_mb=memory_mb,
+            disk_mb=disk_mb,
+            options=options,
+        )
+
+        client = self._ensure_client(op="create_snapshot")
+        snapshot_api = getattr(client, "snapshot", None)
+        if snapshot_api is None or not callable(
+            getattr(snapshot_api, "create", None)
+        ):
+            raise FeatureNotSupportedError(
+                "This Daytona SDK version cannot create snapshots",
+                backend="daytona",
+                op="create_snapshot",
+            )
+
+        try:
+            from daytona import (
+                CreateSnapshotParams,  # type: ignore[import-untyped]
+            )
+        except ImportError:
+            try:
+                from daytona.common.snapshot import (  # type: ignore[import-untyped]
+                    CreateSnapshotParams,
+                )
+            except ImportError as exc:
+                raise FeatureNotSupportedError(
+                    "This Daytona SDK version does not expose CreateSnapshotParams",
+                    backend="daytona",
+                    op="create_snapshot",
+                ) from exc
+
+        resources = None
+        if resources_kwargs:
+            from daytona.common.sandbox import (
+                Resources,  # type: ignore[import-untyped]
+            )
+
+            resources = Resources(**resources_kwargs)
+
+        param_kwargs: dict[str, Any] = {
+            "name": name,
+            "image": image,
+        }
+        if entrypoint is not None:
+            param_kwargs["entrypoint"] = list(entrypoint)
+        if resources is not None:
+            param_kwargs["resources"] = resources
+        if options:
+            param_kwargs.update(options)
+
+        params = CreateSnapshotParams(**param_kwargs)
+        try:
+            item = snapshot_api.create(params)
+        except Exception as exc:
+            raise _classify_daytona_error(exc, op="create_snapshot") from exc
+        return _snapshot_info(item, op="create_snapshot")
+
+    def delete_snapshot(self, snapshot_id: str) -> None:
+        """Delete a Daytona snapshot; missing snapshots succeed idempotently."""
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise SandboxConfigurationError(
+                "delete_snapshot needs a snapshot id",
+                backend="daytona",
+                op="delete_snapshot",
+            )
+        client = self._ensure_client(op="delete_snapshot")
+        snapshot_api = getattr(client, "snapshot", None)
+        if snapshot_api is None or not callable(
+            getattr(snapshot_api, "delete", None)
+        ):
+            raise FeatureNotSupportedError(
+                "This Daytona SDK version cannot delete snapshots",
+                backend="daytona",
+                op="delete_snapshot",
+            )
+        try:
+            try:
+                snapshot_api.delete(snapshot_id)
+            except AttributeError:
+                # Some Daytona SDK versions expect a Snapshot object rather than a string.
+                getter = getattr(snapshot_api, "get", None)
+                if not callable(getter):
+                    raise
+                snapshot_obj = getter(snapshot_id)
+                snapshot_api.delete(snapshot_obj)
+        except Exception as exc:
+            classified = _classify_daytona_error(exc, op="delete_snapshot")
+            if isinstance(classified, SandboxNotFoundError):
+                return
+            raise classified from exc
 
     def create(self, config: SandboxConfig) -> DaytonaSession:
         self._ensure_client()
@@ -405,6 +676,92 @@ def _aware_time(value: object) -> datetime | None:
         value
         if value.tzinfo is not None
         else value.replace(tzinfo=timezone.utc)
+    )
+
+
+def _positive_int(value: Any, *, field_name: str, op: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise SandboxConfigurationError(
+            f"{field_name} must be a positive integer, got {value!r}",
+            backend="daytona",
+            op=op,
+        )
+    return value
+
+
+def _snapshot_resources_kwargs(
+    *,
+    cpu: int | None,
+    memory_mb: int | None,
+    disk_mb: int | None,
+    options: dict[str, Any],
+) -> dict[str, int]:
+    """Convert snapshot resource inputs to Daytona ``Resources`` GiB kwargs."""
+    op = "create_snapshot"
+    resources: dict[str, int] = {}
+    if cpu is not None:
+        resources["cpu"] = _positive_int(cpu, field_name="cpu", op=op)
+    if memory_mb is not None and "memory_gib" in options:
+        raise SandboxConfigurationError(
+            "Specify either memory_mb or backend_options['memory_gib'], not both",
+            backend="daytona",
+            op=op,
+        )
+    if memory_mb is not None:
+        mb = _positive_int(memory_mb, field_name="memory_mb", op=op)
+        resources["memory"] = math.ceil(mb / 1024)
+    elif "memory_gib" in options:
+        resources["memory"] = _positive_int(
+            options.pop("memory_gib"),
+            field_name="backend_options['memory_gib']",
+            op=op,
+        )
+    if disk_mb is not None and "disk_gib" in options:
+        raise SandboxConfigurationError(
+            "Specify either disk_mb or backend_options['disk_gib'], not both",
+            backend="daytona",
+            op=op,
+        )
+    if disk_mb is not None:
+        mb = _positive_int(disk_mb, field_name="disk_mb", op=op)
+        resources["disk"] = math.ceil(mb / 1024)
+    elif "disk_gib" in options:
+        resources["disk"] = _positive_int(
+            options.pop("disk_gib"),
+            field_name="backend_options['disk_gib']",
+            op=op,
+        )
+    return resources
+
+
+def _snapshot_info(item: object, *, op: str) -> SnapshotInfo:
+    """Normalize a Daytona snapshot object into :class:`SnapshotInfo`."""
+    snapshot_id = getattr(item, "name", None) or getattr(item, "id", None)
+    if not snapshot_id:
+        raise SandboxExecutionError(
+            "Daytona returned a snapshot without a name or id.",
+            backend="daytona",
+            op=op,
+        )
+    created = _aware_time(getattr(item, "created_at", None))
+    updated = _aware_time(getattr(item, "updated_at", None))
+    last_used = _aware_time(getattr(item, "last_used_at", None))
+    raw_state = getattr(item, "state", None)
+    raw_state = getattr(raw_state, "value", raw_state)
+    state = None if raw_state is None else str(raw_state).lower()
+    error_reason = getattr(item, "error_reason", None)
+    details: dict[str, Any] = {
+        "general": bool(getattr(item, "general", False)),
+        "updated_at": updated.isoformat() if updated else None,
+        "last_used_at": last_used.isoformat() if last_used else None,
+        "error_reason": None if error_reason is None else str(error_reason),
+    }
+    return SnapshotInfo(
+        snapshot_id=str(snapshot_id),
+        backend="daytona",
+        created_at=created.isoformat() if created else None,
+        state=state,
+        details=details,
     )
 
 

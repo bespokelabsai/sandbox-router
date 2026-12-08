@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json
 import re
 import shlex
@@ -1105,7 +1106,12 @@ class SandboxClient:
     ``SandboxClient(backend).create(...)``.
     """
 
-    def __init__(self, backend: str) -> None:
+    def __init__(
+        self,
+        backend: str = "local",
+        *,
+        backend_config: Mapping[str, Any] | None = None,
+    ) -> None:
         backend = backend.lower().strip()
         if backend not in BACKENDS:
             raise SandboxConfigurationError(
@@ -1113,7 +1119,21 @@ class SandboxClient:
                 context={"backend": backend},
             )
         self._backend_name = backend
-        self._backend_client: SandboxBackendClient = BACKENDS[backend]()
+        self._backend_client: SandboxBackendClient = (
+            _instantiate_backend_client(backend, backend_config)
+        )
+
+    def close(self) -> None:
+        """Close any provider-level resources owned by this client."""
+        closer = getattr(self._backend_client, "close", None)
+        if callable(closer):
+            closer()
+
+    def __enter__(self) -> SandboxClient:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
 
     @property
     def backend_name(self) -> str:
@@ -1220,27 +1240,81 @@ class SandboxClient:
             )
         return self._backend_client.list_sandboxes(wanted)
 
+    def create_snapshot(
+        self,
+        name: str,
+        *,
+        image: str | None = None,
+        cpu: int | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        entrypoint: list[str] | None = None,
+        backend_options: dict[str, Any] | None = None,
+    ) -> SnapshotInfo:
+        """Create a saved snapshot on this backend.
+
+        Supported on ``daytona``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise SandboxConfigurationError(
+                "create_snapshot needs a non-empty snapshot name",
+                backend=self._backend_name,
+                op="create_snapshot",
+            )
+        creator = self._get_backend_method(
+            "create_snapshot",
+            "create_snapshot",
+            f"The '{self._backend_name}' backend cannot create snapshots",
+        )
+        return creator(
+            name,
+            image=image,
+            cpu=cpu,
+            memory_mb=memory_mb,
+            disk_mb=disk_mb,
+            entrypoint=entrypoint,
+            backend_options=backend_options,
+        )
+
+    def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+        """Fetch metadata for one saved snapshot by id or name.
+
+        Supported on ``daytona``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise SandboxConfigurationError(
+                "get_snapshot needs a snapshot id",
+                backend=self._backend_name,
+                op="get_snapshot",
+            )
+        getter = self._get_backend_method(
+            "get_snapshot",
+            "get_snapshot",
+            f"The '{self._backend_name}' backend cannot get snapshots",
+        )
+        return getter(snapshot_id)
+
     def list_snapshots(self) -> list[SnapshotInfo]:
         """List the snapshots saved on this backend, in any state.
 
-        Only ``tensorlake`` supports this; every other backend raises
+        Supported on ``daytona`` and ``tensorlake``; every other backend raises
         :class:`FeatureNotSupportedError`.  The listing covers every
         snapshot the credentials can see, not only ones this SDK took.
         Provider failures raise; a partial list is never returned.
         """
-        lister = getattr(type(self._backend_client), "list_snapshots", None)
-        if not callable(lister):
-            raise FeatureNotSupportedError(
-                f"The '{self._backend_name}' backend cannot list snapshots",
-                backend=self._backend_name,
-                op="list_snapshots",
-            )
-        return self._backend_client.list_snapshots()
+        lister = self._get_backend_method(
+            "list_snapshots",
+            "list_snapshots",
+            f"The '{self._backend_name}' backend cannot list snapshots",
+        )
+        return lister()
 
     def delete_snapshot(self, snapshot_id: str) -> None:
         """Delete one saved snapshot; one that is already gone is a success.
 
-        Only ``tensorlake`` supports this; every other backend raises
+        Supported on ``daytona`` and ``tensorlake``; every other backend raises
         :class:`FeatureNotSupportedError`.
         """
         if not isinstance(snapshot_id, str) or not snapshot_id:
@@ -1249,14 +1323,12 @@ class SandboxClient:
                 backend=self._backend_name,
                 op="delete_snapshot",
             )
-        deleter = getattr(type(self._backend_client), "delete_snapshot", None)
-        if not callable(deleter):
-            raise FeatureNotSupportedError(
-                f"The '{self._backend_name}' backend cannot delete snapshots",
-                backend=self._backend_name,
-                op="delete_snapshot",
-            )
-        self._backend_client.delete_snapshot(snapshot_id)
+        deleter = self._get_backend_method(
+            "delete_snapshot",
+            "delete_snapshot",
+            f"The '{self._backend_name}' backend cannot delete snapshots",
+        )
+        deleter(snapshot_id)
 
     def stop_app(
         self,
@@ -1384,8 +1456,103 @@ class SandboxClient:
         """
         return self._jobs("cancel_job").cancel_job(job_id)
 
+    def _get_backend_method(
+        self, method_name: str, op: str, unsupported_message: str
+    ) -> Callable[..., Any]:
+        method = getattr(type(self._backend_client), method_name, None)
+        if not callable(method):
+            raise FeatureNotSupportedError(
+                unsupported_message,
+                backend=self._backend_name,
+                op=op,
+            )
+        return getattr(self._backend_client, method_name)
+
     def _jobs(self, op: str) -> Any:
         return _jobs.job_runner(self._backend_name, self._backend_client, op)
+
+
+def _validate_backend_config(
+    backend: str,
+    backend_cls: Any,
+    backend_config: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    """Validate *backend_config* against *backend_cls*'s constructor signature."""
+    if backend_config is None:
+        return {}
+    if not isinstance(backend_config, Mapping):
+        raise SandboxConfigurationError(
+            "backend_config must be a mapping",
+            backend=backend,
+            op="init",
+        )
+    cfg = dict(backend_config)
+    if not cfg:
+        return {}
+    if any(not isinstance(k, str) for k in cfg):
+        raise SandboxConfigurationError(
+            "backend_config keys must be strings",
+            backend=backend,
+            op="init",
+        )
+    target = (
+        backend_cls.__init__ if isinstance(backend_cls, type) else backend_cls
+    )
+    try:
+        sig = inspect.signature(target)
+    except (TypeError, ValueError):
+        return cfg
+    params = list(sig.parameters.values())
+    if isinstance(backend_cls, type) and params and params[0].name == "self":
+        params = params[1:]
+    accepts_kwargs = any(
+        p.kind is inspect.Parameter.VAR_KEYWORD for p in params
+    )
+    accepted_names = {
+        p.name
+        for p in params
+        if p.kind
+        in (
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.KEYWORD_ONLY,
+        )
+    }
+    if not accepts_kwargs:
+        unknown = sorted(k for k in cfg if k not in accepted_names)
+        if unknown:
+            if not accepted_names:
+                raise SandboxConfigurationError(
+                    f"Backend '{backend}' does not accept backend_config",
+                    backend=backend,
+                    op="init",
+                    context={"unknown_keys": unknown},
+                )
+            raise SandboxConfigurationError(
+                f"Unknown backend_config keys for '{backend}': {', '.join(unknown)}",
+                backend=backend,
+                op="init",
+                context={"unknown_keys": unknown},
+            )
+    return cfg
+
+
+def _instantiate_backend_client(
+    backend: str,
+    backend_config: Mapping[str, Any] | None = None,
+) -> SandboxBackendClient:
+    """Construct ``BACKENDS[backend]`` with optional per-client configuration."""
+    backend_cls = BACKENDS[backend]
+    cfg = _validate_backend_config(backend, backend_cls, backend_config)
+    if not cfg:
+        return backend_cls()
+    try:
+        return backend_cls(**cfg)
+    except TypeError as exc:
+        raise SandboxConfigurationError(
+            f"Invalid backend_config for '{backend}': {exc}",
+            backend=backend,
+            op="init",
+        ) from exc
 
 
 def _resolve_dockerfile(
