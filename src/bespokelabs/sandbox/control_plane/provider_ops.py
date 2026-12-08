@@ -16,6 +16,7 @@ import inspect
 import os
 import re
 import time
+import uuid
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1109,10 +1110,22 @@ def _make_kubernetes_terminator(
             provider_resource_id=resource_id,
             actual_org=_extract_tenant_org(labels, tenant_label),
         )
+        pod_uid = meta.get("uid")
+        if not isinstance(pod_uid, str) or not pod_uid.strip():
+            raise SandboxExecutionError(
+                f"Kubernetes pod '{ns}/{name}' is missing metadata.uid; "
+                "refusing unpinned deletion.",
+                backend="kubernetes",
+                op="destroy",
+                context={"provider_resource_id": resource_id},
+            )
+        delete_body = {"preconditions": {"uid": pod_uid.strip()}}
         try:
-            core.delete_namespaced_pod(name, ns, _request_timeout=timeout_secs)
+            core.delete_namespaced_pod(
+                name, ns, body=delete_body, _request_timeout=timeout_secs
+            )
         except TypeError:
-            core.delete_namespaced_pod(name, ns)
+            core.delete_namespaced_pod(name, ns, body=delete_body)
 
     return ProviderTerminator(
         "kubernetes",
@@ -1889,6 +1902,17 @@ def apply_tenant_ownership(
         metadata = dict(options.get("metadata") or {})
         metadata[TENANT_ORG_LABEL] = organization_id
         options["metadata"] = metadata
+    elif normalized == "modal":
+        tags = dict(options.get("tags") or {})
+        tags[TENANT_ORG_LABEL] = organization_id
+        options["tags"] = tags
+    elif normalized == "tensorlake":
+        existing_name = options.get("name")
+        prefix = f"{organization_id}-"
+        if isinstance(existing_name, str) and existing_name.startswith(prefix):
+            options["name"] = existing_name
+        else:
+            options["name"] = f"{prefix}{uuid.uuid4().hex[:12]}"
     else:
         labels = dict(options.get("labels") or {})
         labels[TENANT_ORG_LABEL] = organization_id

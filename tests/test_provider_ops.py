@@ -126,6 +126,7 @@ class _FakeK8sCore:
         meta: dict[str, object] = {
             "name": name,
             "namespace": namespace,
+            "uid": f"uid-{namespace}-{name}",
             "labels": labels,
         }
         if deleting:
@@ -176,13 +177,21 @@ class _FakeK8sCore:
         name: str,
         namespace: str,
         *,
+        body: dict | None = None,
         _request_timeout: float | None = None,
     ) -> None:
         del _request_timeout
         if self.delete_error is not None:
             raise self.delete_error
-        if (namespace, name) not in self.pods:
+        pod = self.pods.get((namespace, name))
+        if pod is None:
             raise _K8sApiException("pod not found", status=404)
+        if isinstance(body, dict):
+            preconditions = body.get("preconditions") or {}
+            expected_uid = preconditions.get("uid")
+            actual_uid = (pod.get("metadata") or {}).get("uid")
+            if expected_uid is not None and expected_uid != actual_uid:
+                raise _K8sApiException("uid precondition failed", status=409)
         self.deleted.append((namespace, name))
         del self.pods[(namespace, name)]
 
@@ -1268,6 +1277,7 @@ def test_canonical_tenant_label_aliases_and_conflict_fail_closed(
         "metadata": {
             "name": "pod-alias",
             "namespace": "sandboxes",
+            "uid": "uid-pod-alias",
             "labels": {label_key: "org-1"},
         },
         "status": {"phase": "Running"},
@@ -1276,6 +1286,7 @@ def test_canonical_tenant_label_aliases_and_conflict_fail_closed(
         "metadata": {
             "name": "pod-other",
             "namespace": "sandboxes",
+            "uid": "uid-pod-other",
             "labels": {label_key: "org-2"},
         },
         "status": {"phase": "Running"},
@@ -1284,6 +1295,7 @@ def test_canonical_tenant_label_aliases_and_conflict_fail_closed(
         "metadata": {
             "name": "pod-conflict",
             "namespace": "sandboxes",
+            "uid": "uid-pod-conflict",
             "labels": {
                 TENANT_ORG_LABEL: "org-1",
                 label_key: "org-2",
