@@ -145,10 +145,24 @@ class _FakeK8sCore:
         _continue: str | None = None,
         _request_timeout: float | None = None,
     ) -> dict:
-        del label_selector, _request_timeout
+        del _request_timeout
         if self.list_error is not None:
             raise self.list_error
         items = [pod for (ns, _), pod in self.pods.items() if ns == namespace]
+        if label_selector:
+            required: dict[str, str] = {}
+            for clause in label_selector.split(","):
+                if "=" in clause:
+                    k, v = clause.split("=", 1)
+                    required[k.strip()] = v.strip()
+            items = [
+                pod
+                for pod in items
+                if all(
+                    (pod.get("metadata") or {}).get("labels", {}).get(k) == v
+                    for k, v in required.items()
+                )
+            ]
         if limit is not None:
             return {"items": items[:limit], "metadata": {}}
         if self.paginated and len(items) > 1:
@@ -239,10 +253,16 @@ class _FakeModalModule:
         self.sandboxes[sb.object_id] = sb
 
     def list(self, *, tags: dict[str, str] | None = None):
-        del tags
         if self.list_error is not None:
             raise self.list_error
-        return iter(list(self.sandboxes.values()))
+        items = list(self.sandboxes.values())
+        if tags:
+            items = [
+                sb
+                for sb in items
+                if all(sb.get_tags().get(k) == v for k, v in tags.items())
+            ]
+        return iter(items)
 
     def from_id(self, sandbox_id: str) -> _FakeModalSandbox:
         if self.from_id_error is not None:
@@ -275,10 +295,19 @@ class _FakeDaytonaClient:
         )
 
     def list(self, query: object = None) -> list[SimpleNamespace]:
-        del query
         if self.list_error is not None:
             raise self.list_error
-        return list(self.sandboxes.values())
+        items = list(self.sandboxes.values())
+        if isinstance(query, dict) and query:
+            items = [
+                sb
+                for sb in items
+                if all(
+                    (getattr(sb, "labels", None) or {}).get(k) == v
+                    for k, v in query.items()
+                )
+            ]
+        return items
 
     def get(self, sandbox_id: str) -> SimpleNamespace:
         if self.get_error is not None:
@@ -1394,3 +1423,129 @@ def test_canonical_tenant_label_aliases_and_conflict_fail_closed(
 
         # Owned alias resource terminates cleanly.
         term("org-1", owned_id)
+
+    assert ("sandboxes", "pod-alias") in core.deleted
+    assert modal.sandboxes["sb-alias"].terminated is True
+    assert "d-alias" in daytona.deleted
+    assert "e-alias" in e2b.killed
+    assert "tl-alias" in tl.deleted
+
+
+def test_k8s_object_metadata_preserves_uid_for_preconditioned_delete() -> None:
+    """Object-style V1Pod metadata preserves UID for race-safe pod deletion."""
+    seen_bodies: list[dict | None] = []
+
+    class _ObjectMetaCore:
+
+        def read_namespaced_pod(self, name: str, namespace: str, **kwargs):
+            del kwargs
+            return SimpleNamespace(
+                metadata=SimpleNamespace(
+                    name=name,
+                    namespace=namespace,
+                    uid="v1-pod-uid-99",
+                    labels={TENANT_ORG_LABEL: "org-1"},
+                    deletion_timestamp=None,
+                ),
+                status=SimpleNamespace(phase="Running"),
+            )
+
+        def delete_namespaced_pod(
+            self, name: str, namespace: str, *, body=None, **kwargs
+        ):
+            del name, namespace, kwargs
+            seen_bodies.append(body)
+
+    bundle = build_provider_ops(
+        ["kubernetes"],
+        client_factories={"kubernetes": lambda: _ObjectMetaCore()},
+        namespace="sandboxes",
+    )
+    bundle.terminators["kubernetes"]("org-1", "sandboxes/pod-obj")
+    assert seen_bodies == [{"preconditions": {"uid": "v1-pod-uid-99"}}]
+
+
+def test_e2b_client_adapter_passes_configured_api_key() -> None:
+    """Explicit E2B_API_KEY in settings is forwarded to list/get_info/kill."""
+    from bespokelabs.sandbox.control_plane.provider_ops import (
+        _E2BClientAdapter,
+    )
+
+    calls: list[tuple[str, dict]] = []
+
+    class _FakeE2BSandboxCls:
+
+        @classmethod
+        def list(cls, **kwargs):
+            calls.append(("list", kwargs))
+            return []
+
+        @classmethod
+        def get_info(cls, sandbox_id: str, **kwargs):
+            calls.append(("get_info", {"sandbox_id": sandbox_id, **kwargs}))
+            return SimpleNamespace(sandbox_id=sandbox_id, metadata={})
+
+        @classmethod
+        def kill(cls, sandbox_id: str, **kwargs):
+            calls.append(("kill", {"sandbox_id": sandbox_id, **kwargs}))
+
+    adapter = _E2BClientAdapter(
+        _FakeE2BSandboxCls, api_key="configured-test-value"
+    )
+    adapter.list(limit=1)
+    adapter.get_info("sb-1")
+    adapter.kill("sb-1")
+    assert calls[0] == (
+        "list",
+        {"limit": 1, "api_key": "configured-test-value"},
+    )
+    assert calls[1] == (
+        "get_info",
+        {"sandbox_id": "sb-1", "api_key": "configured-test-value"},
+    )
+    assert calls[2] == (
+        "kill",
+        {"sandbox_id": "sb-1", "api_key": "configured-test-value"},
+    )
+
+
+def test_invoke_terminator_keeps_optional_arg_legacy_on_one_arg_path() -> None:
+    """Legacy terminator with an optional second parameter gets only resource_id."""
+    from bespokelabs.sandbox.control_plane.service import _invoke_terminator
+
+    received: list[tuple[str, float]] = []
+
+    def legacy_term(resource_id: str, timeout: float = 5.0) -> None:
+        received.append((resource_id, timeout))
+
+    _invoke_terminator(legacy_term, "org-1", "res-42")
+    assert received == [("res-42", 5.0)]
+
+
+def test_env_backed_provider_health_check_runs_without_provider_settings(
+    tmp_path,
+) -> None:
+    """ProviderHealthCheck runs in ControlPlane even when provider_settings is empty."""
+    daytona = _FakeDaytonaClient()
+    bundle = build_provider_ops(
+        ["daytona"],
+        client_factories={"daytona": lambda: daytona},
+        now=lambda: FIXED_NOW,
+    )
+    store = SQLiteStore(
+        tmp_path / "cp_env_hc.sqlite3", key_pepper="test-pepper"
+    )
+    cp = ControlPlane(
+        store,
+        allowed_backends=["daytona"],
+        supervision_interval_secs=0,
+        resource_sampling_interval_secs=0,
+        **bundle.as_control_plane_kwargs(),
+    )
+    try:
+        _, key = cp.bootstrap_organization("Env HC Org")
+        principal = cp.authenticate(key.secret, "providers:write")
+        result = cp.check_provider_health(principal, "daytona")
+        assert result["status"] == "healthy"
+    finally:
+        cp.close()

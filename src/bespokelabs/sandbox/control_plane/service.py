@@ -54,6 +54,7 @@ from bespokelabs.sandbox.control_plane.models import (
     SandboxRecord,
 )
 from bespokelabs.sandbox.control_plane.provider_ops import (
+    ProviderHealthCheck,
     ProviderTerminator,
     apply_tenant_ownership,
 )
@@ -175,7 +176,7 @@ def _invoke_terminator(
         terminator(organization_id, provider_resource_id)
         return
     try:
-        params = [
+        required_params = [
             p
             for p in inspect.signature(terminator).parameters.values()
             if p.kind
@@ -183,10 +184,11 @@ def _invoke_terminator(
                 inspect.Parameter.POSITIONAL_ONLY,
                 inspect.Parameter.POSITIONAL_OR_KEYWORD,
             )
+            and p.default is inspect.Parameter.empty
         ]
     except (TypeError, ValueError):
-        params = []
-    if len(params) >= 2:
+        required_params = []
+    if len(required_params) >= 2:
         terminator(organization_id, provider_resource_id)
     else:
         terminator(provider_resource_id)
@@ -1909,18 +1911,17 @@ class ControlPlane:
             raise ValueError(f"backend is not enabled: {backend}")
         previous = self.store.list_provider_health().get(backend)
         settings = self._provider_settings.get(backend, {})
+        health_check = self._provider_health_checks.get(backend)
         configured = self._provider_is_configured(backend, settings)
-        if not configured:
+        if not configured and not isinstance(health_check, ProviderHealthCheck):
             status = "unconfigured"
             message = "Provider configuration is incomplete."
-        elif backend not in self._provider_health_checks:
+        elif health_check is None:
             status = "unchecked"
             message = "Provider health check is unavailable."
         else:
             try:
-                healthy = bool(
-                    self._provider_health_checks[backend](dict(settings))
-                )
+                healthy = bool(health_check(dict(settings)))
             except Exception:
                 healthy = False
             if healthy:

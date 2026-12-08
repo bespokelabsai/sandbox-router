@@ -11,10 +11,10 @@ inject fake clients without network I/O.
 
 from __future__ import annotations
 
-import concurrent.futures
 import inspect
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterable, Mapping
@@ -394,35 +394,40 @@ def _run_with_timeout(
     backend: str,
     op: str = "health_check",
 ) -> _T:
-    """Execute *fn* on a worker thread with a hard wall-clock timeout.
+    """Execute *fn* on a daemon worker thread with a hard wall-clock timeout.
 
-    On timeout, shuts down the executor without waiting for the stuck worker
-    thread so callers never hang indefinitely.
+    Using a daemon thread avoids leaking non-daemon executor workers or
+    blocking interpreter shutdown if a provider SDK call hangs indefinitely.
     """
     if timeout_secs <= 0:
         raise ValueError("timeout_secs must be positive")
-    executor = concurrent.futures.ThreadPoolExecutor(
-        max_workers=1,
-        thread_name_prefix=f"provider-ops-{backend}",
+    result: list[_T] = []
+    error: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            result.append(fn())
+        except BaseException as exc:  # noqa: BLE001
+            error.append(exc)
+
+    thread = threading.Thread(
+        target=_target,
+        name=f"provider-ops-{backend}",
+        daemon=True,
     )
-    future = executor.submit(fn)
-    try:
-        return future.result(timeout=timeout_secs)
-    except concurrent.futures.TimeoutError as exc:
-        future.cancel()
-        executor.shutdown(wait=False, cancel_futures=True)
+    thread.start()
+    thread.join(timeout=timeout_secs)
+    if thread.is_alive():
         raise SandboxTimeoutError(
             f"{backend} {op} timed out after {timeout_secs:g}s.",
             backend=backend,
             op=op,
             retryable=True,
             outcome=ErrorOutcome.UNKNOWN,
-        ) from exc
-    except BaseException:
-        executor.shutdown(wait=False, cancel_futures=True)
-        raise
-    else:
-        executor.shutdown(wait=True)
+        )
+    if error:
+        raise error[0]
+    return result[0]
 
 
 # ---------------------------------------------------------------------------
@@ -802,6 +807,38 @@ def _default_daytona_client(settings: Mapping[str, str] | None = None) -> Any:
     )
 
 
+class _E2BClientAdapter:
+    """Thin wrapper binding an explicit E2B API key to E2B classmethods."""
+
+    def __init__(self, sandbox_cls: Any, *, api_key: str) -> None:
+        self._sandbox_cls = sandbox_cls
+        self._api_key = api_key
+
+    def list(self, **kwargs: Any) -> Any:
+        kwargs.setdefault("api_key", self._api_key)
+        try:
+            return self._sandbox_cls.list(**kwargs)
+        except TypeError:
+            kwargs.pop("api_key", None)
+            return self._sandbox_cls.list(**kwargs)
+
+    def get_info(self, sandbox_id: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("api_key", self._api_key)
+        try:
+            return self._sandbox_cls.get_info(sandbox_id, **kwargs)
+        except TypeError:
+            kwargs.pop("api_key", None)
+            return self._sandbox_cls.get_info(sandbox_id, **kwargs)
+
+    def kill(self, sandbox_id: str, **kwargs: Any) -> Any:
+        kwargs.setdefault("api_key", self._api_key)
+        try:
+            return self._sandbox_cls.kill(sandbox_id, **kwargs)
+        except TypeError:
+            kwargs.pop("api_key", None)
+            return self._sandbox_cls.kill(sandbox_id, **kwargs)
+
+
 def _default_e2b_client(settings: Mapping[str, str] | None = None) -> Any:
     try:
         from e2b_code_interpreter import (  # type: ignore[import-untyped]
@@ -821,7 +858,7 @@ def _default_e2b_client(settings: Mapping[str, str] | None = None) -> Any:
             backend="e2b",
             op="connect",
         )
-    return E2BSandbox
+    return _E2BClientAdapter(E2BSandbox, api_key=api_key)
 
 
 def _default_tensorlake_client(
@@ -876,6 +913,7 @@ def _k8s_pod_metadata(pod: object) -> dict[str, Any]:
     return {
         "name": getattr(meta, "name", None),
         "namespace": getattr(meta, "namespace", None),
+        "uid": getattr(meta, "uid", None),
         "labels": getattr(meta, "labels", None),
         "deletionTimestamp": getattr(meta, "deletion_timestamp", None)
         or getattr(meta, "deletionTimestamp", None),
