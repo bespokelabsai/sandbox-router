@@ -819,3 +819,5 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     # Lease TTL must strictly exceed timeout_secs
     with pytest.raises(ValueError, match="lease_ttl_secs"):
         cp.dispatch_pending_webhooks(lease_ttl_secs=5.0, timeout_secs=10.0)
+    with pytest.raises(ValueError, match="lease_ttl_secs"):
+        cp.dispatch_pending_webhooks(lease_ttl_secs=10.0, timeout_secs=10.0)

@@ -602,7 +602,6 @@ def _classify_lifecycle_issues(
             or record.last_provider_observed_at is not None
         )
         and record.status in {"failed", "terminated", "destroyed"}
-        and record.stopping_at is None
         and record.terminated_by_api_key_id is None
         and record.termination_reason is None
         and record.desired_state == "running"
