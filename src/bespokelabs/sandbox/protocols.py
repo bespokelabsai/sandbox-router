@@ -10,6 +10,8 @@ from bespokelabs.sandbox.types import (
     BackendCapabilities,
     ExposedPort,
     FileInfo,
+    ImageBuildSpec,
+    ImageInfo,
     JobSpec,
     JobStatus,
     NetworkPolicy,
@@ -297,4 +299,125 @@ class SandboxAppBackend(Protocol):
         ...
 
     def list_apps(self, *, timeout_secs: float = ...) -> list[AppListing]:
+        ...
+
+
+@runtime_checkable
+class SandboxImageBackend(Protocol):
+    """A backend client that can build, publish, and list provider images."""
+
+    def build_image(self, spec: ImageBuildSpec) -> ImageInfo:
+        ...
+
+    def publish_image(
+        self,
+        spec_or_image_id: ImageBuildSpec | str,
+        name: str,
+        *,
+        app_name: str | None = None,
+        enable_output: bool = False,
+    ) -> ImageInfo:
+        ...
+
+    def list_images(self, *, prefix: str | None = None) -> list[ImageInfo]:
+        ...
+
+
+@runtime_checkable
+class SandboxControl(Protocol):
+    """Synchronous bounded control plane for direct sandbox operations."""
+
+    def read_file(
+        self, sandbox_id: str, path: str, *, timeout: float = 30.0
+    ) -> bytes:
+        ...
+
+    def write_file(
+        self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
+    ) -> None:
+        ...
+
+    def list_files(
+        self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
+    ) -> list[str]:
+        ...
+
+    def execute_command(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: list[str] | None = None,
+        timeout: float = 30.0,
+        capture_output: bool = True,
+        wait: bool = True,
+    ) -> SandboxResult:
+        ...
+
+    def terminate(
+        self, sandbox_id: str, *, timeout: float = 30.0, wait: bool = False
+    ) -> None:
+        ...
+
+    def poll(self, sandbox_id: str, *, timeout: float = 30.0) -> int | None:
+        ...
+
+    def is_scheduled(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 40.0,
+        probe_timeout: float = 10.0,
+    ) -> bool | None:
+        ...
+
+
+@runtime_checkable
+class AsyncSandboxControl(Protocol):
+    """Asynchronous bounded control plane for direct sandbox operations."""
+
+    async def read_file(
+        self, sandbox_id: str, path: str, *, timeout: float = 30.0
+    ) -> bytes:
+        ...
+
+    async def write_file(
+        self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
+    ) -> None:
+        ...
+
+    async def list_files(
+        self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
+    ) -> list[str]:
+        ...
+
+    async def execute_command(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: list[str] | None = None,
+        timeout: float = 30.0,
+        capture_output: bool = True,
+        wait: bool = True,
+    ) -> SandboxResult:
+        ...
+
+    async def terminate(
+        self, sandbox_id: str, *, timeout: float = 30.0, wait: bool = False
+    ) -> None:
+        ...
+
+    async def poll(
+        self, sandbox_id: str, *, timeout: float = 30.0
+    ) -> int | None:
+        ...
+
+    async def is_scheduled(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 40.0,
+        probe_timeout: float = 10.0,
+    ) -> bool | None:
         ...

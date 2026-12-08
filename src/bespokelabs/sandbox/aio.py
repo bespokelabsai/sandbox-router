@@ -44,7 +44,10 @@ from bespokelabs.sandbox.exceptions import (
     SandboxConfigurationError,
 )
 from bespokelabs.sandbox.presets import SandboxPreset
-from bespokelabs.sandbox.protocols import SandboxBackendClient
+from bespokelabs.sandbox.protocols import (
+    AsyncSandboxControl,
+    SandboxBackendClient,
+)
 from bespokelabs.sandbox.sandbox import (
     Sandbox,
     _instantiate_backend_client,
@@ -57,6 +60,8 @@ from bespokelabs.sandbox.types import (
     ExposedPort,
     ExternalFunctions,
     FileInfo,
+    ImageBuildSpec,
+    ImageInfo,
     JobSpec,
     JobStatus,
     NetworkPolicy,
@@ -724,6 +729,78 @@ class AsyncSandboxClient:
             f"The '{self._backend_name}' backend has no apps to list",
         )
         return await asyncio.to_thread(lister, timeout_secs=timeout_secs)
+
+    # -- Images ------------------------------------------------------------
+
+    async def build_image(self, spec: ImageBuildSpec) -> ImageInfo:
+        """Async version of :meth:`SandboxClient.build_image`."""
+        if not isinstance(spec, ImageBuildSpec):
+            raise SandboxConfigurationError(
+                "build_image requires an ImageBuildSpec",
+                backend=self._backend_name,
+                op="build_image",
+            )
+        builder = await self._get_backend_method(
+            "build_image",
+            "build_image",
+            f"The '{self._backend_name}' backend cannot build images",
+        )
+        return await asyncio.to_thread(builder, spec)
+
+    async def publish_image(
+        self,
+        spec_or_image_id: ImageBuildSpec | str,
+        name: str,
+        *,
+        app_name: str | None = None,
+        enable_output: bool = False,
+    ) -> ImageInfo:
+        """Async version of :meth:`SandboxClient.publish_image`."""
+        if not isinstance(name, str) or not name.strip():
+            raise SandboxConfigurationError(
+                "publish_image requires a non-empty image name",
+                backend=self._backend_name,
+                op="publish_image",
+            )
+        publisher = await self._get_backend_method(
+            "publish_image",
+            "publish_image",
+            f"The '{self._backend_name}' backend cannot publish images",
+        )
+        return await asyncio.to_thread(
+            publisher,
+            spec_or_image_id,
+            name,
+            app_name=app_name,
+            enable_output=enable_output,
+        )
+
+    async def list_images(
+        self, *, prefix: str | None = None
+    ) -> list[ImageInfo]:
+        """Async version of :meth:`SandboxClient.list_images`."""
+        lister = await self._get_backend_method(
+            "list_images",
+            "list_images",
+            f"The '{self._backend_name}' backend cannot list images",
+        )
+        return await asyncio.to_thread(lister, prefix=prefix)
+
+    # -- Bounded Control ---------------------------------------------------
+
+    async def control(self) -> AsyncSandboxControl:
+        """Return an asynchronous bounded control client for this backend.
+
+        Supported on ``modal``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        factory = await self._get_backend_method(
+            "async_control",
+            "control",
+            f"The '{self._backend_name}' backend does not support bounded "
+            "control",
+        )
+        return factory()
 
     # -- Jobs --------------------------------------------------------------
 

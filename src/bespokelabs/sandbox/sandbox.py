@@ -49,6 +49,7 @@ from bespokelabs.sandbox.presets import (
 from bespokelabs.sandbox.protocols import (
     SandboxBackendClient,
     SandboxBackendSession,
+    SandboxControl,
     SandboxNetworkBackend,
     SandboxPortBackend,
     SandboxSuspendBackend,
@@ -62,6 +63,8 @@ from bespokelabs.sandbox.types import (
     ExposedPort,
     ExternalFunctions,
     FileInfo,
+    ImageBuildSpec,
+    ImageInfo,
     JobSpec,
     JobStatus,
     NetworkPolicy,
@@ -1385,6 +1388,87 @@ class SandboxClient:
                 op="list_apps",
             )
         return self._backend_client.list_apps(timeout_secs=timeout_secs)
+
+    # -- Images ------------------------------------------------------------
+
+    def build_image(self, spec: ImageBuildSpec) -> ImageInfo:
+        """Build a provider image from *spec*.
+
+        Supported on ``modal``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        if not isinstance(spec, ImageBuildSpec):
+            raise SandboxConfigurationError(
+                "build_image requires an ImageBuildSpec",
+                backend=self._backend_name,
+                op="build_image",
+            )
+        builder = self._get_backend_method(
+            "build_image",
+            "build_image",
+            f"The '{self._backend_name}' backend cannot build images",
+        )
+        return builder(spec)
+
+    def publish_image(
+        self,
+        spec_or_image_id: ImageBuildSpec | str,
+        name: str,
+        *,
+        app_name: str | None = None,
+        enable_output: bool = False,
+    ) -> ImageInfo:
+        """Build (if given a spec) and publish an image under *name*.
+
+        Supported on ``modal``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        if not isinstance(name, str) or not name.strip():
+            raise SandboxConfigurationError(
+                "publish_image requires a non-empty image name",
+                backend=self._backend_name,
+                op="publish_image",
+            )
+        publisher = self._get_backend_method(
+            "publish_image",
+            "publish_image",
+            f"The '{self._backend_name}' backend cannot publish images",
+        )
+        return publisher(
+            spec_or_image_id,
+            name,
+            app_name=app_name,
+            enable_output=enable_output,
+        )
+
+    def list_images(self, *, prefix: str | None = None) -> list[ImageInfo]:
+        """List published images on this backend, optionally filtered by *prefix*.
+
+        Supported on ``modal``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        lister = self._get_backend_method(
+            "list_images",
+            "list_images",
+            f"The '{self._backend_name}' backend cannot list images",
+        )
+        return lister(prefix=prefix)
+
+    # -- Bounded Control ---------------------------------------------------
+
+    def control(self) -> SandboxControl:
+        """Return a synchronous bounded control client for this backend.
+
+        Supported on ``modal``; every other backend raises
+        :class:`FeatureNotSupportedError`.
+        """
+        factory = self._get_backend_method(
+            "control",
+            "control",
+            f"The '{self._backend_name}' backend does not support bounded "
+            "control",
+        )
+        return factory()
 
     # -- Jobs --------------------------------------------------------------
 
