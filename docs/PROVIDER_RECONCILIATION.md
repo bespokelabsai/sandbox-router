@@ -20,20 +20,31 @@ separate library with its own guards: see the [reaper planner](RESOURCE_REAPER.m
 `E2BReconciler`, and `TensorlakeReconciler`, assembled together with matching
 health checks and out-of-process terminators via `build_provider_ops(...)`.
 Each adapter normalizes provider status and timestamps via
-`normalize_observation`, scopes listings by tenant ownership labels
-(`bespokelabs.sandbox/organization-id`), and surfaces immutable provider UIDs
-(`provider_uid`) where available to fence against resource-name reuse.
+`normalize_observation`, scopes listings by tenant ownership
+(`bespokelabs.sandbox/organization-id` on label-supporting backends, or
+`<organization_id>-` name prefix on Tensorlake), and surfaces immutable
+provider UIDs (`provider_uid`) where available to fence against resource-name
+reuse.
 
 ## Signed provenance and orphan quarantine
 
-Control-plane created sandboxes stamp a compact, label-safe 32-hex-char
-HMAC-SHA256 provenance tag (`bespokelabs.sandbox.control_plane.provenance`:
-`derive_provenance_key`, `sign_provenance`, `verify_provenance`) over
+On **label-supporting backends**—Kubernetes (`labels`), Modal (`tags`), Daytona
+(`labels`), and E2B (`metadata`)—control-plane created sandboxes stamp a
+compact, label-safe 32-hex-char HMAC-SHA256 provenance tag
+(`bespokelabs.sandbox.control_plane.provenance`: `derive_provenance_key`,
+`sign_provenance`, `verify_provenance`) over
 `(organization_id, backend, sandbox_id, incarnation_id)` using three labels:
 
 - `bespokelabs.sandbox/sandbox-id`
 - `bespokelabs.sandbox/incarnation-id`
 - `bespokelabs.sandbox/provenance`
+
+**Tensorlake** does not support arbitrary labels/tags on create, so
+`apply_tenant_ownership` scopes Tensorlake sandboxes by name prefix
+(`<organization_id>-...`) only. Because prefix matching alone cannot prove
+cryptographic provenance, unrecognized Tensorlake resources are classified as
+`ambiguous` and quarantined for operator review rather than auto-deleted or
+auto-adopted by prefix.
 
 When reconciliation encounters an unrecognized provider resource, it classifies
 the resource without guessing ownership:
