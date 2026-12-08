@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import copy
+import json
 import logging
 import math
+import queue
 import threading
 import time
 import uuid
@@ -49,6 +51,28 @@ from .models import (
 logger = logging.getLogger(__name__)
 
 _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
+_STREAM_CHUNK = object()
+_STREAM_DONE = object()
+_STREAM_ERROR = object()
+
+
+def _chunk_log_text(
+    text: str, max_bytes: int = STREAM_CHUNK_BYTES
+) -> Iterator[str]:
+    """Split text so each chunk's JSON-encoded SSE payload fits in max_bytes."""
+    pos = 0
+    length = len(text)
+    # Leave headroom for the `{"chunk": ""}` JSON wrapper.
+    budget = max(16, max_bytes - 32)
+    while pos < length:
+        end = min(pos + budget, length)
+        piece = text[pos:end]
+        # json.dumps() is ASCII by default, so len() equals encoded byte count.
+        while len(json.dumps(piece)) > budget and len(piece) > 1:
+            end = pos + max(1, (end - pos) // 2)
+            piece = text[pos:end]
+        yield piece
+        pos = end
 
 
 class HostedJobService:
@@ -329,8 +353,8 @@ class HostedJobService:
         state: str | None = None,
         backend: str | None = None,
         limit: int = DEFAULT_LIST_LIMIT,
-        offset: int = 0,
-    ) -> tuple[list[HostedJob], int | None]:
+        cursor: tuple[float, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[float, str] | None]:
         """List durable jobs for the caller's organization without provider RPCs."""
         self._authorize(principal, "read")
         if phase is not None and not isinstance(phase, JobPhase):
@@ -350,7 +374,7 @@ class HostedJobService:
             state=state,
             backend=backend,
             limit=limit,
-            offset=offset,
+            cursor=cursor,
         )
 
     def wait(
@@ -484,47 +508,98 @@ class HostedJobService:
 
         def _iter_chunks() -> Iterator[str]:
             started = self._clock()
+            deadline = started + effective_duration
             emitted_bytes = 0
-            source: Iterator[str] | None = None
-            try:
-                streamer = getattr(adapter, "stream_logs", None)
-                if callable(streamer):
-                    source = iter(
-                        streamer(record, tail=bounded_tail_val, follow=follow)
-                    )
-                else:
-                    text = adapter.logs(record, bounded_tail_val)
-                    if not isinstance(text, str):
-                        raise ControlPlaneError(
-                            "Hosted-job logs are unavailable"
+            q: queue.Queue[tuple[object, object]] = queue.Queue(maxsize=1)
+            request_next = threading.Event()
+            stop = threading.Event()
+
+            def _produce() -> None:
+                source: Iterator[str] | None = None
+                try:
+                    streamer = getattr(adapter, "stream_logs", None)
+                    if callable(streamer):
+                        source = iter(
+                            streamer(
+                                record, tail=bounded_tail_val, follow=follow
+                            )
                         )
-                    source = iter(
-                        text[i : i + STREAM_CHUNK_BYTES]
-                        for i in range(0, len(text), STREAM_CHUNK_BYTES)
-                    )
-                for chunk in source:
+                    else:
+                        text = adapter.logs(record, bounded_tail_val)
+                        if not isinstance(text, str):
+                            raise ControlPlaneError(
+                                "Hosted-job logs are unavailable"
+                            )
+                        source = _chunk_log_text(text)
+                    while not stop.is_set():
+                        if not request_next.wait(0.05):
+                            continue
+                        request_next.clear()
+                        if stop.is_set():
+                            return
+                        try:
+                            chunk = next(source)
+                        except StopIteration:
+                            q.put((_STREAM_DONE, None))
+                            return
+                        q.put((_STREAM_CHUNK, chunk))
+                except BaseException as exc:
+                    if not stop.is_set():
+                        try:
+                            q.put_nowait((_STREAM_ERROR, exc))
+                        except queue.Full:
+                            pass
+                finally:
+                    close = getattr(source, "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
+
+            producer = threading.Thread(
+                target=_produce, name="hosted-job-log-stream", daemon=True
+            )
+            producer.start()
+
+            try:
+                while True:
+                    remaining = deadline - self._clock()
+                    if remaining <= 0:
+                        break
+                    request_next.set()
+                    try:
+                        kind, payload = q.get(timeout=remaining)
+                    except queue.Empty:
+                        break
+                    if kind is _STREAM_DONE:
+                        break
+                    if kind is _STREAM_ERROR:
+                        assert isinstance(payload, BaseException)
+                        raise payload
                     if self._clock() - started >= effective_duration:
                         break
+                    chunk = payload
                     if not isinstance(chunk, str):
                         raise ControlPlaneError(
                             "Hosted-job logs are unavailable"
                         )
                     if not chunk:
                         continue
-                    remaining = max_bytes - emitted_bytes
-                    if remaining <= 0:
+                    remaining_bytes = max_bytes - emitted_bytes
+                    if remaining_bytes <= 0:
                         break
-                    if len(chunk) > remaining:
-                        encoded = chunk[:remaining].encode("utf-8")
-                        clipped = encoded[:remaining].decode(
+                    if len(chunk) > remaining_bytes:
+                        encoded = chunk[:remaining_bytes].encode("utf-8")
+                        clipped = encoded[:remaining_bytes].decode(
                             "utf-8", errors="ignore"
                         )
                         if clipped:
                             yield clipped
                         break
                     encoded = chunk.encode("utf-8")
-                    if len(encoded) > remaining:
-                        clipped = encoded[:remaining].decode(
+                    if len(encoded) > remaining_bytes:
+                        clipped = encoded[:remaining_bytes].decode(
                             "utf-8", errors="ignore"
                         )
                         if clipped:
@@ -560,12 +635,12 @@ class HostedJobService:
                     "Hosted-job logs are unavailable"
                 ) from None
             finally:
-                close = getattr(source, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
+                stop.set()
+                request_next.set()
+                try:
+                    q.get_nowait()
+                except queue.Empty:
+                    pass
 
         return _iter_chunks()
 

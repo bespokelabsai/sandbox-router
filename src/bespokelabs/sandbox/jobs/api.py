@@ -65,28 +65,44 @@ _VALID_STATES = frozenset(s.value for s in JobState)
 _STREAM_END = object()
 
 
-def _encode_cursor(offset: int) -> str:
-    raw = json.dumps({"o": offset}, separators=(",", ":")).encode("ascii")
+def _encode_cursor(cursor: tuple[float, str]) -> str:
+    raw = json.dumps(
+        {"created_at": float(cursor[0]), "id": cursor[1]},
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
     return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
 
 
-def _decode_cursor(cursor: str) -> int:
+def _decode_cursor(cursor: str) -> tuple[float, str]:
     if not isinstance(cursor, str) or not re.fullmatch(
-        r"[A-Za-z0-9_-]{1,128}", cursor
+        r"[A-Za-z0-9_-]{1,256}", cursor
     ):
         raise HTTPException(422, "Invalid pagination cursor")
     try:
         padded = cursor + "=" * (-len(cursor) % 4)
-        payload = json.loads(base64.urlsafe_b64decode(padded))
+
+        def reject_constant(_: str):
+            raise ValueError("Non-finite JSON number")
+
+        payload = json.loads(
+            base64.urlsafe_b64decode(padded),
+            parse_constant=reject_constant,
+        )
         if (
             not isinstance(payload, dict)
-            or set(payload.keys()) != {"o"}
-            or type(payload["o"]) is not int
-            or not 0 <= payload["o"] < 2**31
-            or _encode_cursor(payload["o"]) != cursor
+            or set(payload.keys()) != {"created_at", "id"}
+            or isinstance(payload["created_at"], bool)
+            or not isinstance(payload["created_at"], (int, float))
+            or not math.isfinite(payload["created_at"])
+            or not isinstance(payload["id"], str)
+            or not re.fullmatch(r"[A-Za-z0-9_-]{1,255}", payload["id"])
         ):
             raise ValueError()
-        return payload["o"]
+        decoded = (float(payload["created_at"]), payload["id"])
+        if _encode_cursor(decoded) != cursor:
+            raise ValueError()
+        return decoded
     except Exception:
         raise HTTPException(422, "Invalid pagination cursor") from None
 
@@ -486,21 +502,21 @@ def install_job_routes(
             )
         limit = int(raw_limit)
         raw_cursor = request.query_params.get("cursor")
-        offset = _decode_cursor(raw_cursor) if raw_cursor is not None else 0
+        keyset = _decode_cursor(raw_cursor) if raw_cursor is not None else None
 
         def list_page():
-            items, next_offset = service.list(
+            items, next_keyset = service.list(
                 principal,
                 phase=phase,
                 state=state,
                 backend=backend,
                 limit=limit,
-                offset=offset,
+                cursor=keyset,
             )
             return {
                 "items": [job_response(principal, rec) for rec in items],
-                "next_cursor": _encode_cursor(next_offset)
-                if next_offset is not None
+                "next_cursor": _encode_cursor(next_keyset)
+                if next_keyset is not None
                 else None,
             }
 

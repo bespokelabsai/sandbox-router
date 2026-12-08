@@ -171,7 +171,7 @@ class RemoteJobList(_Response):
     """One cursor-paginated page of durable hosted jobs for this org."""
 
     items: tuple[RemoteJobStatus, ...] = Field(max_length=200)
-    next_cursor: str | None = Field(default=None, max_length=128)
+    next_cursor: str | None = Field(default=None, max_length=256)
 
 
 class _ResultResponse(_Response):
@@ -424,7 +424,7 @@ class RemoteJobClient:
             params["backend"] = backend
         if cursor is not None:
             if not isinstance(cursor, str) or not re.fullmatch(
-                r"[A-Za-z0-9_-]{1,128}", cursor
+                r"[A-Za-z0-9_-]{1,256}", cursor
             ):
                 raise ValueError("Invalid pagination cursor")
             params["cursor"] = cursor
@@ -639,6 +639,13 @@ class RemoteJobClient:
                         continue
                     if stripped.startswith(":"):
                         continue
+                    frame_bytes += len(raw_line)
+                    if frame_bytes > _MAX_SSE_FRAME_BYTES:
+                        raise RemoteJobError(
+                            "Hosted-job log stream frame limit exceeded",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
                     field, sep, value = stripped.partition(":")
                     if value.startswith(" "):
                         value = value[1:]
@@ -647,13 +654,6 @@ class RemoteJobClient:
                     if field == "event":
                         event_name = value
                     elif field == "data":
-                        frame_bytes += len(value.encode("utf-8"))
-                        if frame_bytes > _MAX_SSE_FRAME_BYTES:
-                            raise RemoteJobError(
-                                "Hosted-job log stream frame limit exceeded",
-                                code="invalid_response",
-                                op="stream_logs",
-                            )
                         data_lines.append(value)
             finally:
                 response.close()

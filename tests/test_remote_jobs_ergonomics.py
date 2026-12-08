@@ -118,23 +118,30 @@ def test_repository_and_service_list_pagination_filters_and_isolation(h):
 
     # Service list performs zero provider RPCs.
     reads_before = h.backend.reads
-    page1, next1 = h.service.list(h.principal, limit=2, offset=0)
+    page1, next1 = h.service.list(h.principal, limit=2)
     assert h.backend.reads == reads_before
     assert [r.id for r in page1] == [third.id, second.id]
-    assert next1 == 2
+    assert next1 == (200.0, second.id)
 
-    page2, next2 = h.service.list(h.principal, limit=2, offset=next1)
+    # Inserting a newer job between pages does not shift or duplicate page 2.
+    newest = h.submit(key="list-newest")
+    with sqlite3.connect(h.path) as conn:
+        conn.execute(
+            "UPDATE hosted_jobs SET created_at=400.0 WHERE id=?", (newest.id,)
+        )
+    reads_after_insert = h.backend.reads
+    page2, next2 = h.service.list(h.principal, limit=2, cursor=next1)
     assert [r.id for r in page2] == [first.id]
     assert next2 is None
-    assert h.backend.reads == reads_before
+    assert h.backend.reads == reads_after_insert
 
     # Filters
     term, term_next = h.service.list(h.principal, phase=JobPhase.TERMINAL)
     assert [r.id for r in term] == [second.id] and term_next is None
     running, _ = h.service.list(h.principal, state="running")
-    assert {r.id for r in running} == {first.id, third.id}
+    assert {r.id for r in running} == {first.id, third.id, newest.id}
     by_backend, _ = h.service.list(h.principal, backend="gcp_batch")
-    assert len(by_backend) == 3
+    assert len(by_backend) == 4
     none_backend, none_next = h.service.list(h.principal, backend="other")
     assert none_backend == [] and none_next is None
 
@@ -201,9 +208,17 @@ def test_http_list_cursor_pagination_filters_and_find_backcompat(http_h):
     assert p1.status_code == 200
     assert p1.headers["cache-control"] == "no-store"
     body1 = p1.json()
+    assert http_h.backend.reads == reads_before
     assert [item["id"] for item in body1["items"]] == [j3["id"], j2["id"]]
     assert isinstance(body1["next_cursor"], str) and body1["next_cursor"]
 
+    # Insert a newer job ahead of page 1 before fetching page 2: no duplicates.
+    j4 = http_h.post(key="http-list-4").json()
+    with http_h.store.connect() as conn:
+        conn.execute(
+            "UPDATE hosted_jobs SET created_at=40.0 WHERE id=?", (j4["id"],)
+        )
+    reads_after_insert = http_h.backend.reads
     p2 = http_h.client.get(
         f"/v1/jobs?limit=2&cursor={body1['next_cursor']}",
         headers=http_h.headers,
@@ -212,7 +227,7 @@ def test_http_list_cursor_pagination_filters_and_find_backcompat(http_h):
     body2 = p2.json()
     assert [item["id"] for item in body2["items"]] == [j1["id"]]
     assert body2["next_cursor"] is None
-    assert http_h.backend.reads == reads_before
+    assert http_h.backend.reads == reads_after_insert
 
     # Tenant isolation on HTTP list.
     other_list = http_h.client.get(
@@ -251,6 +266,15 @@ def test_remote_job_client_list_over_loopback(live_http):
     j3 = client.submit(
         JobSpec("true"), binding_id="batch", idempotency_key="cli-list-3"
     )
+    # Non-matching state (succeeded) and non-matching backend (other_backend).
+    j_done = client.submit(
+        JobSpec("true"), binding_id="batch", idempotency_key="cli-list-done"
+    )
+    j_other_backend = client.submit(
+        JobSpec("true"),
+        binding_id="batch",
+        idempotency_key="cli-list-other-backend",
+    )
     with harness.store.connect() as conn:
         conn.execute(
             "UPDATE hosted_jobs SET created_at=10.0 WHERE id=?", (j1.id,)
@@ -261,8 +285,18 @@ def test_remote_job_client_list_over_loopback(live_http):
         conn.execute(
             "UPDATE hosted_jobs SET created_at=30.0 WHERE id=?", (j3.id,)
         )
+        conn.execute(
+            "UPDATE hosted_jobs SET created_at=25.0, phase='terminal', "
+            "state='succeeded' WHERE id=?",
+            (j_done.id,),
+        )
+        conn.execute(
+            "UPDATE hosted_jobs SET created_at=35.0, backend='other_backend' "
+            "WHERE id=?",
+            (j_other_backend.id,),
+        )
 
-    page1 = client.list(limit=2, backend="gcp_batch")
+    page1 = client.list(limit=2, backend="gcp_batch", state=JobState.RUNNING)
     assert isinstance(page1, RemoteJobList)
     assert [item.id for item in page1.items] == [j3.id, j2.id]
     assert page1.next_cursor is not None
@@ -275,6 +309,12 @@ def test_remote_job_client_list_over_loopback(live_http):
     )
     assert [item.id for item in page2.items] == [j1.id]
     assert page2.next_cursor is None
+
+    # Confirm non-matching jobs are reachable under their own filters.
+    done_page = client.list(backend="gcp_batch", state=JobState.SUCCEEDED)
+    assert [item.id for item in done_page.items] == [j_done.id]
+    other_page = client.list(backend="other_backend")
+    assert [item.id for item in other_page.items] == [j_other_backend.id]
 
     with pytest.raises(ValueError):
         client.list(limit=0)
@@ -520,6 +560,64 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
         stored = h.repository.get(h.org, r2.id)
         assert stored.confidence is expected_conf
 
+    # Blocking follow=True stream exits promptly at max_duration_secs.
+    unblock = threading.Event()
+    try:
+
+        def blocking_stream(rec, *, tail=None, follow=False):
+            yield "before-block\n"
+            unblock.wait(5.0)
+            yield "after-block\n"
+
+        blocking_adapter = StreamingAdapter(base_adapter, [])
+        blocking_adapter.stream_logs = blocking_stream
+        blocking_svc = HostedJobService(
+            h.repository,
+            (
+                ConfiguredJobBinding(
+                    h.binding, (h.org,), lambda: blocking_adapter
+                ),
+            ),
+        )
+        blocking_out = list(
+            blocking_svc.stream_logs(
+                h.principal, record.id, follow=True, max_duration_secs=0.15
+            )
+        )
+        assert blocking_out == ["before-block\n"]
+    finally:
+        unblock.set()
+
+    # Fallback chunking bounds multibyte emoji by JSON-encoded SSE size.
+    emoji_text = "\U0001f600" * 16384
+
+    class EmojiLogsAdapter:
+
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def logs(self, rec, tail):
+            return emoji_text
+
+    emoji_svc = HostedJobService(
+        h.repository,
+        (
+            ConfiguredJobBinding(
+                h.binding, (h.org,), lambda: EmojiLogsAdapter(base_adapter)
+            ),
+        ),
+    )
+    emoji_chunks = list(emoji_svc.stream_logs(h.principal, record.id))
+    assert "".join(emoji_chunks) == emoji_text
+    assert len(emoji_chunks) > 1
+    assert all(
+        len(json.dumps({"chunk": c}).encode("utf-8")) <= 16 * 1024
+        for c in emoji_chunks
+    )
+
 
 def test_http_and_client_stream_logs_sse_and_errors(live_http):
     harness, client, origin = live_http
@@ -565,6 +663,14 @@ def test_http_and_client_stream_logs_sse_and_errors(live_http):
                 self.send_header("Location", "/v1/jobs/j/logs/stream")
                 self.end_headers()
                 return
+            if self.path.startswith("/empty-flood"):
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                # Many empty `data:` lines must still trip the frame byte limit.
+                self.wfile.write(b"data:\n" * 50000)
+                self.wfile.write(b"\n")
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.end_headers()
@@ -599,6 +705,16 @@ def test_http_and_client_stream_logs_sse_and_errors(live_http):
         with pytest.raises(RemoteJobError) as caught:
             redir_client.stream_logs("hjob_test")
         assert caught.value.status_code == 302
+
+        # Empty data: line flood trips the frame limit.
+        flood_client = RemoteJobClient(
+            f"http://127.0.0.1:{port}/empty-flood",
+            "synthetic-api-key",
+            trust_env=False,
+        )
+        with pytest.raises(RemoteJobError) as caught:
+            list(flood_client.stream_logs("hjob_test"))
+        assert caught.value.code == "invalid_response"
     finally:
         srv.shutdown()
         srv.server_close()

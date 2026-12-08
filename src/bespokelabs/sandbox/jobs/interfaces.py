@@ -61,9 +61,9 @@ class JobRepository(Protocol):
         state: str | None = None,
         backend: str | None = None,
         limit: int = 50,
-        offset: int = 0,
-    ) -> tuple[list[HostedJob], int | None]:
-        """Return a page of durable jobs for ``organization_id``, newest first."""
+        cursor: tuple[float, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[float, str] | None]:
+        """Return a keyset-paginated page of durable jobs, newest first."""
         ...
 
     def reserve(

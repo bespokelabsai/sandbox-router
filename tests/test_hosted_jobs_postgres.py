@@ -753,19 +753,25 @@ def test_postgres_list_ordering_filters_pagination_and_tenant_isolation(pg):
         connection.execute(
             "UPDATE hosted_jobs SET created_at=300.0 WHERE id=%s", (third.id,)
         )
-    page1, next1 = pg.repository.list(pg.org, limit=2, offset=0)
+    page1, next1 = pg.repository.list(pg.org, limit=2)
     assert [r.id for r in page1] == [third.id, second.id]
-    assert next1 == 2
-    page2, next2 = pg.repository.list(pg.org, limit=2, offset=next1)
+    assert next1 == (200.0, second.id)
+    # Inserting a newer job between pages must not duplicate page 1 items.
+    newest = pg.submit(key="list-newest")
+    with pg.connect() as connection:
+        connection.execute(
+            "UPDATE hosted_jobs SET created_at=400.0 WHERE id=%s", (newest.id,)
+        )
+    page2, next2 = pg.repository.list(pg.org, limit=2, cursor=next1)
     assert [r.id for r in page2] == [first.id]
     assert next2 is None
     # Filters: phase, state, backend.
     term_items, term_next = pg.repository.list(pg.org, phase=JobPhase.TERMINAL)
     assert [r.id for r in term_items] == [second.id] and term_next is None
     run_items, _ = pg.repository.list(pg.org, state="running")
-    assert {r.id for r in run_items} == {first.id, third.id}
+    assert {r.id for r in run_items} == {first.id, third.id, newest.id}
     backend_items, _ = pg.repository.list(pg.org, backend=pg.binding.backend)
-    assert len(backend_items) == 3
+    assert len(backend_items) == 4
     empty_items, empty_next = pg.repository.list(pg.org, backend="nonexistent")
     assert empty_items == [] and empty_next is None
     # Tenant isolation: other org only sees its own job.

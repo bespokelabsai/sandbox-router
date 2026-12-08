@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 import sqlite3
 import time
@@ -78,7 +79,7 @@ _SWEEP_INDEX = (
 )
 _LIST_INDEX = (
     "CREATE INDEX IF NOT EXISTS hosted_jobs_org_created "
-    "ON hosted_jobs(organization_id, created_at DESC, id)"
+    "ON hosted_jobs(organization_id, created_at DESC, id DESC)"
 )
 # One due job, oldest check first. Parameters: now, stale_before, now.
 STALE_JOB = (
@@ -116,8 +117,8 @@ def validate_list_args(
     state: str | None,
     backend: str | None,
     limit: int,
-    offset: int,
-) -> tuple[str | None, str | None, str | None, int, int]:
+    cursor: tuple[float, str] | None,
+) -> tuple[str | None, str | None, str | None, int, tuple[float, str] | None]:
     """Validate pagination and filter arguments shared by SQLite and Postgres."""
     if phase is not None and not isinstance(phase, JobPhase):
         raise ValueError("Invalid hosted-job phase")
@@ -137,14 +138,25 @@ def validate_list_args(
         raise ValueError(
             f"List limit must be an integer between 1 and {MAX_LIST_LIMIT}"
         )
-    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
-        raise ValueError("List offset must be a nonnegative integer")
+    normalized_cursor: tuple[float, str] | None = None
+    if cursor is not None:
+        if (
+            not isinstance(cursor, tuple)
+            or len(cursor) != 2
+            or isinstance(cursor[0], bool)
+            or not isinstance(cursor[0], (int, float))
+            or not math.isfinite(cursor[0])
+            or not isinstance(cursor[1], str)
+            or not 1 <= len(cursor[1]) <= 255
+        ):
+            raise ValueError("Invalid hosted-job cursor")
+        normalized_cursor = (float(cursor[0]), cursor[1])
     return (
         phase.value if phase is not None else None,
         state,
         backend,
         limit,
-        offset,
+        normalized_cursor,
     )
 
 
@@ -448,14 +460,14 @@ class HostedJobRepository(HostedJobRepositoryBase):
         state: str | None = None,
         backend: str | None = None,
         limit: int = DEFAULT_LIST_LIMIT,
-        offset: int = 0,
-    ) -> tuple[list[HostedJob], int | None]:
-        phase_val, state_val, backend_val, limit, offset = validate_list_args(
+        cursor: tuple[float, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[float, str] | None]:
+        phase_val, state_val, backend_val, limit, keyset = validate_list_args(
             phase=phase,
             state=state,
             backend=backend,
             limit=limit,
-            offset=offset,
+            cursor=cursor,
         )
         clauses = ["organization_id=?"]
         params: list[object] = [organization_id]
@@ -468,17 +480,25 @@ class HostedJobRepository(HostedJobRepositoryBase):
         if backend_val is not None:
             clauses.append("backend=?")
             params.append(backend_val)
+        if keyset is not None:
+            clauses.append("(created_at < ? OR (created_at = ? AND id < ?))")
+            params.extend((keyset[0], keyset[0], keyset[1]))
         where = " AND ".join(clauses)
-        params.extend((limit + 1, offset))
+        params.append(limit + 1)
         with self._transaction(write=False) as connection:
             rows = connection.execute(
                 f"SELECT * FROM hosted_jobs WHERE {where} "
-                "ORDER BY created_at DESC, id ASC LIMIT ? OFFSET ?",
+                "ORDER BY created_at DESC, id DESC LIMIT ?",
                 params,
             ).fetchall()
         has_more = len(rows) > limit
         items = [self._decode(row) for row in rows[:limit]]
-        return items, (offset + limit if has_more else None)
+        next_cursor = (
+            (float(items[-1].created_at or 0.0), items[-1].id)
+            if has_more and items
+            else None
+        )
+        return items, next_cursor
 
     def reserve(
         self,
