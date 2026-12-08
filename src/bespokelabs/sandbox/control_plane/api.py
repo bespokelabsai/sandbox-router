@@ -175,6 +175,13 @@ class AlertConfigurationUpdate(BaseModel):
     provider_degradation_enabled: bool = True
     long_running_secs: int | None = Field(default=None, ge=1)
     failed_cleanup_enabled: bool = True
+    unexpected_exit_enabled: bool = True
+    stale_observation_secs: int | None = Field(default=None, ge=1)
+
+
+class WebhookCreateRequest(BaseModel):
+    url: str = Field(min_length=1, max_length=2048)
+    event_types: list[str] | None = None
 
 
 class RetentionPolicyUpdate(BaseModel):
@@ -722,6 +729,54 @@ def create_app(
             principal, offset=decode_cursor(cursor), limit=limit
         )
         return {"items": items, "next_cursor": encode_cursor(next_offset or 0)}
+
+    @app.get("/v1/lifecycle/overview")
+    def lifecycle_overview(
+        authorization: Annotated[str | None, Header()] = None,
+        issue_type: str | None = None,
+        backend: str | None = None,
+        stale_secs: Annotated[int | None, Query(ge=1)] = None,
+        cursor: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:read")
+        items, next_offset = control_plane.lifecycle_overview(
+            principal,
+            issue_type=issue_type,
+            backend=backend,
+            stale_secs=stale_secs,
+            offset=decode_cursor(cursor),
+            limit=limit,
+        )
+        return {"items": items, "next_cursor": encode_cursor(next_offset or 0)}
+
+    @app.post("/v1/webhooks")
+    def create_webhook(
+        body: WebhookCreateRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "alerts:write")
+        return control_plane.create_webhook(
+            principal,
+            url=body.url,
+            event_types=body.event_types,
+        )
+
+    @app.get("/v1/webhooks")
+    def list_webhooks(
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "alerts:read")
+        return {"items": control_plane.list_webhooks(principal)}
+
+    @app.delete("/v1/webhooks/{webhook_id}")
+    def delete_webhook(
+        webhook_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "alerts:write")
+        control_plane.delete_webhook(principal, webhook_id)
+        return {"deleted": True, "id": webhook_id}
 
     @app.get("/v1/audit")
     def list_audit(

@@ -538,6 +538,8 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         provider_degradation_enabled: bool,
         long_running_secs: int | None,
         failed_cleanup_enabled: bool,
+        unexpected_exit_enabled: bool = True,
+        stale_observation_secs: int | None = None,
         timestamp: str | None = None,
     ) -> AlertConfiguration:
         ...
@@ -567,6 +569,85 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
     def long_running_sandboxes(
         self, organization_id: str, *, started_before: str
     ) -> list[str]:
+        ...
+
+    def stale_observation_sandboxes(
+        self, organization_id: str, *, observed_before: str
+    ) -> list[SandboxRecord]:
+        ...
+
+    def list_lifecycle_issues(
+        self,
+        organization_id: str,
+        *,
+        issue_type: str | None = None,
+        backend: str | None = None,
+        stale_before: str | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[dict], int | None]:
+        ...
+
+    def create_webhook_subscription(
+        self,
+        organization_id: str,
+        *,
+        url: str,
+        signing_secret: str,
+        event_types: Iterable[str],
+        actor_api_key_id: str | None = None,
+        created_at: str | None = None,
+    ) -> dict:
+        ...
+
+    def list_webhook_subscriptions(self, organization_id: str) -> list[dict]:
+        ...
+
+    def delete_webhook_subscription(
+        self,
+        organization_id: str,
+        webhook_id: str,
+        *,
+        deleted_at: str | None = None,
+    ) -> bool:
+        ...
+
+    def enqueue_webhook_events(
+        self,
+        organization_id: str,
+        *,
+        event_id: str,
+        event_type: str,
+        payload_json: str,
+        created_at: str,
+    ) -> int:
+        ...
+
+    def list_due_webhook_deliveries(
+        self, *, now: str, limit: int = 50
+    ) -> list[dict]:
+        ...
+
+    def update_webhook_delivery(
+        self,
+        delivery_id: str,
+        *,
+        status: str,
+        attempt_count: int,
+        next_attempt_at: str,
+        last_status_code: int | None = None,
+        last_error: str | None = None,
+        updated_at: str,
+    ) -> None:
+        ...
+
+    def list_webhook_deliveries(
+        self,
+        organization_id: str,
+        *,
+        subscription_id: str | None = None,
+        limit: int = 50,
+    ) -> list[dict]:
         ...
 
     def get_retention_policy(self, organization_id: str) -> RetentionPolicy:

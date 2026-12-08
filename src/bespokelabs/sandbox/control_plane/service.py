@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import posixpath
+import secrets
 import threading
 import time
 import uuid
@@ -20,6 +21,7 @@ from weakref import WeakValueDictionary
 
 from bespokelabs.sandbox import pricing
 from bespokelabs.sandbox.backends import BACKENDS
+from bespokelabs.sandbox.common.coordination import Lease, LeaseCoordinator
 from bespokelabs.sandbox.control_plane.agent_usage import (
     add_agent_usage,
     agent_usage_record,
@@ -90,6 +92,14 @@ from bespokelabs.sandbox.control_plane.router import (
     is_retryable_placement_error,
 )
 from bespokelabs.sandbox.control_plane.security import redact_payload
+from bespokelabs.sandbox.control_plane.webhooks import (
+    WEBHOOK_EVENT_TYPES,
+    WebhookSender,
+    build_webhook_headers,
+    build_webhook_payload,
+    send_webhook_request,
+    validate_webhook_url,
+)
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
@@ -227,6 +237,12 @@ class ControlPlane:
         destroy_on_close: bool = True,
         orphan_reap_limits: ReapLimits | None = None,
         provenance_key: str | bytes | None = None,
+        lease_coordinator: LeaseCoordinator | None = None,
+        lease_owner_id: str | None = None,
+        lease_ttl_secs: float = 60.0,
+        reconciliation_batch_limit: int = 100,
+        reconciliation_backoff_base_secs: float = 5.0,
+        reconciliation_backoff_max_secs: float = 300.0,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
@@ -325,6 +341,30 @@ class ControlPlane:
         self._supervisor_stop = threading.Event()
         self._supervisor_thread: threading.Thread | None = None
         self._supervisor_owner = f"supervisor-{uuid.uuid4().hex}"
+        if lease_ttl_secs <= 0:
+            raise ValueError("lease_ttl_secs must be positive")
+        if reconciliation_batch_limit < 1:
+            raise ValueError("reconciliation_batch_limit must be positive")
+        if reconciliation_backoff_base_secs <= 0:
+            raise ValueError(
+                "reconciliation_backoff_base_secs must be positive"
+            )
+        if reconciliation_backoff_max_secs < reconciliation_backoff_base_secs:
+            raise ValueError("reconciliation_backoff_max_secs must be >= base")
+        self._lease_coordinator = lease_coordinator
+        self._lease_owner_id = lease_owner_id or self._supervisor_owner
+        self._lease_ttl_secs = float(lease_ttl_secs)
+        self._active_watchdog_lease: Lease | None = None
+        self._lease_lock = threading.Lock()
+        self._reconciliation_batch_limit = int(reconciliation_batch_limit)
+        self._reconciliation_backoff_base_secs = float(
+            reconciliation_backoff_base_secs
+        )
+        self._reconciliation_backoff_max_secs = float(
+            reconciliation_backoff_max_secs
+        )
+        self._reconciliation_backoff_lock = threading.Lock()
+        self._reconciliation_backoff: dict[str, tuple[int, datetime]] = {}
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._lock = threading.RLock()
         if (
@@ -2026,6 +2066,8 @@ class ControlPlane:
         provider_degradation_enabled: bool,
         long_running_secs: int | None,
         failed_cleanup_enabled: bool,
+        unexpected_exit_enabled: bool = True,
+        stale_observation_secs: int | None = None,
     ) -> AlertConfiguration:
         self.require(principal, "alerts:write")
         if budget_threshold_percent is not None and not (
@@ -2038,6 +2080,8 @@ class ControlPlane:
             raise ValueError("repeated failure window must be positive")
         if long_running_secs is not None and long_running_secs < 1:
             raise ValueError("long-running threshold must be positive")
+        if stale_observation_secs is not None and stale_observation_secs < 1:
+            raise ValueError("stale observation threshold must be positive")
         return self.store.set_alert_configuration(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
@@ -2047,7 +2091,224 @@ class ControlPlane:
             provider_degradation_enabled=provider_degradation_enabled,
             long_running_secs=long_running_secs,
             failed_cleanup_enabled=failed_cleanup_enabled,
+            unexpected_exit_enabled=unexpected_exit_enabled,
+            stale_observation_secs=stale_observation_secs,
             timestamp=self._now().isoformat(),
+        )
+
+    def lifecycle_overview(
+        self,
+        principal: Principal,
+        *,
+        issue_type: str | None = None,
+        backend: str | None = None,
+        stale_secs: int | None = None,
+        offset: int = 0,
+        limit: int = 50,
+    ) -> tuple[list[dict], int | None]:
+        """Return tenant-scoped sandboxes exhibiting lifecycle anomalies."""
+        self.require(principal, "sandboxes:read")
+        if stale_secs is not None and stale_secs < 1:
+            raise ValueError("stale_secs must be positive")
+        effective_stale_secs = stale_secs
+        if effective_stale_secs is None:
+            effective_stale_secs = self.store.get_alert_configuration(
+                principal.organization_id
+            ).stale_observation_secs
+        stale_before = (
+            (self._now() - timedelta(seconds=effective_stale_secs)).isoformat()
+            if effective_stale_secs is not None
+            else None
+        )
+        return self.store.list_lifecycle_issues(
+            principal.organization_id,
+            issue_type=issue_type,
+            backend=backend,
+            stale_before=stale_before,
+            offset=offset,
+            limit=limit,
+        )
+
+    def create_webhook(
+        self,
+        principal: Principal,
+        *,
+        url: str,
+        event_types: Iterable[str] | None = None,
+        signing_secret: str | None = None,
+        allow_insecure_local: bool = False,
+    ) -> dict:
+        """Register a tenant-scoped SSRF-validated webhook subscription."""
+        self.require(principal, "alerts:write")
+        validated_url = validate_webhook_url(
+            url, allow_insecure_local=allow_insecure_local
+        )
+        if event_types is None:
+            selected_events = sorted(WEBHOOK_EVENT_TYPES)
+        else:
+            selected_events = sorted(
+                {str(item).strip() for item in event_types}
+            )
+            if not selected_events or not set(selected_events).issubset(
+                WEBHOOK_EVENT_TYPES
+            ):
+                raise ValueError(
+                    "event_types must be a non-empty subset of "
+                    f"{sorted(WEBHOOK_EVENT_TYPES)}"
+                )
+        secret = (
+            signing_secret
+            if signing_secret is not None
+            else secrets.token_hex(32)
+        )
+        if not isinstance(secret, str) or not secret.strip():
+            raise ValueError("signing_secret must be a non-empty string")
+        return self.store.create_webhook_subscription(
+            principal.organization_id,
+            url=validated_url,
+            signing_secret=secret,
+            event_types=selected_events,
+            actor_api_key_id=principal.api_key_id,
+            created_at=self._now().isoformat(),
+        )
+
+    def list_webhooks(self, principal: Principal) -> list[dict]:
+        """List active webhook subscriptions for the caller's organization."""
+        self.require(principal, "alerts:read")
+        return self.store.list_webhook_subscriptions(principal.organization_id)
+
+    def delete_webhook(self, principal: Principal, webhook_id: str) -> None:
+        """Delete a tenant-owned webhook subscription."""
+        self.require(principal, "alerts:write")
+        deleted = self.store.delete_webhook_subscription(
+            principal.organization_id,
+            webhook_id,
+            deleted_at=self._now().isoformat(),
+        )
+        if not deleted:
+            raise NotFoundError(f"webhook not found: {webhook_id}")
+
+    def dispatch_pending_webhooks(
+        self,
+        *,
+        limit: int = 50,
+        sender: WebhookSender | None = None,
+        max_attempts: int = 5,
+        base_backoff_secs: float = 5.0,
+        max_backoff_secs: float = 300.0,
+        allow_insecure_local: bool = False,
+    ) -> dict[str, int]:
+        """Deliver due webhook events with bounded retries and dead-lettering."""
+        if limit < 1:
+            raise ValueError("limit must be positive")
+        if max_attempts < 1:
+            raise ValueError("max_attempts must be positive")
+        now = self._now().astimezone(timezone.utc)
+        now_iso = now.isoformat()
+        due = self.store.list_due_webhook_deliveries(now=now_iso, limit=limit)
+        deliver = sender or (
+            lambda u, b, h: send_webhook_request(
+                u, b, h, allow_insecure_local=allow_insecure_local
+            )
+        )
+        summary = {
+            "attempted": 0,
+            "delivered": 0,
+            "retried": 0,
+            "dead_lettered": 0,
+        }
+        for item in due:
+            summary["attempted"] += 1
+            attempts = int(item["attempt_count"]) + 1
+            payload_bytes = item["payload_json"].encode("utf-8")
+            headers = build_webhook_headers(
+                secret=item["signing_secret"],
+                payload_bytes=payload_bytes,
+                event_id=item["event_id"],
+                delivery_id=item["delivery_id"],
+            )
+            status_code: int | None = None
+            error_text: str | None = None
+            try:
+                validate_webhook_url(
+                    item["url"], allow_insecure_local=allow_insecure_local
+                )
+                status_code, error_text = deliver(
+                    item["url"], payload_bytes, headers
+                )
+            except Exception as exc:
+                error_text = str(exc)[:500]
+            if status_code is not None and 200 <= status_code < 300:
+                self.store.update_webhook_delivery(
+                    item["delivery_id"],
+                    status="delivered",
+                    attempt_count=attempts,
+                    next_attempt_at=now_iso,
+                    last_status_code=status_code,
+                    last_error=None,
+                    updated_at=now_iso,
+                )
+                summary["delivered"] += 1
+                continue
+            safe_error = (
+                str(redact_payload(error_text))[:500]
+                if error_text is not None
+                else f"HTTP {status_code}"
+            )
+            if attempts >= max_attempts:
+                self.store.update_webhook_delivery(
+                    item["delivery_id"],
+                    status="dead_letter",
+                    attempt_count=attempts,
+                    next_attempt_at=now_iso,
+                    last_status_code=status_code,
+                    last_error=safe_error,
+                    updated_at=now_iso,
+                )
+                summary["dead_lettered"] += 1
+            else:
+                delay = min(
+                    max_backoff_secs, base_backoff_secs * (2 ** (attempts - 1))
+                )
+                next_at = (now + timedelta(seconds=delay)).isoformat()
+                self.store.update_webhook_delivery(
+                    item["delivery_id"],
+                    status="pending",
+                    attempt_count=attempts,
+                    next_attempt_at=next_at,
+                    last_status_code=status_code,
+                    last_error=safe_error,
+                    updated_at=now_iso,
+                )
+                summary["retried"] += 1
+        return summary
+
+    def _enqueue_lifecycle_webhook(
+        self,
+        organization_id: str,
+        *,
+        event_id: str,
+        event_type: str,
+        sandbox_id: str | None,
+        backend: str | None,
+        occurred_at: str,
+        details: dict[str, Any] | None = None,
+    ) -> int:
+        _, payload_bytes = build_webhook_payload(
+            event_id=event_id,
+            event_type=event_type,
+            organization_id=organization_id,
+            sandbox_id=sandbox_id,
+            backend=backend,
+            occurred_at=occurred_at,
+            details=details,
+        )
+        return self.store.enqueue_webhook_events(
+            organization_id,
+            event_id=event_id,
+            event_type=event_type,
+            payload_json=payload_bytes.decode("utf-8"),
+            created_at=occurred_at,
         )
 
     def alert_history(
@@ -2371,8 +2632,22 @@ class ControlPlane:
                 rejected += 1
             elif status == "missing":
                 missing += 1
+                self._maybe_report_unexpected_exit(
+                    organization_id=principal.organization_id,
+                    backend=backend,
+                    before=record,
+                    observation=observation,
+                    reported_at=observed_at,
+                )
             elif status != "unknown":
                 updated += 1
+                self._maybe_report_unexpected_exit(
+                    organization_id=principal.organization_id,
+                    backend=backend,
+                    before=record,
+                    observation=observation,
+                    reported_at=observed_at,
+                )
         # Classify unknown provider resources when provenance or incomplete labels apply.
         unknown_resource_ids = sorted(set(by_resource) - known_resource_ids)
         quarantined = 0
@@ -2787,9 +3062,339 @@ class ControlPlane:
         if thread and thread is not threading.current_thread():
             thread.join(timeout=max(1, self._supervision_interval_secs + 1))
         self._supervisor_thread = None
+        self._release_watchdog_lease()
+
+    def _acquire_watchdog_lease(self) -> Lease | None:
+        if self._lease_coordinator is None:
+            return None
+        lease = self._lease_coordinator.try_acquire(
+            "control_plane:watchdog",
+            self._lease_owner_id,
+            ttl_secs=self._lease_ttl_secs,
+        )
+        with self._lease_lock:
+            self._active_watchdog_lease = lease
+        return lease
+
+    def _renew_watchdog_lease(self, lease: Lease | None) -> Lease | None:
+        if self._lease_coordinator is None or lease is None:
+            return lease
+        renewed = self._lease_coordinator.renew(
+            "control_plane:watchdog",
+            self._lease_owner_id,
+            fencing_token=lease.fencing_token,
+            ttl_secs=self._lease_ttl_secs,
+        )
+        with self._lease_lock:
+            self._active_watchdog_lease = renewed
+        return renewed
+
+    def _release_watchdog_lease(self) -> None:
+        with self._lease_lock:
+            lease = self._active_watchdog_lease
+            self._active_watchdog_lease = None
+        if lease is not None and self._lease_coordinator is not None:
+            try:
+                self._lease_coordinator.release(
+                    "control_plane:watchdog",
+                    self._lease_owner_id,
+                    fencing_token=lease.fencing_token,
+                )
+            except Exception:
+                logger.exception("Failed to release watchdog lease on shutdown")
+
+    def _maybe_report_unexpected_exit(
+        self,
+        *,
+        organization_id: str,
+        backend: str,
+        before: SandboxRecord,
+        observation: ProviderObservation,
+        reported_at: str,
+    ) -> bool:
+        """Emit durable crash evidence only for confirmed unexpected exits."""
+        if observation.status not in {"failed", "terminated", "missing"}:
+            return False
+        if (
+            before.status not in {"creating", "running", "stopping"}
+            or before.desired_state != "running"
+            or before.terminated_by_api_key_id is not None
+            or before.termination_reason is not None
+        ):
+            return False
+        after = self.store.get_sandbox_internal(before.id)
+        if (
+            after.terminated_by_api_key_id is not None
+            or after.termination_reason is not None
+            or after.desired_state != "running"
+        ):
+            return False
+        if (
+            after.status not in {"failed", "terminated"}
+            and not after.provider_missing
+        ):
+            return False
+        last_error = after.error
+        if last_error is None and isinstance(after.latest_error, dict):
+            last_error = after.latest_error.get(
+                "message"
+            ) or after.latest_error.get("error")
+        evidence = redact_payload(
+            {
+                "backend": backend,
+                "provider_resource_id": before.provider_resource_id,
+                "observed_status": observation.status,
+                "observed_at": observation.observed_at,
+                "last_error": (
+                    str(last_error) if last_error is not None else None
+                ),
+            }
+        )
+        dedupe_key = f"unexpected_exit:{before.id}:{observation.observed_at}"
+        configuration = self.store.get_alert_configuration(organization_id)
+        if not configuration.unexpected_exit_enabled:
+            return False
+        message = (
+            f"Sandbox {before.id} exited unexpectedly on {backend} "
+            f"(resource={evidence['provider_resource_id']}, "
+            f"status={evidence['observed_status']}, "
+            f"observed_at={evidence['observed_at']})"
+        )
+        if evidence.get("last_error"):
+            message = f"{message}: {evidence['last_error']}"
+        inserted = self.store.record_alert(
+            organization_id,
+            alert_type="unexpected_exit",
+            severity="critical",
+            message=message[:1000],
+            resource_type="sandbox",
+            resource_id=before.id,
+            dedupe_key=dedupe_key,
+            created_at=reported_at,
+        )
+        if inserted:
+            self._enqueue_lifecycle_webhook(
+                organization_id,
+                event_id=dedupe_key,
+                event_type="unexpected_exit",
+                sandbox_id=before.id,
+                backend=backend,
+                occurred_at=observation.observed_at,
+                details=evidence,
+            )
+        return inserted
+
+    def _reconcile_backend_in_watchdog(
+        self,
+        backend: str,
+        reconciler: ProviderReconciler,
+        *,
+        now_utc: datetime,
+    ) -> dict[str, int]:
+        """Run one bounded reconciliation pass for a single provider backend."""
+        stats = {
+            "reconciled": 0,
+            "reconciled_missing": 0,
+            "unexpected_exits": 0,
+            "reconciliation_errors": 0,
+            "reconciliation_skipped_backoff": 0,
+        }
+        with self._reconciliation_backoff_lock:
+            backoff_entry = self._reconciliation_backoff.get(backend)
+            if backoff_entry is not None and now_utc < backoff_entry[1]:
+                stats["reconciliation_skipped_backoff"] = 1
+                return stats
+        observed_at = now_utc.isoformat()
+        remaining = self._reconciliation_batch_limit
+        backend_failed = False
+        backend_succeeded = False
+        for organization_id in self.store.list_organization_ids():
+            if remaining <= 0:
+                break
+            candidates = [
+                record
+                for record in self.store.list_sandboxes(organization_id)
+                if record.backend == backend
+                and record.provider_resource_id
+                and (
+                    record.status in {"creating", "running", "stopping"}
+                    or self.store.resource_is_held(record.id)
+                )
+            ]
+            if not candidates:
+                continue
+            candidates.sort(
+                key=lambda r: (
+                    r.last_provider_observed_at or "",
+                    r.created_at,
+                    r.id,
+                )
+            )
+            batch = candidates[:remaining]
+            try:
+                listed = list(reconciler.list_resources(organization_id))
+            except Exception:
+                logger.exception(
+                    "Background reconciliation failed to list resources "
+                    "(backend=%s, organization_id=%s)",
+                    backend,
+                    organization_id,
+                )
+                backend_failed = True
+                stats["reconciliation_errors"] += 1
+                break
+            backend_succeeded = True
+            observations = []
+            invalid_resources: set[str] = set()
+            for item in listed:
+                normalized = normalize_observation(item, now=now_utc)
+                if normalized is None:
+                    if (
+                        isinstance(item, ProviderObservation)
+                        and isinstance(item.provider_resource_id, str)
+                        and item.organization_id in (None, organization_id)
+                        and item.backend in (None, backend)
+                    ):
+                        invalid_resources.add(item.provider_resource_id)
+                elif normalized.matches(organization_id, backend):
+                    observations.append(normalized)
+            grouped: dict[str, list[ProviderObservation]] = {}
+            for observation in observations:
+                grouped.setdefault(observation.provider_resource_id, []).append(
+                    observation
+                )
+            by_resource: dict[str, ProviderObservation] = {}
+            for resource_id, group in grouped.items():
+                if resource_id in invalid_resources:
+                    continue
+                latest = max(item.observed_at for item in group)
+                same_time = [
+                    item for item in group if item.observed_at == latest
+                ]
+                evidence = {
+                    (item.status, item.provider_cost_usd, item.currency)
+                    for item in same_time
+                }
+                if len(evidence) != 1:
+                    by_resource[resource_id] = ProviderObservation(
+                        f"conflict:{resource_id}:{latest}",
+                        resource_id,
+                        "unknown",
+                        latest,
+                    )
+                else:
+                    by_resource[resource_id] = min(
+                        same_time, key=lambda item: item.observation_id
+                    )
+            for resource_id in invalid_resources:
+                by_resource[resource_id] = ProviderObservation(
+                    f"invalid:{resource_id}:{observed_at}",
+                    resource_id,
+                    "unknown",
+                    observed_at,
+                )
+            for record in batch:
+                remaining -= 1
+                observation = by_resource.get(record.provider_resource_id)
+                if (
+                    observation is None
+                    or observation.status == "missing"
+                    or (
+                        observation.status == "unknown"
+                        and callable(getattr(reconciler, "get_resource", None))
+                    )
+                ):
+                    result = lookup_resource(
+                        reconciler,
+                        organization_id=organization_id,
+                        backend=backend,
+                        provider_resource_id=record.provider_resource_id,
+                        observed_at=observed_at,
+                    )
+                    observation = normalize_observation(result, now=now_utc)
+                    if observation is None or (
+                        observation.provider_resource_id
+                        != record.provider_resource_id
+                        or not observation.matches(organization_id, backend)
+                    ):
+                        observation = None
+                if observation is None:
+                    observation = ProviderObservation(
+                        f"unknown:{record.id}:{observed_at}",
+                        record.provider_resource_id,
+                        "unknown",
+                        observed_at,
+                    )
+                applied = self.store.reconcile_provider_observation(
+                    organization_id,
+                    record.id,
+                    backend=backend,
+                    observation=observation,
+                    customer_markup=self._customer_markup,
+                    now=now_utc,
+                )
+                if not applied:
+                    continue
+                if observation.status == "missing":
+                    stats["reconciled_missing"] += 1
+                elif observation.status != "unknown":
+                    stats["reconciled"] += 1
+                if self._maybe_report_unexpected_exit(
+                    organization_id=organization_id,
+                    backend=backend,
+                    before=record,
+                    observation=observation,
+                    reported_at=observed_at,
+                ):
+                    stats["unexpected_exits"] += 1
+            self._accrue_organization(organization_id, timestamp=observed_at)
+        with self._reconciliation_backoff_lock:
+            if backend_failed:
+                prev_failures = (
+                    self._reconciliation_backoff[backend][0]
+                    if backend in self._reconciliation_backoff
+                    else 0
+                )
+                failures = prev_failures + 1
+                delay = min(
+                    self._reconciliation_backoff_max_secs,
+                    self._reconciliation_backoff_base_secs
+                    * (2 ** (failures - 1)),
+                )
+                self._reconciliation_backoff[backend] = (
+                    failures,
+                    now_utc + timedelta(seconds=delay),
+                )
+            elif backend_succeeded:
+                self._reconciliation_backoff.pop(backend, None)
+        return stats
 
     def run_watchdog_once(self) -> dict[str, int]:
         """Clean expired, idle, and orphaned provider resources idempotently."""
+        result = {
+            "expired_claimed": 0,
+            "expired_terminated": 0,
+            "expired_failed": 0,
+            "idle_claimed": 0,
+            "idle_terminated": 0,
+            "idle_failed": 0,
+            "reconciled": 0,
+            "reconciled_missing": 0,
+            "unexpected_exits": 0,
+            "reconciliation_errors": 0,
+            "reconciliation_skipped_backoff": 0,
+            "orphans_deleted": 0,
+            "orphan_failures": 0,
+            "orphans_quarantined": 0,
+            "skipped_not_leader": 0,
+            "lease_lost": 0,
+        }
+        lease: Lease | None = None
+        if self._lease_coordinator is not None:
+            lease = self._acquire_watchdog_lease()
+            if lease is None:
+                result["skipped_not_leader"] = 1
+                return result
         when = self._now()
         timestamp = when.isoformat()
         stale_before = (
@@ -2816,17 +3421,8 @@ class ControlPlane:
                     *self._active_operations,
                 ),
             )
-        result = {
-            "expired_claimed": len(expired),
-            "expired_terminated": 0,
-            "expired_failed": 0,
-            "idle_claimed": len(idle),
-            "idle_terminated": 0,
-            "idle_failed": 0,
-            "orphans_deleted": 0,
-            "orphan_failures": 0,
-            "orphans_quarantined": 0,
-        }
+        result["expired_claimed"] = len(expired)
+        result["idle_claimed"] = len(idle)
         for record in expired:
             if self._supervised_destroy(
                 record, timestamp, reason="ttl_expired"
@@ -2842,8 +3438,32 @@ class ControlPlane:
             else:
                 result["idle_failed"] += 1
 
-        remaining_deletes = self._orphan_reap_limits.max_deletes
+        if self._lease_coordinator is not None:
+            lease = self._renew_watchdog_lease(lease)
+            if lease is None:
+                result["lease_lost"] = 1
+                return result
+
         now_utc = when.astimezone(timezone.utc)
+        for backend, reconciler in self._provider_reconcilers.items():
+            if self._lease_coordinator is not None:
+                lease = self._renew_watchdog_lease(lease)
+                if lease is None:
+                    result["lease_lost"] = 1
+                    return result
+            rec_stats = self._reconcile_backend_in_watchdog(
+                backend, reconciler, now_utc=now_utc
+            )
+            for key, count in rec_stats.items():
+                result[key] += count
+
+        if self._lease_coordinator is not None:
+            lease = self._renew_watchdog_lease(lease)
+            if lease is None:
+                result["lease_lost"] = 1
+                return result
+
+        remaining_deletes = self._orphan_reap_limits.max_deletes
         for backend, reconciler in self._provider_reconcilers.items():
             if remaining_deletes <= 0:
                 break
@@ -3046,20 +3666,39 @@ class ControlPlane:
                         organization_id
                     )
                     if configuration.failed_cleanup_enabled:
-                        self.store.record_alert(
+                        dedupe_key = (
+                            "failed_cleanup:orphan:"
+                            f"{backend}:{resource_id}:"
+                            f"{timestamp}"
+                        )
+                        inserted = self.store.record_alert(
                             organization_id,
                             alert_type="failed_cleanup",
                             severity="critical",
                             message="Orphan provider cleanup failed.",
                             resource_type="provider_resource",
                             resource_id=resource_id,
-                            dedupe_key=(
-                                "failed_cleanup:orphan:"
-                                f"{backend}:{resource_id}:"
-                                f"{timestamp}"
-                            ),
+                            dedupe_key=dedupe_key,
                             created_at=timestamp,
                         )
+                        if inserted:
+                            self._enqueue_lifecycle_webhook(
+                                organization_id,
+                                event_id=dedupe_key,
+                                event_type="failed_cleanup",
+                                sandbox_id=None,
+                                backend=backend,
+                                occurred_at=timestamp,
+                                details={
+                                    "provider_resource_id": resource_id,
+                                    "reason": "orphan_cleanup_failed",
+                                },
+                            )
+        if self._lease_coordinator is not None:
+            lease = self._renew_watchdog_lease(lease)
+            if lease is None:
+                result["lease_lost"] = 1
+                return result
         for organization_id in self.store.list_organization_ids():
             self._evaluate_alerts(organization_id)
         return result
@@ -3117,7 +3756,12 @@ class ControlPlane:
                 record.organization_id
             )
             if configuration.failed_cleanup_enabled:
-                self.store.record_alert(
+                dedupe_key = (
+                    f"failed_cleanup:sandbox:{record.id}:idle_timeout"
+                    if idle
+                    else f"failed_cleanup:sandbox:{record.id}:{timestamp}"
+                )
+                inserted = self.store.record_alert(
                     record.organization_id,
                     alert_type="failed_cleanup",
                     severity="critical",
@@ -3130,13 +3774,22 @@ class ControlPlane:
                     resource_id=record.id,
                     # Idle cleanup retries until it succeeds: alert once per
                     # sandbox rather than once per attempt.
-                    dedupe_key=(
-                        f"failed_cleanup:sandbox:{record.id}:idle_timeout"
-                        if idle
-                        else f"failed_cleanup:sandbox:{record.id}:{timestamp}"
-                    ),
+                    dedupe_key=dedupe_key,
                     created_at=timestamp,
                 )
+                if inserted:
+                    self._enqueue_lifecycle_webhook(
+                        record.organization_id,
+                        event_id=dedupe_key,
+                        event_type="failed_cleanup",
+                        sandbox_id=record.id,
+                        backend=record.backend,
+                        occurred_at=timestamp,
+                        details={
+                            "provider_resource_id": record.provider_resource_id,
+                            "reason": reason,
+                        },
+                    )
             return False
         finally:
             if runtime is not None and not retained:
@@ -3247,6 +3900,51 @@ class ControlPlane:
                     dedupe_key=f"long_running:{sandbox_id}",
                     created_at=timestamp,
                 )
+        if configuration.stale_observation_secs is not None:
+            cutoff = (
+                when - timedelta(seconds=configuration.stale_observation_secs)
+            ).isoformat()
+            for record in self.store.stale_observation_sandboxes(
+                organization_id, observed_before=cutoff
+            ):
+                last_seen = (
+                    record.last_provider_observed_at
+                    or record.running_at
+                    or record.created_at
+                )
+                dedupe_key = f"stale_observation:{record.id}:{last_seen}"
+                inserted = self.store.record_alert(
+                    organization_id,
+                    alert_type="stale_observation",
+                    severity="warning",
+                    message=(
+                        f"Sandbox {record.id} has no fresh provider "
+                        f"observation since {last_seen}."
+                    ),
+                    resource_type="sandbox",
+                    resource_id=record.id,
+                    dedupe_key=dedupe_key,
+                    created_at=timestamp,
+                )
+                if inserted:
+                    self._enqueue_lifecycle_webhook(
+                        organization_id,
+                        event_id=dedupe_key,
+                        event_type="stale_observation",
+                        sandbox_id=record.id,
+                        backend=record.backend,
+                        occurred_at=timestamp,
+                        details={
+                            "last_provider_observed_at": (
+                                record.last_provider_observed_at
+                            ),
+                            "last_seen_at": last_seen,
+                            "stale_observation_secs": (
+                                configuration.stale_observation_secs
+                            ),
+                            "status": record.status,
+                        },
+                    )
 
     def _supervision_loop(self) -> None:
         while not self._supervisor_stop.wait(self._supervision_interval_secs):
