@@ -5,7 +5,20 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
-from bespokelabs.sandbox import authority
+from bespokelabs.sandbox import (
+    JobClient,
+    RemoteJobClient,
+    authority,
+    jobs,
+    remote_jobs,
+    sandboxes,
+)
+from bespokelabs.sandbox.control_plane import (
+    api as cp_api,
+)
+from bespokelabs.sandbox.control_plane import (
+    app as cp_app,
+)
 from bespokelabs.sandbox.control_plane import (
     errors as cp_errors,
 )
@@ -16,9 +29,22 @@ from bespokelabs.sandbox.control_plane import (
     models as cp_models,
 )
 from bespokelabs.sandbox.control_plane import (
+    provider_ops as cp_provider_ops,
+)
+from bespokelabs.sandbox.control_plane import (
+    router as cp_router,
+)
+from bespokelabs.sandbox.control_plane import (
+    service as cp_service,
+)
+from bespokelabs.sandbox.control_plane import (
     store as cp_store,
 )
+from bespokelabs.sandbox.control_plane import (
+    store_postgres as cp_store_postgres,
+)
 from bespokelabs.sandbox.jobs import interfaces as jobs_interfaces
+from bespokelabs.sandbox.jobs import service as jobs_service
 
 _PACKAGE_ROOT = (
     Path(__file__).resolve().parents[1] / "src" / "bespokelabs" / "sandbox"
@@ -80,7 +106,12 @@ def _forbidden_imports(
 def test_common_has_no_runtime_control_plane_imports() -> None:
     violations = _forbidden_imports(
         _PACKAGE_ROOT / "common",
-        ("bespokelabs.sandbox.control_plane", "control_plane"),
+        (
+            "bespokelabs.sandbox.control_plane",
+            "bespokelabs.sandbox.sandboxes",
+            "control_plane",
+            "sandboxes",
+        ),
     )
     assert violations == []
 
@@ -88,7 +119,12 @@ def test_common_has_no_runtime_control_plane_imports() -> None:
 def test_jobs_has_no_runtime_control_plane_imports() -> None:
     violations = _forbidden_imports(
         _PACKAGE_ROOT / "jobs",
-        ("bespokelabs.sandbox.control_plane", "control_plane"),
+        (
+            "bespokelabs.sandbox.control_plane",
+            "bespokelabs.sandbox.sandboxes",
+            "control_plane",
+            "sandboxes",
+        ),
     )
     assert violations == []
 
@@ -98,9 +134,11 @@ def test_authority_has_no_upward_package_imports() -> None:
         _PACKAGE_ROOT / "authority",
         (
             "bespokelabs.sandbox.control_plane",
+            "bespokelabs.sandbox.sandboxes",
             "bespokelabs.sandbox.jobs",
             "bespokelabs.sandbox.common",
             "control_plane",
+            "sandboxes",
             "jobs",
             "common",
         ),
@@ -139,3 +177,25 @@ def test_api_key_digest_is_deterministic() -> None:
     assert len(digest) == 64
     assert digest == authority.api_key_digest(b"pepper", "bsk_live_example")
     assert digest != authority.api_key_digest(b"other", "bsk_live_example")
+
+
+def test_unified_control_plane_naming_aliases_preserve_identity() -> None:
+    assert sandboxes.SandboxService is cp_service.ControlPlane
+    assert sandboxes.ControlPlane is cp_service.ControlPlane
+    assert sandboxes.SandboxStore is cp_interfaces.SandboxStore
+    assert sandboxes.SQLiteStore is cp_store.SQLiteStore
+    assert sandboxes.PostgresStore is cp_store_postgres.PostgresStore
+    assert sandboxes.BackendRouter is cp_router.BackendRouter
+    assert sandboxes.create_app is cp_api.create_app
+    assert sandboxes.create_postgres_app is cp_app.create_postgres_app
+    assert sandboxes.build_provider_ops is cp_provider_ops.build_provider_ops
+    assert sandboxes.ProviderOpsBundle is cp_provider_ops.ProviderOpsBundle
+    assert sandboxes.SandboxRecord is cp_models.SandboxRecord
+    assert sandboxes.Principal is authority.Principal
+
+    assert jobs_service.JobService is jobs_service.HostedJobService
+    assert jobs.JobService is jobs_service.HostedJobService
+    assert jobs.HostedJobService is jobs_service.HostedJobService
+
+    assert remote_jobs.JobClient is remote_jobs.RemoteJobClient
+    assert JobClient is RemoteJobClient

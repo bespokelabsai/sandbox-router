@@ -209,11 +209,22 @@ See the [feature matrix](https://github.com/bespokelabsai/sandbox-router/blob/ma
 
 ## Hosted control plane & architecture
 
-The repository is split cleanly between the lean client SDK
-(`bespokelabs-sandbox`) and the self-hosted service package
-(`bespokelabs-sandbox-server` in `packages/server`), connected by a shared
-`bespokelabs.sandbox.authority` layer for tenant authentication, scopes, and
-error contracts.
+The repository is split cleanly into two distributions:
+
+- **Lean SDK (`bespokelabs-sandbox`):** `Sandbox` / `SandboxClient` /
+  `AsyncSandboxClient` for interactive sessions, `RemoteSandboxClient` for
+  remote sandboxes, and `JobClient` (alias `RemoteJobClient`) for remote batch
+  jobs.
+- **Control Plane (`bespokelabs-sandbox-server` in `packages/server`):**
+  - **Shared platform:** `bespokelabs.sandbox.authority` (tenant
+    authentication, scopes, error contracts) and `bespokelabs.sandbox.common`
+    (PostgreSQL/SQLite primitives, HTTP helpers, fenced lease coordination).
+  - **Sandboxes Service (`/v1/sandboxes` — interactive sessions):**
+    `bespokelabs.sandbox.sandboxes` (`SandboxService`, `SandboxStore`,
+    `BackendRouter`, `create_app`, `create_postgres_app`, `build_provider_ops`;
+    backed by `bespokelabs.sandbox.control_plane.*` for backward compatibility).
+  - **Jobs Service (`/v1/jobs` — detached batch jobs):**
+    `bespokelabs.sandbox.jobs` (`JobService`, legacy alias `HostedJobService`).
 
 Key platform capabilities:
 
@@ -226,25 +237,27 @@ Key platform capabilities:
   `backend="auto"` with `placement` constraints (capabilities, GPU class,
   network mode, `preferred_backends` / `excluded_backends`, and `cost`,
   `preference`, or `balanced` strategies) powered by
-  `control_plane/router.py` (`BackendRouter`), retrying only on proven
-  non-mutating transient/capacity errors.
-- **Concrete provider operational adapters:** `control_plane/provider_ops.py`
-  (`build_provider_ops`) ships lazy-imported health checks, reconcilers, and
-  out-of-process terminators for **Kubernetes**, **Modal**, **Daytona**,
-  **E2B**, and **Tensorlake**, paired with HMAC-SHA256 signed provenance
-  (`control_plane/provenance.py`) and orphan quarantine.
-- **Hosted native jobs:** Durable, tenant-scoped hosted jobs support both
-  **Google Cloud Batch** (`jobs/adapters/gcp_batch.py`) and **Kubernetes
-  `batch/v1` Jobs** (`jobs/adapters/kubernetes.py` — `KubernetesHostedJobAdapter`)
-  over the shared `authority` boundary.
-- **PostgreSQL & SQLite parity with HA coordination:** Both the control plane
-  and hosted jobs run on SQLite (single process) or PostgreSQL (multi-replica),
-  backed by fenced lease coordination in `common/coordination.py`
-  (`LocalLeaseCoordinator`, `SQLiteLeaseCoordinator`,
+  `bespokelabs.sandbox.sandboxes.BackendRouter` (`control_plane/router.py`),
+  retrying only on proven non-mutating transient/capacity errors.
+- **Concrete provider operational adapters:**
+  `bespokelabs.sandbox.sandboxes.build_provider_ops`
+  (`control_plane/provider_ops.py`) ships lazy-imported health checks,
+  reconcilers, and out-of-process terminators for **Kubernetes**, **Modal**,
+  **Daytona**, **E2B**, and **Tensorlake**, paired with HMAC-SHA256 signed
+  provenance (`control_plane/provenance.py`) and orphan quarantine.
+- **Hosted native jobs:** Durable, tenant-scoped hosted jobs (`JobService`)
+  support both **Google Cloud Batch** (`jobs/adapters/gcp_batch.py`) and
+  **Kubernetes `batch/v1` Jobs** (`jobs/adapters/kubernetes.py` —
+  `KubernetesHostedJobAdapter`) over the shared `authority` boundary.
+- **PostgreSQL & SQLite parity with HA coordination:** Both the Sandboxes
+  Service and Jobs Service run on SQLite (single process) or PostgreSQL
+  (multi-replica), backed by fenced lease coordination in
+  `common/coordination.py` (`LocalLeaseCoordinator`, `SQLiteLeaseCoordinator`,
   `PostgresLeaseCoordinator`).
 
 Provider credentials stay on your server; applications connect with
-organization-scoped product keys through `RemoteSandboxClient` or HTTP.
+organization-scoped product keys through `RemoteSandboxClient`, `JobClient`
+(`RemoteJobClient`), or HTTP.
 The direct SDK works independently, and its runs are not automatically uploaded.
 
 The dashboard shows resource usage, compute spend, hosted agent token and model

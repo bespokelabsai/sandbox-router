@@ -816,3 +816,6 @@ class RemoteJobClient:
                 code="invalid_response",
                 op="http_request",
             ) from None
+
+
+JobClient = RemoteJobClient

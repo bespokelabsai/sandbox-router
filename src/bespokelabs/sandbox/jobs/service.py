@@ -1059,3 +1059,6 @@ class HostedJobService:
         if current.lease_token == claimed.lease_token:
             self.repository.release_observation(current)
         return self.repository.get(principal.organization_id, record.id)
+
+
+JobService = HostedJobService

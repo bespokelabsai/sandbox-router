@@ -22,19 +22,28 @@ Use this guide to deploy the self-hosted service and run a sandbox through its A
 
 ## Choose how to run
 
-| | Direct SDK | Self-hosted control plane |
+| | Direct SDK (`bespokelabs-sandbox`) | Self-hosted Control Plane (`bespokelabs-sandbox-server`) |
 |---|---|---|
-| Best fit | An application or agent that manages its own sandboxes | A team or platform that needs shared visibility and policies |
-| Client | `Sandbox` / `SandboxClient` | `RemoteSandboxClient` or HTTP |
+| Best fit | An application or agent that manages its own sandboxes | A team or platform that needs shared visibility, policies, and hosted jobs |
+| Client | `Sandbox` / `SandboxClient` / `AsyncSandboxClient` | `RemoteSandboxClient` (Sandboxes Service), `JobClient` / `RemoteJobClient` (Jobs Service), or HTTP |
 | Provider credentials | In your application's environment | On the control-plane server |
 | Operational visibility | Execution results, SDK usage, and lifecycle telemetry hooks | Dashboard, persisted usage, scoped access, policies, and audit history |
 | Start here | [Local quickstart](../README.md#quickstart) | [Server setup](#hosted-control-plane) |
 
+The self-hosted Control Plane (`bespokelabs-sandbox-server`) combines a shared
+platform (`authority/` + `common/`) with two sibling workload services:
+
+- **Sandboxes Service (`/v1/sandboxes`):** interactive sessions via
+  `bespokelabs.sandbox.sandboxes` (`SandboxService`, backed by legacy
+  `bespokelabs.sandbox.control_plane.*`).
+- **Jobs Service (`/v1/jobs`):** detached batch jobs via
+  `bespokelabs.sandbox.jobs` (`JobService`, legacy alias `HostedJobService`).
+
 The direct SDK works independently of the server; its runs are not automatically
 uploaded to the dashboard. The direct SDK uses explicit backend selection, while
-the control plane supports both explicit backends and service-side multi-cloud
-placement with safe failover (`backend="auto"` and `placement` constraints in
-`POST /v1/sandboxes`).
+the Sandboxes Service supports both explicit backends and service-side
+multi-cloud placement with safe failover (`backend="auto"` and `placement`
+constraints in `POST /v1/sandboxes`).
 
 ## Visibility and control, across providers
 
@@ -88,8 +97,9 @@ to your own metrics tooling when you want execution telemetry in an existing sta
 The control plane is a service **you operate**. Live resource metrics require a
 compatible image; model usage is captured through hosted `run_agent` calls.
 Concrete health-check, reconciliation, and out-of-process termination adapters
-ship in `bespokelabs.sandbox.control_plane.provider_ops` (`build_provider_ops`)
-for Kubernetes, Modal, Daytona, E2B, and Tensorlake. Compute budget checks apply
+ship in `bespokelabs.sandbox.sandboxes` (`build_provider_ops`, also available at
+`bespokelabs.sandbox.control_plane.provider_ops`) for Kubernetes, Modal,
+Daytona, E2B, and Tensorlake. Compute budget checks apply
 at creation and do not include model spend. See the
 [setup and operating details](#hosted-control-plane).
 
@@ -197,9 +207,10 @@ configuration visibility and derives the signed-provenance key from
 live cloud health checkers, reconcilers, or out-of-process terminators
 automatically. Deployments that need verified health, restart recovery, and
 reconciliation should wire `build_provider_ops(...)` from
-`bespokelabs.sandbox.control_plane.provider_ops` (which ships concrete adapters
-for Kubernetes, Modal, Daytona, E2B, and Tensorlake) into `ControlPlane(...)`
-after testing them against staging.
+`bespokelabs.sandbox.sandboxes` (or `bespokelabs.sandbox.control_plane.provider_ops`,
+which ships concrete adapters for Kubernetes, Modal, Daytona, E2B, and
+Tensorlake) into `SandboxService(...)` (`ControlPlane(...)`) after testing them
+against staging.
 
 </details>
 

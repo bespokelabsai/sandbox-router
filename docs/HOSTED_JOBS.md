@@ -1,7 +1,14 @@
-# Durable hosted native jobs
+# Durable hosted native jobs (Jobs Service)
+
+The **Jobs Service** (`/v1/jobs`, `bespokelabs.sandbox.jobs`) is the detached
+batch-job sibling of the **Sandboxes Service** (`/v1/sandboxes`,
+`bespokelabs.sandbox.sandboxes`, legacy path `control_plane/`) under the
+self-hosted **Control Plane** (`bespokelabs-sandbox-server`). Both services
+share `bespokelabs.sandbox.authority` and `bespokelabs.sandbox.common`.
 
 This module provides tenant-scoped persistence and orchestration for native
-provider jobs. An **explicitly opt-in HTTP plugin** is available through
+provider jobs via `JobService` (canonical sibling alias of `HostedJobService`).
+An **explicitly opt-in HTTP plugin** is available through
 `create_app(..., hosted_job_configuration=...)`; default apps expose no job
 routes, import no job plugin or provider SDK, and activate no providers. The
 existing direct `SandboxJobBackend` API is unchanged: `submit_job(spec)` still
@@ -10,8 +17,9 @@ returns `str`, and `JobSpec` defaults retain their existing meanings.
 To run these routes on their own as a stateless service with several instances,
 see [Deploying the jobs-only service](JOBS_SERVICE_DEPLOYMENT.md).
 
-For the opt-in, provider-free `RemoteJobClient` over these existing HTTP routes,
-see [Remote hosted-job SDK](REMOTE_JOBS.md). It leaves native job methods and
+For the opt-in, provider-free `JobClient` (alias `RemoteJobClient`) in the lean
+SDK (`bespokelabs-sandbox`) over these existing HTTP routes, see
+[Remote hosted-job SDK](REMOTE_JOBS.md). It leaves native job methods and
 existing remote sandbox clients unchanged and does not deploy or activate a host.
 
 Two hosted job adapters are supplied:
@@ -90,9 +98,9 @@ no private native-client fields to discover SDK handles or credentials.
 Illustrative integration factory (all arguments supplied by the host):
 
 ```python
-from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
+from bespokelabs.sandbox.jobs import JobService  # alias of HostedJobService
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import GcpBatchHostedAdapter
-from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
 from bespokelabs.sandbox.jobs.store import HostedJobRepository
 
 
@@ -109,7 +117,7 @@ def make_hosted_jobs(connection_factory, hmac_function, binding,
             logging_client_factory=logging_client_factory,
         ),
     )
-    return HostedJobService(repository, [configured])
+    return JobService(repository, [configured])
 ```
 
 ### Kubernetes hosted jobs (`KubernetesHostedJobAdapter`)

@@ -50,42 +50,55 @@ The repository separates the lean client SDK from the self-hosted server
 runtime while keeping shared primitives strictly layered:
 
 - **Package split:**
-  - `pyproject.toml` (`bespokelabs-sandbox`, Python 3.10+): lean SDK whose only
-    core dependency is `pydantic>=2.0`, with provider SDKs, `server`, and
-    `postgres` behind optional extras.
+  - `pyproject.toml` (`bespokelabs-sandbox`, Python 3.10+): lean SDK
+    (`SandboxClient` / `AsyncSandboxClient`, `RemoteSandboxClient`, and
+    `JobClient` / `RemoteJobClient`) whose only core dependency is
+    `pydantic>=2.0`, with provider SDKs, `server`, and `postgres` behind
+    optional extras.
   - `packages/server/pyproject.toml` (`bespokelabs-sandbox-server`, Python
-    3.11+): self-hosted control plane and hosted-jobs service depending on
-    `bespokelabs-sandbox`, `fastapi`, `uvicorn`, `psycopg`, and `psycopg-pool`,
-    and exposing `bespokelabs-sandbox-api` and `bespokelabs-sandbox-jobs-seed`.
-- **Shared authority layer (`src/bespokelabs/sandbox/authority/`):**
-  - Owns `Principal`, `IssuedAPIKey`, `api_key_digest`, `AuthorityStore`,
-    `SeedableAuthorityStore`, and shared error types (`ControlPlaneError`,
-    `AuthenticationError`, `AuthorizationError`, `ConflictError`,
-    `NotFoundError`, `PolicyDeniedError`, `FileTooLargeError`,
-    `provider_error_payload`).
-  - Both `control_plane/` and `jobs/` depend on `authority/` rather than
-    importing each other's internals.
-- **High-availability coordination (`src/bespokelabs/sandbox/common/coordination.py`):**
-  - Provides the `LeaseCoordinator` protocol with strictly monotonic
-    `fencing_token` leases and three backends: `LocalLeaseCoordinator`,
-    `SQLiteLeaseCoordinator`, and `PostgresLeaseCoordinator`.
-- **Control plane (`src/bespokelabs/sandbox/control_plane/`):**
-  - `router.py`: multi-cloud placement (`BackendRouter`, `PlacementRequest`,
-    `BackendCandidate`, `PlacementDecision`) and safe failover
-    (`is_retryable_placement_error`).
-  - `provider_ops.py`: concrete lazy-imported health-check, reconciliation, and
-    out-of-process terminator adapters (`build_provider_ops`,
-    `ProviderOpsBundle`, and reconcilers for Kubernetes, Modal, Daytona, E2B,
-    and Tensorlake).
-  - `provenance.py`: compact label-safe HMAC-SHA256 provenance tags
-    (`derive_provenance_key`, `sign_provenance`, `verify_provenance`) over
+    3.11+): self-hosted Control Plane hosting two sibling workload services —
+    the **Sandboxes Service** (`/v1/sandboxes`) and the **Jobs Service**
+    (`/v1/jobs`) — depending on `bespokelabs-sandbox`, `fastapi`, `uvicorn`,
+    `psycopg`, and `psycopg-pool`, and exposing `bespokelabs-sandbox-api` and
+    `bespokelabs-sandbox-jobs-seed`.
+- **Shared platform (`authority/` + `common/`):**
+  - `src/bespokelabs/sandbox/authority/`: owns `Principal`, `IssuedAPIKey`,
+    `api_key_digest`, `AuthorityStore`, `SeedableAuthorityStore`, and shared
+    error types (`ControlPlaneError`, `AuthenticationError`,
+    `AuthorizationError`, `ConflictError`, `NotFoundError`,
+    `PolicyDeniedError`, `FileTooLargeError`, `provider_error_payload`). Both
+    sibling services depend on `authority/` rather than importing each other's
+    internals.
+  - `src/bespokelabs/sandbox/common/`: shared SQLite/PostgreSQL helpers, HTTP
+    transport utilities, and high-availability lease coordination
+    (`coordination.py`: `LeaseCoordinator`, `LocalLeaseCoordinator`,
+    `SQLiteLeaseCoordinator`, `PostgresLeaseCoordinator`).
+- **Sandboxes Service (`/v1/sandboxes` — `src/bespokelabs/sandbox/sandboxes/` & `control_plane/`):**
+  - `bespokelabs.sandbox.sandboxes` is the canonical facade package exporting
+    `SandboxService` (alias of `ControlPlane`), `SandboxStore`, `SQLiteStore`,
+    `PostgresStore`, `BackendRouter`, `create_app`, `create_postgres_app`,
+    `build_provider_ops`, `ProviderOpsBundle`, `SandboxRecord`, and `Principal`.
+    The legacy `bespokelabs.sandbox.control_plane.*` modules remain intact for
+    backward compatibility:
+  - `control_plane/router.py`: multi-cloud placement (`BackendRouter`,
+    `PlacementRequest`, `BackendCandidate`, `PlacementDecision`) and safe
+    failover (`is_retryable_placement_error`).
+  - `control_plane/provider_ops.py`: concrete lazy-imported health-check,
+    reconciliation, and out-of-process terminator adapters
+    (`build_provider_ops`, `ProviderOpsBundle`, and reconcilers for Kubernetes,
+    Modal, Daytona, E2B, and Tensorlake).
+  - `control_plane/provenance.py`: compact label-safe HMAC-SHA256 provenance
+    tags (`derive_provenance_key`, `sign_provenance`, `verify_provenance`) over
     `(organization_id, backend, sandbox_id, incarnation_id)`.
-  - `reconciliation.py`: conservative provider observation normalization and
-    direct lookup (`ProviderObservation`, `ProviderReconciler`,
-    `ProviderResourceLookup`, `normalize_observation`, `lookup_resource`).
-  - `reaper.py`: fail-closed leak planning and execution (`plan_reap`,
-    `execute_reap_plan`, `LivenessReport`, `ReapLimits`).
-- **Hosted jobs (`src/bespokelabs/sandbox/jobs/`):**
+  - `control_plane/reconciliation.py`: conservative provider observation
+    normalization and direct lookup (`ProviderObservation`,
+    `ProviderReconciler`, `ProviderResourceLookup`, `normalize_observation`,
+    `lookup_resource`).
+  - `control_plane/reaper.py`: fail-closed leak planning and execution
+    (`plan_reap`, `execute_reap_plan`, `LivenessReport`, `ReapLimits`).
+- **Jobs Service (`/v1/jobs` — `src/bespokelabs/sandbox/jobs/`):**
+  - Exports `JobService` (canonical sibling alias of `HostedJobService`) from
+    `bespokelabs.sandbox.jobs` and `bespokelabs.sandbox.jobs.service`.
   - `adapters/gcp_batch.py` (`GcpBatchHostedAdapter`) and
     `adapters/kubernetes.py` (`KubernetesHostedJobAdapter`) implement
     `HostedJobAdapter` over the generalized `JobBinding` model.
@@ -95,9 +108,10 @@ runtime while keeping shared primitives strictly layered:
 Changes touching package metadata, authority imports, or persistence must keep
 these guard tests green:
 
-- `tests/test_authority_boundary.py`: AST checks enforcing that `authority/`
-  and `jobs/` maintain clean import boundaries without coupling to
-  `control_plane/` internals.
+- `tests/test_authority_boundary.py`: AST checks enforcing that `authority/`,
+  `common/`, and `jobs/` maintain clean import boundaries without coupling to
+  `sandboxes/` or `control_plane/` internals, and verifying identity of the
+  unified `SandboxService`, `JobService`, and `JobClient` aliases.
 - `tests/test_package_split.py`: verifies `pyproject.toml` and
   `packages/server/pyproject.toml` version alignment, dependency separation,
   and console scripts.

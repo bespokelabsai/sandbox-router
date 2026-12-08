@@ -55,6 +55,7 @@ from bespokelabs.sandbox.remote import (
     RemoteSandboxResult,
 )
 from bespokelabs.sandbox.remote_jobs import (
+    JobClient,
     RemoteJobClient,
     RemoteJobError,
     RemoteJobResult,
@@ -96,6 +97,7 @@ __all__ = [
     "Sandbox",
     "SandboxClient",
     "RemoteAgentRunResult",
+    "JobClient",
     "RemoteJobClient",
     "RemoteJobError",
     "RemoteJobResult",
