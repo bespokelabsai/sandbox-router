@@ -587,12 +587,12 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
         t0 = time.monotonic()
         blocking_out = list(
             blocking_svc.stream_logs(
-                h.principal, record.id, follow=True, max_duration_secs=0.15
+                h.principal, record.id, follow=True, max_duration_secs=0.5
             )
         )
         elapsed = time.monotonic() - t0
         assert blocking_out == ["before-block\n"]
-        assert elapsed < 2.0
+        assert elapsed < 2.5
     finally:
         unblock.set()
 

@@ -65,9 +65,13 @@ def _accepts_stop_event(streamer: object) -> bool:
         params = inspect.signature(streamer).parameters  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return False
-    return "stop_event" in params or any(
-        p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
-    )
+    stop_param = params.get("stop_event")
+    if stop_param is not None and stop_param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return True
+    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _chunk_log_text(
@@ -597,12 +601,15 @@ class HostedJobService:
                             close()
                         except Exception:
                             pass
+                    _LOG_STREAM_SLOTS.release()
 
             producer = threading.Thread(
                 target=_produce, name="hosted-job-log-stream", daemon=True
             )
+            slot_owned_by_producer = False
             try:
                 producer.start()
+                slot_owned_by_producer = True
                 while True:
                     remaining = deadline - self._clock()
                     if remaining <= 0:
@@ -681,7 +688,8 @@ class HostedJobService:
                     q.get_nowait()
                 except queue.Empty:
                     pass
-                _LOG_STREAM_SLOTS.release()
+                if not slot_owned_by_producer:
+                    _LOG_STREAM_SLOTS.release()
 
         return _iter_chunks()
 
