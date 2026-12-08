@@ -4089,12 +4089,16 @@ class ControlPlane:
                 limit=100,
             )
             for issue in issues:
-                observed_at = (
-                    issue["last_provider_observed_at"] or issue["created_at"]
-                )
+                observed_at = issue["last_provider_observed_at"]
                 observed_status = issue["observed_state"] or (
-                    "missing" if issue["provider_missing"] else issue["status"]
+                    "missing" if issue["provider_missing"] else None
                 )
+                if observed_at is None or observed_status not in {
+                    "failed",
+                    "terminated",
+                    "missing",
+                }:
+                    continue
                 self._emit_unexpected_exit_alert_and_webhooks(
                     organization_id,
                     sandbox_id=issue["sandbox_id"],
