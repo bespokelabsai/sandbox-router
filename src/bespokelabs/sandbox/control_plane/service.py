@@ -589,6 +589,25 @@ class ControlPlane:
             binding = None
             publication: list[AttachmentRecord] = []
             try:
+                reconciler = self._provider_reconcilers.get(chosen)
+                terminator = self._provider_terminators.get(chosen)
+                tenant_label = getattr(
+                    reconciler, "tenant_label", None
+                ) or getattr(terminator, "tenant_label", None)
+                runtime_config = (
+                    apply_tenant_ownership(
+                        chosen,
+                        principal.organization_id,
+                        config,
+                        **(
+                            {"tenant_label": tenant_label}
+                            if isinstance(tenant_label, str) and tenant_label
+                            else {}
+                        ),
+                    )
+                    if reconciler is not None or terminator is not None
+                    else config
+                )
                 if chosen in self._attachment_backends:
                     binding = self._creation_binding(principal, chosen)
                     adapter = self._attachment_adapters.get(chosen)
@@ -600,7 +619,7 @@ class ControlPlane:
                             op="create",
                         )
                     try:
-                        runtime = create(binding, **config)
+                        runtime = create(binding, **runtime_config)
                         adapter.verify_created(runtime, binding)
                     except Exception:
                         # Neither an unverified handle nor a create error's
@@ -622,14 +641,6 @@ class ControlPlane:
                             context={"cleanup_status": "unknown"},
                         )
                 else:
-                    runtime_config = (
-                        apply_tenant_ownership(
-                            chosen, principal.organization_id, config
-                        )
-                        if chosen in self._provider_reconcilers
-                        or chosen in self._provider_terminators
-                        else config
-                    )
                     runtime = self._sandbox_factory(chosen, **runtime_config)
                     runtime_verified = True
                 dynamic_rate = None

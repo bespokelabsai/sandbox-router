@@ -1885,26 +1885,35 @@ def _make_tensorlake_terminator(
 
 
 def apply_tenant_ownership(
-    backend: str, organization_id: str, config: dict[str, Any]
+    backend: str,
+    organization_id: str,
+    config: dict[str, Any],
+    *,
+    tenant_label: str = TENANT_ORG_LABEL,
 ) -> dict[str, Any]:
     """Return a copy of *config* tagged with *organization_id* for *backend*.
 
-    Propagates the canonical ``TENANT_ORG_LABEL`` into provider-native label
-    or metadata options so ControlPlane-created resources are visible to
-    ``ProviderReconciler`` and verifiable by ``ProviderTerminator``.
+    Propagates *tenant_label* into provider-native label/tag/metadata options
+    (or name prefix on Tensorlake) so ControlPlane-created resources are
+    visible to ``ProviderReconciler`` and verifiable by ``ProviderTerminator``.
     """
     normalized = backend.strip().lower()
     if normalized not in SUPPORTED_PROVIDERS:
         return config
+    label_key = (
+        tenant_label.strip()
+        if isinstance(tenant_label, str) and tenant_label.strip()
+        else TENANT_ORG_LABEL
+    )
     updated = dict(config)
     options = dict(updated.get("backend_options") or {})
     if normalized == "e2b":
         metadata = dict(options.get("metadata") or {})
-        metadata[TENANT_ORG_LABEL] = organization_id
+        metadata[label_key] = organization_id
         options["metadata"] = metadata
     elif normalized == "modal":
         tags = dict(options.get("tags") or {})
-        tags[TENANT_ORG_LABEL] = organization_id
+        tags[label_key] = organization_id
         options["tags"] = tags
     elif normalized == "tensorlake":
         existing_name = options.get("name")
@@ -1915,7 +1924,7 @@ def apply_tenant_ownership(
             options["name"] = f"{prefix}{uuid.uuid4().hex[:12]}"
     else:
         labels = dict(options.get("labels") or {})
-        labels[TENANT_ORG_LABEL] = organization_id
+        labels[label_key] = organization_id
         options["labels"] = labels
     updated["backend_options"] = options
     return updated
