@@ -2235,6 +2235,8 @@ class ControlPlane:
             raise ValueError("lease_ttl_secs must be positive")
         if timeout_secs <= 0:
             raise ValueError("timeout_secs must be positive")
+        if lease_ttl_secs <= timeout_secs:
+            raise ValueError("lease_ttl_secs must be greater than timeout_secs")
         # Bound each claimed sub-batch so worst-case timeouts stay strictly
         # within half of the claim lease duration.
         per_claim_limit = min(
@@ -4080,35 +4082,40 @@ class ControlPlane:
                     webhook_payload_json=payload_bytes.decode("utf-8"),
                 )
         if configuration.unexpected_exit_enabled:
-            # Retry durable unexpected_exit alert/webhook emission for any
-            # confirmed unexpected exits whose immediate write may have failed.
-            issues, _ = self.store.list_lifecycle_issues(
-                organization_id,
-                issue_type="unexpected_exit",
-                offset=0,
-                limit=100,
-            )
-            for issue in issues:
-                observed_at = issue["last_provider_observed_at"]
-                observed_status = issue["observed_state"] or (
-                    "missing" if issue["provider_missing"] else None
-                )
-                if observed_at is None or observed_status not in {
-                    "failed",
-                    "terminated",
-                    "missing",
-                }:
-                    continue
-                self._emit_unexpected_exit_alert_and_webhooks(
+            # Retry durable unexpected_exit alert/webhook emission across all
+            # pages for confirmed unexpected exits whose immediate write failed.
+            offset = 0
+            while True:
+                issues, next_offset = self.store.list_lifecycle_issues(
                     organization_id,
-                    sandbox_id=issue["sandbox_id"],
-                    backend=issue["backend"],
-                    provider_resource_id=issue["provider_resource_id"],
-                    observed_status=observed_status,
-                    observed_at=observed_at,
-                    last_error=issue["error_summary"],
-                    reported_at=timestamp,
+                    issue_type="unexpected_exit",
+                    offset=offset,
+                    limit=100,
                 )
+                for issue in issues:
+                    observed_at = issue["last_provider_observed_at"]
+                    observed_status = issue["observed_state"] or (
+                        "missing" if issue["provider_missing"] else None
+                    )
+                    if observed_at is None or observed_status not in {
+                        "failed",
+                        "terminated",
+                        "missing",
+                    }:
+                        continue
+                    self._emit_unexpected_exit_alert_and_webhooks(
+                        organization_id,
+                        sandbox_id=issue["sandbox_id"],
+                        backend=issue["backend"],
+                        provider_resource_id=issue["provider_resource_id"],
+                        observed_status=observed_status,
+                        observed_at=observed_at,
+                        last_error=issue["error_summary"],
+                        reported_at=timestamp,
+                    )
+                if next_offset is None:
+                    break
+                offset = next_offset
 
     def _supervision_loop(self) -> None:
         while not self._supervisor_stop.wait(self._supervision_interval_secs):

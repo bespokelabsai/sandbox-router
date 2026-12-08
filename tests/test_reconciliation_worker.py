@@ -651,7 +651,9 @@ def test_unexpected_exit_alert_is_retried_by_evaluate_alerts(tmp_path: Path):
     # Next watchdog pass retries durable unexpected_exit alert emission idempotently
     clock.advance(15)
     cp.run_watchdog_once()
-    alerts, _ = cp.alert_history(principal, offset=0, limit=50)
+    # Read directly from the store before calling alert_history() to prove
+    # run_watchdog_once() itself recreated the alert.
+    alerts, _ = store.list_alerts(org["id"], offset=0, limit=50)
     unexpected = [a for a in alerts if a["alert_type"] == "unexpected_exit"]
     assert [a["resource_id"] for a in unexpected] == [sandbox.id]
 

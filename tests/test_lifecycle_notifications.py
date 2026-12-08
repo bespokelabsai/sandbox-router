@@ -712,16 +712,20 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     lease_end = (clock.current + timedelta(seconds=60)).isoformat()
     barrier = threading.Barrier(2)
     claim_results: list[list[dict]] = [[], []]
+    errors: list[BaseException] = []
 
     def _claim_worker(idx: int) -> None:
-        barrier.wait()
-        claim_results[idx] = store.claim_due_webhook_deliveries(
-            now=clock.current.isoformat(),
-            claim_token=f"tok-{idx}",
-            lease_expires_at=lease_end,
-            max_attempts=3,
-            limit=10,
-        )
+        try:
+            barrier.wait()
+            claim_results[idx] = store.claim_due_webhook_deliveries(
+                now=clock.current.isoformat(),
+                claim_token=f"tok-{idx}",
+                lease_expires_at=lease_end,
+                max_attempts=3,
+                limit=10,
+            )
+        except BaseException as exc:
+            errors.append(exc)
 
     t0 = threading.Thread(target=_claim_worker, args=(0,))
     t1 = threading.Thread(target=_claim_worker, args=(1,))
@@ -729,6 +733,7 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     t1.start()
     t0.join()
     t1.join()
+    assert not errors
     assert len(claim_results[0]) + len(claim_results[1]) == 1
     winner = claim_results[0] or claim_results[1]
     assert winner[0]["attempt_count"] == 1
@@ -778,6 +783,22 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     )
     assert len(claimed_once) == 1
     assert claimed_once[0]["attempt_count"] == 1
+    # Before lease expiry, another claim does NOT dead-letter the live delivery
+    before_expiry = store.claim_due_webhook_deliveries(
+        now=clock.current.isoformat(),
+        claim_token="tok-too-early",
+        lease_expires_at=(clock.current + timedelta(seconds=30)).isoformat(),
+        max_attempts=1,
+        limit=10,
+    )
+    assert before_expiry == []
+    live_rows = [
+        d
+        for d in store.list_webhook_deliveries(org["id"])
+        if d["event_id"] == "evt-crash-dlq"
+    ]
+    assert len(live_rows) == 1
+    assert live_rows[0]["status"] == "delivering"
     clock.advance(35)
     reclaimed = store.claim_due_webhook_deliveries(
         now=clock.current.isoformat(),
@@ -794,3 +815,7 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     ]
     assert len(dlq_rows) == 1
     assert dlq_rows[0]["status"] == "dead_letter"
+
+    # Lease TTL must strictly exceed timeout_secs
+    with pytest.raises(ValueError, match="lease_ttl_secs"):
+        cp.dispatch_pending_webhooks(lease_ttl_secs=5.0, timeout_secs=10.0)
