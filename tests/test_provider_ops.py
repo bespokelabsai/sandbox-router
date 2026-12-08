@@ -1465,10 +1465,13 @@ def test_k8s_object_metadata_preserves_uid_for_preconditioned_delete() -> None:
     assert seen_bodies == [{"preconditions": {"uid": "v1-pod-uid-99"}}]
 
 
-def test_e2b_client_adapter_passes_configured_api_key() -> None:
-    """Explicit E2B_API_KEY in settings is forwarded to list/get_info/kill."""
+def test_e2b_client_adapter_passes_configured_api_key(monkeypatch) -> None:
+    """Explicit E2B_API_KEY in settings is forwarded via _default_e2b_client."""
+    import sys
+    import types
+
     from bespokelabs.sandbox.control_plane.provider_ops import (
-        _E2BClientAdapter,
+        _default_e2b_client,
     )
 
     calls: list[tuple[str, dict]] = []
@@ -1489,9 +1492,12 @@ def test_e2b_client_adapter_passes_configured_api_key() -> None:
         def kill(cls, sandbox_id: str, **kwargs):
             calls.append(("kill", {"sandbox_id": sandbox_id, **kwargs}))
 
-    adapter = _E2BClientAdapter(
-        _FakeE2BSandboxCls, api_key="configured-test-value"
-    )
+    fake_mod = types.ModuleType("e2b_code_interpreter")
+    fake_mod.Sandbox = _FakeE2BSandboxCls  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "e2b_code_interpreter", fake_mod)
+    monkeypatch.delenv("E2B_API_KEY", raising=False)
+
+    adapter = _default_e2b_client({"E2B_API_KEY": "configured-test-value"})
     adapter.list(limit=1)
     adapter.get_info("sb-1")
     adapter.kill("sb-1")
