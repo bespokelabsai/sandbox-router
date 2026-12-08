@@ -3423,6 +3423,8 @@ class PostgresStore(
         failed_cleanup_enabled: bool,
         unexpected_exit_enabled: bool = True,
         stale_observation_secs: int | None = None,
+        update_unexpected_exit_enabled: bool = True,
+        update_stale_observation_secs: bool = True,
         timestamp: str | None = None,
     ) -> AlertConfiguration:
         with transaction(self._connections) as cursor:
@@ -3444,8 +3446,14 @@ class PostgresStore(
                        provider_degradation_enabled=excluded.provider_degradation_enabled,
                        long_running_secs=excluded.long_running_secs,
                        failed_cleanup_enabled=excluded.failed_cleanup_enabled,
-                       unexpected_exit_enabled=excluded.unexpected_exit_enabled,
-                       stale_observation_secs=excluded.stale_observation_secs,
+                       unexpected_exit_enabled=CASE
+                           WHEN %s THEN excluded.unexpected_exit_enabled
+                           ELSE c.unexpected_exit_enabled
+                       END,
+                       stale_observation_secs=CASE
+                           WHEN %s THEN excluded.stale_observation_secs
+                           ELSE c.stale_observation_secs
+                       END,
                        version=c.version+1,
                        updated_at=excluded.updated_at,
                        updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -3461,6 +3469,8 @@ class PostgresStore(
                     stale_observation_secs,
                     timestamp or _now(),
                     actor_api_key_id,
+                    bool(update_unexpected_exit_enabled),
+                    bool(update_stale_observation_secs),
                 ),
             )
         return self.get_alert_configuration(organization_id)
@@ -3823,15 +3833,33 @@ class PostgresStore(
         now: str,
         claim_token: str,
         lease_expires_at: str,
+        max_attempts: int = 5,
         limit: int = 50,
     ) -> list[dict]:
         with transaction(self._connections) as cursor:
+            cursor.execute(
+                """UPDATE webhook_deliveries
+                   SET status='dead_letter',
+                       claim_token=NULL,
+                       claimed_at=NULL,
+                       lease_expires_at=NULL,
+                       last_error=COALESCE(
+                           last_error,
+                           'delivery lease expired after max attempts'
+                       ),
+                       updated_at=%s
+                   WHERE status='delivering'
+                     AND (lease_expires_at IS NULL OR lease_expires_at<=%s)
+                     AND attempt_count>=%s""",
+                (now, now, max_attempts),
+            )
             cursor.execute(
                 """WITH due AS (
                        SELECT d.id
                        FROM webhook_deliveries d
                        JOIN webhook_subscriptions s ON s.id = d.subscription_id
-                       WHERE (
+                       WHERE d.attempt_count<%s
+                         AND (
                              (d.status='pending' AND d.next_attempt_at<=%s)
                              OR (
                                  d.status='delivering'
@@ -3846,6 +3874,7 @@ class PostgresStore(
                    )
                    UPDATE webhook_deliveries d
                    SET status='delivering',
+                       attempt_count=d.attempt_count+1,
                        claim_token=%s,
                        claimed_at=%s,
                        lease_expires_at=%s,
@@ -3857,6 +3886,7 @@ class PostgresStore(
                              d.payload_json, d.attempt_count,
                              d.claim_token, s.url, s.signing_secret""",
                 (
+                    max_attempts,
                     now,
                     now,
                     limit,

@@ -2077,29 +2077,12 @@ class ControlPlane:
         preserve_omitted_fields: frozenset[str] = frozenset(),
     ) -> AlertConfiguration:
         self.require(principal, "alerts:write")
-        existing = (
-            self.store.get_alert_configuration(principal.organization_id)
-            if preserve_omitted_fields or unexpected_exit_enabled is None
-            else None
+        update_unexpected_exit = (
+            "unexpected_exit_enabled" not in preserve_omitted_fields
+            and unexpected_exit_enabled is not None
         )
-        effective_unexpected_exit = (
-            existing.unexpected_exit_enabled
-            if existing is not None
-            and (
-                unexpected_exit_enabled is None
-                or "unexpected_exit_enabled" in preserve_omitted_fields
-            )
-            else bool(
-                True
-                if unexpected_exit_enabled is None
-                else unexpected_exit_enabled
-            )
-        )
-        effective_stale_secs = (
-            existing.stale_observation_secs
-            if existing is not None
-            and "stale_observation_secs" in preserve_omitted_fields
-            else stale_observation_secs
+        update_stale_secs = (
+            "stale_observation_secs" not in preserve_omitted_fields
         )
         if budget_threshold_percent is not None and not (
             1 <= budget_threshold_percent <= 100
@@ -2111,7 +2094,11 @@ class ControlPlane:
             raise ValueError("repeated failure window must be positive")
         if long_running_secs is not None and long_running_secs < 1:
             raise ValueError("long-running threshold must be positive")
-        if effective_stale_secs is not None and effective_stale_secs < 1:
+        if (
+            update_stale_secs
+            and stale_observation_secs is not None
+            and stale_observation_secs < 1
+        ):
             raise ValueError("stale observation threshold must be positive")
         return self.store.set_alert_configuration(
             principal.organization_id,
@@ -2122,8 +2109,14 @@ class ControlPlane:
             provider_degradation_enabled=provider_degradation_enabled,
             long_running_secs=long_running_secs,
             failed_cleanup_enabled=failed_cleanup_enabled,
-            unexpected_exit_enabled=effective_unexpected_exit,
-            stale_observation_secs=effective_stale_secs,
+            unexpected_exit_enabled=(
+                True
+                if unexpected_exit_enabled is None
+                else bool(unexpected_exit_enabled)
+            ),
+            stale_observation_secs=stale_observation_secs,
+            update_unexpected_exit_enabled=update_unexpected_exit,
+            update_stale_observation_secs=update_stale_secs,
             timestamp=self._now().isoformat(),
         )
 
@@ -2230,6 +2223,7 @@ class ControlPlane:
         base_backoff_secs: float = 5.0,
         max_backoff_secs: float = 300.0,
         lease_ttl_secs: float = 300.0,
+        timeout_secs: float = 10.0,
         allow_insecure_local: bool = False,
     ) -> dict[str, int]:
         """Atomically claim and deliver due webhook events with bounded retries."""
@@ -2239,15 +2233,12 @@ class ControlPlane:
             raise ValueError("max_attempts must be positive")
         if lease_ttl_secs <= 0:
             raise ValueError("lease_ttl_secs must be positive")
-        now = self._now().astimezone(timezone.utc)
-        now_iso = now.isoformat()
-        claim_token = f"whc-{uuid.uuid4().hex}"
-        lease_expires_at = (now + timedelta(seconds=lease_ttl_secs)).isoformat()
-        due = self.store.claim_due_webhook_deliveries(
-            now=now_iso,
-            claim_token=claim_token,
-            lease_expires_at=lease_expires_at,
-            limit=limit,
+        if timeout_secs <= 0:
+            raise ValueError("timeout_secs must be positive")
+        # Bound each claimed sub-batch so worst-case timeouts stay strictly
+        # within half of the claim lease duration.
+        per_claim_limit = min(
+            limit, max(1, int(lease_ttl_secs // max(timeout_secs, 1.0)) // 2)
         )
         deliver = (
             sender
@@ -2257,6 +2248,7 @@ class ControlPlane:
                     u,
                     b,
                     h,
+                    timeout_secs=timeout_secs,
                     allow_insecure_local=allow_insecure_local,
                     resolver=self._webhook_url_resolver,
                 )
@@ -2268,78 +2260,99 @@ class ControlPlane:
             "retried": 0,
             "dead_lettered": 0,
         }
-        for item in due:
-            summary["attempted"] += 1
-            attempts = int(item["attempt_count"]) + 1
-            payload_bytes = item["payload_json"].encode("utf-8")
-            headers = build_webhook_headers(
-                secret=item["signing_secret"],
-                payload_bytes=payload_bytes,
-                event_id=item["event_id"],
-                delivery_id=item["delivery_id"],
+        remaining = limit
+        while remaining > 0:
+            now = self._now().astimezone(timezone.utc)
+            now_iso = now.isoformat()
+            claim_token = f"whc-{uuid.uuid4().hex}"
+            lease_expires_at = (
+                now + timedelta(seconds=lease_ttl_secs)
+            ).isoformat()
+            due = self.store.claim_due_webhook_deliveries(
+                now=now_iso,
+                claim_token=claim_token,
+                lease_expires_at=lease_expires_at,
+                max_attempts=max_attempts,
+                limit=min(per_claim_limit, remaining),
             )
-            status_code: int | None = None
-            error_text: str | None = None
-            try:
-                validate_webhook_url(
-                    item["url"],
-                    allow_insecure_local=allow_insecure_local,
-                    resolver=self._webhook_url_resolver,
+            if not due:
+                break
+            for item in due:
+                remaining -= 1
+                summary["attempted"] += 1
+                attempts = int(item["attempt_count"])
+                payload_bytes = item["payload_json"].encode("utf-8")
+                headers = build_webhook_headers(
+                    secret=item["signing_secret"],
+                    payload_bytes=payload_bytes,
+                    event_id=item["event_id"],
+                    delivery_id=item["delivery_id"],
                 )
-                status_code, error_text = deliver(
-                    item["url"], payload_bytes, headers
+                status_code: int | None = None
+                error_text: str | None = None
+                try:
+                    validate_webhook_url(
+                        item["url"],
+                        allow_insecure_local=allow_insecure_local,
+                        resolver=self._webhook_url_resolver,
+                    )
+                    status_code, error_text = deliver(
+                        item["url"], payload_bytes, headers
+                    )
+                except Exception as exc:
+                    error_text = str(exc)[:500]
+                done_now = self._now().astimezone(timezone.utc)
+                done_iso = done_now.isoformat()
+                if status_code is not None and 200 <= status_code < 300:
+                    updated = self.store.update_webhook_delivery(
+                        item["delivery_id"],
+                        expected_claim_token=item["claim_token"],
+                        status="delivered",
+                        attempt_count=attempts,
+                        next_attempt_at=done_iso,
+                        last_status_code=status_code,
+                        last_error=None,
+                        updated_at=done_iso,
+                    )
+                    if updated:
+                        summary["delivered"] += 1
+                    continue
+                safe_error = (
+                    str(redact_payload(error_text))[:500]
+                    if error_text is not None
+                    else f"HTTP {status_code}"
                 )
-            except Exception as exc:
-                error_text = str(exc)[:500]
-            if status_code is not None and 200 <= status_code < 300:
-                updated = self.store.update_webhook_delivery(
-                    item["delivery_id"],
-                    expected_claim_token=item["claim_token"],
-                    status="delivered",
-                    attempt_count=attempts,
-                    next_attempt_at=now_iso,
-                    last_status_code=status_code,
-                    last_error=None,
-                    updated_at=now_iso,
-                )
-                if updated:
-                    summary["delivered"] += 1
-                continue
-            safe_error = (
-                str(redact_payload(error_text))[:500]
-                if error_text is not None
-                else f"HTTP {status_code}"
-            )
-            if attempts >= max_attempts:
-                updated = self.store.update_webhook_delivery(
-                    item["delivery_id"],
-                    expected_claim_token=item["claim_token"],
-                    status="dead_letter",
-                    attempt_count=attempts,
-                    next_attempt_at=now_iso,
-                    last_status_code=status_code,
-                    last_error=safe_error,
-                    updated_at=now_iso,
-                )
-                if updated:
-                    summary["dead_lettered"] += 1
-            else:
-                delay = min(
-                    max_backoff_secs, base_backoff_secs * (2 ** (attempts - 1))
-                )
-                next_at = (now + timedelta(seconds=delay)).isoformat()
-                updated = self.store.update_webhook_delivery(
-                    item["delivery_id"],
-                    expected_claim_token=item["claim_token"],
-                    status="pending",
-                    attempt_count=attempts,
-                    next_attempt_at=next_at,
-                    last_status_code=status_code,
-                    last_error=safe_error,
-                    updated_at=now_iso,
-                )
-                if updated:
-                    summary["retried"] += 1
+                if attempts >= max_attempts:
+                    updated = self.store.update_webhook_delivery(
+                        item["delivery_id"],
+                        expected_claim_token=item["claim_token"],
+                        status="dead_letter",
+                        attempt_count=attempts,
+                        next_attempt_at=done_iso,
+                        last_status_code=status_code,
+                        last_error=safe_error,
+                        updated_at=done_iso,
+                    )
+                    if updated:
+                        summary["dead_lettered"] += 1
+                else:
+                    delay = min(
+                        max_backoff_secs,
+                        base_backoff_secs * (2 ** (attempts - 1)),
+                    )
+                    next_at = (done_now + timedelta(seconds=delay)).isoformat()
+                    updated = self.store.update_webhook_delivery(
+                        item["delivery_id"],
+                        expected_claim_token=item["claim_token"],
+                        status="pending",
+                        attempt_count=attempts,
+                        next_attempt_at=next_at,
+                        last_status_code=status_code,
+                        last_error=safe_error,
+                        updated_at=done_iso,
+                    )
+                    if updated:
+                        summary["retried"] += 1
         return summary
 
     def _enqueue_lifecycle_webhook(
@@ -3162,6 +3175,60 @@ class ControlPlane:
             except Exception:
                 logger.exception("Failed to release watchdog lease on shutdown")
 
+    def _emit_unexpected_exit_alert_and_webhooks(
+        self,
+        organization_id: str,
+        *,
+        sandbox_id: str,
+        backend: str,
+        provider_resource_id: str | None,
+        observed_status: str,
+        observed_at: str,
+        last_error: str | None,
+        reported_at: str,
+    ) -> bool:
+        """Persist a deduped unexpected_exit alert and matching webhooks."""
+        evidence = redact_payload(
+            {
+                "backend": backend,
+                "provider_resource_id": provider_resource_id,
+                "observed_status": observed_status,
+                "observed_at": observed_at,
+                "last_error": (
+                    str(last_error) if last_error is not None else None
+                ),
+            }
+        )
+        dedupe_key = f"unexpected_exit:{sandbox_id}:{observed_at}"
+        message = (
+            f"Sandbox {sandbox_id} exited unexpectedly on {backend} "
+            f"(resource={evidence['provider_resource_id']}, "
+            f"status={evidence['observed_status']}, "
+            f"observed_at={evidence['observed_at']})"
+        )
+        if evidence.get("last_error"):
+            message = f"{message}: {evidence['last_error']}"
+        _, payload_bytes = build_webhook_payload(
+            event_id=dedupe_key,
+            event_type="unexpected_exit",
+            organization_id=organization_id,
+            sandbox_id=sandbox_id,
+            backend=backend,
+            occurred_at=observed_at,
+            details=evidence,
+        )
+        return self.store.record_alert_with_webhooks(
+            organization_id,
+            alert_type="unexpected_exit",
+            severity="critical",
+            message=message[:1000],
+            resource_type="sandbox",
+            resource_id=sandbox_id,
+            dedupe_key=dedupe_key,
+            created_at=reported_at,
+            webhook_payload_json=payload_bytes.decode("utf-8"),
+        )
+
     def _maybe_report_unexpected_exit(
         self,
         *,
@@ -3193,53 +3260,23 @@ class ControlPlane:
             and not after.provider_missing
         ):
             return False
+        configuration = self.store.get_alert_configuration(organization_id)
+        if not configuration.unexpected_exit_enabled:
+            return False
         last_error = after.error
         if last_error is None and isinstance(after.latest_error, dict):
             last_error = after.latest_error.get(
                 "message"
             ) or after.latest_error.get("error")
-        evidence = redact_payload(
-            {
-                "backend": backend,
-                "provider_resource_id": before.provider_resource_id,
-                "observed_status": observation.status,
-                "observed_at": observation.observed_at,
-                "last_error": (
-                    str(last_error) if last_error is not None else None
-                ),
-            }
-        )
-        dedupe_key = f"unexpected_exit:{before.id}:{observation.observed_at}"
-        configuration = self.store.get_alert_configuration(organization_id)
-        if not configuration.unexpected_exit_enabled:
-            return False
-        message = (
-            f"Sandbox {before.id} exited unexpectedly on {backend} "
-            f"(resource={evidence['provider_resource_id']}, "
-            f"status={evidence['observed_status']}, "
-            f"observed_at={evidence['observed_at']})"
-        )
-        if evidence.get("last_error"):
-            message = f"{message}: {evidence['last_error']}"
-        _, payload_bytes = build_webhook_payload(
-            event_id=dedupe_key,
-            event_type="unexpected_exit",
-            organization_id=organization_id,
+        return self._emit_unexpected_exit_alert_and_webhooks(
+            organization_id,
             sandbox_id=before.id,
             backend=backend,
-            occurred_at=observation.observed_at,
-            details=evidence,
-        )
-        return self.store.record_alert_with_webhooks(
-            organization_id,
-            alert_type="unexpected_exit",
-            severity="critical",
-            message=message[:1000],
-            resource_type="sandbox",
-            resource_id=before.id,
-            dedupe_key=dedupe_key,
-            created_at=reported_at,
-            webhook_payload_json=payload_bytes.decode("utf-8"),
+            provider_resource_id=before.provider_resource_id,
+            observed_status=observation.status,
+            observed_at=observation.observed_at,
+            last_error=str(last_error) if last_error is not None else None,
+            reported_at=reported_at,
         )
 
     def _reconcile_backend_in_watchdog(
@@ -3308,6 +3345,9 @@ class ControlPlane:
         last_processed: tuple[str, str] | None = None
         for organization_id in org_order:
             batch = grouped_batches[organization_id]
+            # Advance cursor past the attempted tenant batch even if listing
+            # fails so a persistently failing tenant cannot starve later ones.
+            last_processed = (organization_id, batch[-1].id)
             try:
                 listed = list(reconciler.list_resources(organization_id))
             except Exception:
@@ -4038,6 +4078,32 @@ class ControlPlane:
                     dedupe_key=dedupe_key,
                     created_at=timestamp,
                     webhook_payload_json=payload_bytes.decode("utf-8"),
+                )
+        if configuration.unexpected_exit_enabled:
+            # Retry durable unexpected_exit alert/webhook emission for any
+            # confirmed unexpected exits whose immediate write may have failed.
+            issues, _ = self.store.list_lifecycle_issues(
+                organization_id,
+                issue_type="unexpected_exit",
+                offset=0,
+                limit=100,
+            )
+            for issue in issues:
+                observed_at = (
+                    issue["last_provider_observed_at"] or issue["created_at"]
+                )
+                observed_status = issue["observed_state"] or (
+                    "missing" if issue["provider_missing"] else issue["status"]
+                )
+                self._emit_unexpected_exit_alert_and_webhooks(
+                    organization_id,
+                    sandbox_id=issue["sandbox_id"],
+                    backend=issue["backend"],
+                    provider_resource_id=issue["provider_resource_id"],
+                    observed_status=observed_status,
+                    observed_at=observed_at,
+                    last_error=issue["error_summary"],
+                    reported_at=timestamp,
                 )
 
     def _supervision_loop(self) -> None:

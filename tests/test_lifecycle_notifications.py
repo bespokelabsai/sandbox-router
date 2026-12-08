@@ -6,6 +6,7 @@ import hashlib
 import hmac
 import json
 import socket
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -456,11 +457,15 @@ def test_webhook_url_dns_failure_fails_closed_and_ip_pinning():
     )
 
     # send_webhook_request pins TCP target to validated IP, sets Host + SNI, rejects 3xx
-    captured_conn: dict[str, object] = {}
+    connections: list[dict[str, object]] = []
 
     class _FakeResp:
         status = 302
         reason = "Found"
+        headers = {"Location": "https://other.example/redirect"}
+
+        def getheader(self, name: str, default=None):
+            return self.headers.get(name, default)
 
         def read(self, n: int = -1) -> bytes:
             del n
@@ -469,21 +474,24 @@ def test_webhook_url_dns_failure_fails_closed_and_ip_pinning():
     class _FakePinnedConn:
 
         def __init__(self, pinned_ip, port, *, server_hostname, timeout):
-            captured_conn["pinned_ip"] = pinned_ip
-            captured_conn["port"] = port
-            captured_conn["server_hostname"] = server_hostname
-            captured_conn["timeout"] = timeout
+            self._record: dict[str, object] = {
+                "pinned_ip": pinned_ip,
+                "port": port,
+                "server_hostname": server_hostname,
+                "timeout": timeout,
+            }
+            connections.append(self._record)
 
         def request(self, method, path, body=None, headers=None):
-            captured_conn["method"] = method
-            captured_conn["path"] = path
-            captured_conn["headers"] = dict(headers or {})
+            self._record["method"] = method
+            self._record["path"] = path
+            self._record["headers"] = dict(headers or {})
 
         def getresponse(self):
             return _FakeResp()
 
         def close(self):
-            captured_conn["closed"] = True
+            self._record["closed"] = True
 
     with mock.patch(
         "bespokelabs.sandbox.control_plane.webhooks._PinnedHTTPSConnection",
@@ -497,6 +505,8 @@ def test_webhook_url_dns_failure_fails_closed_and_ip_pinning():
         )
     assert status == 302
     assert err == "HTTP redirects are disabled for webhook deliveries"
+    assert len(connections) == 1
+    captured_conn = connections[0]
     assert captured_conn["pinned_ip"] == "93.184.216.34"
     assert captured_conn["server_hostname"] == "hooks.example.com"
     assert captured_conn["headers"]["Host"] == "hooks.example.com"
@@ -690,7 +700,7 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
         json={"url": "https://hooks.example.com/events"},
     )
 
-    # Verify atomic claim prevents concurrent double-send and stale token CAS fails
+    # Verify simultaneous claims via Barrier(2) never double-claim a delivery
     enqueued = store.enqueue_webhook_events(
         org["id"],
         event_id="evt-cas-1",
@@ -700,25 +710,32 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     )
     assert enqueued == 1
     lease_end = (clock.current + timedelta(seconds=60)).isoformat()
-    first_claim = store.claim_due_webhook_deliveries(
-        now=clock.current.isoformat(),
-        claim_token="tok-1",
-        lease_expires_at=lease_end,
-        limit=10,
-    )
-    assert len(first_claim) == 1
-    # Concurrent second claim sees nothing while lease is live
-    second_claim = store.claim_due_webhook_deliveries(
-        now=clock.current.isoformat(),
-        claim_token="tok-2",
-        lease_expires_at=lease_end,
-        limit=10,
-    )
-    assert second_claim == []
+    barrier = threading.Barrier(2)
+    claim_results: list[list[dict]] = [[], []]
+
+    def _claim_worker(idx: int) -> None:
+        barrier.wait()
+        claim_results[idx] = store.claim_due_webhook_deliveries(
+            now=clock.current.isoformat(),
+            claim_token=f"tok-{idx}",
+            lease_expires_at=lease_end,
+            max_attempts=3,
+            limit=10,
+        )
+
+    t0 = threading.Thread(target=_claim_worker, args=(0,))
+    t1 = threading.Thread(target=_claim_worker, args=(1,))
+    t0.start()
+    t1.start()
+    t0.join()
+    t1.join()
+    assert len(claim_results[0]) + len(claim_results[1]) == 1
+    winner = claim_results[0] or claim_results[1]
+    assert winner[0]["attempt_count"] == 1
     # Wrong claim token cannot update delivery
     assert (
         store.update_webhook_delivery(
-            first_claim[0]["delivery_id"],
+            winner[0]["delivery_id"],
             expected_claim_token="wrong-token",
             status="dead_letter",
             attempt_count=1,
@@ -743,3 +760,37 @@ def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
     wd = cp.run_watchdog_once()
     assert wd["webhooks_delivered"] == 1
     assert delivered_events == ["evt-cas-1"]
+
+    # Expired delivering row at max_attempts auto-dead-letters on next claim
+    store.enqueue_webhook_events(
+        org["id"],
+        event_id="evt-crash-dlq",
+        event_type="unexpected_exit",
+        payload_json='{"event_id":"evt-crash-dlq"}',
+        created_at=clock.current.isoformat(),
+    )
+    claimed_once = store.claim_due_webhook_deliveries(
+        now=clock.current.isoformat(),
+        claim_token="tok-crash",
+        lease_expires_at=(clock.current + timedelta(seconds=30)).isoformat(),
+        max_attempts=1,
+        limit=10,
+    )
+    assert len(claimed_once) == 1
+    assert claimed_once[0]["attempt_count"] == 1
+    clock.advance(35)
+    reclaimed = store.claim_due_webhook_deliveries(
+        now=clock.current.isoformat(),
+        claim_token="tok-reclaim",
+        lease_expires_at=(clock.current + timedelta(seconds=30)).isoformat(),
+        max_attempts=1,
+        limit=10,
+    )
+    assert reclaimed == []
+    dlq_rows = [
+        d
+        for d in store.list_webhook_deliveries(org["id"])
+        if d["event_id"] == "evt-crash-dlq"
+    ]
+    assert len(dlq_rows) == 1
+    assert dlq_rows[0]["status"] == "dead_letter"

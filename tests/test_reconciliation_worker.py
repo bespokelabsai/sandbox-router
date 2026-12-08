@@ -621,3 +621,99 @@ def test_reconciliation_batch_cursor_rotates_under_repeated_unknown(
         if r.last_provider_observed_at is not None
     }
     assert observed_ids == {r.id for r in healthy}
+
+
+def test_unexpected_exit_alert_is_retried_by_evaluate_alerts(tmp_path: Path):
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    reconciler = _FakeReconciler()
+    store, cp = _setup_service(tmp_path, clock=clock, reconciler=reconciler)
+    org, key = cp.bootstrap_organization("Acme")
+    principal = cp.authenticate(key.secret, "*")
+
+    sandbox = cp.create_sandbox(principal, backend="daytona", config={})
+    clock.advance(15)
+    reconciler.observations[org["id"]] = [
+        ProviderObservation(
+            observation_id="obs-retry-1",
+            provider_resource_id=sandbox.provider_resource_id,
+            status="failed",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        )
+    ]
+    cp.run_watchdog_once()
+
+    # Simulate transient alert persistence loss after terminal observation committed
+    with store.connect() as conn:
+        conn.execute("DELETE FROM alert_events")
+
+    # Next watchdog pass retries durable unexpected_exit alert emission idempotently
+    clock.advance(15)
+    cp.run_watchdog_once()
+    alerts, _ = cp.alert_history(principal, offset=0, limit=50)
+    unexpected = [a for a in alerts if a["alert_type"] == "unexpected_exit"]
+    assert [a["resource_id"] for a in unexpected] == [sandbox.id]
+
+
+def test_failing_tenant_listing_advances_cursor_without_starving_later_tenants(
+    tmp_path: Path,
+):
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+
+    class _SelectiveFailReconciler(_FakeReconciler):
+
+        def __init__(self) -> None:
+            super().__init__()
+            self.fail_org: str | None = None
+
+        def list_resources(
+            self, organization_id: str
+        ) -> list[ProviderObservation]:
+            if organization_id == self.fail_org:
+                self.list_calls.append(organization_id)
+                raise RuntimeError("tenant A provider error")
+            return super().list_resources(organization_id)
+
+    reconciler = _SelectiveFailReconciler()
+    store, cp = _setup_service(
+        tmp_path,
+        clock=clock,
+        reconciler=reconciler,
+        reconciliation_batch_limit=1,
+        reconciliation_backoff_base_secs=5.0,
+    )
+    org_a, key_a = cp.bootstrap_organization("Tenant A")
+    org_b, key_b = cp.bootstrap_organization("Tenant B")
+    first_org, second_org = sorted([org_a["id"], org_b["id"]])
+    principal_a = cp.authenticate(key_a.secret, "*")
+    principal_b = cp.authenticate(key_b.secret, "*")
+    sbx_a = cp.create_sandbox(principal_a, backend="daytona", config={})
+    sbx_b = cp.create_sandbox(principal_b, backend="daytona", config={})
+
+    reconciler.fail_org = first_org
+    second_sbx = sbx_b if second_org == org_b["id"] else sbx_a
+    clock.advance(10)
+    reconciler.observations[second_org] = [
+        ProviderObservation(
+            observation_id="obs-second-org",
+            provider_resource_id=second_sbx.provider_resource_id,
+            status="running",
+            observed_at=clock.current.isoformat(),
+            organization_id=second_org,
+            backend="daytona",
+        )
+    ]
+
+    # Pass 1 hits first_org and fails -> enters 5s backoff but advances cursor
+    p1 = cp.run_watchdog_once()
+    assert p1["reconciliation_errors"] == 1
+
+    # After 5s backoff, Pass 2 rotates to second_org and reconciles it cleanly
+    clock.advance(6)
+    p2 = cp.run_watchdog_once()
+    assert p2["reconciled"] == 1
+    assert (
+        store.get_sandbox(second_org, second_sbx.id).last_provider_observed_at
+        is not None
+    )

@@ -540,6 +540,8 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         failed_cleanup_enabled: bool,
         unexpected_exit_enabled: bool = True,
         stale_observation_secs: int | None = None,
+        update_unexpected_exit_enabled: bool = True,
+        update_stale_observation_secs: bool = True,
         timestamp: str | None = None,
     ) -> AlertConfiguration:
         ...
@@ -644,6 +646,7 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         now: str,
         claim_token: str,
         lease_expires_at: str,
+        max_attempts: int = 5,
         limit: int = 50,
     ) -> list[dict]:
         ...

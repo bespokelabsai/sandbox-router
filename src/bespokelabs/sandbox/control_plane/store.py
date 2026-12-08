@@ -597,7 +597,10 @@ def _classify_lifecycle_issues(
 ) -> list[str]:
     issues: list[str] = []
     if (
-        record.running_at is not None
+        (
+            record.running_at is not None
+            or record.last_provider_observed_at is not None
+        )
         and record.status in {"failed", "terminated", "destroyed"}
         and record.terminated_by_api_key_id is None
         and record.termination_reason is None
@@ -1228,6 +1231,8 @@ class SQLiteStore(LifecycleAccounting):
         failed_cleanup_enabled: bool,
         unexpected_exit_enabled: bool = True,
         stale_observation_secs: int | None = None,
+        update_unexpected_exit_enabled: bool = True,
+        update_stale_observation_secs: bool = True,
         timestamp: str | None = None,
     ) -> AlertConfiguration:
         updated_at = timestamp or _now()
@@ -1249,8 +1254,14 @@ class SQLiteStore(LifecycleAccounting):
                    provider_degradation_enabled=excluded.provider_degradation_enabled,
                    long_running_secs=excluded.long_running_secs,
                    failed_cleanup_enabled=excluded.failed_cleanup_enabled,
-                   unexpected_exit_enabled=excluded.unexpected_exit_enabled,
-                   stale_observation_secs=excluded.stale_observation_secs,
+                   unexpected_exit_enabled=CASE
+                       WHEN ? THEN excluded.unexpected_exit_enabled
+                       ELSE alert_configurations.unexpected_exit_enabled
+                   END,
+                   stale_observation_secs=CASE
+                       WHEN ? THEN excluded.stale_observation_secs
+                       ELSE alert_configurations.stale_observation_secs
+                   END,
                    version=alert_configurations.version+1,
                    updated_at=excluded.updated_at,
                    updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -1266,6 +1277,8 @@ class SQLiteStore(LifecycleAccounting):
                     stale_observation_secs,
                     updated_at,
                     actor_api_key_id,
+                    int(update_unexpected_exit_enabled),
+                    int(update_stale_observation_secs),
                 ),
             )
         return self.get_alert_configuration(organization_id)
@@ -1616,11 +1629,28 @@ class SQLiteStore(LifecycleAccounting):
         now: str,
         claim_token: str,
         lease_expires_at: str,
+        max_attempts: int = 5,
         limit: int = 50,
     ) -> list[dict]:
         claimed: list[dict] = []
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """UPDATE webhook_deliveries
+                   SET status='dead_letter',
+                       claim_token=NULL,
+                       claimed_at=NULL,
+                       lease_expires_at=NULL,
+                       last_error=COALESCE(
+                           last_error,
+                           'delivery lease expired after max attempts'
+                       ),
+                       updated_at=?
+                   WHERE status='delivering'
+                     AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+                     AND attempt_count>=?""",
+                (now, now, max_attempts),
+            )
             rows = connection.execute(
                 """SELECT d.id AS delivery_id, d.subscription_id,
                           d.organization_id, d.event_id, d.event_type,
@@ -1628,7 +1658,8 @@ class SQLiteStore(LifecycleAccounting):
                           s.url, s.signing_secret
                    FROM webhook_deliveries d
                    JOIN webhook_subscriptions s ON s.id = d.subscription_id
-                   WHERE (
+                   WHERE d.attempt_count<?
+                     AND (
                          (d.status='pending' AND d.next_attempt_at<=?)
                          OR (
                              d.status='delivering'
@@ -1639,17 +1670,19 @@ class SQLiteStore(LifecycleAccounting):
                      AND s.deleted_at IS NULL
                    ORDER BY d.next_attempt_at, d.created_at, d.id
                    LIMIT ?""",
-                (now, now, limit),
+                (max_attempts, now, now, limit),
             ).fetchall()
             for row in rows:
                 cursor = connection.execute(
                     """UPDATE webhook_deliveries
                        SET status='delivering',
+                           attempt_count=attempt_count+1,
                            claim_token=?,
                            claimed_at=?,
                            lease_expires_at=?,
                            updated_at=?
                        WHERE id=?
+                         AND attempt_count<?
                          AND (
                              (status='pending' AND next_attempt_at<=?)
                              OR (
@@ -1663,12 +1696,14 @@ class SQLiteStore(LifecycleAccounting):
                         lease_expires_at,
                         now,
                         row["delivery_id"],
+                        max_attempts,
                         now,
                         now,
                     ),
                 )
                 if cursor.rowcount == 1:
                     item = dict(row)
+                    item["attempt_count"] = int(row["attempt_count"]) + 1
                     item["claim_token"] = claim_token
                     claimed.append(item)
         return claimed
