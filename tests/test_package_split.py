@@ -28,6 +28,7 @@ _FORBIDDEN_SDK_IMPORT_PREFIXES = (
     "psycopg",
     "psycopg_pool",
     "bespokelabs.sandbox.control_plane",
+    "bespokelabs.sandbox.sandboxes",
     "bespokelabs.sandbox.jobs",
 )
 
