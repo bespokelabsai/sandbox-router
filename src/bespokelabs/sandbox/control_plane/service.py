@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import posixpath
@@ -51,6 +52,11 @@ from bespokelabs.sandbox.control_plane.models import (
     Principal,
     RetentionPolicy,
     SandboxRecord,
+)
+from bespokelabs.sandbox.control_plane.provider_ops import (
+    ProviderHealthCheck,
+    ProviderTerminator,
+    apply_tenant_ownership,
 )
 from bespokelabs.sandbox.control_plane.reaper import (
     LivenessReport,
@@ -158,6 +164,34 @@ class SandboxRuntime(Protocol):
 
     def destroy(self) -> None:
         ...
+
+
+def _invoke_terminator(
+    terminator: Callable[..., None],
+    organization_id: str,
+    provider_resource_id: str,
+) -> None:
+    """Invoke a 2-arg tenant-aware terminator or a legacy 1-arg terminator."""
+    if isinstance(terminator, ProviderTerminator):
+        terminator(organization_id, provider_resource_id)
+        return
+    try:
+        required_params = [
+            p
+            for p in inspect.signature(terminator).parameters.values()
+            if p.kind
+            in (
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            )
+            and p.default is inspect.Parameter.empty
+        ]
+    except (TypeError, ValueError):
+        required_params = []
+    if len(required_params) >= 2:
+        terminator(organization_id, provider_resource_id)
+    else:
+        terminator(provider_resource_id)
 
 
 class ControlPlane:
@@ -557,6 +591,25 @@ class ControlPlane:
             binding = None
             publication: list[AttachmentRecord] = []
             try:
+                reconciler = self._provider_reconcilers.get(chosen)
+                terminator = self._provider_terminators.get(chosen)
+                tenant_label = getattr(
+                    reconciler, "tenant_label", None
+                ) or getattr(terminator, "tenant_label", None)
+                runtime_config = (
+                    apply_tenant_ownership(
+                        chosen,
+                        principal.organization_id,
+                        config,
+                        **(
+                            {"tenant_label": tenant_label}
+                            if isinstance(tenant_label, str) and tenant_label
+                            else {}
+                        ),
+                    )
+                    if reconciler is not None or terminator is not None
+                    else config
+                )
                 if chosen in self._attachment_backends:
                     binding = self._creation_binding(principal, chosen)
                     adapter = self._attachment_adapters.get(chosen)
@@ -568,7 +621,7 @@ class ControlPlane:
                             op="create",
                         )
                     try:
-                        runtime = create(binding, **config)
+                        runtime = create(binding, **runtime_config)
                         adapter.verify_created(runtime, binding)
                     except Exception:
                         # Neither an unverified handle nor a create error's
@@ -590,7 +643,7 @@ class ControlPlane:
                             context={"cleanup_status": "unknown"},
                         )
                 else:
-                    runtime = self._sandbox_factory(chosen, **config)
+                    runtime = self._sandbox_factory(chosen, **runtime_config)
                     runtime_verified = True
                 dynamic_rate = None
                 if chosen not in {
@@ -1568,7 +1621,11 @@ class ControlPlane:
             else:
                 assert terminator is not None
                 assert record.provider_resource_id is not None
-                terminator(record.provider_resource_id)
+                _invoke_terminator(
+                    terminator,
+                    principal.organization_id,
+                    record.provider_resource_id,
+                )
         except Exception as exc:
             failed_at = self._now().isoformat()
             provider_error = normalize_provider_error(
@@ -1854,18 +1911,17 @@ class ControlPlane:
             raise ValueError(f"backend is not enabled: {backend}")
         previous = self.store.list_provider_health().get(backend)
         settings = self._provider_settings.get(backend, {})
+        health_check = self._provider_health_checks.get(backend)
         configured = self._provider_is_configured(backend, settings)
-        if not configured:
+        if not configured and not isinstance(health_check, ProviderHealthCheck):
             status = "unconfigured"
             message = "Provider configuration is incomplete."
-        elif backend not in self._provider_health_checks:
+        elif health_check is None:
             status = "unchecked"
             message = "Provider health check is unavailable."
         else:
             try:
-                healthy = bool(
-                    self._provider_health_checks[backend](dict(settings))
-                )
+                healthy = bool(health_check(dict(settings)))
             except Exception:
                 healthy = False
             if healthy:
@@ -2649,7 +2705,9 @@ class ControlPlane:
                         continue
                     remaining_deletes -= 1
                     try:
-                        terminator(resource_id)
+                        _invoke_terminator(
+                            terminator, organization_id, resource_id
+                        )
                         with self._orphan_first_seen_lock:
                             self._orphan_first_seen.pop(
                                 (organization_id, backend, resource_id), None
@@ -2716,8 +2774,10 @@ class ControlPlane:
                 record.provider_resource_id
                 and record.backend in self._provider_terminators
             ):
-                self._provider_terminators[record.backend](
-                    record.provider_resource_id
+                _invoke_terminator(
+                    self._provider_terminators[record.backend],
+                    record.organization_id,
+                    record.provider_resource_id,
                 )
             else:
                 raise RuntimeError("provider terminator is unavailable")
