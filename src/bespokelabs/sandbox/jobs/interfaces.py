@@ -7,10 +7,20 @@ database driver.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from typing import Protocol, runtime_checkable
 
-from bespokelabs.sandbox.control_plane.models import IssuedAPIKey, Principal
+from bespokelabs.sandbox.authority.interfaces import (
+    AuthorityStore as AuthorityStore,
+)
+from bespokelabs.sandbox.authority.interfaces import (
+    SeedableAuthorityStore as SeedableAuthorityStore,
+)
+from bespokelabs.sandbox.authority.models import (
+    IssuedAPIKey as IssuedAPIKey,
+)
+from bespokelabs.sandbox.authority.models import (
+    Principal as Principal,
+)
 
 from .models import (
     HostedJob,
@@ -102,52 +112,4 @@ class JobRepository(Protocol):
         checked longest ago comes first. Concurrent callers never receive
         the same job, and the claim itself counts as a check.
         """
-        ...
-
-
-@runtime_checkable
-class AuthorityStore(Protocol):
-    """Organizations, API keys, and the audit trail behind job routes."""
-
-    def create_organization(self, name: str) -> dict[str, str]:
-        ...
-
-    def issue_api_key(
-        self,
-        organization_id: str,
-        *,
-        name: str,
-        scopes: Iterable[str] = ("*",),
-        expires_at: str | None = None,
-    ) -> IssuedAPIKey:
-        ...
-
-    def authenticate(self, secret: str) -> Principal:
-        ...
-
-    def record_audit(
-        self,
-        organization_id: str,
-        *,
-        action: str,
-        outcome: str,
-        created_at: str,
-        api_key_id: str | None = None,
-        session_id: str | None = None,
-        resource_type: str | None = None,
-        resource_id: str | None = None,
-        details: dict | None = None,
-    ) -> str:
-        ...
-
-
-@runtime_checkable
-class SeedableAuthorityStore(AuthorityStore, Protocol):
-    """An authority store an operator can seed without an HTTP admin route."""
-
-    def ensure_organization(self, name: str) -> dict[str, str]:
-        """Return the organization with this name, creating it if absent."""
-        ...
-
-    def list_api_keys(self, organization_id: str) -> list[dict]:
         ...

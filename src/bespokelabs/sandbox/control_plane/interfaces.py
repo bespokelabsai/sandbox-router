@@ -16,6 +16,13 @@ from datetime import datetime
 from decimal import Decimal
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
+from bespokelabs.sandbox.authority.interfaces import (
+    AuthorityStore as AuthorityStore,
+)
+from bespokelabs.sandbox.authority.interfaces import (
+    SeedableAuthorityStore as SeedableAuthorityStore,
+)
+
 from .models import (
     AlertConfiguration,
     CostSummary,
@@ -328,7 +335,7 @@ class SandboxRecordStore(Protocol):
 
 
 @runtime_checkable
-class SandboxStore(SandboxRecordStore, Protocol):
+class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
     """Everything ``ControlPlane`` and the sandboxes API ask of a store.
 
     Besides sandbox records: organizations and API keys, dashboard sessions,
