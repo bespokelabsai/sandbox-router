@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import types
 import unittest
 from datetime import datetime, timezone
@@ -1043,17 +1044,21 @@ class ModalBoundedControlTests(unittest.TestCase):
         }
         modules, state = _install_fake_modal(control_state=control_state)
 
-        async def _run() -> None:
+        async def _run() -> float:
             async with AsyncSandboxClient("modal") as aclient:
                 ctrl = await aclient.control()
+                start = time.monotonic()
                 with self.assertRaises(SandboxTimeoutError) as ctx:
                     await ctrl.read_file("sb-1", "/tmp/slow.txt", timeout=0.05)
+                elapsed = time.monotonic() - start
                 self.assertEqual(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
                 self.assertEqual(ctx.exception.op, "read_file")
+                return elapsed
 
         with mock.patch.dict(sys.modules, modules):
-            asyncio.run(_run())
+            elapsed = asyncio.run(_run())
 
+        self.assertLess(elapsed, 1.0)
         self.assertEqual(len(state["created_clients"]), 1)
         self.assertTrue(state["created_clients"][0].closed)
         self.assertEqual(state["on_shutdown"], [])

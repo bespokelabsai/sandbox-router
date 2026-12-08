@@ -1795,7 +1795,7 @@ async def _close_file_handle(handle: Any, *, timeout: float) -> None:
         await asyncio.wait_for(
             coro, timeout=min(_CLOSE_CLIENT_TIMEOUT_SECS, timeout)
         )
-    except (Exception, asyncio.CancelledError):
+    except Exception:
         pass
 
 
