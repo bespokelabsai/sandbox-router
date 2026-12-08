@@ -11,15 +11,15 @@ from __future__ import annotations
 import uuid
 from typing import Callable
 
+from bespokelabs.sandbox.authority.errors import (
+    ConflictError,
+    NotFoundError,
+)
 from bespokelabs.sandbox.common.postgres import (
     ConnectionSource,
     apply_migrations,
     sql_module,
     transaction,
-)
-from bespokelabs.sandbox.control_plane.errors import (
-    ConflictError,
-    NotFoundError,
 )
 
 from .models import HostedJob, JobBinding

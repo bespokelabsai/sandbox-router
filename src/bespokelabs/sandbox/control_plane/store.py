@@ -14,6 +14,9 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
+from bespokelabs.sandbox.authority.crypto import (
+    api_key_digest as api_key_digest,
+)
 from bespokelabs.sandbox.control_plane.accounting import LifecycleAccounting
 from bespokelabs.sandbox.control_plane.attachments import AttachmentRepository
 from bespokelabs.sandbox.control_plane.costs import (
@@ -515,11 +518,6 @@ def _normalize_expiration(value: str | None) -> str | None:
     if parsed.tzinfo is None:
         raise ValueError("expires_at must include a timezone")
     return parsed.astimezone(timezone.utc).isoformat()
-
-
-def api_key_digest(pepper: bytes, secret: str) -> str:
-    """Keyed digest under which an API key is stored, for every store."""
-    return hmac.new(pepper, secret.encode(), hashlib.sha256).hexdigest()
 
 
 def session_csrf_value(pepper: bytes, session_id: str) -> str:

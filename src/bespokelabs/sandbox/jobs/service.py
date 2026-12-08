@@ -12,12 +12,12 @@ from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Callable, Collection, Iterable
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     ConflictError,
     ControlPlaneError,
 )
-from bespokelabs.sandbox.control_plane.models import Principal
+from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository

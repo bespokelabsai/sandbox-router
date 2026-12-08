@@ -20,6 +20,12 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from bespokelabs.sandbox.authority.errors import (
+    AuthorizationError,
+    NotFoundError,
+)
+from bespokelabs.sandbox.authority.interfaces import AuthorityStore
+from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
     audit_outcome,
@@ -28,14 +34,9 @@ from bespokelabs.sandbox.common.http import (
     job_route_action,
     path_job_mutation_action,
 )
-from bespokelabs.sandbox.control_plane.errors import (
-    AuthorizationError,
-    NotFoundError,
-)
-from bespokelabs.sandbox.control_plane.models import Principal
 
 from .api import HostedJobConfiguration, install_job_routes
-from .interfaces import AuthorityStore, JobRepository
+from .interfaces import JobRepository
 
 _READINESS_PROBE_ID = "readiness-probe"
 
