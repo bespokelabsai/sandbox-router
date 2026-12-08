@@ -532,6 +532,10 @@ class ProviderReconcilerAdapter(ProviderReconciler, ProviderResourceLookup):
         self._timeout_secs = timeout_secs
         self._now = now
 
+    @property
+    def tenant_label(self) -> str:
+        return self._tenant_label
+
     def _observed_at(self) -> str:
         return self._now().astimezone(timezone.utc).isoformat()
 
@@ -565,8 +569,10 @@ class ProviderTerminator:
         *,
         terminate_fn: Callable[[str, str], None],
         default_organization_id: str | None = None,
+        tenant_label: str = TENANT_ORG_LABEL,
     ) -> None:
         self.backend = backend
+        self.tenant_label = tenant_label
         self._terminate_fn = terminate_fn
         self._default_organization_id = (
             _require_non_empty(
@@ -583,6 +589,7 @@ class ProviderTerminator:
             self.backend,
             terminate_fn=self._terminate_fn,
             default_organization_id=org_id,
+            tenant_label=self.tenant_label,
         )
 
     def terminate(
@@ -1131,6 +1138,7 @@ def _make_kubernetes_terminator(
         "kubernetes",
         terminate_fn=terminate,
         default_organization_id=default_organization_id,
+        tenant_label=tenant_label,
     )
 
 
@@ -1321,6 +1329,7 @@ def _make_modal_terminator(
         "modal",
         terminate_fn=terminate,
         default_organization_id=default_organization_id,
+        tenant_label=tenant_label,
     )
 
 
@@ -1506,6 +1515,7 @@ def _make_daytona_terminator(
         "daytona",
         terminate_fn=terminate,
         default_organization_id=default_organization_id,
+        tenant_label=tenant_label,
     )
 
 
@@ -1707,6 +1717,7 @@ def _make_e2b_terminator(
         "e2b",
         terminate_fn=terminate,
         default_organization_id=default_organization_id,
+        tenant_label=tenant_label,
     )
 
 
@@ -1876,6 +1887,7 @@ def _make_tensorlake_terminator(
         "tensorlake",
         terminate_fn=terminate,
         default_organization_id=default_organization_id,
+        tenant_label=tenant_label,
     )
 
 
