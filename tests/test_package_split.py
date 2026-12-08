@@ -9,7 +9,13 @@ import sys
 import unittest
 from pathlib import Path
 
-import tomllib
+try:
+    import tomllib  # type: ignore[import-not-found]
+except ModuleNotFoundError:  # pragma: no cover - Python 3.10 fallback
+    try:
+        import tomli as tomllib  # type: ignore[import-not-found,no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ROOT_PYPROJECT = REPO_ROOT / "pyproject.toml"
@@ -91,6 +97,8 @@ class PackageSplitTest(unittest.TestCase):
         self.assertTrue(ROOT_PYPROJECT.is_file())
         self.assertTrue(SERVER_PYPROJECT.is_file())
 
+        if tomllib is None:
+            self.skipTest("tomllib requires Python 3.11+ or tomli")
         root_data = tomllib.loads(ROOT_PYPROJECT.read_text(encoding="utf-8"))
         server_data = tomllib.loads(
             SERVER_PYPROJECT.read_text(encoding="utf-8")
