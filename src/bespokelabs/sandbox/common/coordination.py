@@ -46,7 +46,26 @@ CREATE TABLE IF NOT EXISTS service_leases (
 )
 """
 
-_POSTGRES_MIGRATIONS: tuple[Migration, ...] = ((1, (_POSTGRES_CREATE_TABLE,)),)
+_POSTGRES_CREATE_SEQUENCE = (
+    "CREATE SEQUENCE IF NOT EXISTS service_leases_token_seq "
+    "START WITH 1 INCREMENT BY 1"
+)
+
+_POSTGRES_SYNC_SEQUENCE = """
+SELECT setval(
+    'service_leases_token_seq',
+    GREATEST(
+        (SELECT COALESCE(MAX(fencing_token), 0) FROM service_leases),
+        1
+    ),
+    (SELECT COUNT(*) > 0 FROM service_leases)
+)
+"""
+
+_POSTGRES_MIGRATIONS: tuple[Migration, ...] = (
+    (1, (_POSTGRES_CREATE_TABLE,)),
+    (2, (_POSTGRES_CREATE_SEQUENCE, _POSTGRES_SYNC_SEQUENCE)),
+)
 
 _SQLITE_CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS service_leases (
@@ -55,6 +74,13 @@ CREATE TABLE IF NOT EXISTS service_leases (
     fencing_token INTEGER NOT NULL,
     expires_at REAL NOT NULL,
     updated_at REAL NOT NULL
+)
+"""
+
+_SQLITE_CREATE_TOKEN_TABLE = """
+CREATE TABLE IF NOT EXISTS service_lease_tokens (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_token INTEGER NOT NULL
 )
 """
 
@@ -137,7 +163,7 @@ class LocalLeaseCoordinator:
         self._clock = clock
         self._lock = threading.Lock()
         self._leases: dict[str, Lease] = {}
-        self._last_tokens: dict[str, int] = {}
+        self._last_token = 0
 
     def try_acquire(
         self, name: str, owner_id: str, *, ttl_secs: float
@@ -149,29 +175,25 @@ class LocalLeaseCoordinator:
             now = float(self._clock())
             existing = self._leases.get(name)
             if existing is None:
-                next_token = self._last_tokens.get(name, 0) + 1
+                self._last_token += 1
                 lease = Lease(
                     name=name,
                     owner_id=owner_id,
-                    fencing_token=next_token,
+                    fencing_token=self._last_token,
                     expires_at=now + ttl,
                 )
                 self._leases[name] = lease
-                self._last_tokens[name] = next_token
                 return lease
             if existing.expires_at <= now or existing.owner_id == owner_id:
-                next_token = (
-                    max(existing.fencing_token, self._last_tokens.get(name, 0))
-                    + 1
-                )
+                self._last_token = max(self._last_token, existing.fencing_token)
+                self._last_token += 1
                 lease = Lease(
                     name=name,
                     owner_id=owner_id,
-                    fencing_token=next_token,
+                    fencing_token=self._last_token,
                     expires_at=now + ttl,
                 )
                 self._leases[name] = lease
-                self._last_tokens[name] = next_token
                 return lease
             return None
 
@@ -245,6 +267,7 @@ class SQLiteLeaseCoordinator:
         self._connector: Callable[[], sqlite3.Connection] | None
         self._memory_lock: threading.Lock | None = None
         self._memory_conn: sqlite3.Connection | None = None
+        self._closed = False
         if callable(source):
             self._path = None
             self._connector = source
@@ -265,15 +288,19 @@ class SQLiteLeaseCoordinator:
         self._initialize()
 
     def close(self) -> None:
-        """Close the persistent connection for ``:memory:`` databases."""
-        if self._memory_lock is None or self._memory_conn is None:
+        """Close the coordinator and any persistent ``:memory:`` connection."""
+        if self._memory_lock is not None:
+            with self._memory_lock:
+                self._closed = True
+                if self._memory_conn is not None:
+                    self._memory_conn.close()
+                    self._memory_conn = None
             return
-        with self._memory_lock:
-            if self._memory_conn is not None:
-                self._memory_conn.close()
-                self._memory_conn = None
+        self._closed = True
 
     def _connect(self) -> sqlite3.Connection:
+        if self._closed:
+            raise RuntimeError("SQLiteLeaseCoordinator is closed")
         if self._connector is not None:
             return self._connector()
         assert self._path is not None
@@ -281,10 +308,25 @@ class SQLiteLeaseCoordinator:
         connection.execute("PRAGMA busy_timeout = 30000")
         return connection
 
+    def _init_schema(self, connection: sqlite3.Connection) -> None:
+        connection.execute(_SQLITE_CREATE_TABLE)
+        connection.execute(_SQLITE_CREATE_TOKEN_TABLE)
+        connection.execute(
+            "INSERT OR IGNORE INTO service_lease_tokens (id, last_token) "
+            "VALUES (1, COALESCE((SELECT MAX(fencing_token) "
+            "FROM service_leases), 0))"
+        )
+        connection.execute(
+            "UPDATE service_lease_tokens "
+            "SET last_token = MAX(last_token, "
+            "COALESCE((SELECT MAX(fencing_token) FROM service_leases), 0)) "
+            "WHERE id = 1"
+        )
+
     def _initialize(self) -> None:
         if self._memory_lock is not None:
             with self._immediate_tx() as connection:
-                connection.execute(_SQLITE_CREATE_TABLE)
+                self._init_schema(connection)
             return
         if (
             self._path is not None
@@ -297,7 +339,7 @@ class SQLiteLeaseCoordinator:
             if self._path is not None and self._path != ":memory:":
                 connection.execute("PRAGMA journal_mode = WAL")
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(_SQLITE_CREATE_TABLE)
+            self._init_schema(connection)
             connection.commit()
         except BaseException:
             connection.rollback()
@@ -309,7 +351,7 @@ class SQLiteLeaseCoordinator:
     def _immediate_tx(self) -> Iterator[sqlite3.Connection]:
         if self._memory_lock is not None:
             with self._memory_lock:
-                if self._memory_conn is None:
+                if self._closed or self._memory_conn is None:
                     raise RuntimeError("SQLiteLeaseCoordinator is closed")
                 connection = self._memory_conn
                 try:
@@ -331,6 +373,22 @@ class SQLiteLeaseCoordinator:
         finally:
             connection.close()
 
+    @staticmethod
+    def _allocate_token(
+        connection: sqlite3.Connection, existing_token: int = 0
+    ) -> int:
+        row = connection.execute(
+            "SELECT last_token FROM service_lease_tokens WHERE id = 1"
+        ).fetchone()
+        current_max = int(row[0]) if row is not None else 0
+        new_token = max(current_max, existing_token) + 1
+        connection.execute(
+            "INSERT INTO service_lease_tokens (id, last_token) VALUES (1, ?) "
+            "ON CONFLICT(id) DO UPDATE SET last_token = excluded.last_token",
+            (new_token,),
+        )
+        return new_token
+
     def try_acquire(
         self, name: str, owner_id: str, *, ttl_secs: float
     ) -> Lease | None:
@@ -346,16 +404,17 @@ class SQLiteLeaseCoordinator:
                 (name,),
             ).fetchone()
             if row is None:
+                new_token = self._allocate_token(connection)
                 connection.execute(
                     "INSERT INTO service_leases "
                     "(name, owner_id, fencing_token, expires_at, updated_at) "
-                    "VALUES (?, ?, 1, ?, ?)",
-                    (name, owner_id, expires_at, now),
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (name, owner_id, new_token, expires_at, now),
                 )
                 return Lease(
                     name=name,
                     owner_id=owner_id,
-                    fencing_token=1,
+                    fencing_token=new_token,
                     expires_at=expires_at,
                 )
             existing_owner = str(row[0])
@@ -366,7 +425,7 @@ class SQLiteLeaseCoordinator:
                 or existing_expires_at <= now
                 or existing_owner == owner_id
             ):
-                new_token = existing_token + 1
+                new_token = self._allocate_token(connection, existing_token)
                 connection.execute(
                     "UPDATE service_leases "
                     "SET owner_id = ?, fencing_token = ?, "
@@ -431,7 +490,7 @@ class SQLiteLeaseCoordinator:
         _validate_non_empty(name, "name")
         if self._memory_lock is not None:
             with self._memory_lock:
-                if self._memory_conn is None:
+                if self._closed or self._memory_conn is None:
                     raise RuntimeError("SQLiteLeaseCoordinator is closed")
                 now = float(self._clock())
                 row = self._memory_conn.execute(
@@ -487,10 +546,12 @@ class PostgresLeaseCoordinator:
             cursor.execute(
                 "INSERT INTO service_leases "
                 "(name, owner_id, fencing_token, expires_at, updated_at) "
-                "VALUES (%s, %s, 1, %s, %s) "
+                "VALUES (%s, %s, nextval('service_leases_token_seq'), %s, %s) "
                 "ON CONFLICT (name) DO UPDATE SET "
                 "owner_id = EXCLUDED.owner_id, "
-                "fencing_token = service_leases.fencing_token + 1, "
+                "fencing_token = GREATEST("
+                "EXCLUDED.fencing_token, service_leases.fencing_token + 1"
+                "), "
                 "expires_at = EXCLUDED.expires_at, "
                 "updated_at = EXCLUDED.updated_at "
                 "WHERE service_leases.owner_id = '' "

@@ -122,7 +122,7 @@ def test_independent_lease_names_do_not_interfere(
     reaper = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
     sweeper = coord.try_acquire("sweeper", "replica-b", ttl_secs=45.0)
     assert reaper is not None and reaper.fencing_token == 1
-    assert sweeper is not None and sweeper.fencing_token == 1
+    assert sweeper is not None and sweeper.fencing_token > reaper.fencing_token
     assert coord.current("reaper") == reaper
     assert coord.current("sweeper") == sweeper
 
@@ -387,8 +387,44 @@ def test_sqlite_in_memory_coordinator_lifecycle_and_close() -> None:
     reacquired = coord.try_acquire("reaper", "replica-a", ttl_secs=10.0)
     assert reacquired is not None and reacquired.fencing_token == 2
     coord.close()
+    with pytest.raises(RuntimeError, match="closed"):
+        coord.current("reaper")
+    with pytest.raises(RuntimeError, match="closed"):
+        coord.try_acquire("reaper", "replica-a", ttl_secs=10.0)
     # Second close is a safe no-op.
     coord.close()
+
+
+def test_sqlite_deleted_lease_row_still_issues_strictly_greater_token(
+    tmp_path,
+) -> None:
+    db_path = tmp_path / "leases.sqlite"
+    clock = FakeClock(1000.0)
+    coord = SQLiteLeaseCoordinator(db_path, clock=clock)
+    lease1 = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
+    assert lease1 is not None and lease1.fencing_token == 1
+
+    # Simulate a legacy delete removing the lease row directly.
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute("DELETE FROM service_leases WHERE name = 'reaper'")
+        conn.commit()
+
+    lease2 = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
+    assert lease2 is not None
+    assert lease2.fencing_token > lease1.fencing_token
+    assert (
+        coord.renew(
+            "reaper",
+            "replica-a",
+            fencing_token=lease1.fencing_token,
+            ttl_secs=60.0,
+        )
+        is None
+    )
+    assert (
+        coord.release("reaper", "replica-a", fencing_token=lease1.fencing_token)
+        is False
+    )
 
 
 def test_input_validation(harness: CoordinatorHarness) -> None:

@@ -127,12 +127,41 @@ def test_postgres_migrations_are_idempotent(
     before = pg.rows(
         "SELECT version FROM coordination_schema_migrations ORDER BY version"
     )
-    assert before == [(1,)]
+    assert before == [(1,), (2,)]
     pg.new_replica()
     after = pg.rows(
         "SELECT version FROM coordination_schema_migrations ORDER BY version"
     )
     assert after == before
+
+
+def test_postgres_deleted_lease_row_still_issues_strictly_greater_token(
+    pg: PostgresCoordinationHarness,
+) -> None:
+    coord = pg.coordinator
+    lease1 = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
+    assert lease1 is not None and lease1.fencing_token == 1
+
+    with pg.connect() as connection:
+        connection.execute("DELETE FROM service_leases WHERE name = 'reaper'")
+        connection.commit()
+
+    lease2 = coord.try_acquire("reaper", "replica-a", ttl_secs=30.0)
+    assert lease2 is not None
+    assert lease2.fencing_token > lease1.fencing_token
+    assert (
+        coord.renew(
+            "reaper",
+            "replica-a",
+            fencing_token=lease1.fencing_token,
+            ttl_secs=60.0,
+        )
+        is None
+    )
+    assert (
+        coord.release("reaper", "replica-a", fencing_token=lease1.fencing_token)
+        is False
+    )
 
 
 def test_postgres_multi_replica_failover_and_stale_token_fencing(
