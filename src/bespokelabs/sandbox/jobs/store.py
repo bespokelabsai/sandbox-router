@@ -145,12 +145,17 @@ def validate_list_args(
             or len(cursor) != 2
             or isinstance(cursor[0], bool)
             or not isinstance(cursor[0], (int, float))
-            or not math.isfinite(cursor[0])
             or not isinstance(cursor[1], str)
             or not 1 <= len(cursor[1]) <= 255
         ):
             raise ValueError("Invalid hosted-job cursor")
-        normalized_cursor = (float(cursor[0]), cursor[1])
+        try:
+            ts = float(cursor[0])
+        except OverflowError:
+            raise ValueError("Invalid hosted-job cursor") from None
+        if not math.isfinite(ts):
+            raise ValueError("Invalid hosted-job cursor")
+        normalized_cursor = (ts, cursor[1])
     return (
         phase.value if phase is not None else None,
         state,

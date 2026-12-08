@@ -10,6 +10,7 @@ import queue
 import threading
 import time
 import uuid
+from collections import deque
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from typing import Callable, Collection, Iterable, Iterator
@@ -54,6 +55,8 @@ _TERMINAL = {JobState.SUCCEEDED, JobState.FAILED, JobState.CANCELLED}
 _STREAM_CHUNK = object()
 _STREAM_DONE = object()
 _STREAM_ERROR = object()
+_MAX_CONCURRENT_LOG_STREAMS = 64
+_LOG_STREAM_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_LOG_STREAMS)
 
 
 def _chunk_log_text(
@@ -507,15 +510,21 @@ class HostedJobService:
         adapter = self._adapter(principal, record)
 
         def _iter_chunks() -> Iterator[str]:
+            if not _LOG_STREAM_SLOTS.acquire(blocking=False):
+                raise ControlPlaneError(
+                    "Too many concurrent hosted-job log streams"
+                )
             started = self._clock()
             deadline = started + effective_duration
             emitted_bytes = 0
             q: queue.Queue[tuple[object, object]] = queue.Queue(maxsize=1)
             request_next = threading.Event()
             stop = threading.Event()
+            source_ref: list[Iterator[str] | None] = [None]
 
             def _produce() -> None:
                 source: Iterator[str] | None = None
+                pending: deque[str] = deque()
                 try:
                     streamer = getattr(adapter, "stream_logs", None)
                     if callable(streamer):
@@ -531,18 +540,27 @@ class HostedJobService:
                                 "Hosted-job logs are unavailable"
                             )
                         source = _chunk_log_text(text)
+                    source_ref[0] = source
                     while not stop.is_set():
                         if not request_next.wait(0.05):
                             continue
                         request_next.clear()
                         if stop.is_set():
                             return
-                        try:
-                            chunk = next(source)
-                        except StopIteration:
-                            q.put((_STREAM_DONE, None))
-                            return
-                        q.put((_STREAM_CHUNK, chunk))
+                        while not pending:
+                            try:
+                                raw_chunk = next(source)
+                            except StopIteration:
+                                q.put((_STREAM_DONE, None))
+                                return
+                            if not isinstance(raw_chunk, str):
+                                raise ControlPlaneError(
+                                    "Hosted-job logs are unavailable"
+                                )
+                            if not raw_chunk:
+                                continue
+                            pending.extend(_chunk_log_text(raw_chunk))
+                        q.put((_STREAM_CHUNK, pending.popleft()))
                 except BaseException as exc:
                     if not stop.is_set():
                         try:
@@ -556,11 +574,16 @@ class HostedJobService:
                             close()
                         except Exception:
                             pass
+                    _LOG_STREAM_SLOTS.release()
 
             producer = threading.Thread(
                 target=_produce, name="hosted-job-log-stream", daemon=True
             )
-            producer.start()
+            try:
+                producer.start()
+            except BaseException:
+                _LOG_STREAM_SLOTS.release()
+                raise
 
             try:
                 while True:
@@ -641,6 +664,14 @@ class HostedJobService:
                     q.get_nowait()
                 except queue.Empty:
                     pass
+                producer.join(timeout=0.05)
+                if producer.is_alive():
+                    close = getattr(source_ref[0], "close", None)
+                    if callable(close):
+                        try:
+                            close()
+                        except Exception:
+                            pass
 
         return _iter_chunks()
 

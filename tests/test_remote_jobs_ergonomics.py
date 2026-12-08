@@ -7,6 +7,7 @@ import json
 import socket
 import sqlite3
 import threading
+import time
 from dataclasses import replace
 
 import pytest
@@ -153,6 +154,10 @@ def test_repository_and_service_list_pagination_filters_and_isolation(h):
     submit_only = Principal(h.org, "k-sub", frozenset({"jobs:submit"}))
     with pytest.raises(AuthorizationError):
         h.service.list(submit_only)
+
+    # Oversized integer cursor is rejected as ValueError (not OverflowError).
+    with pytest.raises(ValueError):
+        h.repository.list(h.org, cursor=(10**400, "hjob_overflow"))
 
 
 def test_sqlite_created_at_migration_defaults_existing_rows(h):
@@ -579,14 +584,32 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
                 ),
             ),
         )
+        t0 = time.monotonic()
         blocking_out = list(
             blocking_svc.stream_logs(
                 h.principal, record.id, follow=True, max_duration_secs=0.15
             )
         )
+        elapsed = time.monotonic() - t0
         assert blocking_out == ["before-block\n"]
+        assert elapsed < 2.0
     finally:
         unblock.set()
+
+    # Oversized 200 KiB chunk from a custom streaming adapter is split below STREAM_CHUNK_BYTES.
+    huge_chunk = "x" * (200 * 1024)
+    huge_adapter = StreamingAdapter(base_adapter, [huge_chunk])
+    huge_svc = HostedJobService(
+        h.repository,
+        (ConfiguredJobBinding(h.binding, (h.org,), lambda: huge_adapter),),
+    )
+    huge_out = list(huge_svc.stream_logs(h.principal, record.id))
+    assert "".join(huge_out) == huge_chunk
+    assert len(huge_out) > 1
+    assert all(
+        len(json.dumps({"chunk": c}).encode("utf-8")) <= 16 * 1024
+        for c in huge_out
+    )
 
     # Fallback chunking bounds multibyte emoji by JSON-encoded SSE size.
     emoji_text = "\U0001f600" * 16384
@@ -715,6 +738,8 @@ def test_http_and_client_stream_logs_sse_and_errors(live_http):
         with pytest.raises(RemoteJobError) as caught:
             list(flood_client.stream_logs("hjob_test"))
         assert caught.value.code == "invalid_response"
+        assert "frame" in str(caught.value).lower()
+        assert "limit" in str(caught.value).lower()
     finally:
         srv.shutdown()
         srv.server_close()
