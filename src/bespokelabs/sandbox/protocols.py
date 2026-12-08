@@ -161,6 +161,7 @@ def get_backend_capabilities(
         snapshot_kinds=_set_attr(client, "snapshot_kinds"),
         resource_usage=normalized in _LEGACY_RESOURCE_USAGE_BACKENDS,
         image_based=normalized in _LEGACY_IMAGE_BACKENDS,
+        docker=_bool_attr(client, "supports_docker", False),
     )
 
 

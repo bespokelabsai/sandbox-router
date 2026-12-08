@@ -134,6 +134,7 @@ class SandboxCreate(BaseModel):
     template: str | None = None
     snapshot_id: str | None = None
     workdir: str | None = None
+    docker: bool | None = None
     git_repo: str | None = None
     git_ref: str | None = None
     labels: dict[str, str] | None = None
@@ -151,7 +152,7 @@ class LabelSelector(BaseModel):
 
     @model_validator(mode="after")
     def validate_selector(self) -> LabelSelector:
-        validate_labels(self.labels)
+        validate_labels(self.labels, allow_reserved=True)
         return self
 
 

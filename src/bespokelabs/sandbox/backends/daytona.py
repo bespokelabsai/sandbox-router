@@ -197,6 +197,7 @@ class DaytonaClient:
         expose_port=True,
         resource_usage=True,
         image_based=True,
+        docker=True,
     )
 
     _api_key: str | None = None
@@ -898,15 +899,27 @@ def _build_params(config: SandboxConfig, *, create_token: str) -> object:
     # ttl_minutes=0 means "no TTL" -- the opposite of a sub-minute bound.
     if config.timeout_secs_explicit:
         common["ttl_minutes"] = max(1, math.ceil(config.timeout_secs / 60))
+        # Disable Daytona's 15-minute default idle auto-stop so an explicit
+        # lifetime (such as 24h / 86400s) is governed by ttl_minutes rather
+        # than toolbox inactivity, unless the caller explicitly overrides
+        # auto_stop_interval via backend_options.
+        common["auto_stop_interval"] = 0
+
+    if config.labels:
+        common["labels"] = dict(config.labels)
 
     if options:
         # backend_options wins, as the documented escape hatch -- except that
-        # env_vars is merged rather than replaced, so a caller adding one
-        # variable here cannot silently drop everything passed via env_vars=.
+        # env_vars and labels are merged rather than replaced, so a caller
+        # adding one entry here cannot silently drop everything passed via
+        # env_vars= or labels=.
         option_env = options.get("env_vars")
+        option_labels = options.get("labels")
         common.update(options)
         if option_env and config.env_vars:
             common["env_vars"] = {**config.env_vars, **option_env}
+        if config.labels and isinstance(option_labels, dict):
+            common["labels"] = {**config.labels, **option_labels}
 
     # Stamped after backend_options so a caller's labels can add to the reap
     # handle but never replace it.

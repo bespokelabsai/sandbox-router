@@ -13,9 +13,32 @@ MAX_LABEL_VALUE_LENGTH = 255
 _LABEL_KEY = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9_./-]{0,61}[A-Za-z0-9])?$")
 _LABEL_VALUE = re.compile(r"^[A-Za-z0-9_.:/@=+ -]*$")
 
+RESERVED_LABEL_PREFIXES: tuple[str, ...] = ("bespokelabs.sandbox/",)
+RESERVED_LABEL_KEYS: frozenset[str] = frozenset(
+    {
+        "bespokelabs.ai/organization-id",
+        "organization_id",
+    }
+)
 
-def validate_labels(labels: Mapping[str, str] | None) -> dict[str, str]:
-    """Return a copy of valid labels or raise ``ValueError``."""
+
+def is_reserved_label_key(key: str) -> bool:
+    """Return whether *key* is reserved for system ownership or provenance."""
+    lowered = key.lower()
+    return lowered in RESERVED_LABEL_KEYS or any(
+        lowered.startswith(prefix) for prefix in RESERVED_LABEL_PREFIXES
+    )
+
+
+def validate_labels(
+    labels: Mapping[str, str] | None, *, allow_reserved: bool = False
+) -> dict[str, str]:
+    """Return a copy of valid labels or raise ``ValueError``.
+
+    Reserved system label keys are rejected by default (for sandbox creation)
+    and allowed when ``allow_reserved=True`` (for read/terminate selectors
+    matching legacy records).
+    """
     if labels is None:
         return {}
     if not isinstance(labels, Mapping):
@@ -28,6 +51,8 @@ def validate_labels(labels: Mapping[str, str] | None) -> dict[str, str]:
                 "label keys must be 1 to 63 letters, digits, '_', '.', '/' "
                 "or '-', starting and ending with a letter or digit"
             )
+        if not allow_reserved and is_reserved_label_key(key):
+            raise ValueError(f"label key {key!r} is reserved")
         if (
             not isinstance(value, str)
             or len(value) > MAX_LABEL_VALUE_LENGTH
@@ -40,7 +65,9 @@ def validate_labels(labels: Mapping[str, str] | None) -> dict[str, str]:
     return dict(labels)
 
 
-def parse_label_selector(items: Iterable[str] | None) -> dict[str, str]:
+def parse_label_selector(
+    items: Iterable[str] | None, *, allow_reserved: bool = True
+) -> dict[str, str]:
     """Parse repeated ``key:value`` filters into labels that must all match."""
     selector: dict[str, str] = {}
     for item in items or ():
@@ -50,7 +77,7 @@ def parse_label_selector(items: Iterable[str] | None) -> dict[str, str]:
         if selector.get(key, value) != value:
             raise ValueError("label filters name the same key twice")
         selector[key] = value
-    return validate_labels(selector)
+    return validate_labels(selector, allow_reserved=allow_reserved)
 
 
 def labels_match(
