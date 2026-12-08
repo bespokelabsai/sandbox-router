@@ -220,6 +220,13 @@ class PortExpose(BaseModel):
     port: int = Field(ge=1, le=65535, strict=True)
 
 
+class ResolveQuarantineRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: Literal["terminate", "dismiss"]
+    evidence: str = Field(min_length=1, max_length=2000)
+
+
 def _sandbox_response(record: SandboxRecord) -> dict[str, Any]:
     result = dataclasses.asdict(record)
     result.pop("organization_id")
@@ -1140,6 +1147,38 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:read")
         return control_plane.reconciliation_summary(principal)
+
+    @app.get("/v1/reconciliation/quarantine")
+    def list_quarantined_resources(
+        status: Annotated[str | None, Query()] = None,
+        backend: Annotated[str | None, Query()] = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 100,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "providers:reconcile")
+        items = control_plane.list_quarantined_resources(
+            principal,
+            status=status,
+            backend=backend,
+            limit=limit,
+            offset=offset,
+        )
+        return {"items": items}
+
+    @app.post("/v1/reconciliation/quarantine/{quarantine_id}/resolve")
+    def resolve_quarantined_resource(
+        quarantine_id: str,
+        body: ResolveQuarantineRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "providers:reconcile")
+        return control_plane.resolve_quarantined_resource(
+            principal,
+            quarantine_id,
+            action=body.action,
+            evidence=body.evidence,
+        )
 
     @app.post("/v1/reconciliation/{backend}")
     def reconcile(

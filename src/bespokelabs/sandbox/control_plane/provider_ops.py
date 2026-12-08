@@ -23,6 +23,11 @@ from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 from bespokelabs.sandbox.control_plane.errors import normalize_provider_error
+from bespokelabs.sandbox.control_plane.provenance import (
+    INCARNATION_ID_LABEL,
+    PROVENANCE_LABEL,
+    SANDBOX_ID_LABEL,
+)
 from bespokelabs.sandbox.control_plane.reconciliation import (
     PROVIDER_STATUSES,
     ProviderObservation,
@@ -326,6 +331,9 @@ def _make_observation(
     provider_resource_id: str,
     status: str,
     observed_at: str,
+    labels: Mapping[str, str] | None = None,
+    labels_complete: bool = True,
+    provider_uid: str | None = None,
 ) -> ProviderObservation:
     return ProviderObservation(
         observation_id=f"{backend}:{op}:{provider_resource_id}:{observed_at}",
@@ -334,6 +342,9 @@ def _make_observation(
         observed_at=observed_at,
         organization_id=organization_id,
         backend=backend,
+        labels=dict(labels) if labels is not None else None,
+        labels_complete=labels_complete,
+        provider_uid=provider_uid,
     )
 
 
@@ -1043,6 +1054,7 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
             if resource_id in seen:
                 continue
             seen.add(resource_id)
+            uid = meta.get("uid")
             observations.append(
                 _make_observation(
                     backend=self.backend,
@@ -1051,6 +1063,8 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
                     provider_resource_id=resource_id,
                     status=_k8s_pod_status(pod),
                     observed_at=observed_at,
+                    labels=labels,
+                    provider_uid=str(uid) if uid else None,
                 )
             )
         return observations
@@ -1094,6 +1108,7 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
                 status="unknown",
                 observed_at=observed_at,
             )
+        uid = meta.get("uid")
         return _make_observation(
             backend=self.backend,
             op="lookup",
@@ -1101,6 +1116,8 @@ class KubernetesReconciler(ProviderReconcilerAdapter):
             provider_resource_id=res_id,
             status=_k8s_pod_status(pod),
             observed_at=observed_at,
+            labels=labels,
+            provider_uid=str(uid) if uid else None,
         )
 
 
@@ -1260,6 +1277,8 @@ class ModalReconciler(ProviderReconcilerAdapter):
                         provider_resource_id=sid,
                         status=status,
                         observed_at=observed_at,
+                        labels=tags,
+                        labels_complete=tags is not None,
                     )
                 )
             return observations
@@ -1314,6 +1333,8 @@ class ModalReconciler(ProviderReconcilerAdapter):
             provider_resource_id=res_id,
             status=status,
             observed_at=observed_at,
+            labels=tags,
+            labels_complete=tags is not None,
         )
 
 
@@ -1452,6 +1473,7 @@ class DaytonaReconciler(ProviderReconcilerAdapter):
                     provider_resource_id=sid,
                     status=_daytona_status(sandbox),
                     observed_at=observed_at,
+                    labels=labels,
                 )
             )
         return observations
@@ -1495,6 +1517,7 @@ class DaytonaReconciler(ProviderReconcilerAdapter):
             provider_resource_id=res_id,
             status=_daytona_status(sandbox),
             observed_at=observed_at,
+            labels=labels,
         )
 
 
@@ -1657,6 +1680,7 @@ class E2BReconciler(ProviderReconcilerAdapter):
                     provider_resource_id=sandbox_id,
                     status=_e2b_status(info, from_list=True),
                     observed_at=observed_at,
+                    labels=metadata,
                 )
             )
         return observations
@@ -1700,6 +1724,7 @@ class E2BReconciler(ProviderReconcilerAdapter):
             provider_resource_id=res_id,
             status=_e2b_status(info, from_list=False),
             observed_at=observed_at,
+            labels=metadata,
         )
 
 
@@ -1817,6 +1842,9 @@ class TensorlakeReconciler(ProviderReconcilerAdapter):
                 continue
             if not _tensorlake_org_matches(info, org_id, self._tenant_label):
                 continue
+            tl_labels = _extract_mapping(
+                getattr(info, "labels", None)
+            ) or _extract_mapping(getattr(info, "metadata", None))
             observations.append(
                 _make_observation(
                     backend=self.backend,
@@ -1825,6 +1853,8 @@ class TensorlakeReconciler(ProviderReconcilerAdapter):
                     provider_resource_id=sandbox_id,
                     status=_tensorlake_status(info),
                     observed_at=observed_at,
+                    labels=tl_labels,
+                    labels_complete=tl_labels is not None,
                 )
             )
         return observations
@@ -1860,6 +1890,9 @@ class TensorlakeReconciler(ProviderReconcilerAdapter):
                 status="unknown",
                 observed_at=observed_at,
             )
+        tl_labels = _extract_mapping(
+            getattr(info, "labels", None)
+        ) or _extract_mapping(getattr(info, "metadata", None))
         return _make_observation(
             backend=self.backend,
             op="lookup",
@@ -1867,6 +1900,8 @@ class TensorlakeReconciler(ProviderReconcilerAdapter):
             provider_resource_id=res_id,
             status=_tensorlake_status(info),
             observed_at=observed_at,
+            labels=tl_labels,
+            labels_complete=tl_labels is not None,
         )
 
 
@@ -1940,12 +1975,16 @@ def apply_tenant_ownership(
     config: dict[str, Any],
     *,
     tenant_label: str = TENANT_ORG_LABEL,
+    sandbox_id: str | None = None,
+    incarnation_id: str | None = None,
+    provenance_tag: str | None = None,
 ) -> dict[str, Any]:
     """Return a copy of *config* tagged with *organization_id* for *backend*.
 
-    Propagates *tenant_label* into provider-native label/tag/metadata options
-    (or name prefix on Tensorlake) so ControlPlane-created resources are
-    visible to ``ProviderReconciler`` and verifiable by ``ProviderTerminator``.
+    Propagates *tenant_label* (and optional signed provenance metadata) into
+    provider-native label/tag/metadata options (or name prefix on Tensorlake)
+    so ControlPlane-created resources are visible to ``ProviderReconciler``
+    and verifiable by ``ProviderTerminator``.
     """
     normalized = backend.strip().lower()
     if normalized not in SUPPORTED_PROVIDERS:
@@ -1955,15 +1994,25 @@ def apply_tenant_ownership(
         if isinstance(tenant_label, str) and tenant_label.strip()
         else TENANT_ORG_LABEL
     )
+    provenance_labels: dict[str, str] = {}
+    if sandbox_id:
+        provenance_labels[SANDBOX_ID_LABEL] = sandbox_id
+    if incarnation_id:
+        provenance_labels[INCARNATION_ID_LABEL] = incarnation_id
+    if provenance_tag:
+        provenance_labels[PROVENANCE_LABEL] = provenance_tag
+
     updated = dict(config)
     options = dict(updated.get("backend_options") or {})
     if normalized == "e2b":
         metadata = dict(options.get("metadata") or {})
         metadata[label_key] = organization_id
+        metadata.update(provenance_labels)
         options["metadata"] = metadata
     elif normalized == "modal":
         tags = dict(options.get("tags") or {})
         tags[label_key] = organization_id
+        tags.update(provenance_labels)
         options["tags"] = tags
     elif normalized == "tensorlake":
         existing_name = options.get("name")
@@ -1975,6 +2024,7 @@ def apply_tenant_ownership(
     else:
         labels = dict(options.get("labels") or {})
         labels[label_key] = organization_id
+        labels.update(provenance_labels)
         options["labels"] = labels
     updated["backend_options"] = options
     return updated

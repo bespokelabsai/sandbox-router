@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -41,6 +42,9 @@ class ProviderObservation:
     organization_id: str | None = None
     backend: str | None = None
     created_at: str | None = None
+    labels: Mapping[str, str] | None = None
+    labels_complete: bool = True
+    provider_uid: str | None = None
 
     def matches(self, organization_id: str, backend: str) -> bool:
         """Check explicit scope without breaking tenant-filtered legacy adapters."""
@@ -91,7 +95,16 @@ def normalize_observation(
         or not observation.currency
         or any(
             value is not None and not isinstance(value, str)
-            for value in (observation.organization_id, observation.backend)
+            for value in (
+                observation.organization_id,
+                observation.backend,
+                observation.provider_uid,
+            )
+        )
+        or not isinstance(observation.labels_complete, bool)
+        or (
+            observation.labels is not None
+            and not isinstance(observation.labels, Mapping)
         )
     ):
         return None

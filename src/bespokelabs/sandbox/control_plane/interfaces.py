@@ -133,6 +133,7 @@ class SandboxRecordStore(Protocol):
         creator_api_key_id: str | None = None,
         enforce_policy: bool = False,
         labels: dict[str, str] | None = None,
+        incarnation_id: str | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt."""
         ...
@@ -156,6 +157,7 @@ class SandboxRecordStore(Protocol):
         retry_status: str = "safe_to_retry",
         cleanup_status: str | None = None,
         timestamp: str | None = None,
+        next_incarnation_id: str | None = None,
     ) -> None:
         """Record a failed attempt and atomically switch to *next_backend*."""
         ...
@@ -169,6 +171,7 @@ class SandboxRecordStore(Protocol):
         retry_status: str = "not_applicable",
         cleanup_status: str | None = None,
         provider_resource_id: str | None = None,
+        provider_uid: str | None = None,
         timestamp: str | None = None,
         hourly_rate_usd: Decimal | None = None,
         publish_attachment: Callable[[Any], None] | None = None,
@@ -331,6 +334,59 @@ class SandboxRecordStore(Protocol):
 
     def list_snapshots(self, organization_id: str) -> list[dict]:
         """List a tenant's recorded snapshots, newest first."""
+        ...
+
+    def find_creation_attempt_by_incarnation(
+        self, organization_id: str, incarnation_id: str
+    ) -> dict | None:
+        """Look up a creation attempt by its incarnation token within a tenant."""
+        ...
+
+    def upsert_quarantined_resource(
+        self,
+        *,
+        organization_id: str,
+        backend: str,
+        provider_resource_id: str,
+        classification: str,
+        reason: str,
+        observed_at: str,
+        sandbox_id: str | None = None,
+        incarnation_id: str | None = None,
+        provenance_status: str = "missing",
+    ) -> dict:
+        """Record or refresh an ambiguous or response-loss provider resource."""
+        ...
+
+    def list_quarantined_resources(
+        self,
+        organization_id: str,
+        *,
+        status: str | None = None,
+        backend: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[dict]:
+        """List tenant-scoped quarantined provider resources."""
+        ...
+
+    def get_quarantined_resource(
+        self, organization_id: str, quarantine_id: str
+    ) -> dict:
+        """Load one tenant-scoped quarantined resource or raise NotFoundError."""
+        ...
+
+    def resolve_quarantined_resource(
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        status: str,
+        evidence: str,
+        actor_api_key_id: str | None = None,
+        resolved_at: str,
+    ) -> dict:
+        """Mark a quarantined resource resolved with operator evidence."""
         ...
 
 
