@@ -251,6 +251,32 @@ class SandboxSnapshotBackend(Protocol):
 
 
 @runtime_checkable
+class SandboxSnapshotManagementBackend(SandboxSnapshotBackend, Protocol):
+    """A backend client supporting full snapshot CRUD (e.g. Daytona).
+
+    Extends :class:`SandboxSnapshotBackend` with ``create_snapshot`` and
+    ``get_snapshot``.  Backends that only support listing and deleting
+    snapshots (such as Tensorlake) implement :class:`SandboxSnapshotBackend`.
+    """
+
+    def create_snapshot(
+        self,
+        name: str,
+        *,
+        image: str | None = None,
+        cpu: int | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        entrypoint: list[str] | None = None,
+        backend_options: dict[str, Any] | None = None,
+    ) -> SnapshotInfo:
+        ...
+
+    def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+        ...
+
+
+@runtime_checkable
 class SandboxAppBackend(Protocol):
     """A backend client whose sandboxes are grouped into named apps (Modal).
 

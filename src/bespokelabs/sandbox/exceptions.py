@@ -24,6 +24,7 @@ class ErrorCode(str, Enum):
     CONNECTION = "connection"
     AUTHENTICATION = "authentication"
     NOT_FOUND = "not_found"
+    CONFLICT = "conflict"
     FEATURE_NOT_SUPPORTED = "feature_not_supported"
     WORKSPACE = "workspace"
     QUOTA_EXCEEDED = "quota_exceeded"
@@ -191,6 +192,13 @@ class SandboxNotFoundError(SandboxError):
     """A referenced sandbox, session, or snapshot does not exist."""
 
     code = ErrorCode.NOT_FOUND
+
+
+class SandboxConflictError(SandboxError):
+    """A resource already exists or conflicts with current provider state."""
+
+    code = ErrorCode.CONFLICT
+    retryable = False
 
 
 class FeatureNotSupportedError(SandboxError):

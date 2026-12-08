@@ -717,6 +717,71 @@ The project listing is filtered client-side; pending, running, and suspended
 sandboxes are returned with their `state`, and ended ones are left out. A
 sandbox created without a name cannot be found this way.
 
+### Per-client provider configuration (`backend_config`)
+
+Both `SandboxClient` and `AsyncSandboxClient` accept an optional `backend_config`
+mapping to supply per-client provider credentials and endpoints without mutating
+`os.environ` or global SDK state:
+
+```python
+with SandboxClient(
+    "daytona",
+    backend_config={"api_key": key, "api_url": url, "target": "us"},
+) as client:
+    sandboxes = client.list_sandboxes({"team": "research"})
+
+async with AsyncSandboxClient(
+    "modal",
+    backend_config={
+        "token_id": modal_id,
+        "token_secret": modal_secret,
+        "environment": "staging",
+    },
+) as client:
+    sb = await client.create(image="python:3.12-slim")
+```
+
+Unknown keys or unsupported backends raise `SandboxConfigurationError`. Call
+`client.close()` / `await client.aclose()` (or use `with` / `async with`) to
+release any client-owned provider transport.
+
+- **Daytona** accepts `api_key`, `api_url`, and `target` (falling back to
+  `DAYTONA_API_KEY`, `DAYTONA_API_URL`, and `DAYTONA_TARGET` only for omitted
+  fields).
+- **Modal** accepts `token_id`, `token_secret` (must be both provided or both
+  omitted), `environment`, and `server_url`. When explicit credentials are
+  provided, `ModalClient` creates a client-owned `modal.Client` and closes it
+  on `close()`.
+
+### Client-level snapshot CRUD
+
+`SandboxClient` and `AsyncSandboxClient` expose snapshot management methods:
+
+- `create_snapshot(name, *, image=..., cpu=..., memory_mb=..., disk_mb=..., entrypoint=..., backend_options=...) -> SnapshotInfo` (Daytona)
+- `get_snapshot(snapshot_id) -> SnapshotInfo` (Daytona)
+- `list_snapshots() -> list[SnapshotInfo]` (Daytona, Tensorlake)
+- `delete_snapshot(snapshot_id) -> None` (Daytona, Tensorlake; idempotent when missing)
+
+```python
+with SandboxClient("daytona") as client:
+    snap = client.create_snapshot(
+        "py312-base",
+        image="python:3.12-slim",
+        cpu=2,
+        memory_mb=4096,
+        disk_mb=10240,
+    )
+    fetched = client.get_snapshot(snap.snapshot_id)
+    all_snaps = client.list_snapshots()
+    client.delete_snapshot(snap.snapshot_id)
+```
+
+On Daytona, `list_snapshots()` paginates through all pages, `state` is
+normalized to lower case, `details` carries `general`, `updated_at`,
+`last_used_at`, and `error_reason`, duplicate snapshot creation raises
+`SandboxConflictError`, missing snapshots raise `SandboxNotFoundError` on
+`get_snapshot()` and succeed idempotently on `delete_snapshot()`.
+
 ### Stopping a Modal app
 
 Modal creates every sandbox under an app: the one named by `app_name=`, or the

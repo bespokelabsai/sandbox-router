@@ -141,20 +141,122 @@ class ModalClient:
         image_based=True,
     )
 
-    def __init__(self) -> None:
+    _token_id: str | None = None
+    _token_secret: str | None = None
+    _environment: str | None = None
+    _server_url: str | None = None
+    _owned_client: Any = None
+    _client_lock: threading.Lock | None = None
+
+    def __init__(
+        self,
+        *,
+        token_id: str | None = None,
+        token_secret: str | None = None,
+        environment: str | None = None,
+        server_url: str | None = None,
+    ) -> None:
         try:
             import modal  # type: ignore[import-untyped]
         except ImportError as exc:
             raise BackendNotInstalledError(
                 "Modal SDK not installed. Run: pip install bespokelabs-sandbox[modal]"
             ) from exc
+        for field_name, val in (
+            ("token_id", token_id),
+            ("token_secret", token_secret),
+            ("environment", environment),
+            ("server_url", server_url),
+        ):
+            if val is not None and (
+                not isinstance(val, str) or not val.strip()
+            ):
+                raise SandboxConfigurationError(
+                    f"Modal {field_name} must be a non-empty string",
+                    backend="modal",
+                    op="init",
+                )
+        if (token_id is None) != (token_secret is None):
+            raise SandboxConfigurationError(
+                "Modal token_id and token_secret must both be provided or both omitted",
+                backend="modal",
+                op="init",
+            )
         self._modal = modal
+        self._token_id = token_id
+        self._token_secret = token_secret
+        self._environment = environment
+        self._server_url = server_url
+        self._owned_client = None
+        self._client_lock = threading.Lock()
+
+    def _ensure_client(self, op: str) -> Any:
+        if self._token_id is None and self._token_secret is None:
+            return None
+        lock = self._client_lock
+        if lock is None:
+            lock = threading.Lock()
+            self._client_lock = lock
+        if self._owned_client is None:
+            with lock:
+                if self._owned_client is None:
+                    client_cls = getattr(self._modal, "Client", None)
+                    from_creds = getattr(client_cls, "from_credentials", None)
+                    if not callable(from_creds):
+                        raise FeatureNotSupportedError(
+                            "This Modal SDK does not support modal.Client.from_credentials",
+                            backend="modal",
+                            op=op,
+                        )
+                    extra = _optional_kwargs(
+                        from_creds, server_url=self._server_url
+                    )
+                    try:
+                        self._owned_client = from_creds(
+                            token_id=self._token_id,
+                            token_secret=self._token_secret,
+                            **extra,
+                        )
+                    except Exception as exc:
+                        raise _classify_modal_error(
+                            exc,
+                            op=op,
+                            default_msg=f"Failed to initialize Modal client: {exc}",
+                        ) from exc
+        return self._owned_client
+
+    def close(self) -> None:
+        """Close the client-owned ``modal.Client`` if one was created."""
+        lock = self._client_lock
+        if lock is not None:
+            with lock:
+                client, self._owned_client = self._owned_client, None
+        else:
+            client, self._owned_client = self._owned_client, None
+        if client is not None:
+            exit_fn = getattr(client, "__exit__", None)
+            close_fn = getattr(client, "close", None)
+            try:
+                if callable(exit_fn):
+                    exit_fn(None, None, None)
+                elif callable(close_fn):
+                    close_fn()
+            except Exception:
+                pass
 
     def create(self, config: SandboxConfig) -> ModalSession:
         modal = self._modal
+        client = self._ensure_client("create")
         try:
             app_name = config.app_name or DEFAULT_APP_NAME
-            app = modal.App.lookup(app_name, create_if_missing=True)
+            lookup_extra = _optional_kwargs(
+                modal.App.lookup,
+                client=client,
+                environment_name=self._environment,
+            )
+            app = modal.App.lookup(
+                app_name, create_if_missing=True, **lookup_extra
+            )
 
             create_kwargs: dict = {
                 "app": app,
@@ -162,6 +264,13 @@ class ModalClient:
                 "cpu": config.cpu,
                 "memory": config.memory_mb,
             }
+            create_kwargs.update(
+                _optional_kwargs(
+                    modal.Sandbox.create,
+                    client=client,
+                    environment_name=self._environment,
+                )
+            )
 
             if config.gpu is not None:
                 create_kwargs["gpu"] = config.gpu
@@ -210,8 +319,16 @@ class ModalClient:
         server-side match is reported with ``labels_complete=False``.  Any failure raises instead of
         returning part of the list.
         """
+        client = self._ensure_client("list")
         try:
-            found = list(self._modal.Sandbox.list(tags=dict(labels)))
+            list_extra = _optional_kwargs(
+                self._modal.Sandbox.list,
+                client=client,
+                environment_name=self._environment,
+            )
+            found = list(
+                self._modal.Sandbox.list(tags=dict(labels), **list_extra)
+            )
             listings: list[SandboxListing] = []
             for sandbox in found:
                 sandbox_id = getattr(sandbox, "object_id", None)
@@ -288,8 +405,15 @@ class ModalClient:
                 backend="modal",
                 op="stop_app",
             )
+        client = self._ensure_client("stop_app")
         return _call_bounded(
-            lambda: _stop_app_by_name(modal, name, legacy_stop),
+            lambda: _stop_app_by_name(
+                modal,
+                name,
+                legacy_stop,
+                client=client,
+                environment_name=self._environment,
+            ),
             timeout_secs=timeout,
             op="stop_app",
             outcome=ErrorOutcome.UNKNOWN,
@@ -320,16 +444,25 @@ class ModalClient:
                 backend="modal",
                 op="list_apps",
             )
+        client = self._ensure_client("list_apps")
         return _call_bounded(
-            lambda: _list_apps(modal),
+            lambda: _list_apps(
+                modal, client=client, environment_name=self._environment
+            ),
             timeout_secs=timeout,
             op="list_apps",
             outcome=ErrorOutcome.FAILED,
         )
 
     def resume(self, data: dict) -> ModalSession:
+        client = self._ensure_client("resume")
         try:
-            sandbox = self._modal.Sandbox.from_id(data["sandbox_id"])
+            from_id_extra = _optional_kwargs(
+                self._modal.Sandbox.from_id, client=client
+            )
+            sandbox = self._modal.Sandbox.from_id(
+                data["sandbox_id"], **from_id_extra
+            )
         except Exception as exc:
             raise _classify_modal_error(
                 exc,
@@ -406,14 +539,38 @@ def _not_found_errors(modal: object) -> tuple[type[BaseException], ...]:
     return ()
 
 
+def _optional_kwargs(func: Any, **candidates: Any) -> dict[str, Any]:
+    """Return non-None candidate kwargs accepted by *func*'s signature."""
+    present = {k: v for k, v in candidates.items() if v is not None}
+    if not present:
+        return {}
+    try:
+        params = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return present
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        return present
+    return {k: v for k, v in present.items() if k in params}
+
+
 def _stop_app_by_name(
-    modal: Any, app_name: str, legacy_stop: Callable[[str], object] | None
+    modal: Any,
+    app_name: str,
+    legacy_stop: Callable[..., object] | None,
+    *,
+    client: Any = None,
+    environment_name: str | None = None,
 ) -> AppStopResult:
     """Look *app_name* up without creating it, then stop that one app."""
     not_found = _not_found_errors(modal)
     absent = AppStopResult(app_name=app_name, stopped=False, reason="not_found")
     try:
-        app = modal.App.lookup(app_name, create_if_missing=False)
+        lookup_extra = _optional_kwargs(
+            modal.App.lookup, client=client, environment_name=environment_name
+        )
+        app = modal.App.lookup(
+            app_name, create_if_missing=False, **lookup_extra
+        )
     except not_found:
         return absent
     except Exception as exc:
@@ -425,7 +582,10 @@ def _stop_app_by_name(
         if callable(stop):
             stop()
         elif legacy_stop is not None:
-            legacy_stop(app_name)
+            legacy_extra = _optional_kwargs(
+                legacy_stop, client=client, environment_name=environment_name
+            )
+            legacy_stop(app_name, **legacy_extra)
         else:
             raise FeatureNotSupportedError(
                 "This Modal SDK cannot stop an app; upgrade modal",
@@ -453,10 +613,30 @@ def _stop_app_by_name(
     )
 
 
-def _list_apps(modal: Any) -> list[AppListing]:
+def _list_apps(
+    modal: Any,
+    *,
+    client: Any = None,
+    environment_name: str | None = None,
+) -> list[AppListing]:
     try:
         listings: list[AppListing] = []
-        for app in modal.Environment.from_context().apps.list():
+        from_name = getattr(modal.Environment, "from_name", None)
+        if environment_name is not None and callable(from_name):
+            env = from_name(
+                environment_name,
+                **_optional_kwargs(from_name, client=client),
+            )
+        else:
+            from_context = modal.Environment.from_context
+            env = from_context(
+                **_optional_kwargs(
+                    from_context,
+                    client=client,
+                    environment_name=environment_name,
+                )
+            )
+        for app in env.apps.list():
             app_id = getattr(app, "app_id", None)
             if not app_id:
                 raise SandboxExecutionError(

@@ -45,7 +45,11 @@ from bespokelabs.sandbox.exceptions import (
 )
 from bespokelabs.sandbox.presets import SandboxPreset
 from bespokelabs.sandbox.protocols import SandboxBackendClient
-from bespokelabs.sandbox.sandbox import Sandbox
+from bespokelabs.sandbox.sandbox import (
+    Sandbox,
+    _instantiate_backend_client,
+    _validate_backend_config,
+)
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     AppListing,
@@ -443,7 +447,12 @@ class AsyncSandboxClient:
     Use one client per event loop.
     """
 
-    def __init__(self, backend: str) -> None:
+    def __init__(
+        self,
+        backend: str = "local",
+        *,
+        backend_config: Mapping[str, Any] | None = None,
+    ) -> None:
         backend = backend.lower().strip()
         if backend not in BACKENDS:
             raise SandboxConfigurationError(
@@ -451,8 +460,30 @@ class AsyncSandboxClient:
                 context={"backend": backend},
             )
         self._backend_name = backend
+        self._backend_config = _validate_backend_config(
+            backend, BACKENDS[backend], backend_config
+        )
         self._backend_client: SandboxBackendClient | None = None
         self._init_lock = asyncio.Lock()
+
+    async def aclose(self) -> None:
+        """Close any provider-level resources owned by this client."""
+        client = self._backend_client
+        if client is None:
+            return
+        acloser = getattr(client, "aclose", None)
+        if callable(acloser):
+            await acloser()
+            return
+        closer = getattr(client, "close", None)
+        if callable(closer):
+            await asyncio.to_thread(closer)
+
+    async def __aenter__(self) -> AsyncSandboxClient:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.aclose()
 
     @property
     def backend_name(self) -> str:
@@ -589,6 +620,55 @@ class AsyncSandboxClient:
             " label",
         )
         return await asyncio.to_thread(lister, wanted)
+
+    async def create_snapshot(
+        self,
+        name: str,
+        *,
+        image: str | None = None,
+        cpu: int | None = None,
+        memory_mb: int | None = None,
+        disk_mb: int | None = None,
+        entrypoint: list[str] | None = None,
+        backend_options: dict[str, Any] | None = None,
+    ) -> SnapshotInfo:
+        """Async version of :meth:`SandboxClient.create_snapshot`."""
+        if not isinstance(name, str) or not name.strip():
+            raise SandboxConfigurationError(
+                "create_snapshot needs a non-empty snapshot name",
+                backend=self._backend_name,
+                op="create_snapshot",
+            )
+        creator = await self._get_backend_method(
+            "create_snapshot",
+            "create_snapshot",
+            f"The '{self._backend_name}' backend cannot create snapshots",
+        )
+        return await asyncio.to_thread(
+            creator,
+            name,
+            image=image,
+            cpu=cpu,
+            memory_mb=memory_mb,
+            disk_mb=disk_mb,
+            entrypoint=entrypoint,
+            backend_options=backend_options,
+        )
+
+    async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+        """Async version of :meth:`SandboxClient.get_snapshot`."""
+        if not isinstance(snapshot_id, str) or not snapshot_id.strip():
+            raise SandboxConfigurationError(
+                "get_snapshot needs a snapshot id",
+                backend=self._backend_name,
+                op="get_snapshot",
+            )
+        getter = await self._get_backend_method(
+            "get_snapshot",
+            "get_snapshot",
+            f"The '{self._backend_name}' backend cannot get snapshots",
+        )
+        return await asyncio.to_thread(getter, snapshot_id)
 
     async def list_snapshots(self) -> list[SnapshotInfo]:
         """Async version of :meth:`SandboxClient.list_snapshots`."""
@@ -743,6 +823,8 @@ class AsyncSandboxClient:
             async with self._init_lock:
                 if self._backend_client is None:
                     self._backend_client = await asyncio.to_thread(
-                        BACKENDS[self._backend_name]
+                        _instantiate_backend_client,
+                        self._backend_name,
+                        self._backend_config,
                     )
         return self._backend_client
