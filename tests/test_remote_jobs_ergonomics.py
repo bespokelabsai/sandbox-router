@@ -596,6 +596,29 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
     finally:
         unblock.set()
 
+    # Cooperative adapter accepting stop_event wakes immediately when stream ends.
+    stopped_cleanly = threading.Event()
+
+    def cooperative_stream(rec, *, tail=None, follow=False, stop_event=None):
+        yield "coop-1\n"
+        assert stop_event is not None
+        if stop_event.wait(5.0):
+            stopped_cleanly.set()
+
+    coop_adapter = StreamingAdapter(base_adapter, [])
+    coop_adapter.stream_logs = cooperative_stream
+    coop_svc = HostedJobService(
+        h.repository,
+        (ConfiguredJobBinding(h.binding, (h.org,), lambda: coop_adapter),),
+    )
+    coop_out = list(
+        coop_svc.stream_logs(
+            h.principal, record.id, follow=True, max_duration_secs=0.15
+        )
+    )
+    assert coop_out == ["coop-1\n"]
+    assert stopped_cleanly.wait(2.0)
+
     # Oversized 200 KiB chunk from a custom streaming adapter is split below STREAM_CHUNK_BYTES.
     huge_chunk = "x" * (200 * 1024)
     huge_adapter = StreamingAdapter(base_adapter, [huge_chunk])
