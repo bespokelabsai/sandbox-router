@@ -6,6 +6,7 @@ import ipaddress
 import json
 import math
 import re
+import types
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -285,6 +286,220 @@ class SnapshotInfo:
     kind: str | None = None
     state: str | None = None
     details: dict[str, Any] = field(default_factory=dict)
+
+
+ImageRegistryType = Literal["registry", "gcp_artifact_registry"]
+
+
+@dataclass(frozen=True)
+class ImageInfo:
+    """Reference to a built or published provider image.
+
+    Returned by ``SandboxClient.build_image``, ``publish_image``, and
+    ``list_images``.  ``name`` is populated for published/named images
+    (e.g. ``"my-worker:v1.0.0"``).
+    """
+
+    image_id: str
+    backend: str
+    name: str | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    details: dict[str, Any] = field(default_factory=dict)
+
+    # ``details`` is a dict, so a generated hash would raise on use.
+    __hash__ = None  # type: ignore[assignment]
+
+
+@dataclass(frozen=True)
+class ImagePullSecret:
+    """Registry authentication credentials for pulling a base image.
+
+    Supply either a provider-stored secret by ``name`` (optionally with
+    ``required_keys``) OR inline key/value ``values`` — never both and
+    never neither.
+    """
+
+    name: str | None = None
+    required_keys: tuple[str, ...] = ()
+    values: Mapping[str, str] | None = None
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        has_name = self.name is not None
+        has_values = self.values is not None
+        if has_name == has_values:
+            raise SandboxConfigurationError(
+                "ImagePullSecret requires exactly one of 'name' or 'values'"
+            )
+        if has_name:
+            if not isinstance(self.name, str) or not self.name.strip():
+                raise SandboxConfigurationError(
+                    "ImagePullSecret.name must be a non-empty string"
+                )
+        if has_values:
+            if not isinstance(self.values, Mapping) or not self.values:
+                raise SandboxConfigurationError(
+                    "ImagePullSecret.values must be a non-empty mapping"
+                )
+            copied: dict[str, str] = {}
+            for key, value in self.values.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise SandboxConfigurationError(
+                        "ImagePullSecret.values keys must be non-empty strings"
+                    )
+                if not isinstance(value, str):
+                    raise SandboxConfigurationError(
+                        f"ImagePullSecret.values[{key!r}] must be a string"
+                    )
+                copied[key] = value
+            object.__setattr__(self, "values", types.MappingProxyType(copied))
+
+        if isinstance(self.required_keys, str):
+            keys = (self.required_keys,)
+        else:
+            keys = tuple(self.required_keys)
+        for key in keys:
+            if not isinstance(key, str) or not key.strip():
+                raise SandboxConfigurationError(
+                    "ImagePullSecret.required_keys entries must be non-empty "
+                    "strings"
+                )
+        object.__setattr__(self, "required_keys", keys)
+
+
+@dataclass(frozen=True)
+class ImageBuildSpec:
+    """Declarative specification for building a provider image.
+
+    Consumed by ``SandboxClient.build_image`` and
+    ``SandboxClient.publish_image`` on backends implementing
+    :class:`bespokelabs.sandbox.protocols.SandboxImageBackend` (Modal).
+    """
+
+    base_image: str
+    registry_type: ImageRegistryType = "registry"
+    pull_secret: ImagePullSecret | None = None
+    setup_dockerfile_commands: tuple[str, ...] = ()
+    env: Mapping[str, str] | None = None
+    local_files: tuple[tuple[str, str], ...] = ()
+    local_dirs: tuple[tuple[str, str, str | None], ...] = ()
+    run_commands: tuple[str, ...] = ()
+    app_name: str | None = None
+    enable_output: bool = False
+
+    __hash__ = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.base_image, str) or not self.base_image.strip():
+            raise SandboxConfigurationError(
+                "ImageBuildSpec.base_image must be a non-empty string"
+            )
+        if self.registry_type not in ("registry", "gcp_artifact_registry"):
+            raise SandboxConfigurationError(
+                f"Unknown registry_type {self.registry_type!r}; use "
+                "'registry' or 'gcp_artifact_registry'"
+            )
+        if self.pull_secret is not None and not isinstance(
+            self.pull_secret, ImagePullSecret
+        ):
+            raise SandboxConfigurationError(
+                "ImageBuildSpec.pull_secret must be an ImagePullSecret"
+            )
+        setup_cmds = _as_tuple(self.setup_dockerfile_commands)
+        for cmd in setup_cmds:
+            if not isinstance(cmd, str) or not cmd.strip():
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.setup_dockerfile_commands entries must be "
+                    "non-empty strings"
+                )
+        object.__setattr__(self, "setup_dockerfile_commands", setup_cmds)
+
+        if self.env is not None:
+            if not isinstance(self.env, Mapping):
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.env must be a mapping"
+                )
+            env_copy: dict[str, str] = {}
+            for key, value in self.env.items():
+                if not isinstance(key, str) or not key.strip():
+                    raise SandboxConfigurationError(
+                        "ImageBuildSpec.env keys must be non-empty strings"
+                    )
+                if not isinstance(value, str):
+                    raise SandboxConfigurationError(
+                        f"ImageBuildSpec.env[{key!r}] must be a string"
+                    )
+                env_copy[key] = value
+            object.__setattr__(self, "env", types.MappingProxyType(env_copy))
+
+        files_norm: list[tuple[str, str]] = []
+        for entry in self.local_files:
+            if (
+                not isinstance(entry, (tuple, list))
+                or len(entry) != 2
+                or not isinstance(entry[0], str)
+                or not entry[0].strip()
+                or not isinstance(entry[1], str)
+                or not entry[1].strip()
+            ):
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.local_files entries must be "
+                    "(local_path, remote_path) non-empty string pairs"
+                )
+            files_norm.append((entry[0], entry[1]))
+        object.__setattr__(self, "local_files", tuple(files_norm))
+
+        dirs_norm: list[tuple[str, str, str | None]] = []
+        for entry in self.local_dirs:
+            if not isinstance(entry, (tuple, list)) or len(entry) not in (2, 3):
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.local_dirs entries must be "
+                    "(local_dir, remote_dir, ignore_file) tuples"
+                )
+            local_dir = entry[0]
+            remote_dir = entry[1]
+            ignore_file = entry[2] if len(entry) == 3 else None
+            if (
+                not isinstance(local_dir, str)
+                or not local_dir.strip()
+                or not isinstance(remote_dir, str)
+                or not remote_dir.strip()
+            ):
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.local_dirs local_dir and remote_dir must "
+                    "be non-empty strings"
+                )
+            if ignore_file is not None and (
+                not isinstance(ignore_file, str) or not ignore_file.strip()
+            ):
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.local_dirs ignore_file must be a non-empty "
+                    "string or None"
+                )
+            dirs_norm.append((local_dir, remote_dir, ignore_file))
+        object.__setattr__(self, "local_dirs", tuple(dirs_norm))
+
+        run_cmds = _as_tuple(self.run_commands)
+        for cmd in run_cmds:
+            if not isinstance(cmd, str) or not cmd.strip():
+                raise SandboxConfigurationError(
+                    "ImageBuildSpec.run_commands entries must be non-empty "
+                    "strings"
+                )
+        object.__setattr__(self, "run_commands", run_cmds)
+
+        if self.app_name is not None and (
+            not isinstance(self.app_name, str) or not self.app_name.strip()
+        ):
+            raise SandboxConfigurationError(
+                "ImageBuildSpec.app_name must be a non-empty string"
+            )
+        if not isinstance(self.enable_output, bool):
+            raise SandboxConfigurationError(
+                "ImageBuildSpec.enable_output must be a bool"
+            )
 
 
 @dataclass

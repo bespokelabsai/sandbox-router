@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import importlib
 import inspect
+import json
 import math
+import os
 import pathlib
 import re
+import subprocess
 import threading
 import types
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, TypeVar
 
@@ -35,6 +40,9 @@ from bespokelabs.sandbox.types import (
     BackendCapabilities,
     ExposedPort,
     FileInfo,
+    ImageBuildSpec,
+    ImageInfo,
+    ImagePullSecret,
     NetworkPolicy,
     SandboxConfig,
     SandboxListing,
@@ -257,6 +265,13 @@ class ModalClient:
         modal = self._modal
         client = self._ensure_client("create")
         try:
+            remaining_options = (
+                dict(config.backend_options) if config.backend_options else {}
+            )
+            resolved_image = self._resolve_create_image(
+                config, remaining_options
+            )
+
             app_name = config.app_name or DEFAULT_APP_NAME
             lookup_extra = _optional_kwargs(
                 modal.App.lookup,
@@ -284,14 +299,8 @@ class ModalClient:
             if config.gpu is not None:
                 create_kwargs["gpu"] = config.gpu
 
-            if config.image:
-                create_kwargs["image"] = modal.Image.from_registry(config.image)
-
-            if config.dockerfile:
-                create_kwargs["image"] = _image_from_dockerfile(modal, config)
-
-            if config.snapshot_id:
-                create_kwargs["image"] = modal.Image.from_id(config.snapshot_id)
+            if resolved_image is not None:
+                create_kwargs["image"] = resolved_image
 
             if config.env_vars:
                 create_kwargs["secrets"] = [
@@ -303,11 +312,11 @@ class ModalClient:
                 _require_create_kwargs(modal, network_kwargs)
             create_kwargs.update(network_kwargs)
 
-            if config.backend_options:
-                create_kwargs.update(config.backend_options)
+            if remaining_options:
+                create_kwargs.update(remaining_options)
 
             sandbox = modal.Sandbox.create(**create_kwargs)
-        except FeatureNotSupportedError:
+        except SandboxError:
             raise
         except Exception as exc:
             raise _classify_modal_error(
@@ -317,6 +326,480 @@ class ModalClient:
             ) from exc
 
         return ModalSession(sandbox=sandbox)
+
+    def _resolve_create_image(
+        self,
+        config: SandboxConfig,
+        remaining_options: dict[str, Any],
+    ) -> Any:
+        """Resolve the Modal ``Image`` from *config* and *remaining_options*.
+
+        Consumes structured image keys (``image_name``,
+        ``gcp_artifact_registry``, ``image_registry_type``,
+        ``image_pull_secret``) from *remaining_options* so they are not
+        forwarded verbatim to ``modal.Sandbox.create``.
+        """
+        modal = self._modal
+        image_name = remaining_options.pop("image_name", None)
+        gcp_artifact_registry = remaining_options.pop(
+            "gcp_artifact_registry", None
+        )
+        image_registry_type = remaining_options.pop("image_registry_type", None)
+        raw_pull_secret = remaining_options.pop("image_pull_secret", None)
+        has_raw_image = (
+            "image" in remaining_options
+            and remaining_options["image"] is not None
+        )
+
+        if image_name is not None and (
+            not isinstance(image_name, str) or not image_name.strip()
+        ):
+            raise SandboxConfigurationError(
+                "backend_options['image_name'] must be a non-empty string",
+                backend="modal",
+                op="create",
+            )
+        if gcp_artifact_registry is not None and (
+            not isinstance(gcp_artifact_registry, str)
+            or not gcp_artifact_registry.strip()
+        ):
+            raise SandboxConfigurationError(
+                "backend_options['gcp_artifact_registry'] must be a non-empty "
+                "string",
+                backend="modal",
+                op="create",
+            )
+        if image_registry_type is not None and image_registry_type not in (
+            "registry",
+            "gcp_artifact_registry",
+        ):
+            raise SandboxConfigurationError(
+                f"Unknown image_registry_type {image_registry_type!r}; use "
+                "'registry' or 'gcp_artifact_registry'",
+                backend="modal",
+                op="create",
+            )
+
+        sources: list[str] = []
+        if config.image:
+            sources.append("image")
+        if config.dockerfile:
+            sources.append("dockerfile")
+        if config.snapshot_id:
+            sources.append("snapshot_id")
+        if image_name is not None:
+            sources.append("image_name")
+        if gcp_artifact_registry is not None:
+            sources.append("gcp_artifact_registry")
+        if has_raw_image:
+            sources.append("backend_options.image")
+        if len(sources) > 1:
+            raise SandboxConfigurationError(
+                "Mutually exclusive Modal image sources specified: "
+                f"{', '.join(sources)}",
+                backend="modal",
+                op="create",
+            )
+
+        if image_registry_type is not None and not config.image:
+            raise SandboxConfigurationError(
+                "backend_options['image_registry_type'] requires image=",
+                backend="modal",
+                op="create",
+            )
+
+        secret_obj: Any = None
+        if raw_pull_secret is not None:
+            if not config.image and gcp_artifact_registry is None:
+                raise SandboxConfigurationError(
+                    "backend_options['image_pull_secret'] requires image= or "
+                    "backend_options['gcp_artifact_registry']",
+                    backend="modal",
+                    op="create",
+                )
+            pull_secret = _coerce_pull_secret(raw_pull_secret, op="create")
+            secret_obj = _build_modal_secret(
+                modal,
+                pull_secret,
+                environment_name=self._environment,
+                op="create",
+            )
+
+        if image_name is not None:
+            from_name = getattr(
+                getattr(modal, "Image", None), "from_name", None
+            )
+            if not callable(from_name):
+                raise FeatureNotSupportedError(
+                    "This Modal SDK does not support modal.Image.from_name; "
+                    "upgrade modal",
+                    backend="modal",
+                    op="create",
+                )
+            extra = _optional_kwargs(
+                from_name, environment_name=self._environment
+            )
+            return from_name(image_name, **extra)
+
+        if gcp_artifact_registry is not None or (
+            config.image and image_registry_type == "gcp_artifact_registry"
+        ):
+            img_ref = (
+                gcp_artifact_registry
+                if gcp_artifact_registry is not None
+                else config.image
+            )
+            from_gcp = getattr(
+                getattr(modal, "Image", None),
+                "from_gcp_artifact_registry",
+                None,
+            )
+            if not callable(from_gcp):
+                raise FeatureNotSupportedError(
+                    "This Modal SDK does not support "
+                    "modal.Image.from_gcp_artifact_registry; upgrade modal",
+                    backend="modal",
+                    op="create",
+                )
+            if secret_obj is not None:
+                return from_gcp(img_ref, secret=secret_obj)
+            return from_gcp(img_ref)
+
+        if config.image:
+            if secret_obj is not None:
+                return modal.Image.from_registry(
+                    config.image, secret=secret_obj
+                )
+            return modal.Image.from_registry(config.image)
+
+        if config.dockerfile:
+            return _image_from_dockerfile(modal, config)
+
+        if config.snapshot_id:
+            return modal.Image.from_id(config.snapshot_id)
+
+        return None
+
+    def _build_image_definition(self, spec: ImageBuildSpec, *, op: str) -> Any:
+        """Assemble a ``modal.Image`` recipe from *spec* without building it."""
+        modal = self._modal
+        secret_obj: Any = None
+        if spec.pull_secret is not None:
+            secret_obj = _build_modal_secret(
+                modal,
+                spec.pull_secret,
+                environment_name=self._environment,
+                op=op,
+            )
+
+        base_kwargs: dict[str, Any] = {}
+        if secret_obj is not None:
+            base_kwargs["secret"] = secret_obj
+        if spec.setup_dockerfile_commands:
+            base_kwargs["setup_dockerfile_commands"] = list(
+                spec.setup_dockerfile_commands
+            )
+
+        if spec.registry_type == "gcp_artifact_registry":
+            from_gcp = getattr(
+                getattr(modal, "Image", None),
+                "from_gcp_artifact_registry",
+                None,
+            )
+            if not callable(from_gcp):
+                raise FeatureNotSupportedError(
+                    "This Modal SDK does not support "
+                    "modal.Image.from_gcp_artifact_registry; upgrade modal",
+                    backend="modal",
+                    op=op,
+                )
+            image = from_gcp(spec.base_image, **base_kwargs)
+        else:
+            image = modal.Image.from_registry(spec.base_image, **base_kwargs)
+
+        if spec.env:
+            image = image.env(dict(spec.env))
+
+        for local_path, remote_path in spec.local_files:
+            image = image.add_local_file(local_path, remote_path, copy=True)
+
+        for local_dir, remote_dir, ignore_file in spec.local_dirs:
+            if ignore_file is not None:
+                matcher_cls = getattr(modal, "FilePatternMatcher", None)
+                from_file = getattr(matcher_cls, "from_file", None)
+                if not callable(from_file):
+                    raise FeatureNotSupportedError(
+                        "This Modal SDK does not support "
+                        "modal.FilePatternMatcher.from_file; upgrade modal",
+                        backend="modal",
+                        op=op,
+                    )
+                ignore = from_file(ignore_file)
+                image = image.add_local_dir(
+                    local_dir, remote_dir, copy=True, ignore=ignore
+                )
+            else:
+                image = image.add_local_dir(local_dir, remote_dir, copy=True)
+
+        if spec.run_commands:
+            image = image.run_commands(*spec.run_commands)
+
+        return image
+
+    def _build_image_object(
+        self,
+        spec: ImageBuildSpec,
+        *,
+        app_name: str | None = None,
+        enable_output: bool = False,
+        op: str,
+    ) -> Any:
+        modal = self._modal
+        client = self._ensure_client(op)
+        effective_app_name = app_name or spec.app_name or DEFAULT_APP_NAME
+        effective_output = enable_output or spec.enable_output
+        image = self._build_image_definition(spec, op=op)
+        lookup_extra = _optional_kwargs(
+            modal.App.lookup,
+            client=client,
+            environment_name=self._environment,
+        )
+        app = modal.App.lookup(
+            effective_app_name, create_if_missing=True, **lookup_extra
+        )
+        enable_ctx_fn = getattr(modal, "enable_output", None)
+        ctx = (
+            enable_ctx_fn()
+            if effective_output and callable(enable_ctx_fn)
+            else contextlib.nullcontext()
+        )
+        with ctx:
+            return image.build(app)
+
+    def build_image(self, spec: ImageBuildSpec) -> ImageInfo:
+        """Build a Modal image from *spec* and return its :class:`ImageInfo`."""
+        if not isinstance(spec, ImageBuildSpec):
+            raise SandboxConfigurationError(
+                "build_image requires an ImageBuildSpec",
+                backend="modal",
+                op="build_image",
+            )
+        try:
+            built = self._build_image_object(spec, op="build_image")
+            image_id = getattr(built, "object_id", None)
+            if not image_id:
+                raise SandboxExecutionError(
+                    "Modal image.build() returned an image without an object_id",
+                    backend="modal",
+                    op="build_image",
+                )
+            return ImageInfo(image_id=str(image_id), backend="modal")
+        except SandboxError:
+            raise
+        except Exception as exc:
+            raise _classify_modal_error(
+                exc,
+                op="build_image",
+                default_msg=f"Failed to build Modal image: {exc}",
+            ) from exc
+
+    def publish_image(
+        self,
+        spec_or_image_id: ImageBuildSpec | str,
+        name: str,
+        *,
+        app_name: str | None = None,
+        enable_output: bool = False,
+    ) -> ImageInfo:
+        """Build (if given a spec) and publish a Modal image under *name*."""
+        if not isinstance(name, str) or not name.strip():
+            raise SandboxConfigurationError(
+                "publish_image requires a non-empty image name",
+                backend="modal",
+                op="publish_image",
+            )
+        if app_name is not None and (
+            not isinstance(app_name, str) or not app_name.strip()
+        ):
+            raise SandboxConfigurationError(
+                "publish_image app_name must be a non-empty string",
+                backend="modal",
+                op="publish_image",
+            )
+        try:
+            client = self._ensure_client("publish_image")
+            if isinstance(spec_or_image_id, ImageBuildSpec):
+                img = self._build_image_object(
+                    spec_or_image_id,
+                    app_name=app_name,
+                    enable_output=enable_output,
+                    op="publish_image",
+                )
+                fallback_id: str | None = None
+            elif isinstance(spec_or_image_id, str) and spec_or_image_id.strip():
+                from_id = self._modal.Image.from_id
+                img = from_id(
+                    spec_or_image_id,
+                    **_optional_kwargs(from_id, client=client),
+                )
+                fallback_id = spec_or_image_id
+            else:
+                raise SandboxConfigurationError(
+                    "publish_image requires an ImageBuildSpec or non-empty "
+                    "image_id string",
+                    backend="modal",
+                    op="publish_image",
+                )
+
+            publish_fn = getattr(img, "publish", None)
+            if not callable(publish_fn):
+                raise FeatureNotSupportedError(
+                    "This Modal SDK does not support Image.publish(); "
+                    "upgrade modal",
+                    backend="modal",
+                    op="publish_image",
+                )
+            publish_extra = _optional_kwargs(
+                publish_fn,
+                client=client,
+                environment_name=self._environment,
+            )
+            publish_fn(name, **publish_extra)
+            image_id = getattr(img, "object_id", None) or fallback_id
+            if not image_id:
+                raise SandboxExecutionError(
+                    "Modal image.publish() did not expose an image_id",
+                    backend="modal",
+                    op="publish_image",
+                )
+            return ImageInfo(image_id=str(image_id), backend="modal", name=name)
+        except SandboxError:
+            raise
+        except Exception as exc:
+            raise _classify_modal_error(
+                exc,
+                op="publish_image",
+                default_msg=f"Failed to publish Modal image '{name}': {exc}",
+            ) from exc
+
+    def list_images(self, *, prefix: str | None = None) -> list[ImageInfo]:
+        """List published Modal images, optionally filtered by *prefix*."""
+        if prefix is not None and not isinstance(prefix, str):
+            raise SandboxConfigurationError(
+                "list_images prefix must be a string or None",
+                backend="modal",
+                op="list_images",
+            )
+        list_api = getattr(getattr(self._modal, "Image", None), "list", None)
+        if callable(list_api):
+            try:
+                client = self._ensure_client("list_images")
+                extra = _optional_kwargs(
+                    list_api,
+                    prefix=prefix,
+                    client=client,
+                    environment_name=self._environment,
+                )
+                raw_items = list(list_api(**extra))
+                results = [_image_info_from_record(item) for item in raw_items]
+                if prefix:
+                    results = [
+                        item
+                        for item in results
+                        if item.name and item.name.startswith(prefix)
+                    ]
+                return results
+            except SandboxError:
+                raise
+            except Exception as exc:
+                raise _classify_modal_error(
+                    exc,
+                    op="list_images",
+                    default_msg=f"Failed to list Modal images: {exc}",
+                ) from exc
+
+        cmd = ["modal", "image", "names", "list", "--json"]
+        if prefix:
+            cmd.extend(["--prefix", prefix])
+        env = dict(os.environ)
+        if self._token_id is not None:
+            env["MODAL_TOKEN_ID"] = self._token_id
+        if self._token_secret is not None:
+            env["MODAL_TOKEN_SECRET"] = self._token_secret
+        if self._environment is not None:
+            env["MODAL_ENVIRONMENT"] = self._environment
+        if self._server_url is not None:
+            env["MODAL_SERVER_URL"] = self._server_url
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=30.0,
+                env=env,
+                check=False,
+            )
+        except FileNotFoundError as exc:
+            raise SandboxExecutionError(
+                "Modal CLI ('modal') was not found on PATH",
+                backend="modal",
+                op="list_images",
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise SandboxTimeoutError(
+                "Modal image list CLI timed out after 30s",
+                backend="modal",
+                op="list_images",
+            ) from exc
+        except Exception as exc:
+            raise _classify_modal_error(
+                exc,
+                op="list_images",
+                default_msg=f"Failed to run Modal image list CLI: {exc}",
+            ) from exc
+
+        if proc.returncode != 0:
+            err_text = (proc.stderr or proc.stdout or "").strip()
+            msg = (
+                f"Modal image list CLI failed (exit {proc.returncode}): "
+                f"{err_text}"
+                if err_text
+                else f"Modal image list CLI failed (exit {proc.returncode})"
+            )
+            raise _classify_modal_error(
+                RuntimeError(err_text or msg),
+                op="list_images",
+                default_msg=msg,
+            )
+
+        raw_stdout = (proc.stdout or "").strip()
+        if not raw_stdout:
+            return []
+        try:
+            payload = json.loads(raw_stdout)
+        except ValueError as exc:
+            raise SandboxExecutionError(
+                f"Failed to parse Modal image list JSON: {exc}",
+                backend="modal",
+                op="list_images",
+            ) from exc
+        if isinstance(payload, dict):
+            payload = payload.get("images") or payload.get("items") or []
+        if not isinstance(payload, list):
+            raise SandboxExecutionError(
+                "Unexpected JSON shape from Modal image list CLI",
+                backend="modal",
+                op="list_images",
+            )
+        return [_image_info_from_record(item) for item in payload]
+
+    def control(self) -> ModalControl:
+        """Return a synchronous leak-free bounded control client for Modal."""
+        return ModalControl(self)
+
+    def async_control(self) -> AsyncModalControl:
+        """Return an asynchronous leak-free bounded control client for Modal."""
+        return AsyncModalControl(self)
 
     def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
         """Every running sandbox whose tags include all of *labels*.
@@ -1095,3 +1578,671 @@ def _tunnel_url(tunnels: object, port: int) -> str | None:
             url = f"https://{data.host}"
             return url if data.port == 443 else f"{url}:{data.port}"
     return None
+
+
+# -- Image helpers ------------------------------------------------------------
+
+_PULL_SECRET_KEYS = frozenset({"name", "required_keys", "values"})
+
+
+def _coerce_pull_secret(raw: Any, *, op: str) -> ImagePullSecret:
+    """Convert an ``ImagePullSecret`` or mapping into ``ImagePullSecret``."""
+    if isinstance(raw, ImagePullSecret):
+        return raw
+    if isinstance(raw, Mapping):
+        unknown = sorted(k for k in raw if k not in _PULL_SECRET_KEYS)
+        if unknown:
+            raise SandboxConfigurationError(
+                f"Unknown image_pull_secret keys: {', '.join(unknown)}",
+                backend="modal",
+                op=op,
+            )
+        return ImagePullSecret(
+            name=raw.get("name"),
+            required_keys=raw.get("required_keys", ()),
+            values=raw.get("values"),
+        )
+    raise SandboxConfigurationError(
+        "image_pull_secret must be an ImagePullSecret or mapping",
+        backend="modal",
+        op=op,
+    )
+
+
+def _build_modal_secret(
+    modal: Any,
+    secret: ImagePullSecret,
+    *,
+    environment_name: str | None = None,
+    op: str,
+) -> Any:
+    """Build a ``modal.Secret`` from an :class:`ImagePullSecret`."""
+    secret_cls = getattr(modal, "Secret", None)
+    if secret.name is not None:
+        from_name = getattr(secret_cls, "from_name", None)
+        if not callable(from_name):
+            raise FeatureNotSupportedError(
+                "This Modal SDK does not support modal.Secret.from_name",
+                backend="modal",
+                op=op,
+            )
+        kwargs: dict[str, Any] = _optional_kwargs(
+            from_name, environment_name=environment_name
+        )
+        if secret.required_keys:
+            kwargs["required_keys"] = list(secret.required_keys)
+        return from_name(secret.name, **kwargs)
+    from_dict = getattr(secret_cls, "from_dict", None)
+    if not callable(from_dict):
+        raise FeatureNotSupportedError(
+            "This Modal SDK does not support modal.Secret.from_dict",
+            backend="modal",
+            op=op,
+        )
+    assert secret.values is not None
+    return from_dict(dict(secret.values))
+
+
+def _parse_iso_datetime(value: Any) -> datetime | None:
+    """Parse an ISO-8601 timestamp string or datetime into a datetime."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _image_info_from_record(item: Any) -> ImageInfo:
+    """Normalize a Modal image CLI JSON dict or SDK object into ``ImageInfo``."""
+    if isinstance(item, Mapping):
+        image_id = (
+            item.get("image_id")
+            or item.get("id")
+            or item.get("object_id")
+            or ""
+        )
+        name = item.get("name") or item.get("tag")
+        created_at = _parse_iso_datetime(item.get("created_at"))
+        updated_at = _parse_iso_datetime(item.get("updated_at"))
+        details = {
+            str(k): v
+            for k, v in item.items()
+            if k
+            not in {
+                "image_id",
+                "id",
+                "object_id",
+                "name",
+                "tag",
+                "created_at",
+                "updated_at",
+            }
+        }
+        return ImageInfo(
+            image_id=str(image_id),
+            backend="modal",
+            name=str(name) if name is not None else None,
+            created_at=created_at,
+            updated_at=updated_at,
+            details=details,
+        )
+    image_id = (
+        getattr(item, "image_id", None)
+        or getattr(item, "object_id", None)
+        or getattr(item, "id", None)
+        or ""
+    )
+    name = getattr(item, "name", None) or getattr(item, "tag", None)
+    created_at = _parse_iso_datetime(getattr(item, "created_at", None))
+    updated_at = _parse_iso_datetime(getattr(item, "updated_at", None))
+    return ImageInfo(
+        image_id=str(image_id),
+        backend="modal",
+        name=str(name) if name is not None else None,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+# -- Bounded fresh-client control --------------------------------------------
+
+DEFAULT_MODAL_SERVER_URL = "https://api.modal.com"
+_CLOSE_CLIENT_TIMEOUT_SECS = 5.0
+
+
+def _checked_control_timeout(timeout: object, *, op: str) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise SandboxConfigurationError(
+            "timeout must be a finite number greater than 0",
+            backend="modal",
+            op=op,
+        )
+    return float(timeout)
+
+
+def _has_not_found_in_chain(exc: BaseException) -> bool:
+    """Walk ``__cause__`` / ``__context__`` looking for a ``*NotFound*`` error."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if "NotFound" in type(cur).__name__:
+            return True
+        next_exc = (
+            cur.__cause__ if cur.__cause__ is not None else cur.__context__
+        )
+        cur = next_exc
+    return False
+
+
+def _classify_control_error(exc: Exception, *, op: str) -> SandboxError:
+    """Normalize exceptions raised by fresh-client Modal control operations."""
+    if isinstance(exc, SandboxError):
+        return exc
+    if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+        return SandboxTimeoutError(
+            f"Modal control {op} timed out: {exc}",
+            backend="modal",
+            op=op,
+            retryable=True,
+            outcome=ErrorOutcome.UNKNOWN,
+        )
+    if _has_not_found_in_chain(exc):
+        return SandboxNotFoundError(
+            f"Modal sandbox not found during {op}: {exc}",
+            backend="modal",
+            op=op,
+        )
+    return _classify_modal_error(
+        exc,
+        op=op,
+        default_msg=f"Modal control {op} failed: {exc}",
+    )
+
+
+async def _maybe_await(value: Any) -> Any:
+    if inspect.isawaitable(value):
+        return await value
+    return value
+
+
+async def _close_client(client: Any) -> None:
+    """Close a fresh Modal client, preferring the public async close API."""
+    for attr in ("close", "_close"):
+        fn = getattr(client, attr, None)
+        if fn is None:
+            continue
+        aio_fn = getattr(fn, "aio", None)
+        if callable(aio_fn):
+            await aio_fn()
+            return
+        if callable(fn):
+            await _maybe_await(fn())
+            return
+    aexit = getattr(client, "__aexit__", None)
+    if callable(aexit):
+        await aexit(None, None, None)
+        return
+    exit_fn = getattr(client, "__exit__", None)
+    if callable(exit_fn):
+        exit_fn(None, None, None)
+
+
+def _run_sync_coro(coro: Awaitable[T]) -> T:
+    """Execute *coro* synchronously, even if called from a running event loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)  # type: ignore[arg-type]
+
+    result: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            result["value"] = asyncio.run(coro)  # type: ignore[arg-type]
+        except BaseException as exc:
+            result["error"] = exc
+
+    thread = threading.Thread(
+        target=_runner, name="modal-control-sync", daemon=True
+    )
+    thread.start()
+    thread.join()
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
+class AsyncModalControl:
+    """Async leak-free bounded control client for Modal sandboxes.
+
+    Every operation opens a fresh ``modal.Client`` using the parent
+    :class:`ModalClient`'s configured credentials (never mutating
+    ``os.environ`` or registering on Modal's global ``on_shutdown`` list),
+    enforces ``timeout`` with ``asyncio.wait_for``, and closes the fresh
+    client in an outer ``finally`` block even when the operation times out.
+    """
+
+    def __init__(self, modal_client: ModalClient) -> None:
+        self._modal_client = modal_client
+
+    def _resolve_credentials(
+        self,
+    ) -> tuple[str | None, str | None, str]:
+        mc = self._modal_client
+        token_id = mc._token_id
+        token_secret = mc._token_secret
+        server_url = mc._server_url
+        cfg = getattr(getattr(mc._modal, "config", None), "config", None)
+        if isinstance(cfg, Mapping) or hasattr(cfg, "get"):
+            if token_id is None:
+                token_id = cfg.get("token_id")
+            if token_secret is None:
+                token_secret = cfg.get("token_secret")
+            if server_url is None:
+                server_url = cfg.get("server_url")
+        if not server_url:
+            server_url = DEFAULT_MODAL_SERVER_URL
+        return token_id, token_secret, str(server_url)
+
+    async def _open_fresh_client(self, *, op: str, holder: list[Any]) -> Any:
+        modal = self._modal_client._modal
+        client_cls = getattr(modal, "Client", None)
+        if client_cls is None:
+            raise FeatureNotSupportedError(
+                "This Modal SDK does not expose modal.Client",
+                backend="modal",
+                op=op,
+            )
+        token_id, token_secret, server_url = self._resolve_credentials()
+        if not token_id or not token_secret:
+            raise SandboxAuthenticationError(
+                "Modal credentials (token_id and token_secret) are not "
+                "configured",
+                backend="modal",
+                op=op,
+            )
+
+        # Prefer constructing modal.Client directly with CLIENT_TYPE_CLIENT and
+        # opening it via _open.aio() so we bypass Client.from_credentials's
+        # process-global on_shutdown registration leak in modal < 1.6.4.
+        client_type = None
+        try:
+            api_pb2 = importlib.import_module("modal_proto.api_pb2")
+            client_type = getattr(api_pb2, "CLIENT_TYPE_CLIENT", None)
+        except Exception:
+            client_type = None
+
+        if client_type is not None and callable(client_cls):
+            try:
+                client = client_cls(
+                    server_url, client_type, (token_id, token_secret)
+                )
+            except TypeError:
+                client = None
+            if client is not None:
+                holder.append(client)
+                open_fn = getattr(client, "_open", None)
+                open_aio = getattr(open_fn, "aio", None)
+                if callable(open_aio):
+                    await open_aio()
+                elif callable(open_fn):
+                    await _maybe_await(open_fn())
+                return client
+
+        from_creds = getattr(client_cls, "from_credentials", None)
+        if not callable(from_creds):
+            raise FeatureNotSupportedError(
+                "This Modal SDK does not support modal.Client.from_credentials",
+                backend="modal",
+                op=op,
+            )
+        from_creds_aio = getattr(from_creds, "aio", None)
+        target = from_creds_aio if callable(from_creds_aio) else from_creds
+        extra = _optional_kwargs(target, server_url=server_url)
+        client = await _maybe_await(
+            target(
+                token_id=token_id,
+                token_secret=token_secret,
+                **extra,
+            )
+        )
+        holder.append(client)
+        return client
+
+    async def _attach_sandbox(self, sandbox_id: str, *, client: Any) -> Any:
+        from_id = self._modal_client._modal.Sandbox.from_id
+        from_id_aio = getattr(from_id, "aio", None)
+        target = from_id_aio if callable(from_id_aio) else from_id
+        extra = _optional_kwargs(target, client=client)
+        return await _maybe_await(target(sandbox_id, **extra))
+
+    async def _with_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        op: str,
+        timeout: float,
+        action: Callable[[Any], Awaitable[T]],
+    ) -> T:
+        timeout_val = _checked_control_timeout(timeout, op=op)
+        if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+            raise SandboxConfigurationError(
+                f"{op} requires a non-empty sandbox_id",
+                backend="modal",
+                op=op,
+            )
+        holder: list[Any] = []
+        try:
+
+            async def _run() -> T:
+                client = await self._open_fresh_client(op=op, holder=holder)
+                sandbox = await self._attach_sandbox(sandbox_id, client=client)
+                return await action(sandbox)
+
+            return await asyncio.wait_for(_run(), timeout=timeout_val)
+        except asyncio.TimeoutError as exc:
+            raise SandboxTimeoutError(
+                f"Modal control {op} timed out after {timeout_val:g}s",
+                backend="modal",
+                op=op,
+                retryable=True,
+                outcome=ErrorOutcome.UNKNOWN,
+            ) from exc
+        except SandboxError:
+            raise
+        except Exception as exc:
+            raise _classify_control_error(exc, op=op) from exc
+        finally:
+            if holder:
+                client = holder[0]
+                try:
+                    await asyncio.wait_for(
+                        _close_client(client),
+                        timeout=_CLOSE_CLIENT_TIMEOUT_SECS,
+                    )
+                except Exception:
+                    pass
+
+    async def read_file(
+        self, sandbox_id: str, path: str, *, timeout: float = 30.0
+    ) -> bytes:
+        async def _action(sandbox: Any) -> bytes:
+            open_fn = sandbox.open
+            open_aio = getattr(open_fn, "aio", None)
+            handle = await _maybe_await(
+                open_aio(path, "rb")
+                if callable(open_aio)
+                else open_fn(path, "rb")
+            )
+            try:
+                read_fn = handle.read
+                read_aio = getattr(read_fn, "aio", None)
+                data = await _maybe_await(
+                    read_aio() if callable(read_aio) else read_fn()
+                )
+            finally:
+                close_fn = getattr(handle, "close", None)
+                close_aio = getattr(close_fn, "aio", None)
+                if callable(close_aio):
+                    await close_aio()
+                elif callable(close_fn):
+                    await _maybe_await(close_fn())
+            if isinstance(data, bytes):
+                return data
+            if isinstance(data, str):
+                return data.encode("utf-8")
+            return bytes(data)
+
+        return await self._with_sandbox(
+            sandbox_id, op="read_file", timeout=timeout, action=_action
+        )
+
+    async def write_file(
+        self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
+    ) -> None:
+        payload = data if isinstance(data, bytes) else bytes(data)
+
+        async def _action(sandbox: Any) -> None:
+            open_fn = sandbox.open
+            open_aio = getattr(open_fn, "aio", None)
+            handle = await _maybe_await(
+                open_aio(path, "wb")
+                if callable(open_aio)
+                else open_fn(path, "wb")
+            )
+            try:
+                write_fn = handle.write
+                write_aio = getattr(write_fn, "aio", None)
+                await _maybe_await(
+                    write_aio(payload)
+                    if callable(write_aio)
+                    else write_fn(payload)
+                )
+            finally:
+                close_fn = getattr(handle, "close", None)
+                close_aio = getattr(close_fn, "aio", None)
+                if callable(close_aio):
+                    await close_aio()
+                elif callable(close_fn):
+                    await _maybe_await(close_fn())
+
+        await self._with_sandbox(
+            sandbox_id, op="write_file", timeout=timeout, action=_action
+        )
+
+    async def list_files(
+        self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
+    ) -> list[str]:
+        async def _action(sandbox: Any) -> list[str]:
+            ls_fn = sandbox.ls
+            ls_aio = getattr(ls_fn, "aio", None)
+            entries = await _maybe_await(
+                ls_aio(path) if callable(ls_aio) else ls_fn(path)
+            )
+            return [
+                e if isinstance(e, str) else str(getattr(e, "path", e))
+                for e in entries
+            ]
+
+        return await self._with_sandbox(
+            sandbox_id, op="list_files", timeout=timeout, action=_action
+        )
+
+    async def execute_command(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: list[str] | None = None,
+        timeout: float = 30.0,
+        capture_output: bool = True,
+    ) -> SandboxResult:
+        cmd_parts = ["bash", "-c", command] if not args else [command, *args]
+
+        async def _action(sandbox: Any) -> SandboxResult:
+            exec_fn = sandbox.exec
+            exec_aio = getattr(exec_fn, "aio", None)
+            proc = await _maybe_await(
+                exec_aio(*cmd_parts)
+                if callable(exec_aio)
+                else exec_fn(*cmd_parts)
+            )
+            stdout_str = ""
+            stderr_str = ""
+            if capture_output:
+                stdout_read = proc.stdout.read
+                stdout_aio = getattr(stdout_read, "aio", None)
+                raw_out = await _maybe_await(
+                    stdout_aio() if callable(stdout_aio) else stdout_read()
+                )
+                stderr_read = proc.stderr.read
+                stderr_aio = getattr(stderr_read, "aio", None)
+                raw_err = await _maybe_await(
+                    stderr_aio() if callable(stderr_aio) else stderr_read()
+                )
+                stdout_str = (
+                    raw_out.decode("utf-8", errors="replace")
+                    if isinstance(raw_out, bytes)
+                    else str(raw_out or "")
+                )
+                stderr_str = (
+                    raw_err.decode("utf-8", errors="replace")
+                    if isinstance(raw_err, bytes)
+                    else str(raw_err or "")
+                )
+            wait_fn = proc.wait
+            wait_aio = getattr(wait_fn, "aio", None)
+            rc = await _maybe_await(
+                wait_aio() if callable(wait_aio) else wait_fn()
+            )
+            if rc is None:
+                rc = getattr(proc, "returncode", 0)
+            return SandboxResult(
+                stdout=stdout_str,
+                stderr=stderr_str,
+                exit_code=int(rc or 0),
+            )
+
+        return await self._with_sandbox(
+            sandbox_id, op="execute_command", timeout=timeout, action=_action
+        )
+
+    async def terminate(
+        self, sandbox_id: str, *, timeout: float = 30.0, wait: bool = False
+    ) -> None:
+        async def _action(sandbox: Any) -> None:
+            term_fn = sandbox.terminate
+            term_aio = getattr(term_fn, "aio", None)
+            target = term_aio if callable(term_aio) else term_fn
+            extra = _optional_kwargs(target, wait=wait)
+            await _maybe_await(target(**extra))
+
+        await self._with_sandbox(
+            sandbox_id, op="terminate", timeout=timeout, action=_action
+        )
+
+    async def poll(
+        self, sandbox_id: str, *, timeout: float = 30.0
+    ) -> int | None:
+        async def _action(sandbox: Any) -> int | None:
+            poll_fn = sandbox.poll
+            poll_aio = getattr(poll_fn, "aio", None)
+            return await _maybe_await(
+                poll_aio() if callable(poll_aio) else poll_fn()
+            )
+
+        return await self._with_sandbox(
+            sandbox_id, op="poll", timeout=timeout, action=_action
+        )
+
+    async def is_scheduled(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 40.0,
+        probe_timeout: float = 10.0,
+    ) -> bool | None:
+        probe_timeout_val = _checked_control_timeout(
+            probe_timeout, op="is_scheduled"
+        )
+
+        async def _action(sandbox: Any) -> bool | None:
+            get_task_id = getattr(sandbox, "_get_task_id", None)
+            get_task_id_aio = getattr(get_task_id, "aio", None)
+            if not callable(get_task_id_aio):
+                return None
+            try:
+                task_id = await asyncio.wait_for(
+                    get_task_id_aio(), timeout=probe_timeout_val
+                )
+            except asyncio.TimeoutError:
+                return False
+            return bool(task_id)
+
+        return await self._with_sandbox(
+            sandbox_id, op="is_scheduled", timeout=timeout, action=_action
+        )
+
+
+class ModalControl:
+    """Synchronous wrapper around :class:`AsyncModalControl`."""
+
+    def __init__(self, modal_client: ModalClient) -> None:
+        self._async = AsyncModalControl(modal_client)
+
+    def read_file(
+        self, sandbox_id: str, path: str, *, timeout: float = 30.0
+    ) -> bytes:
+        return _run_sync_coro(
+            self._async.read_file(sandbox_id, path, timeout=timeout)
+        )
+
+    def write_file(
+        self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
+    ) -> None:
+        _run_sync_coro(
+            self._async.write_file(sandbox_id, path, data, timeout=timeout)
+        )
+
+    def list_files(
+        self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
+    ) -> list[str]:
+        return _run_sync_coro(
+            self._async.list_files(sandbox_id, path, timeout=timeout)
+        )
+
+    def execute_command(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: list[str] | None = None,
+        timeout: float = 30.0,
+        capture_output: bool = True,
+    ) -> SandboxResult:
+        return _run_sync_coro(
+            self._async.execute_command(
+                sandbox_id,
+                command,
+                args=args,
+                timeout=timeout,
+                capture_output=capture_output,
+            )
+        )
+
+    def terminate(
+        self, sandbox_id: str, *, timeout: float = 30.0, wait: bool = False
+    ) -> None:
+        _run_sync_coro(
+            self._async.terminate(sandbox_id, timeout=timeout, wait=wait)
+        )
+
+    def poll(self, sandbox_id: str, *, timeout: float = 30.0) -> int | None:
+        return _run_sync_coro(self._async.poll(sandbox_id, timeout=timeout))
+
+    def is_scheduled(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 40.0,
+        probe_timeout: float = 10.0,
+    ) -> bool | None:
+        return _run_sync_coro(
+            self._async.is_scheduled(
+                sandbox_id, timeout=timeout, probe_timeout=probe_timeout
+            )
+        )

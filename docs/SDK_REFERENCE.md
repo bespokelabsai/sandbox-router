@@ -782,6 +782,87 @@ normalized to lower case, `details` carries `general`, `updated_at`,
 `SandboxConflictError`, missing snapshots raise `SandboxNotFoundError` on
 `get_snapshot()` and succeed idempotently on `delete_snapshot()`.
 
+### Modal image lifecycle (`ImageBuildSpec`, `ImagePullSecret`, `ImageInfo`)
+
+`SandboxClient` and `AsyncSandboxClient` expose image build, publish, and
+listing methods (supported on `modal`; other backends raise
+`FeatureNotSupportedError`):
+
+- `build_image(spec: ImageBuildSpec) -> ImageInfo`
+- `publish_image(spec_or_image_id: ImageBuildSpec | str, name: str, *, app_name: str | None = None, enable_output: bool = False) -> ImageInfo`
+- `list_images(*, prefix: str | None = None) -> list[ImageInfo]`
+
+`ImageBuildSpec` declaratively specifies a base image (`registry_type="registry"`
+or `"gcp_artifact_registry"`), optional `ImagePullSecret` (either a named Modal
+secret via `name=` + optional `required_keys=`, or inline `values=`),
+`setup_dockerfile_commands`, `env`, `local_files`, `local_dirs`, and
+`run_commands`:
+
+```python
+from bespokelabs.sandbox import ImageBuildSpec, ImagePullSecret, SandboxClient
+
+spec = ImageBuildSpec(
+    base_image="us-docker.pkg.dev/my-proj/repo/worker:latest",
+    registry_type="gcp_artifact_registry",
+    pull_secret=ImagePullSecret(
+        name="gcp-ar-creds", required_keys=("SERVICE_ACCOUNT_JSON",)
+    ),
+    env={"PYTHONUNBUFFERED": "1"},
+    run_commands=("pip install --no-cache-dir httpx",),
+)
+
+with SandboxClient("modal") as client:
+    published = client.publish_image(spec, "my-worker:v1.0.0")
+    images = client.list_images(prefix="my-worker:")
+```
+
+When creating Modal sandboxes with `create(...)`, `backend_options` also accepts
+structured image keys (mutually exclusive with `image=`, `dockerfile=`, and
+`snapshot_id=`):
+
+- `image_name`: resolves a published image via `modal.Image.from_name(...)`.
+- `gcp_artifact_registry` (or `image_registry_type="gcp_artifact_registry"` with
+  `image=`): resolves via `modal.Image.from_gcp_artifact_registry(...)`.
+- `image_pull_secret`: an `ImagePullSecret` or mapping passed as `secret=` to
+  `Image.from_registry(...)` or `Image.from_gcp_artifact_registry(...)`.
+
+### Bounded fresh-client control (`SandboxClient.control()` / `AsyncSandboxClient.control()`)
+
+For control-plane and orchestrator workloads that need strict per-call timeouts
+and isolated transports, `SandboxClient.control()` (sync, `SandboxControl`) and
+`await AsyncSandboxClient.control()` (async, `AsyncSandboxControl`) return a
+bounded control client (supported on `modal`; other backends raise
+`FeatureNotSupportedError`):
+
+- `read_file(sandbox_id, path, *, timeout=30.0) -> bytes`
+- `write_file(sandbox_id, path, data, *, timeout=30.0) -> None`
+- `list_files(sandbox_id, path="/", *, timeout=30.0) -> list[str]`
+- `execute_command(sandbox_id, command, *, args=None, timeout=30.0, capture_output=True) -> SandboxResult`
+- `terminate(sandbox_id, *, timeout=30.0, wait=False) -> None`
+- `poll(sandbox_id, *, timeout=30.0) -> int | None`
+- `is_scheduled(sandbox_id, *, timeout=40.0, probe_timeout=10.0) -> bool | None`
+
+```python
+async with AsyncSandboxClient(
+    "modal",
+    backend_config={"token_id": modal_id, "token_secret": modal_secret},
+) as client:
+    ctrl = await client.control()
+    res = await ctrl.execute_command(
+        "sb-123", "echo ready", timeout=15.0, capture_output=True
+    )
+    await ctrl.terminate("sb-123", timeout=15.0, wait=False)
+```
+
+Every call opens a fresh `modal.Client` using the parent client's configured
+credentials (without mutating `os.environ` or registering on Modal's global
+`on_shutdown` list), enforces `timeout` via `asyncio.wait_for`, and closes the
+fresh client in an outer `finally` block even if the operation times out. Pass
+`capture_output=False` to `execute_command` when launching background processes
+that inherit stdout/stderr pipes. Timeouts raise `SandboxTimeoutError` with
+`outcome=ErrorOutcome.UNKNOWN`, and missing sandboxes raise
+`SandboxNotFoundError`.
+
 ### Stopping a Modal app
 
 Modal creates every sandbox under an app: the one named by `app_name=`, or the
