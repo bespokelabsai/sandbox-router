@@ -22,6 +22,7 @@ from bespokelabs.sandbox import (
     SandboxConfigurationError,
     SandboxConflictError,
     SandboxConnectionError,
+    SandboxExecutionError,
     SandboxNotFoundError,
     SandboxRateLimitError,
     SandboxTimeoutError,
@@ -299,6 +300,17 @@ class PerClientDaytonaConfigTests(unittest.TestCase):
         with self.assertRaises(SandboxConfigurationError):
             SandboxClient("local", backend_config={"api_key": "nope"})
 
+    def test_non_string_backend_config_keys_raise_configuration_error(
+        self,
+    ) -> None:
+        modules, _ = _install_fake_daytona()
+        with mock.patch.dict(sys.modules, modules):
+            with self.assertRaises(SandboxConfigurationError):
+                SandboxClient(
+                    "daytona",
+                    backend_config={"unknown": 1, 2: 3},  # type: ignore[dict-item]
+                )
+
     def test_unsupported_snapshot_methods_raise_feature_not_supported(
         self,
     ) -> None:
@@ -397,6 +409,20 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
             self.assertEqual(client.list_snapshots(), [])
             self.assertEqual(api.list_calls, [(1, 100)])
 
+    def test_list_snapshots_raises_when_pagination_exceeds_safety_cap(
+        self,
+    ) -> None:
+        modules, _ = _install_fake_daytona()
+        with mock.patch.dict(sys.modules, modules):
+            client, api = self._make_client()
+            api.list = lambda *, page=1, limit=100: types.SimpleNamespace(  # type: ignore[method-assign]
+                items=[_FakeSnapshotItem(name=f"snap-{page}")],
+                total_pages=1005,
+            )
+            with self.assertRaises(SandboxExecutionError) as ctx:
+                client.list_snapshots()
+            self.assertIn("safety limit", str(ctx.exception))
+
     def test_get_snapshot_and_error_classification(self) -> None:
         modules, _ = _install_fake_daytona()
         with mock.patch.dict(sys.modules, modules):
@@ -471,6 +497,19 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
             self.assertEqual(
                 conflict_ctx.exception.context["provider_status"], 409
             )
+
+            # Status 409 without "already exists" or "conflict" wording still maps to SandboxConflictError.
+            api.create_error = _StatusError("duplicate snapshot", 409)
+            try:
+                with self.assertRaises(SandboxConflictError) as status_ctx:
+                    client.create_snapshot(
+                        "py312-dup-status", image="python:3.12-slim"
+                    )
+                self.assertEqual(
+                    status_ctx.exception.context["provider_status"], 409
+                )
+            finally:
+                api.create_error = None
 
             # backend_options memory_gib / disk_gib support.
             client.create_snapshot(
@@ -785,6 +824,38 @@ class PerClientModalConfigTests(unittest.TestCase):
                         expected_client,
                     )
                 self.assertTrue(recorded["client_closed"])
+
+    def test_unsupported_server_url_on_from_credentials_raises_config_error(
+        self,
+    ) -> None:
+        modal_mod, recorded = self._fake_modal_module()
+
+        class _LegacyClientCls:
+
+            @staticmethod
+            def from_credentials(
+                token_id: str,
+                token_secret: str,
+            ) -> Any:
+                recorded["from_credentials"].append(
+                    {"token_id": token_id, "token_secret": token_secret}
+                )
+                return recorded["client_obj"]
+
+        modal_mod.Client = _LegacyClientCls  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"modal": modal_mod}):
+            with SandboxClient(
+                "modal",
+                backend_config={
+                    "token_id": "test-token-id",
+                    "token_secret": "test-token-value",
+                    "server_url": "https://custom.modal.example",
+                },
+            ) as client:
+                with self.assertRaises(SandboxConfigurationError) as ctx:
+                    client.list_sandboxes({"team": "infra"})
+                self.assertIn("server_url", str(ctx.exception))
+                self.assertEqual(recorded["from_credentials"], [])
 
 
 if __name__ == "__main__":

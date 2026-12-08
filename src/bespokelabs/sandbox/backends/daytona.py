@@ -378,7 +378,13 @@ class DaytonaClient:
         page = 1
         limit = 100
         max_pages = 1000
-        while page <= max_pages:
+        while True:
+            if page > max_pages:
+                raise SandboxExecutionError(
+                    "Daytona snapshot pagination exceeded safety limit.",
+                    backend="daytona",
+                    op="list_snapshots",
+                )
             try:
                 response = snapshot_api.list(page=page, limit=limit)
             except Exception as exc:

@@ -211,6 +211,15 @@ class ModalClient:
                     extra = _optional_kwargs(
                         from_creds, server_url=self._server_url
                     )
+                    if (
+                        self._server_url is not None
+                        and "server_url" not in extra
+                    ):
+                        raise SandboxConfigurationError(
+                            "Installed modal SDK does not support server_url on Client.from_credentials",
+                            backend="modal",
+                            op="connect",
+                        )
                     try:
                         self._owned_client = from_creds(
                             token_id=self._token_id,

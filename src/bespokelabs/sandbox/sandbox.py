@@ -1489,6 +1489,12 @@ def _validate_backend_config(
     cfg = dict(backend_config)
     if not cfg:
         return {}
+    if any(not isinstance(k, str) for k in cfg):
+        raise SandboxConfigurationError(
+            "backend_config keys must be strings",
+            backend=backend,
+            op="init",
+        )
     target = (
         backend_cls.__init__ if isinstance(backend_cls, type) else backend_cls
     )
