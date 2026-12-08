@@ -1996,6 +1996,43 @@ def _validate_tenant_label(tenant_label: str) -> str:
 
 
 _LABEL_CAPABLE_PROVIDERS = frozenset({"daytona", "kubernetes", "modal", "e2b"})
+_MODAL_MAX_TAGS = 10
+_K8S_LABEL_PREFIX_RE = re.compile(
+    r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
+)
+_K8S_LABEL_NAME_RE = re.compile(
+    r"^[A-Za-z0-9](?:[A-Za-z0-9_.-]{0,61}[A-Za-z0-9])?$"
+)
+
+
+def _normalize_kubernetes_labels(
+    labels: Mapping[str, str],
+) -> dict[str, str]:
+    """Validate and lowercase DNS-subdomain prefixes for Kubernetes label keys."""
+    normalized: dict[str, str] = {}
+    for raw_key, raw_value in labels.items():
+        key = str(raw_key)
+        value = str(raw_value)
+        prefix, slash, name = key.rpartition("/")
+        if slash:
+            prefix = prefix.lower()
+            if len(prefix) > 253 or not _K8S_LABEL_PREFIX_RE.fullmatch(prefix):
+                raise ValueError(
+                    f"label key {key!r} has an invalid Kubernetes DNS "
+                    "subdomain prefix"
+                )
+        if not name or not _K8S_LABEL_NAME_RE.fullmatch(name):
+            raise ValueError(
+                f"label key {key!r} is not a valid Kubernetes label name"
+            )
+        clean_key = f"{prefix}/{name}" if slash else name
+        if clean_key in normalized:
+            raise ValueError(
+                "label keys collide on Kubernetes after prefix normalization: "
+                f"{clean_key!r}"
+            )
+        normalized[clean_key] = value
+    return normalized
 
 
 def apply_provider_labels(
@@ -2027,8 +2064,17 @@ def apply_provider_labels(
         option_key = "labels"
 
     existing = dict(options.get(option_key) or {})
-    merged = {str(key): str(value) for key, value in labels.items()}
-    merged.update(existing)
+    prepared = (
+        _normalize_kubernetes_labels(labels)
+        if normalized == "kubernetes"
+        else {str(key): str(value) for key, value in labels.items()}
+    )
+    merged = {**prepared, **existing}
+    if normalized == "modal" and len(merged) > _MODAL_MAX_TAGS:
+        raise ValueError(
+            f"Modal supports at most {_MODAL_MAX_TAGS} tags per sandbox "
+            f"(got {len(merged)})."
+        )
     options[option_key] = merged
     updated["backend_options"] = options
     return updated
@@ -2074,6 +2120,11 @@ def apply_tenant_ownership(
         tags = dict(options.get("tags") or {})
         tags[label_key] = organization_id
         tags.update(provenance_labels)
+        if len(tags) > _MODAL_MAX_TAGS:
+            raise ValueError(
+                f"Modal supports at most {_MODAL_MAX_TAGS} tags per sandbox "
+                f"(got {len(tags)})."
+            )
         options["tags"] = tags
     elif normalized == "tensorlake":
         existing_name = options.get("name")

@@ -874,7 +874,8 @@ class ControlPlane:
     ) -> list[SandboxRecord]:
         self.require(principal, "sandboxes:read")
         return self.store.list_sandboxes(
-            principal.organization_id, labels=validate_labels(labels)
+            principal.organization_id,
+            labels=validate_labels(labels, allow_reserved=True),
         )
 
     def get_sandbox(
@@ -1767,7 +1768,7 @@ class ControlPlane:
         terminated sandboxes are not matched, which makes a repeat a no-op.
         """
         self.require(principal, "sandboxes:terminate")
-        labels = validate_labels(labels)
+        labels = validate_labels(labels, allow_reserved=True)
         if not labels:
             raise ValueError("a non-empty label selector is required")
         outcomes = []

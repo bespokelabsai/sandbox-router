@@ -152,7 +152,7 @@ class LabelSelector(BaseModel):
 
     @model_validator(mode="after")
     def validate_selector(self) -> LabelSelector:
-        validate_labels(self.labels)
+        validate_labels(self.labels, allow_reserved=True)
         return self
 
 

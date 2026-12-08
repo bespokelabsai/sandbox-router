@@ -31,6 +31,7 @@ from bespokelabs.sandbox.backends.kubernetes import KubernetesClient
 from bespokelabs.sandbox.backends.modal import ModalClient
 from bespokelabs.sandbox.control_plane.labels import (
     is_reserved_label_key,
+    parse_label_selector,
     validate_labels,
 )
 from bespokelabs.sandbox.control_plane.provenance import (
@@ -246,11 +247,19 @@ class DockerInSandboxTests(unittest.TestCase):
         with self.assertRaises(NoEligibleBackendError) as ctx:
             router.select(
                 PlacementRequest(requires_docker=True),
-                allowed_backends={"modal", "e2b", "tensorlake"},
+                allowed_backends={
+                    "modal",
+                    "e2b",
+                    "tensorlake",
+                    "docker",
+                    "local",
+                },
             )
-        self.assertEqual(
-            ctx.exception.rejected["modal"], "missing_capability:docker"
-        )
+        for unsupported in ("modal", "docker", "local"):
+            self.assertEqual(
+                ctx.exception.rejected[unsupported],
+                "missing_capability:docker",
+            )
 
 
 class PortableLabelsSDKTests(unittest.TestCase):
@@ -302,6 +311,18 @@ class PortableLabelsSDKTests(unittest.TestCase):
             {"run": "r1", "shared": "from-options", "owner": "sys"},
         )
 
+    def test_modal_rejects_more_than_ten_tags_before_rpc(self) -> None:
+        modal = mock.MagicMock()
+        modal.App.lookup.return_value = mock.sentinel.app
+        client = object.__new__(ModalClient)
+        client._modal = modal
+
+        too_many = {f"k{i}": f"v{i}" for i in range(11)}
+        with self.assertRaises(SandboxConfigurationError) as ctx:
+            client.create(SandboxConfig(backend="modal", labels=too_many))
+        self.assertIn("10", str(ctx.exception))
+        modal.Sandbox.create.assert_not_called()
+
     def test_kubernetes_merges_config_labels_into_pod_labels(self) -> None:
         opts = k8s_pod.parse_options(
             {"labels": {"shared": "from-options", "tier": "worker"}}
@@ -320,6 +341,22 @@ class PortableLabelsSDKTests(unittest.TestCase):
         self.assertEqual(labels["shared"], "from-options")
         self.assertEqual(labels["tier"], "worker")
         self.assertEqual(labels[k8s_pod.ID_LABEL], "sbx-lbl")
+
+    def test_kubernetes_lowercases_uppercase_dns_prefix_in_pod_labels(
+        self,
+    ) -> None:
+        manifest = k8s_pod.pod_manifest(
+            "sbx-prefix",
+            SandboxConfig(
+                backend="kubernetes",
+                labels={"Team.Example/owner": "alice"},
+            ),
+            k8s_pod.parse_options({}),
+            policy_name=None,
+        )
+        self.assertEqual(
+            manifest["metadata"]["labels"]["team.example/owner"], "alice"
+        )
 
     def test_e2b_merges_config_labels_into_metadata(self) -> None:
         fake_sandbox_cls = mock.MagicMock()
@@ -399,6 +436,57 @@ class ReservedLabelsAndOwnershipTests(unittest.TestCase):
             validate_labels({"run": "r1", "team": "ml", "env": "prod"}),
             {"run": "r1", "team": "ml", "env": "prod"},
         )
+
+    def test_allow_reserved_keeps_selectors_usable_for_legacy_records(
+        self,
+    ) -> None:
+        self.assertEqual(
+            validate_labels({"organization_id": "legacy"}, allow_reserved=True),
+            {"organization_id": "legacy"},
+        )
+        self.assertEqual(
+            parse_label_selector(["organization_id:legacy"]),
+            {"organization_id": "legacy"},
+        )
+
+    def test_kubernetes_provider_label_prefix_normalization_and_validation(
+        self,
+    ) -> None:
+        normalized = apply_provider_labels(
+            "kubernetes", {}, {"Team.Example/owner": "alice"}
+        )
+        self.assertEqual(
+            normalized["backend_options"]["labels"],
+            {"team.example/owner": "alice"},
+        )
+        for bad_labels in (
+            {"bad_prefix/owner": "alice"},
+            {"a/b/c": "x"},
+            {"Team/a": "1", "team/a": "2"},
+        ):
+            with self.subTest(bad_labels=bad_labels):
+                with self.assertRaises(ValueError):
+                    apply_provider_labels("kubernetes", {}, bad_labels)
+
+    def test_modal_provider_label_limit_enforced_with_ownership_tags(
+        self,
+    ) -> None:
+        eleven = {f"k{i}": f"v{i}" for i in range(11)}
+        with self.assertRaises(ValueError):
+            apply_provider_labels("modal", {}, eleven)
+
+        # 8 caller labels + 4 system ownership/provenance tags = 12 > 10.
+        eight = {f"k{i}": f"v{i}" for i in range(8)}
+        cfg = apply_provider_labels("modal", {}, eight)
+        with self.assertRaises(ValueError):
+            apply_tenant_ownership(
+                "modal",
+                "org-real",
+                cfg,
+                sandbox_id="sbx-1",
+                incarnation_id="inc-1",
+                provenance_tag="prov-1",
+            )
 
     def test_apply_provider_labels_and_ownership_always_preserve_ownership(
         self,
@@ -641,6 +729,56 @@ class ControlPlaneTL1109APITests(unittest.TestCase):
                 self.assertEqual(resp.status_code, 422, resp.text)
         self.assertEqual(self.factory.created, [])
 
+    def test_legacy_reserved_labels_can_still_be_listed_and_terminated(
+        self,
+    ) -> None:
+        # Simulate a legacy sandbox record stored before reserved-key fencing.
+        record, _ = self.store.claim_sandbox_creation(
+            self.org["id"],
+            "daytona",
+            {},
+            idempotency_key=None,
+            request_payload={"backend": "daytona"},
+            timestamp="2026-01-01T00:00:00+00:00",
+            hourly_rate_usd=0,
+            pricing_source="test",
+            creator_api_key_id=None,
+            enforce_policy=False,
+            labels={"organization_id": "legacy"},
+        )
+        self.store.complete_sandbox_creation(
+            record.id,
+            status="running",
+            provider_resource_id="daytona-legacy-1",
+            provider_uid=None,
+            timestamp="2026-01-01T00:00:01+00:00",
+            hourly_rate_usd=None,
+        )
+        self.service._runtimes[record.id] = _FakeSandboxRuntime("daytona")
+
+        listed = self.client.get(
+            "/v1/sandboxes?label=organization_id:legacy", headers=self.headers
+        )
+        self.assertEqual(listed.status_code, 200, listed.text)
+        self.assertEqual([item["id"] for item in listed.json()], [record.id])
+
+        terminated = self.client.post(
+            "/v1/sandboxes/terminate",
+            json={"labels": {"organization_id": "legacy"}},
+            headers=self.headers,
+        )
+        self.assertEqual(terminated.status_code, 200, terminated.text)
+        self.assertEqual(
+            terminated.json()["items"],
+            [
+                {
+                    "id": record.id,
+                    "outcome": "terminated",
+                    "status": "destroyed",
+                }
+            ],
+        )
+
     def test_post_sandboxes_accepts_24h_timeout(self) -> None:
         resp = self.client.post(
             "/v1/sandboxes",
@@ -648,7 +786,30 @@ class ControlPlaneTL1109APITests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(resp.status_code, 201, resp.text)
-        self.assertEqual(self.factory.created[-1].config["timeout_secs"], 86400)
+        captured_kwargs = self.factory.created[-1].config
+        self.assertEqual(captured_kwargs["timeout_secs"], 86400)
+
+        captured_configs: list[SandboxConfig] = []
+
+        class _CaptureDaytonaClient:
+            capabilities = DaytonaClient.capabilities
+
+            def create(self, config: SandboxConfig) -> mock.MagicMock:
+                captured_configs.append(config)
+                return mock.MagicMock()
+
+        with Sandbox(
+            "daytona",
+            **captured_kwargs,
+            _backend_client=_CaptureDaytonaClient(),
+        ):
+            pass
+        self.assertEqual(len(captured_configs), 1)
+        self.assertTrue(captured_configs[0].timeout_secs_explicit)
+        with mock.patch.dict(sys.modules, _fake_daytona_modules()):
+            params = _build_params(captured_configs[0], create_token="tok-api")
+        self.assertEqual(params.ttl_minutes, 1440)
+        self.assertEqual(params.auto_stop_interval, 0)
 
 
 if __name__ == "__main__":

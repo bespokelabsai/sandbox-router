@@ -240,6 +240,8 @@ def sanitize_labels(labels: dict[str, str], op: str = "create") -> dict:
     clean: dict[str, str] = {}
     for key, value in labels.items():
         prefix, slash, name = key.rpartition("/")
+        if slash:
+            prefix = prefix.lower()
         name = _label_name(name)
         if slash and not _LABEL_PREFIX_RE.fullmatch(prefix):
             raise _bad(f"Label key {key!r} has an invalid prefix", op)

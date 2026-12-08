@@ -117,7 +117,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": True,
         "suspend_wake": False,
         "snapshots": True,
-        "docker": True,
+        "docker": False,
     },
     "e2b": {
         "commands": True,
@@ -149,7 +149,7 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "expose_port": False,
         "suspend_wake": False,
         "snapshots": False,
-        "docker": True,
+        "docker": False,
     },
     "maritime": {
         "commands": True,

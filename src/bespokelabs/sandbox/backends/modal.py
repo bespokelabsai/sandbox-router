@@ -321,6 +321,15 @@ class ModalClient:
                 if config.labels and isinstance(option_tags, dict):
                     create_kwargs["tags"] = {**config.labels, **option_tags}
 
+            merged_tags = create_kwargs.get("tags")
+            if isinstance(merged_tags, dict) and len(merged_tags) > 10:
+                raise SandboxConfigurationError(
+                    "Modal supports at most 10 tags per sandbox "
+                    f"(got {len(merged_tags)}).",
+                    backend="modal",
+                    op="create",
+                )
+
             sandbox = modal.Sandbox.create(**create_kwargs)
         except SandboxError:
             raise
