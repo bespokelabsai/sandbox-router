@@ -974,6 +974,102 @@ class PostgresSandboxRecordStore:
             raise denied
         return record, claimed
 
+    def find_idempotent_sandbox(
+        self,
+        organization_id: str,
+        idempotency_key: str,
+        request_payload: dict,
+    ) -> SandboxRecord | None:
+        """Return an existing sandbox for *idempotency_key* if one exists."""
+        fingerprint = request_fingerprint(self._pepper, request_payload)
+        with self._transaction() as cursor:
+            cursor.execute(
+                """SELECT id, request_fingerprint FROM sandboxes
+                   WHERE organization_id=%s AND idempotency_key=%s""",
+                (organization_id, idempotency_key),
+            )
+            existing = cursor.fetchone()
+            if existing is None:
+                return None
+            if not hmac.compare_digest(
+                existing["request_fingerprint"], fingerprint
+            ):
+                raise ConflictError(
+                    "idempotency key was already used with a different request"
+                )
+            return self._load(cursor, existing["id"], organization_id)
+
+    def advance_sandbox_creation_failover(
+        self,
+        sandbox_id: str,
+        *,
+        next_backend: str,
+        next_hourly_rate_usd: Decimal,
+        error: dict | None = None,
+        retry_status: str = "safe_to_retry",
+        cleanup_status: str | None = None,
+        timestamp: str | None = None,
+    ) -> None:
+        """Record a failed attempt and switch the sandbox to *next_backend*."""
+        now = timestamp or _now()
+        error_json = json.dumps(error, sort_keys=True) if error else None
+        with self._transaction() as cursor:
+            cursor.execute(
+                "SELECT status FROM sandboxes WHERE id=%s FOR UPDATE",
+                (sandbox_id,),
+            )
+            current = cursor.fetchone()
+            if current is None or current["status"] != "creating":
+                raise ConflictError("sandbox creation is no longer active")
+            cursor.execute(
+                """SELECT COALESCE(MAX(attempt_number), 0) AS latest
+                   FROM sandbox_creation_attempts WHERE sandbox_id=%s""",
+                (sandbox_id,),
+            )
+            latest = cursor.fetchone()["latest"]
+            cursor.execute(
+                """
+                UPDATE sandbox_creation_attempts
+                SET status = 'failed', error_json = %s, retry_status = %s,
+                    cleanup_status = %s, completed_at = %s
+                WHERE sandbox_id = %s AND attempt_number = %s
+                """,
+                (
+                    error_json,
+                    retry_status,
+                    cleanup_status,
+                    now,
+                    sandbox_id,
+                    latest,
+                ),
+            )
+            cursor.execute(
+                """
+                INSERT INTO sandbox_creation_attempts(
+                    id, sandbox_id, attempt_number, status,
+                    retry_status, started_at
+                ) VALUES (%s, %s, %s, 'creating', 'not_applicable', %s)
+                """,
+                (_id("att"), sandbox_id, latest + 1, now),
+            )
+            cursor.execute(
+                """
+                UPDATE sandboxes
+                SET backend = %s, hourly_rate_usd = %s,
+                    latest_error_json = %s, retry_status = %s,
+                    cleanup_status = %s, version = version + 1
+                WHERE id = %s
+                """,
+                (
+                    next_backend,
+                    str(next_hourly_rate_usd),
+                    error_json,
+                    retry_status,
+                    cleanup_status,
+                    sandbox_id,
+                ),
+            )
+
     @staticmethod
     def _lock_organization_policy(cursor: Any, organization_id: str) -> None:
         key = hashlib.sha256(f"policy\0{organization_id}".encode()).digest()[:8]
