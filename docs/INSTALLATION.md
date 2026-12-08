@@ -6,18 +6,33 @@ Install the core SDK, provider extras, or the self-hosted server. For a first ru
 
 ## Install
 
-Use Python **3.10+** for the core SDK and **3.11+** for the control plane
-and its tests.
-The only required core dependency is Pydantic; provider SDKs are optional.
+This repository publishes two Python distributions from one codebase:
+
+- **`bespokelabs-sandbox`** (root `pyproject.toml`) — lean Python SDK for callers running sandboxes directly or talking to a remote control plane / jobs API. Requires Python **3.10+** and only depends on Pydantic; provider SDKs are optional.
+- **`bespokelabs-sandbox-server`** (`packages/server/pyproject.toml`) — self-hosted control plane and jobs service distribution. Requires Python **3.11+**, depends on `bespokelabs-sandbox`, `fastapi`, `uvicorn`, `psycopg[binary]`, and `psycopg-pool`, and exposes the `bespokelabs-sandbox-api` and `bespokelabs-sandbox-jobs-seed` CLIs.
+
+### SDK callers
 
 ```bash
 pip install bespokelabs-sandbox
 ```
 
-For the server and a provider adapter, install the matching extras together:
+### Self-hosted control plane & jobs operators
+
+Install the standalone server distribution (from a local checkout or package index):
+
+```bash
+pip install ./packages/server
+# or, with a provider extra on the core SDK:
+pip install 'bespokelabs-sandbox[e2b]' ./packages/server
+```
+
+Existing root installs with extras remain fully supported for backward compatibility:
 
 ```bash
 pip install 'bespokelabs-sandbox[server,e2b]'
+# Local development checkout:
+pip install -e '.[dev,server]'
 ```
 
 <details>
