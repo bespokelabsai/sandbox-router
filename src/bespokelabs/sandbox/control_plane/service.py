@@ -2548,13 +2548,16 @@ class ControlPlane:
         cleaned_evidence = evidence.strip() if isinstance(evidence, str) else ""
         if not cleaned_evidence:
             raise ValueError("evidence must not be empty")
+        claim_token: str | None = None
         if action == "terminate":
             claim_now = self._now()
+            claim_token = uuid.uuid4().hex
             entry = self.store.claim_quarantine_termination(
                 principal.organization_id,
                 quarantine_id,
                 claimed_at=claim_now.isoformat(),
                 stale_before=(claim_now - timedelta(seconds=300)).isoformat(),
+                claim_token=claim_token,
             )
             try:
                 terminator = self._provider_terminators.get(entry["backend"])
@@ -2570,7 +2573,9 @@ class ControlPlane:
                 )
             except Exception:
                 self.store.release_quarantine_termination(
-                    principal.organization_id, quarantine_id
+                    principal.organization_id,
+                    quarantine_id,
+                    claim_token=claim_token,
                 )
                 raise
             target_status = "resolved_terminated"
@@ -2589,6 +2594,7 @@ class ControlPlane:
             evidence=cleaned_evidence,
             actor_api_key_id=principal.api_key_id,
             resolved_at=resolved_at,
+            expected_claim_token=claim_token,
         )
         self.store.record_audit(
             principal.organization_id,

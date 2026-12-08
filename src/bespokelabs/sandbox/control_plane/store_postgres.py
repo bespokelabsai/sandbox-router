@@ -735,6 +735,7 @@ _SANDBOX_MIGRATIONS = (
                 operator_evidence TEXT,
                 resolved_by_api_key_id TEXT REFERENCES api_keys(id),
                 resolved_at TEXT COLLATE "C",
+                claim_token TEXT,
                 UNIQUE(backend, provider_resource_id)
             )""",
             "CREATE INDEX IF NOT EXISTS orphan_quarantine_org_status_idx "
@@ -1925,6 +1926,7 @@ class PostgresSandboxRecordStore:
         *,
         claimed_at: str,
         stale_before: str,
+        claim_token: str,
     ) -> dict:
         """Atomically claim a quarantined or stale-terminating entry before RPC."""
         with transaction(self._connections) as cursor:
@@ -1946,13 +1948,20 @@ class PostgresSandboxRecordStore:
                 )
             cursor.execute(
                 """UPDATE orphan_quarantine
-                   SET status = 'terminating', last_seen_at = %s
+                   SET status = 'terminating', last_seen_at = %s,
+                       claim_token = %s
                    WHERE id = %s AND organization_id = %s
                      AND (
                          status = 'quarantined'
                          OR (status = 'terminating' AND last_seen_at <= %s)
                      )""",
-                (claimed_at, quarantine_id, organization_id, stale_before),
+                (
+                    claimed_at,
+                    claim_token,
+                    quarantine_id,
+                    organization_id,
+                    stale_before,
+                ),
             )
             cursor.execute(
                 """SELECT * FROM orphan_quarantine
@@ -1962,17 +1971,22 @@ class PostgresSandboxRecordStore:
             return dict(cursor.fetchone())
 
     def release_quarantine_termination(
-        self, organization_id: str, quarantine_id: str
-    ) -> None:
-        """Return a terminating quarantine entry to quarantined after RPC failure."""
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claim_token: str,
+    ) -> bool:
+        """Return a terminating quarantine entry to quarantined if token matches."""
         with transaction(self._connections) as cursor:
             cursor.execute(
                 """UPDATE orphan_quarantine
-                   SET status = 'quarantined'
+                   SET status = 'quarantined', claim_token = NULL
                    WHERE id = %s AND organization_id = %s
-                     AND status = 'terminating'""",
-                (quarantine_id, organization_id),
+                     AND status = 'terminating' AND claim_token = %s""",
+                (quarantine_id, organization_id, claim_token),
             )
+            return cursor.rowcount == 1
 
     def resolve_quarantined_resource(
         self,
@@ -1983,6 +1997,7 @@ class PostgresSandboxRecordStore:
         evidence: str,
         actor_api_key_id: str | None = None,
         resolved_at: str,
+        expected_claim_token: str | None = None,
     ) -> dict:
         """Mark a quarantined resource resolved with operator evidence."""
         if status not in {"resolved_terminated", "resolved_dismissed"}:
@@ -1997,19 +2012,28 @@ class PostgresSandboxRecordStore:
         )
         with transaction(self._connections) as cursor:
             cursor.execute(
-                """SELECT status FROM orphan_quarantine
+                """SELECT status, claim_token FROM orphan_quarantine
                    WHERE id = %s AND organization_id = %s FOR UPDATE""",
                 (quarantine_id, organization_id),
             )
             row = cursor.fetchone()
             if row is None:
                 raise NotFoundError("quarantined resource not found")
-            if row["status"] not in allowed_from:
+            if expected_claim_token is not None:
+                if (
+                    row["status"] != "terminating"
+                    or row["claim_token"] != expected_claim_token
+                ):
+                    raise ConflictError(
+                        "quarantined resource termination claim was superseded"
+                    )
+            elif row["status"] not in allowed_from:
                 raise ConflictError("quarantined resource is already resolved")
             cursor.execute(
                 """UPDATE orphan_quarantine
                    SET status = %s, operator_evidence = %s,
-                       resolved_by_api_key_id = %s, resolved_at = %s
+                       resolved_by_api_key_id = %s, resolved_at = %s,
+                       claim_token = NULL
                    WHERE id = %s AND organization_id = %s""",
                 (
                     status,

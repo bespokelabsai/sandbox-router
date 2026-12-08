@@ -1025,8 +1025,10 @@ def test_abandoned_quarantine_termination_claim_recovers_after_stale_window(
         entry["id"],
         claimed_at=T0.isoformat(),
         stale_before=(T0 - timedelta(seconds=300)).isoformat(),
+        claim_token="token-abandoned",
     )
     assert claimed["status"] == "terminating"
+    assert claimed["claim_token"] == "token-abandoned"
 
     # Even if watchdog refreshes the quarantine entry while terminating,
     # last_seen_at must not be bumped so the stale window still expires.
@@ -1074,7 +1076,84 @@ def test_abandoned_quarantine_termination_claim_recovers_after_stale_window(
         evidence="recovered stale terminating claim",
     )
     assert resolved["status"] == "resolved_terminated"
+    assert resolved["claim_token"] is None
     assert terminator.calls == [(org["id"], "default/pod-abandoned")]
+
+
+def test_stale_quarantine_claim_token_fences_release_and_resolve(tmp_path):
+    store, org, key = _make_store_and_org(tmp_path)
+
+    entry = store.upsert_quarantined_resource(
+        organization_id=org["id"],
+        backend="kubernetes",
+        provider_resource_id="default/pod-fenced",
+        classification="ambiguous",
+        reason="missing provenance",
+        provenance_status="missing",
+        observed_at=T0.isoformat(),
+    )
+
+    # Caller A claims at T0.
+    claim_a = store.claim_quarantine_termination(
+        org["id"],
+        entry["id"],
+        claimed_at=T0.isoformat(),
+        stale_before=(T0 - timedelta(seconds=300)).isoformat(),
+        claim_token="token-A",
+    )
+    assert claim_a["status"] == "terminating"
+    assert claim_a["claim_token"] == "token-A"
+
+    # Caller B takes over after >300s.
+    t_takeover = T0 + timedelta(seconds=305)
+    claim_b = store.claim_quarantine_termination(
+        org["id"],
+        entry["id"],
+        claimed_at=t_takeover.isoformat(),
+        stale_before=(t_takeover - timedelta(seconds=300)).isoformat(),
+        claim_token="token-B",
+    )
+    assert claim_b["status"] == "terminating"
+    assert claim_b["claim_token"] == "token-B"
+
+    # Caller A's late release is a no-op and leaves B's active claim intact.
+    assert (
+        store.release_quarantine_termination(
+            org["id"], entry["id"], claim_token="token-A"
+        )
+        is False
+    )
+    current = store.get_quarantined_resource(org["id"], entry["id"])
+    assert current["status"] == "terminating"
+    assert current["claim_token"] == "token-B"
+
+    # Caller A's late resolve fails with ConflictError without disturbing B.
+    with pytest.raises(ConflictError):
+        store.resolve_quarantined_resource(
+            org["id"],
+            entry["id"],
+            status="resolved_terminated",
+            evidence="late A resolution",
+            actor_api_key_id=key.id,
+            resolved_at=t_takeover.isoformat(),
+            expected_claim_token="token-A",
+        )
+    current = store.get_quarantined_resource(org["id"], entry["id"])
+    assert current["status"] == "terminating"
+    assert current["claim_token"] == "token-B"
+
+    # Caller B's resolve succeeds and clears claim_token.
+    resolved = store.resolve_quarantined_resource(
+        org["id"],
+        entry["id"],
+        status="resolved_terminated",
+        evidence="B completed termination",
+        actor_api_key_id=key.id,
+        resolved_at=(t_takeover + timedelta(seconds=5)).isoformat(),
+        expected_claim_token="token-B",
+    )
+    assert resolved["status"] == "resolved_terminated"
+    assert resolved["claim_token"] is None
 
 
 def test_tensorlake_reconciler_merges_metadata_and_labels():

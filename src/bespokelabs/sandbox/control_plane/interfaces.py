@@ -383,14 +383,19 @@ class SandboxRecordStore(Protocol):
         *,
         claimed_at: str,
         stale_before: str,
+        claim_token: str,
     ) -> dict:
         """Atomically claim a quarantined or stale-terminating entry before RPC."""
         ...
 
     def release_quarantine_termination(
-        self, organization_id: str, quarantine_id: str
-    ) -> None:
-        """Return a terminating quarantine entry to quarantined after RPC failure."""
+        self,
+        organization_id: str,
+        quarantine_id: str,
+        *,
+        claim_token: str,
+    ) -> bool:
+        """Return a terminating quarantine entry to quarantined if token matches."""
         ...
 
     def resolve_quarantined_resource(
@@ -402,6 +407,7 @@ class SandboxRecordStore(Protocol):
         evidence: str,
         actor_api_key_id: str | None = None,
         resolved_at: str,
+        expected_claim_token: str | None = None,
     ) -> dict:
         """Mark a quarantined resource resolved with operator evidence."""
         ...
