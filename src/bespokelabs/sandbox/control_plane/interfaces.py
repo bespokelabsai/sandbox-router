@@ -558,6 +558,21 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
     ) -> bool:
         ...
 
+    def record_alert_with_webhooks(
+        self,
+        organization_id: str,
+        *,
+        alert_type: str,
+        severity: str,
+        message: str,
+        dedupe_key: str,
+        created_at: str,
+        webhook_payload_json: str,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+    ) -> bool:
+        ...
+
     def list_alerts(
         self, organization_id: str, *, offset: int, limit: int
     ) -> tuple[list[dict], int | None]:
@@ -623,8 +638,13 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
     ) -> int:
         ...
 
-    def list_due_webhook_deliveries(
-        self, *, now: str, limit: int = 50
+    def claim_due_webhook_deliveries(
+        self,
+        *,
+        now: str,
+        claim_token: str,
+        lease_expires_at: str,
+        limit: int = 50,
     ) -> list[dict]:
         ...
 
@@ -632,13 +652,14 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         self,
         delivery_id: str,
         *,
+        expected_claim_token: str,
         status: str,
         attempt_count: int,
         next_attempt_at: str,
         last_status_code: int | None = None,
         last_error: str | None = None,
         updated_at: str,
-    ) -> None:
+    ) -> bool:
         ...
 
     def list_webhook_deliveries(

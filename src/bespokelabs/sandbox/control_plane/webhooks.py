@@ -4,12 +4,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import http.client
 import ipaddress
 import json
 import socket
-import urllib.error
+import ssl
 import urllib.parse
-import urllib.request
 from collections.abc import Callable, Iterable, Mapping
 from typing import Any
 
@@ -35,6 +35,7 @@ _FORBIDDEN_SUFFIXES = (".localhost", ".local", ".internal")
 WebhookSender = Callable[
     [str, bytes, Mapping[str, str]], tuple[int | None, str | None]
 ]
+WebhookResolver = Callable[[str, int], Iterable[str]]
 
 
 def _is_disallowed_ip(
@@ -62,14 +63,17 @@ def _default_resolver(hostname: str, port: int) -> list[str]:
     return [str(info[4][0]) for info in infos if info and info[4]]
 
 
-def validate_webhook_url(
+def resolve_webhook_target(
     url: str,
     *,
     allow_insecure_local: bool = False,
-    resolver: Callable[[str, int], Iterable[str]] | None = None,
-    require_dns: bool = False,
-) -> str:
-    """Validate that a webhook target URL is HTTPS and not SSRF-routable."""
+    resolver: WebhookResolver | None = None,
+) -> tuple[str, str, int, str, str]:
+    """Validate a webhook URL and return ``(scheme, host, port, path, pinned_ip)``.
+
+    Fails closed on DNS resolution failures and rejects private, loopback,
+    link-local, metadata, multicast, reserved, or unspecified IP addresses.
+    """
     if not isinstance(url, str):
         raise ValueError("webhook URL must be a string")
     cleaned = url.strip()
@@ -87,6 +91,10 @@ def validate_webhook_url(
         port = parsed.port or (443 if scheme == "https" else 80)
     except ValueError as exc:
         raise ValueError("webhook URL contains an invalid port") from exc
+
+    path = parsed.path or "/"
+    if parsed.query:
+        path = f"{path}?{parsed.query}"
 
     ip_literal: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     try:
@@ -106,28 +114,28 @@ def validate_webhook_url(
 
     if ip_literal is not None:
         if allow_insecure_local and ip_literal.is_loopback:
-            return cleaned
+            return scheme, host_lower, port, path, str(ip_literal)
         if _is_disallowed_ip(ip_literal):
             raise ValueError("webhook URL target IP address is not allowed")
-        return cleaned
+        return scheme, host_lower, port, path, str(ip_literal)
 
     if host_lower in _FORBIDDEN_HOSTNAMES or any(
         host_lower.endswith(suffix) for suffix in _FORBIDDEN_SUFFIXES
     ):
         if allow_insecure_local and host_lower == "localhost":
-            return cleaned
+            return scheme, host_lower, port, path, "127.0.0.1"
         raise ValueError("webhook URL target hostname is not allowed")
 
     resolve_fn = resolver if resolver is not None else _default_resolver
     try:
         resolved = list(resolve_fn(host_lower, port))
-    except socket.gaierror as exc:
-        if require_dns:
-            raise ValueError(
-                "webhook URL hostname could not be resolved"
-            ) from exc
-        return cleaned
+    except OSError as exc:
+        raise ValueError("webhook URL hostname could not be resolved") from exc
 
+    if not resolved:
+        raise ValueError("webhook URL hostname could not be resolved")
+
+    validated_ips: list[str] = []
     for raw_ip in resolved:
         try:
             addr = ipaddress.ip_address(raw_ip)
@@ -136,10 +144,27 @@ def validate_webhook_url(
                 "webhook URL resolved to an invalid IP address"
             ) from exc
         if allow_insecure_local and addr.is_loopback:
+            validated_ips.append(str(addr))
             continue
         if _is_disallowed_ip(addr):
             raise ValueError("webhook URL resolved to a disallowed IP address")
-    return cleaned
+        validated_ips.append(str(addr))
+    return scheme, host_lower, port, path, validated_ips[0]
+
+
+def validate_webhook_url(
+    url: str,
+    *,
+    allow_insecure_local: bool = False,
+    resolver: WebhookResolver | None = None,
+) -> str:
+    """Validate that a webhook target URL is HTTPS and not SSRF-routable."""
+    resolve_webhook_target(
+        url,
+        allow_insecure_local=allow_insecure_local,
+        resolver=resolver,
+    )
+    return url.strip()
 
 
 def _serialize_json(payload: Mapping[str, Any]) -> bytes:
@@ -224,17 +249,44 @@ def build_webhook_headers(
     }
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Fail closed on HTTP 3xx redirects to prevent SSRF redirect bypasses."""
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a validated IP while verifying TLS SNI."""
 
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.HTTPError(
-            req.full_url,
-            code,
-            "HTTP redirects are disabled for webhook deliveries",
-            headers,
-            fp,
+    def __init__(
+        self,
+        pinned_ip: str,
+        port: int,
+        *,
+        server_hostname: str,
+        timeout: float,
+        context: ssl.SSLContext | None = None,
+    ) -> None:
+        super().__init__(
+            pinned_ip,
+            port=port,
+            timeout=timeout,
+            context=context or ssl.create_default_context(),
         )
+        self._pinned_ip = pinned_ip
+        self._server_hostname = server_hostname
+
+    def connect(self) -> None:
+        raw_socket = socket.create_connection(
+            (self._pinned_ip, self.port),
+            self.timeout,
+            self.source_address,
+        )
+        self.sock = self._context.wrap_socket(
+            raw_socket, server_hostname=self._server_hostname
+        )
+
+
+def _host_header_value(scheme: str, host: str, port: int) -> str:
+    formatted_host = f"[{host}]" if ":" in host else host
+    default_port = 443 if scheme == "https" else 80
+    if port == default_port:
+        return formatted_host
+    return f"{formatted_host}:{port}"
 
 
 def send_webhook_request(
@@ -244,21 +296,42 @@ def send_webhook_request(
     *,
     timeout_secs: float = 10.0,
     allow_insecure_local: bool = False,
+    resolver: WebhookResolver | None = None,
 ) -> tuple[int | None, str | None]:
-    """Deliver a webhook payload with redirects disabled and SSRF checks."""
-    validate_webhook_url(url, allow_insecure_local=allow_insecure_local)
-    request = urllib.request.Request(
+    """Deliver a webhook to its validated pinned IP with redirects disabled."""
+    scheme, host, port, path, pinned_ip = resolve_webhook_target(
         url,
-        data=payload_bytes,
-        headers=dict(headers),
-        method="POST",
+        allow_insecure_local=allow_insecure_local,
+        resolver=resolver,
     )
-    opener = urllib.request.build_opener(_NoRedirectHandler())
+    request_headers = dict(headers)
+    request_headers["Host"] = _host_header_value(scheme, host, port)
+    conn: http.client.HTTPConnection
+    if scheme == "https":
+        conn = _PinnedHTTPSConnection(
+            pinned_ip,
+            port,
+            server_hostname=host,
+            timeout=timeout_secs,
+        )
+    else:
+        conn = http.client.HTTPConnection(
+            pinned_ip,
+            port=port,
+            timeout=timeout_secs,
+        )
     try:
-        with opener.open(request, timeout=timeout_secs) as response:
-            status = getattr(response, "status", None) or response.getcode()
-            return int(status), None
-    except urllib.error.HTTPError as exc:
-        return int(exc.code), f"HTTP {exc.code}: {exc.reason}"
+        conn.request("POST", path, body=payload_bytes, headers=request_headers)
+        response = conn.getresponse()
+        status = int(response.status)
+        reason = response.reason
+        response.read(1024)
+        if 300 <= status < 400:
+            return status, "HTTP redirects are disabled for webhook deliveries"
+        if 200 <= status < 300:
+            return status, None
+        return status, f"HTTP {status}: {reason}"
     except Exception as exc:
         return None, str(exc)[:500]
+    finally:
+        conn.close()

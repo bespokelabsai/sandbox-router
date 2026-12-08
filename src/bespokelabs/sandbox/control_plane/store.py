@@ -561,9 +561,12 @@ _MIGRATIONS = (
                 event_type TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 status TEXT NOT NULL
-                    CHECK(status IN ('pending', 'delivered', 'dead_letter')),
+                    CHECK(status IN ('pending', 'delivering', 'delivered', 'dead_letter')),
                 attempt_count INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at TEXT NOT NULL,
+                claim_token TEXT,
+                claimed_at TEXT,
+                lease_expires_at TEXT,
                 last_status_code INTEGER,
                 last_error TEXT,
                 created_at TEXT NOT NULL,
@@ -594,7 +597,8 @@ def _classify_lifecycle_issues(
 ) -> list[str]:
     issues: list[str] = []
     if (
-        record.status in {"failed", "terminated"}
+        record.running_at is not None
+        and record.status in {"failed", "terminated", "destroyed"}
         and record.terminated_by_api_key_id is None
         and record.termination_reason is None
         and record.desired_state == "running"
@@ -1298,6 +1302,72 @@ class SQLiteStore(LifecycleAccounting):
             )
         return cursor.rowcount == 1
 
+    def record_alert_with_webhooks(
+        self,
+        organization_id: str,
+        *,
+        alert_type: str,
+        severity: str,
+        message: str,
+        dedupe_key: str,
+        created_at: str,
+        webhook_payload_json: str,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+    ) -> bool:
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute(
+                """INSERT OR IGNORE INTO alert_events(
+                   id, organization_id, alert_type, severity, message,
+                   resource_type, resource_id, dedupe_key, created_at
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    _id("alt"),
+                    organization_id,
+                    alert_type,
+                    severity,
+                    message,
+                    resource_type,
+                    resource_id,
+                    dedupe_key,
+                    created_at,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            rows = connection.execute(
+                """SELECT id, event_types_json FROM webhook_subscriptions
+                   WHERE organization_id=? AND enabled=1
+                     AND deleted_at IS NULL""",
+                (organization_id,),
+            ).fetchall()
+            for row in rows:
+                subscribed = json.loads(row["event_types_json"])
+                if alert_type not in subscribed:
+                    continue
+                connection.execute(
+                    """INSERT OR IGNORE INTO webhook_deliveries(
+                           id, subscription_id, organization_id, event_id,
+                           event_type, payload_json, status, attempt_count,
+                           next_attempt_at, claim_token, claimed_at,
+                           lease_expires_at, last_status_code, last_error,
+                           created_at, updated_at
+                       ) VALUES (?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)""",
+                    (
+                        _id("whd"),
+                        row["id"],
+                        organization_id,
+                        dedupe_key,
+                        alert_type,
+                        webhook_payload_json,
+                        created_at,
+                        created_at,
+                        created_at,
+                    ),
+                )
+        return True
+
     def list_alerts(
         self, organization_id: str, *, offset: int, limit: int
     ) -> tuple[list[dict], int | None]:
@@ -1540,10 +1610,17 @@ class SQLiteStore(LifecycleAccounting):
                     inserted += 1
         return inserted
 
-    def list_due_webhook_deliveries(
-        self, *, now: str, limit: int = 50
+    def claim_due_webhook_deliveries(
+        self,
+        *,
+        now: str,
+        claim_token: str,
+        lease_expires_at: str,
+        limit: int = 50,
     ) -> list[dict]:
+        claimed: list[dict] = []
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
                 """SELECT d.id AS delivery_id, d.subscription_id,
                           d.organization_id, d.event_id, d.event_type,
@@ -1551,33 +1628,70 @@ class SQLiteStore(LifecycleAccounting):
                           s.url, s.signing_secret
                    FROM webhook_deliveries d
                    JOIN webhook_subscriptions s ON s.id = d.subscription_id
-                   WHERE d.status='pending'
-                     AND d.next_attempt_at<=?
+                   WHERE (
+                         (d.status='pending' AND d.next_attempt_at<=?)
+                         OR (
+                             d.status='delivering'
+                             AND (d.lease_expires_at IS NULL OR d.lease_expires_at<=?)
+                         )
+                     )
                      AND s.enabled=1
                      AND s.deleted_at IS NULL
                    ORDER BY d.next_attempt_at, d.created_at, d.id
                    LIMIT ?""",
-                (now, limit),
+                (now, now, limit),
             ).fetchall()
-        return [dict(row) for row in rows]
+            for row in rows:
+                cursor = connection.execute(
+                    """UPDATE webhook_deliveries
+                       SET status='delivering',
+                           claim_token=?,
+                           claimed_at=?,
+                           lease_expires_at=?,
+                           updated_at=?
+                       WHERE id=?
+                         AND (
+                             (status='pending' AND next_attempt_at<=?)
+                             OR (
+                                 status='delivering'
+                                 AND (lease_expires_at IS NULL OR lease_expires_at<=?)
+                             )
+                         )""",
+                    (
+                        claim_token,
+                        now,
+                        lease_expires_at,
+                        now,
+                        row["delivery_id"],
+                        now,
+                        now,
+                    ),
+                )
+                if cursor.rowcount == 1:
+                    item = dict(row)
+                    item["claim_token"] = claim_token
+                    claimed.append(item)
+        return claimed
 
     def update_webhook_delivery(
         self,
         delivery_id: str,
         *,
+        expected_claim_token: str,
         status: str,
         attempt_count: int,
         next_attempt_at: str,
         last_status_code: int | None = None,
         last_error: str | None = None,
         updated_at: str,
-    ) -> None:
+    ) -> bool:
         with self._connect() as connection:
-            connection.execute(
+            cursor = connection.execute(
                 """UPDATE webhook_deliveries
                    SET status=?, attempt_count=?, next_attempt_at=?,
+                       claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL,
                        last_status_code=?, last_error=?, updated_at=?
-                   WHERE id=?""",
+                   WHERE id=? AND status='delivering' AND claim_token=?""",
                 (
                     status,
                     attempt_count,
@@ -1586,8 +1700,10 @@ class SQLiteStore(LifecycleAccounting):
                     last_error,
                     updated_at,
                     delivery_id,
+                    expected_claim_token,
                 ),
             )
+        return cursor.rowcount == 1
 
     def list_webhook_deliveries(
         self,

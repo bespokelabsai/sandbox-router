@@ -514,3 +514,110 @@ def test_execution_nonzero_exit_does_not_close_sandbox_or_emit_unexpected_exit(
     assert record.desired_state == "running"
     alerts, _ = cp.alert_history(principal, offset=0, limit=50)
     assert [a for a in alerts if a["alert_type"] == "unexpected_exit"] == []
+
+
+def test_provider_terminated_stored_as_destroyed_emits_unexpected_exit(
+    tmp_path: Path,
+):
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    reconciler = _FakeReconciler()
+    store, cp = _setup_service(tmp_path, clock=clock, reconciler=reconciler)
+    org, key = cp.bootstrap_organization("Acme")
+    principal = cp.authenticate(key.secret, "*")
+
+    sandbox = cp.create_sandbox(principal, backend="daytona", config={})
+    clock.advance(20)
+    reconciler.observations[org["id"]] = [
+        ProviderObservation(
+            observation_id="obs-term-1",
+            provider_resource_id=sandbox.provider_resource_id,
+            status="terminated",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        )
+    ]
+
+    summary = cp.run_watchdog_once()
+    assert summary["unexpected_exits"] == 1
+    after = store.get_sandbox(org["id"], sandbox.id)
+    assert after.status == "destroyed"
+    alerts, _ = cp.alert_history(principal, offset=0, limit=50)
+    unexpected = [a for a in alerts if a["alert_type"] == "unexpected_exit"]
+    assert len(unexpected) == 1
+    assert unexpected[0]["resource_id"] == sandbox.id
+    issues, _ = cp.lifecycle_overview(
+        principal, issue_type="unexpected_exit", offset=0, limit=50
+    )
+    assert [item["sandbox_id"] for item in issues] == [sandbox.id]
+
+
+def test_reconciliation_batch_cursor_rotates_under_repeated_unknown(
+    tmp_path: Path,
+):
+    clock = _MutableClock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    reconciler = _FakeReconciler()
+    store, cp = _setup_service(
+        tmp_path,
+        clock=clock,
+        reconciler=reconciler,
+        reconciliation_batch_limit=2,
+    )
+    org, key = cp.bootstrap_organization("Acme")
+    principal = cp.authenticate(key.secret, "*")
+
+    records = [
+        cp.create_sandbox(principal, backend="daytona", config={})
+        for _ in range(4)
+    ]
+    ordered = sorted(records, key=lambda r: r.id)
+    stuck = ordered[:2]
+    healthy = ordered[2:]
+
+    clock.advance(10)
+    obs_time = clock.current.isoformat()
+    reconciler.observations[org["id"]] = [
+        ProviderObservation(
+            observation_id=f"obs-unk-{r.id}",
+            provider_resource_id=r.provider_resource_id,
+            status="unknown",
+            observed_at=obs_time,
+            organization_id=org["id"],
+            backend="daytona",
+        )
+        for r in stuck
+    ] + [
+        ProviderObservation(
+            observation_id=f"obs-run-{r.id}",
+            provider_resource_id=r.provider_resource_id,
+            status="running",
+            observed_at=obs_time,
+            organization_id=org["id"],
+            backend="daytona",
+        )
+        for r in healthy
+    ]
+    for r in stuck:
+        reconciler.lookup_results[r.provider_resource_id] = ProviderObservation(
+            observation_id=f"lookup-unk-{r.id}",
+            provider_resource_id=r.provider_resource_id,
+            status="unknown",
+            observed_at=obs_time,
+            organization_id=org["id"],
+            backend="daytona",
+        )
+
+    # Pass 1 hits the first two (both return unknown -> last_provider_observed_at stays None)
+    p1 = cp.run_watchdog_once()
+    assert p1["reconciled"] == 0
+
+    # Pass 2 must rotate past the stuck pair and reconcile the healthy pair
+    clock.advance(5)
+    p2 = cp.run_watchdog_once()
+    assert p2["reconciled"] == 2
+    observed_ids = {
+        r.id
+        for r in store.list_sandboxes(org["id"])
+        if r.last_provider_observed_at is not None
+    }
+    assert observed_ids == {r.id for r in healthy}

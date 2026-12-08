@@ -5,9 +5,10 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-import urllib.error
+import socket
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -18,8 +19,9 @@ from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.control_plane.webhooks import (
     WEBHOOK_MAX_PAYLOAD_BYTES,
-    _NoRedirectHandler,
     build_webhook_payload,
+    resolve_webhook_target,
+    send_webhook_request,
     sign_webhook_payload,
     validate_webhook_url,
 )
@@ -94,12 +96,18 @@ class _FakeReconciler:
         return self.lookup_results.get(provider_resource_id)
 
 
+def _public_resolver(host: str, port: int) -> list[str]:
+    del host, port
+    return ["93.184.216.34"]
+
+
 def _make_cp_and_client(
     tmp_path: Path,
     *,
     clock: _Clock,
     reconciler: _FakeReconciler | None = None,
     factory: _FakeFactory | None = None,
+    webhook_sender=None,
 ):
     store = SQLiteStore(tmp_path / "notif.sqlite", key_pepper="notif-pepper")
     cp = ControlPlane(
@@ -109,6 +117,8 @@ def _make_cp_and_client(
         provider_reconcilers={"daytona": reconciler or _FakeReconciler()},
         supervision_interval_secs=0,
         resource_sampling_interval_secs=0,
+        webhook_url_resolver=_public_resolver,
+        webhook_sender=webhook_sender,
         now=clock,
     )
     app = create_app(cp)
@@ -158,7 +168,55 @@ def test_alert_configuration_and_stale_observation_emission(tmp_path: Path):
     assert [item["resource_id"] for item in stale_alerts] == [sbx_stale.id]
     assert sbx_fresh.id not in [item["resource_id"] for item in stale_alerts]
 
-    # Disabling unexpected_exit_enabled suppresses unexpected_exit alerts
+    # Legacy PUT omitting unexpected_exit_enabled and stale_observation_secs preserves them
+    preserved = client.put(
+        "/v1/alerts/configuration",
+        headers=headers,
+        json={"budget_threshold_percent": 80},
+    )
+    assert preserved.status_code == 200
+    assert preserved.json()["budget_threshold_percent"] == 80
+    assert preserved.json()["unexpected_exit_enabled"] is True
+    assert preserved.json()["stale_observation_secs"] == 120
+
+    # First verify unexpected_exit IS emitted while enabled (non-vacuous baseline)
+    sbx_emit = cp.create_sandbox(principal, backend="daytona", config={})
+    clock.advance(5)
+    reconciler.observations[org["id"]] = [
+        ProviderObservation(
+            observation_id="obs-stale-running",
+            provider_resource_id=sbx_stale.provider_resource_id,
+            status="running",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        ),
+        ProviderObservation(
+            observation_id="obs-fresh-running",
+            provider_resource_id=sbx_fresh.provider_resource_id,
+            status="running",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        ),
+        ProviderObservation(
+            observation_id="obs-enabled-fail",
+            provider_resource_id=sbx_emit.provider_resource_id,
+            status="failed",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        ),
+    ]
+    cp.reconcile(principal, "daytona")
+    alerts_enabled = client.get("/v1/alerts", headers=headers).json()["items"]
+    assert [
+        a["resource_id"]
+        for a in alerts_enabled
+        if a["alert_type"] == "unexpected_exit"
+    ] == [sbx_emit.id]
+
+    # Disabling unexpected_exit_enabled suppresses unexpected_exit for subsequent failures
     client.put(
         "/v1/alerts/configuration",
         headers=headers,
@@ -167,7 +225,16 @@ def test_alert_configuration_and_stale_observation_emission(tmp_path: Path):
             "stale_observation_secs": 120,
         },
     )
+    clock.advance(5)
     reconciler.observations[org["id"]] = [
+        ProviderObservation(
+            observation_id="obs-stale-running-2",
+            provider_resource_id=sbx_stale.provider_resource_id,
+            status="running",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        ),
         ProviderObservation(
             observation_id="obs-suppressed",
             provider_resource_id=sbx_fresh.provider_resource_id,
@@ -175,13 +242,15 @@ def test_alert_configuration_and_stale_observation_emission(tmp_path: Path):
             observed_at=clock.current.isoformat(),
             organization_id=org["id"],
             backend="daytona",
-        )
+        ),
     ]
     cp.reconcile(principal, "daytona")
     alerts_after = client.get("/v1/alerts", headers=headers).json()["items"]
     assert [
-        a for a in alerts_after if a["alert_type"] == "unexpected_exit"
-    ] == []
+        a["resource_id"]
+        for a in alerts_after
+        if a["alert_type"] == "unexpected_exit"
+    ] == [sbx_emit.id]
 
 
 def test_lifecycle_overview_filtering_redaction_and_tenant_isolation(
@@ -299,6 +368,25 @@ def test_lifecycle_overview_filtering_redaction_and_tenant_isolation(
         sbx_stale.id
     ]
 
+    # Provisioning failure (running_at IS NULL) must NOT be classified as unexpected_exit
+    prov_failed = store.create_sandbox(
+        org_a["id"],
+        "daytona",
+        {},
+    )
+    store.mark_lifecycle(
+        prov_failed.id,
+        "failed",
+        clock.current.isoformat(),
+    )
+    unexpected_a = client.get(
+        "/v1/lifecycle/overview?issue_type=unexpected_exit", headers=headers_a
+    )
+    assert unexpected_a.status_code == 200
+    assert prov_failed.id not in [
+        i["sandbox_id"] for i in unexpected_a.json()["items"]
+    ]
+
     # Tenant B only sees its own crashed sandbox
     b_resp = client.get("/v1/lifecycle/overview", headers=headers_b)
     assert b_resp.status_code == 200
@@ -326,36 +414,93 @@ def test_webhook_url_ssrf_and_scheme_rejection(bad_url: str):
         validate_webhook_url(bad_url)
 
 
-def test_webhook_url_dns_private_ip_rejected_and_local_opt_in():
+def test_webhook_url_dns_failure_fails_closed_and_ip_pinning():
+    # DNS resolution failure fails closed
+    def _failing_dns(host: str, port: int):
+        del host, port
+        raise socket.gaierror("DNS lookup failed")
+
+    with pytest.raises(ValueError, match="could not be resolved"):
+        validate_webhook_url(
+            "https://unresolvable.example.com/hook", resolver=_failing_dns
+        )
+    with pytest.raises(ValueError, match="could not be resolved"):
+        validate_webhook_url(
+            "https://empty.example.com/hook", resolver=lambda h, p: []
+        )
+
+    # DNS resolving to private IP is rejected
     with pytest.raises(ValueError, match="disallowed IP"):
         validate_webhook_url(
             "https://rebind.example.com/hook",
             resolver=lambda host, port: ["10.20.30.40"],
         )
-    assert (
-        validate_webhook_url(
-            "https://hooks.example.com/events",
-            resolver=lambda host, port: ["93.184.216.34"],
-        )
-        == "https://hooks.example.com/events"
+
+    scheme, host, port, path, pinned_ip = resolve_webhook_target(
+        "https://hooks.example.com/events?v=1",
+        resolver=lambda h, p: ["93.184.216.34"],
     )
+    assert (scheme, host, port, path, pinned_ip) == (
+        "https",
+        "hooks.example.com",
+        443,
+        "/events?v=1",
+        "93.184.216.34",
+    )
+
     assert (
         validate_webhook_url(
             "http://127.0.0.1:8080/hook", allow_insecure_local=True
         )
         == "http://127.0.0.1:8080/hook"
     )
-    # Redirects are strictly disabled
-    handler = _NoRedirectHandler()
 
-    class _Req:
-        full_url = "https://hooks.example.com/events"
+    # send_webhook_request pins TCP target to validated IP, sets Host + SNI, rejects 3xx
+    captured_conn: dict[str, object] = {}
 
-    with pytest.raises(urllib.error.HTTPError) as exc_info:
-        handler.redirect_request(
-            _Req(), None, 302, "Found", {}, "https://169.254.169.254/"
+    class _FakeResp:
+        status = 302
+        reason = "Found"
+
+        def read(self, n: int = -1) -> bytes:
+            del n
+            return b""
+
+    class _FakePinnedConn:
+
+        def __init__(self, pinned_ip, port, *, server_hostname, timeout):
+            captured_conn["pinned_ip"] = pinned_ip
+            captured_conn["port"] = port
+            captured_conn["server_hostname"] = server_hostname
+            captured_conn["timeout"] = timeout
+
+        def request(self, method, path, body=None, headers=None):
+            captured_conn["method"] = method
+            captured_conn["path"] = path
+            captured_conn["headers"] = dict(headers or {})
+
+        def getresponse(self):
+            return _FakeResp()
+
+        def close(self):
+            captured_conn["closed"] = True
+
+    with mock.patch(
+        "bespokelabs.sandbox.control_plane.webhooks._PinnedHTTPSConnection",
+        _FakePinnedConn,
+    ):
+        status, err = send_webhook_request(
+            "https://hooks.example.com/events",
+            b'{"ok":true}',
+            {"Content-Type": "application/json"},
+            resolver=lambda h, p: ["93.184.216.34"],
         )
-    assert exc_info.value.code == 302
+    assert status == 302
+    assert err == "HTTP redirects are disabled for webhook deliveries"
+    assert captured_conn["pinned_ip"] == "93.184.216.34"
+    assert captured_conn["server_hostname"] == "hooks.example.com"
+    assert captured_conn["headers"]["Host"] == "hooks.example.com"
+    assert captured_conn["closed"] is True
 
 
 def test_webhook_payload_redaction_and_4kib_cap():
@@ -439,7 +584,7 @@ def test_webhook_crud_signing_retries_and_dead_letter(tmp_path: Path):
             backend="daytona",
         )
     ]
-    cp.run_watchdog_once()
+    cp.reconcile(principal_a, "daytona")
 
     captured: list[tuple[str, bytes, dict[str, str]]] = []
 
@@ -517,3 +662,84 @@ def test_webhook_crud_signing_retries_and_dead_letter(tmp_path: Path):
     deleted = client.delete(f"/v1/webhooks/{wh['id']}", headers=headers_a)
     assert deleted.status_code == 200
     assert client.get("/v1/webhooks", headers=headers_a).json()["items"] == []
+
+
+def test_webhook_atomic_claim_cas_and_watchdog_dispatch(tmp_path: Path):
+    clock = _Clock(datetime(2026, 6, 1, 12, 0, tzinfo=UTC))
+    reconciler = _FakeReconciler()
+    delivered_events: list[str] = []
+
+    def _recording_sender(url, body, hdrs):
+        del url, body
+        delivered_events.append(hdrs["X-Bespoke-Event-Id"])
+        return 200, None
+
+    store, cp, client = _make_cp_and_client(
+        tmp_path,
+        clock=clock,
+        reconciler=reconciler,
+        webhook_sender=_recording_sender,
+    )
+    org, key = cp.bootstrap_organization("Tenant A")
+    headers = {"Authorization": f"Bearer {key.secret}"}
+    principal = cp.authenticate(key.secret, "*")
+
+    client.post(
+        "/v1/webhooks",
+        headers=headers,
+        json={"url": "https://hooks.example.com/events"},
+    )
+
+    # Verify atomic claim prevents concurrent double-send and stale token CAS fails
+    enqueued = store.enqueue_webhook_events(
+        org["id"],
+        event_id="evt-cas-1",
+        event_type="unexpected_exit",
+        payload_json='{"event_id":"evt-cas-1"}',
+        created_at=clock.current.isoformat(),
+    )
+    assert enqueued == 1
+    lease_end = (clock.current + timedelta(seconds=60)).isoformat()
+    first_claim = store.claim_due_webhook_deliveries(
+        now=clock.current.isoformat(),
+        claim_token="tok-1",
+        lease_expires_at=lease_end,
+        limit=10,
+    )
+    assert len(first_claim) == 1
+    # Concurrent second claim sees nothing while lease is live
+    second_claim = store.claim_due_webhook_deliveries(
+        now=clock.current.isoformat(),
+        claim_token="tok-2",
+        lease_expires_at=lease_end,
+        limit=10,
+    )
+    assert second_claim == []
+    # Wrong claim token cannot update delivery
+    assert (
+        store.update_webhook_delivery(
+            first_claim[0]["delivery_id"],
+            expected_claim_token="wrong-token",
+            status="dead_letter",
+            attempt_count=1,
+            next_attempt_at=clock.current.isoformat(),
+            updated_at=clock.current.isoformat(),
+        )
+        is False
+    )
+    # After lease expires, watchdog reclaims and delivers automatically
+    clock.advance(65)
+    sbx = cp.create_sandbox(principal, backend="daytona", config={})
+    reconciler.observations[org["id"]] = [
+        ProviderObservation(
+            observation_id="obs-wd-wh",
+            provider_resource_id=sbx.provider_resource_id,
+            status="running",
+            observed_at=clock.current.isoformat(),
+            organization_id=org["id"],
+            backend="daytona",
+        )
+    ]
+    wd = cp.run_watchdog_once()
+    assert wd["webhooks_delivered"] == 1
+    assert delivered_events == ["evt-cas-1"]

@@ -2298,9 +2298,12 @@ _CONTROL_PLANE_MIGRATIONS = (
                 event_type TEXT NOT NULL,
                 payload_json TEXT NOT NULL,
                 status TEXT NOT NULL
-                    CHECK(status IN ('pending', 'delivered', 'dead_letter')),
+                    CHECK(status IN ('pending', 'delivering', 'delivered', 'dead_letter')),
                 attempt_count INTEGER NOT NULL DEFAULT 0,
                 next_attempt_at TEXT COLLATE "C" NOT NULL,
+                claim_token TEXT,
+                claimed_at TEXT COLLATE "C",
+                lease_expires_at TEXT COLLATE "C",
                 last_status_code INTEGER,
                 last_error TEXT,
                 created_at TEXT COLLATE "C" NOT NULL,
@@ -3496,6 +3499,74 @@ class PostgresStore(
             )
             return cursor.rowcount == 1
 
+    def record_alert_with_webhooks(
+        self,
+        organization_id: str,
+        *,
+        alert_type: str,
+        severity: str,
+        message: str,
+        dedupe_key: str,
+        created_at: str,
+        webhook_payload_json: str,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+    ) -> bool:
+        """Atomically record a deduped alert and enqueue matching webhooks."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """INSERT INTO alert_events(
+                       id, organization_id, alert_type, severity, message,
+                       resource_type, resource_id, dedupe_key, created_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   ON CONFLICT (organization_id, dedupe_key) DO NOTHING""",
+                (
+                    _id("alt"),
+                    organization_id,
+                    alert_type,
+                    severity,
+                    message,
+                    resource_type,
+                    resource_id,
+                    dedupe_key,
+                    created_at,
+                ),
+            )
+            if cursor.rowcount != 1:
+                return False
+            cursor.execute(
+                """SELECT id, event_types_json FROM webhook_subscriptions
+                   WHERE organization_id=%s AND enabled=1
+                     AND deleted_at IS NULL""",
+                (organization_id,),
+            )
+            for row in cursor.fetchall():
+                subscribed = json.loads(row["event_types_json"])
+                if alert_type not in subscribed:
+                    continue
+                cursor.execute(
+                    """INSERT INTO webhook_deliveries(
+                           id, subscription_id, organization_id, event_id,
+                           event_type, payload_json, status, attempt_count,
+                           next_attempt_at, claim_token, claimed_at,
+                           lease_expires_at, last_status_code, last_error,
+                           created_at, updated_at
+                       ) VALUES (%s, %s, %s, %s, %s, %s, 'pending', 0, %s, NULL, NULL, NULL, NULL, NULL, %s, %s)
+                       ON CONFLICT (subscription_id, event_id) DO NOTHING""",
+                    (
+                        _id("whd"),
+                        row["id"],
+                        organization_id,
+                        dedupe_key,
+                        alert_type,
+                        webhook_payload_json,
+                        created_at,
+                        created_at,
+                        created_at,
+                    ),
+                )
+            return True
+
     def list_alerts(
         self, organization_id: str, *, offset: int, limit: int
     ) -> tuple[list[dict], int | None]:
@@ -3746,24 +3817,54 @@ class PostgresStore(
                     inserted += 1
         return inserted
 
-    def list_due_webhook_deliveries(
-        self, *, now: str, limit: int = 50
+    def claim_due_webhook_deliveries(
+        self,
+        *,
+        now: str,
+        claim_token: str,
+        lease_expires_at: str,
+        limit: int = 50,
     ) -> list[dict]:
         with transaction(self._connections) as cursor:
             cursor.execute(
-                """SELECT d.id AS delivery_id, d.subscription_id,
-                          d.organization_id, d.event_id, d.event_type,
-                          d.payload_json, d.attempt_count,
-                          s.url, s.signing_secret
-                   FROM webhook_deliveries d
-                   JOIN webhook_subscriptions s ON s.id = d.subscription_id
-                   WHERE d.status='pending'
-                     AND d.next_attempt_at<=%s
-                     AND s.enabled=1
-                     AND s.deleted_at IS NULL
-                   ORDER BY d.next_attempt_at, d.created_at, d.id
-                   LIMIT %s""",
-                (now, limit),
+                """WITH due AS (
+                       SELECT d.id
+                       FROM webhook_deliveries d
+                       JOIN webhook_subscriptions s ON s.id = d.subscription_id
+                       WHERE (
+                             (d.status='pending' AND d.next_attempt_at<=%s)
+                             OR (
+                                 d.status='delivering'
+                                 AND (d.lease_expires_at IS NULL OR d.lease_expires_at<=%s)
+                             )
+                         )
+                         AND s.enabled=1
+                         AND s.deleted_at IS NULL
+                       ORDER BY d.next_attempt_at, d.created_at, d.id
+                       FOR UPDATE OF d SKIP LOCKED
+                       LIMIT %s
+                   )
+                   UPDATE webhook_deliveries d
+                   SET status='delivering',
+                       claim_token=%s,
+                       claimed_at=%s,
+                       lease_expires_at=%s,
+                       updated_at=%s
+                   FROM due, webhook_subscriptions s
+                   WHERE d.id = due.id AND s.id = d.subscription_id
+                   RETURNING d.id AS delivery_id, d.subscription_id,
+                             d.organization_id, d.event_id, d.event_type,
+                             d.payload_json, d.attempt_count,
+                             d.claim_token, s.url, s.signing_secret""",
+                (
+                    now,
+                    now,
+                    limit,
+                    claim_token,
+                    now,
+                    lease_expires_at,
+                    now,
+                ),
             )
             return [dict(row) for row in cursor.fetchall()]
 
@@ -3771,19 +3872,21 @@ class PostgresStore(
         self,
         delivery_id: str,
         *,
+        expected_claim_token: str,
         status: str,
         attempt_count: int,
         next_attempt_at: str,
         last_status_code: int | None = None,
         last_error: str | None = None,
         updated_at: str,
-    ) -> None:
+    ) -> bool:
         with transaction(self._connections) as cursor:
             cursor.execute(
                 """UPDATE webhook_deliveries
                    SET status=%s, attempt_count=%s, next_attempt_at=%s,
+                       claim_token=NULL, claimed_at=NULL, lease_expires_at=NULL,
                        last_status_code=%s, last_error=%s, updated_at=%s
-                   WHERE id=%s""",
+                   WHERE id=%s AND status='delivering' AND claim_token=%s""",
                 (
                     status,
                     attempt_count,
@@ -3792,8 +3895,10 @@ class PostgresStore(
                     last_error,
                     updated_at,
                     delivery_id,
+                    expected_claim_token,
                 ),
             )
+            return cursor.rowcount == 1
 
     def list_webhook_deliveries(
         self,

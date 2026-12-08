@@ -710,9 +710,16 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "alerts:write")
+        omitted = frozenset(
+            field
+            for field in ("unexpected_exit_enabled", "stale_observation_secs")
+            if field not in body.model_fields_set
+        )
         result = dataclasses.asdict(
             control_plane.set_alert_configuration(
-                principal, **body.model_dump()
+                principal,
+                preserve_omitted_fields=omitted,
+                **body.model_dump(),
             )
         )
         result.pop("organization_id")
