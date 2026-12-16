@@ -3,16 +3,28 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from decimal import Decimal
+from typing import Any
 
 from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
+from bespokelabs.sandbox.control_plane.provider_ops import (
+    DEFAULT_KUBERNETES_NAMESPACE,
+    SUPPORTED_PROVIDERS,
+    _default_kubernetes_client,
+    build_provider_ops,
+)
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
 
 _PROVIDER_ENVIRONMENT = {
     "daytona": ("DAYTONA_API_KEY",),
     "e2b": ("E2B_API_KEY",),
+    "kubernetes": (
+        "KUBECONFIG",
+        "KUBERNETES_CONTEXT",
+        "KUBERNETES_NAMESPACE",
+    ),
     "modal": ("MODAL_TOKEN_ID", "MODAL_TOKEN_SECRET"),
     "runpod": ("RUNPOD_API_KEY",),
     "tensorlake": ("TENSORLAKE_API_KEY",),
@@ -29,6 +41,54 @@ def _provider_settings_from_environment(
         backend: {name: environ.get(name, "") for name in names}
         for backend, names in _PROVIDER_ENVIRONMENT.items()
     }
+
+
+def _provider_ops_for_backends(
+    allowed_backends: Iterable[str],
+    environ: Mapping[str, str],
+) -> dict[str, Any]:
+    """Build lazy provider health checks, reconcilers, and terminators."""
+    ops_backends = [
+        backend
+        for backend in (item.strip().lower() for item in allowed_backends)
+        if backend in SUPPORTED_PROVIDERS
+    ]
+    if not ops_backends:
+        return {}
+    namespace = (
+        environ.get("KUBERNETES_NAMESPACE") or ""
+    ).strip() or DEFAULT_KUBERNETES_NAMESPACE
+    client_factories: dict[str, Any] = {}
+    if "kubernetes" in ops_backends:
+        k8s_defaults: dict[str, str] = {}
+        kubeconfig = (environ.get("KUBECONFIG") or "").strip()
+        if kubeconfig:
+            k8s_defaults["KUBECONFIG"] = kubeconfig
+        context = (
+            environ.get("KUBERNETES_CONTEXT")
+            or environ.get("KUBE_CONTEXT")
+            or ""
+        ).strip()
+        if context:
+            k8s_defaults["KUBERNETES_CONTEXT"] = context
+        if k8s_defaults:
+
+            def _k8s_client_factory(
+                settings: Mapping[str, str] | None = None,
+            ) -> Any:
+                merged = dict(k8s_defaults)
+                if settings:
+                    for key, value in settings.items():
+                        if value:
+                            merged[key] = value
+                return _default_kubernetes_client(merged)
+
+            client_factories["kubernetes"] = _k8s_client_factory
+    return build_provider_ops(
+        ops_backends,
+        client_factories=client_factories or None,
+        namespace=namespace,
+    ).as_control_plane_kwargs()
 
 
 def _allowed_backends_from_environment(
@@ -110,6 +170,7 @@ def main() -> None:
         == "1",
         destroy_on_close=destroy_on_close,
         provenance_key=derive_provenance_key(pepper),
+        **_provider_ops_for_backends(allowed_backends, os.environ),
     )
     app = create_app(
         control_plane,
