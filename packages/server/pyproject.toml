@@ -1,11 +1,11 @@
 [project]
 name = "bespokelabs-sandbox-server"
-version = "0.6.0"
+version = "0.7.0"
 description = "Self-hosted control plane and jobs service for bespokelabs-sandbox"
 license = "Apache-2.0"
 requires-python = ">=3.11"
 dependencies = [
-    "bespokelabs-sandbox==0.6.0",
+    "bespokelabs-sandbox==0.7.0",
     "fastapi>=0.115.0",
     "uvicorn>=0.30.0",
     "psycopg[binary]>=3.2,<4",
