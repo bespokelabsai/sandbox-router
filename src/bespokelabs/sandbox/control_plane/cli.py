@@ -11,6 +11,7 @@ from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
 from bespokelabs.sandbox.control_plane.provider_ops import (
     DEFAULT_KUBERNETES_NAMESPACE,
     SUPPORTED_PROVIDERS,
+    _default_kubernetes_client,
     build_provider_ops,
 )
 from bespokelabs.sandbox.control_plane.service import ControlPlane
@@ -57,8 +58,35 @@ def _provider_ops_for_backends(
     namespace = (
         environ.get("KUBERNETES_NAMESPACE") or ""
     ).strip() or DEFAULT_KUBERNETES_NAMESPACE
+    client_factories: dict[str, Any] = {}
+    if "kubernetes" in ops_backends:
+        k8s_defaults: dict[str, str] = {}
+        kubeconfig = (environ.get("KUBECONFIG") or "").strip()
+        if kubeconfig:
+            k8s_defaults["KUBECONFIG"] = kubeconfig
+        context = (
+            environ.get("KUBERNETES_CONTEXT")
+            or environ.get("KUBE_CONTEXT")
+            or ""
+        ).strip()
+        if context:
+            k8s_defaults["KUBERNETES_CONTEXT"] = context
+        if k8s_defaults:
+
+            def _k8s_client_factory(
+                settings: Mapping[str, str] | None = None,
+            ) -> Any:
+                merged = dict(k8s_defaults)
+                if settings:
+                    for key, value in settings.items():
+                        if value:
+                            merged[key] = value
+                return _default_kubernetes_client(merged)
+
+            client_factories["kubernetes"] = _k8s_client_factory
     return build_provider_ops(
         ops_backends,
+        client_factories=client_factories or None,
         namespace=namespace,
     ).as_control_plane_kwargs()
 

@@ -701,8 +701,18 @@ def _default_kubernetes_client(
             op="connect",
         ) from exc
     settings = settings or {}
-    context = settings.get("context") or os.environ.get("KUBE_CONTEXT")
-    kubeconfig = settings.get("kubeconfig") or os.environ.get("KUBECONFIG")
+    context = (
+        settings.get("context")
+        or settings.get("KUBERNETES_CONTEXT")
+        or settings.get("KUBE_CONTEXT")
+        or os.environ.get("KUBERNETES_CONTEXT")
+        or os.environ.get("KUBE_CONTEXT")
+    )
+    kubeconfig = (
+        settings.get("kubeconfig")
+        or settings.get("KUBECONFIG")
+        or os.environ.get("KUBECONFIG")
+    )
     try:
         if kubeconfig or context:
             kubernetes.config.load_kube_config(

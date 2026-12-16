@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -11,9 +12,11 @@ from unittest import mock
 from bespokelabs.sandbox.control_plane import cli
 from bespokelabs.sandbox.control_plane.provider_ops import (
     DEFAULT_KUBERNETES_NAMESPACE,
+    TENANT_ORG_LABEL,
     KubernetesReconciler,
     ProviderHealthCheck,
     ProviderTerminator,
+    _default_kubernetes_client,
 )
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 
@@ -81,17 +84,16 @@ class ControlPlaneCliKubernetesTests(unittest.TestCase):
             self.assertEqual(
                 set(kwargs["provider_terminators"].keys()), {"kubernetes"}
             )
-            self.assertIsInstance(
-                kwargs["provider_health_checks"]["kubernetes"],
-                ProviderHealthCheck,
-            )
+            health_check = kwargs["provider_health_checks"]["kubernetes"]
+            self.assertIsInstance(health_check, ProviderHealthCheck)
+            self.assertEqual(health_check.backend, "kubernetes")
             reconciler = kwargs["provider_reconcilers"]["kubernetes"]
             self.assertIsInstance(reconciler, KubernetesReconciler)
+            self.assertEqual(reconciler.backend, "kubernetes")
             self.assertEqual(reconciler._namespace, "privileged")
-            self.assertIsInstance(
-                kwargs["provider_terminators"]["kubernetes"],
-                ProviderTerminator,
-            )
+            terminator = kwargs["provider_terminators"]["kubernetes"]
+            self.assertIsInstance(terminator, ProviderTerminator)
+            self.assertEqual(terminator.backend, "kubernetes")
         finally:
             sys.modules.update(saved_k8s)
 
@@ -107,6 +109,100 @@ class ControlPlaneCliKubernetesTests(unittest.TestCase):
         self,
     ) -> None:
         self.assertEqual(cli._provider_ops_for_backends(["local"], {}), {})
+
+    def test_kubernetes_context_propagates_to_health_reconciler_and_terminator(
+        self,
+    ) -> None:
+        load_calls: list[dict[str, object]] = []
+        deleted_pods: list[tuple[str, str]] = []
+
+        class _FakeCoreV1Api:
+
+            def list_namespaced_pod(self, namespace: str, **kwargs: object):
+                del namespace, kwargs
+                return types.SimpleNamespace(items=[])
+
+            def read_namespaced_pod(
+                self, name: str, namespace: str, **kwargs: object
+            ):
+                del kwargs
+                return types.SimpleNamespace(
+                    metadata=types.SimpleNamespace(
+                        name=name,
+                        namespace=namespace,
+                        uid="pod-uid-1",
+                        labels={TENANT_ORG_LABEL: "org-1"},
+                    ),
+                    status=types.SimpleNamespace(phase="Running"),
+                )
+
+            def delete_namespaced_pod(
+                self, name: str, namespace: str, **kwargs: object
+            ):
+                del kwargs
+                deleted_pods.append((namespace, name))
+
+        fake_client_mod = types.ModuleType("kubernetes.client")
+        fake_client_mod.CoreV1Api = _FakeCoreV1Api  # type: ignore[attr-defined]
+
+        fake_config_mod = types.ModuleType("kubernetes.config")
+
+        def _fake_load_kube_config(
+            *, config_file: str | None = None, context: str | None = None
+        ) -> None:
+            load_calls.append({"config_file": config_file, "context": context})
+
+        fake_config_mod.load_kube_config = _fake_load_kube_config  # type: ignore[attr-defined]
+
+        fake_k8s_pkg = types.ModuleType("kubernetes")
+        fake_k8s_pkg.client = fake_client_mod  # type: ignore[attr-defined]
+        fake_k8s_pkg.config = fake_config_mod  # type: ignore[attr-defined]
+
+        fake_modules = {
+            "kubernetes": fake_k8s_pkg,
+            "kubernetes.client": fake_client_mod,
+            "kubernetes.config": fake_config_mod,
+        }
+
+        kwargs = cli._provider_ops_for_backends(
+            ["kubernetes"],
+            {
+                "KUBECONFIG": "/etc/kube/prod.yaml",
+                "KUBERNETES_CONTEXT": "prod",
+                "KUBERNETES_NAMESPACE": "privileged",
+            },
+        )
+        health_check = kwargs["provider_health_checks"]["kubernetes"]
+        reconciler = kwargs["provider_reconcilers"]["kubernetes"]
+        terminator = kwargs["provider_terminators"]["kubernetes"]
+
+        with (
+            mock.patch.dict(sys.modules, fake_modules),
+            mock.patch.dict(cli.os.environ, {}, clear=True),
+        ):
+            # Health check (including with empty settings dict)
+            result = health_check({"KUBERNETES_CONTEXT": "", "KUBECONFIG": ""})
+            self.assertTrue(result)
+            # Reconciler (0-arg client factory)
+            self.assertEqual(reconciler.list_resources("org-1"), [])
+            # Terminator (0-arg client factory)
+            terminator("org-1", "pod-1")
+            # Direct _default_kubernetes_client with KUBERNETES_CONTEXT key
+            _default_kubernetes_client({"KUBERNETES_CONTEXT": "prod"})
+
+        self.assertEqual(deleted_pods, [("privileged", "pod-1")])
+        self.assertEqual(len(load_calls), 4)
+        self.assertEqual(
+            load_calls[:3],
+            [
+                {"config_file": "/etc/kube/prod.yaml", "context": "prod"},
+                {"config_file": "/etc/kube/prod.yaml", "context": "prod"},
+                {"config_file": "/etc/kube/prod.yaml", "context": "prod"},
+            ],
+        )
+        self.assertEqual(
+            load_calls[3], {"config_file": None, "context": "prod"}
+        )
 
     def test_cli_main_wires_kubernetes_provider_ops_into_control_plane(
         self,
