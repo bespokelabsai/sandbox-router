@@ -895,20 +895,22 @@ def test_gcp_versioned_ref_not_swept_and_in_flight_protected(
             "submit_deadline = 1.0 WHERE id = ?",
             (job_id,),
         )
+    # Also seed a secret created under the broader override prefix itself.
+    vstore.create_secret(f"test-{job_id}", "v2")
     assert svc.sweep_orphan_secrets("test-job-sec-") == 0
     assert svc.sweep_orphan_secrets("test-") == 0
-    assert len(vstore.list_secrets("test-job-sec-")) == 1
+    assert len(vstore.list_secrets("test-")) == 2
 
     # Once a partial-create fails (uncertain + cap_released=1, no secret_ref),
-    # sweep_orphan_secrets MUST clean up the orphaned secret.
+    # sweep_orphan_secrets MUST clean up both orphaned secrets.
     with sqlite3.connect(db) as conn:
         conn.execute(
             "UPDATE hosted_jobs SET phase = 'uncertain', cap_released = 1 "
             "WHERE id = ?",
             (job_id,),
         )
-    assert svc.sweep_orphan_secrets("test-job-sec-") == 1
-    assert vstore.list_secrets("test-job-sec-") == []
+    assert svc.sweep_orphan_secrets("test-") == 2
+    assert vstore.list_secrets("test-") == []
 
 
 def test_secret_name_prefix_validation_and_long_id_uniqueness() -> None:
@@ -1141,3 +1143,27 @@ def test_unconfigured_backend_remains_eligible_alongside_accounts(
         assert resp.status_code == 201, resp.text
         assert resp.json()["backend"] == "tensorlake"
         assert "account" not in resp.json()
+
+
+def test_account_name_colliding_with_fallback_backend_preserves_503() -> None:
+    from bespokelabs.sandbox.control_plane.router import (
+        BackendRouter,
+        NoBackendCapacityError,
+        PlacementRequest,
+    )
+
+    router = BackendRouter()
+    accounts = [
+        AccountCandidate(
+            name="daytona", backend="modal", max_concurrent_sandboxes=1
+        )
+    ]
+    with pytest.raises(NoBackendCapacityError) as exc_info:
+        router.select(
+            PlacementRequest(gpu_class="H100"),
+            allowed_backends=("modal", "daytona"),
+            accounts=accounts,
+            active_by_account={"daytona": 1},
+        )
+    assert exc_info.value.rejected["daytona"] == "at_capacity"
+    assert exc_info.value.rejected["backend:daytona"] == "unsupported_gpu:H100"
