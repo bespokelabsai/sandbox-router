@@ -19,6 +19,27 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   now forwards `timeout` (`0` when `None`) to the SDK `delete()` method when
   accepted, and `ControlPlane` treats `DestroyResult(gone=False, ...)` as a
   failed termination.
+- Improved error classification and distinguished missing paths from missing
+  sandboxes:
+  - Added `ErrorCode.PATH_NOT_FOUND` (`"path_not_found"`) and
+    `SandboxPathNotFoundError` (exported from `bespokelabs.sandbox` and
+    `bespokelabs.sandbox.exceptions`), defaulting `context["resource"]` to
+    `"path"` on `SandboxPathNotFoundError` and `"sandbox"` on
+    `SandboxNotFoundError`.
+  - Updated Modal (session and bounded fresh-client control classifiers),
+    Daytona, E2B, and Docker file operations to raise
+    `SandboxPathNotFoundError` for missing files/paths in a live sandbox while
+    preserving `SandboxNotFoundError` when the sandbox itself is missing or
+    terminated.
+  - Added `SandboxError.provider_message` (bounded original provider exception
+    text, also preserved in `str(err)`) and populated `context["provider_status"]`
+    on Modal classified errors when available.
+  - Updated Modal error classification to inspect exception types and
+    structured status codes first, limiting message-text matching to a
+    conservative fallback on the base `modal.exception.Error` and generic
+    `RuntimeError` / `Exception` wrappers (avoiding false positives such as
+    treating `"Permission denied for volume x"` as authentication failure or
+    `"Config key foo not found"` as `SandboxNotFoundError`).
 - Added optional offline signed-token (JWT) verification from configured trusted
   issuers in `bespokelabs.sandbox.authority.tokens` (`TrustedIssuerConfig`,
   `VerifiedTokenClaims`, `TokenVerificationError`, `TokenVerifier`,

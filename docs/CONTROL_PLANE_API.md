@@ -349,8 +349,12 @@ behaves as it does for execute. None of these routes accepts an
 A backend that lacks an operation returns `422` with
 `detail.code="feature_not_supported"` and the operation in `detail.op`. Other
 provider failures, including a file that does not exist, keep the structured
-provider error (`502`, or `504` for a timeout); provider messages and paths are
-not echoed.
+provider error (`502`, or `504` for a timeout); on backends that distinguish
+missing paths from missing sandboxes (such as Modal, Daytona, E2B, and Docker),
+a missing file or directory reports `detail.code="path_not_found"` with message
+`"Requested path was not found in the sandbox."` (distinct from
+`detail.code="not_found"` for a missing sandbox or snapshot). Provider messages
+and paths are not echoed.
 
 **Files.** `path` is a required query parameter of 1 to 4096 characters
 (optional for a listing, where it defaults to `/`); relative paths resolve as

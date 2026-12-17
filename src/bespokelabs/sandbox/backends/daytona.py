@@ -18,6 +18,7 @@ from typing import Any
 
 from bespokelabs.sandbox import _metrics
 from bespokelabs.sandbox.exceptions import (
+    _FILE_OPS,
     BackendNotInstalledError,
     ErrorOutcome,
     FeatureNotSupportedError,
@@ -30,9 +31,13 @@ from bespokelabs.sandbox.exceptions import (
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
+    _append_provider_message,
+    _extract_provider_message,
+    _is_missing_sandbox_message,
 )
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
@@ -182,18 +187,23 @@ def _classify_daytona_error(
         if cleanup is not None and cleanup.status == "unknown"
         else ErrorOutcome.FAILED
     )
-    common = {
+    provider_message = _extract_provider_message(exc)
+    common: dict[str, Any] = {
         "backend": "daytona",
         "op": op,
         "context": context,
         "outcome": outcome,
+        "provider_message": provider_message,
     }
     lower = str(exc).lower()
     if isinstance(
         exc, (DaytonaAuthenticationError, DaytonaForbiddenError)
     ) or provider_status in (401, 403):
         return SandboxAuthenticationError(
-            "Daytona authentication failed.", **common
+            _append_provider_message(
+                "Daytona authentication failed.", provider_message
+            ),
+            **common,
         )
     if (
         provider_status == 409
@@ -201,11 +211,34 @@ def _classify_daytona_error(
         or "conflict" in lower
     ):
         return SandboxConflictError(
-            f"Daytona {op} conflicted with an existing resource.", **common
+            _append_provider_message(
+                f"Daytona {op} conflicted with an existing resource.",
+                provider_message,
+            ),
+            **common,
+        )
+    if op in _FILE_OPS and isinstance(exc, FileNotFoundError):
+        return SandboxPathNotFoundError(
+            _append_provider_message(
+                f"Daytona path was not found during {op}.", provider_message
+            ),
+            **common,
         )
     if isinstance(exc, DaytonaNotFoundError) or provider_status == 404:
+        if op in _FILE_OPS and not _is_missing_sandbox_message(lower):
+            return SandboxPathNotFoundError(
+                _append_provider_message(
+                    f"Daytona path was not found during {op}.",
+                    provider_message,
+                ),
+                **common,
+            )
         return SandboxNotFoundError(
-            f"Daytona resource was not found during {op}.", **common
+            _append_provider_message(
+                f"Daytona resource was not found during {op}.",
+                provider_message,
+            ),
+            **common,
         )
     if (
         isinstance(exc, DaytonaRateLimitError)
@@ -214,15 +247,24 @@ def _classify_daytona_error(
         or "too many requests" in lower
     ):
         return SandboxRateLimitError(
-            f"Daytona {op} was rate limited.",
+            _append_provider_message(
+                f"Daytona {op} was rate limited.", provider_message
+            ),
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
     if "quota" in lower or "limit exceeded" in lower:
-        return SandboxQuotaError(f"Daytona {op} exceeded quota.", **common)
+        return SandboxQuotaError(
+            _append_provider_message(
+                f"Daytona {op} exceeded quota.", provider_message
+            ),
+            **common,
+        )
     if provider_status == 503 or "capacity" in lower or "insufficient" in lower:
         return SandboxCapacityError(
-            f"Daytona {op} has no available capacity.",
+            _append_provider_message(
+                f"Daytona {op} has no available capacity.", provider_message
+            ),
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
@@ -230,7 +272,9 @@ def _classify_daytona_error(
         exc, (DaytonaTimeoutError, TimeoutError)
     ) or provider_status in (408, 504):
         return SandboxTimeoutError(
-            f"Daytona {op} timed out.",
+            _append_provider_message(
+                f"Daytona {op} timed out.", provider_message
+            ),
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
@@ -238,7 +282,9 @@ def _classify_daytona_error(
         isinstance(provider_status, int) and 500 <= provider_status < 600
     ):
         return SandboxConnectionError(
-            f"Daytona {op} connection failed.",
+            _append_provider_message(
+                f"Daytona {op} connection failed.", provider_message
+            ),
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
@@ -246,9 +292,15 @@ def _classify_daytona_error(
         # Preserve the historical local-library message for opaque/older SDK
         # failures. The hosted API never serializes this provider text.
         return SandboxCreationError(
-            f"Failed to create Daytona sandbox: {exc}", **common
+            _append_provider_message(
+                "Failed to create Daytona sandbox.", provider_message
+            ),
+            **common,
         )
-    return SandboxExecutionError(f"Daytona {op} failed.", **common)
+    return SandboxExecutionError(
+        _append_provider_message(f"Daytona {op} failed.", provider_message),
+        **common,
+    )
 
 
 class DaytonaClient:
@@ -1490,6 +1542,13 @@ class DaytonaSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
+        except (OSError, ValueError) as exc:
+            raise SandboxExecutionError(
+                f"Daytona upload_file failed reading local path: {exc}",
+                backend="daytona",
+                op="upload_file",
+            ) from exc
+        try:
             self._toolbox(
                 "upload_file",
                 lambda: self._sandbox.fs.upload_file(data, remote_path),
@@ -1504,9 +1563,16 @@ class DaytonaSession:
                 lambda: self._sandbox.fs.download_file(remote_path),
             )
             content = data if isinstance(data, bytes) else data.encode()
-            pathlib.Path(local_path).write_bytes(content)
         except Exception as exc:
             raise _classify_daytona_error(exc, op="download_file") from exc
+        try:
+            pathlib.Path(local_path).write_bytes(content)
+        except (OSError, ValueError) as exc:
+            raise SandboxExecutionError(
+                f"Daytona download_file failed writing local path: {exc}",
+                backend="daytona",
+                op="download_file",
+            ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:
         """Return the port's preview link; the sandbox stays private.

@@ -88,6 +88,7 @@ _NON_FAILOVER_ERROR_CODES: frozenset[ErrorCode] = frozenset(
         ErrorCode.EXECUTION_FAILED,
         ErrorCode.FEATURE_NOT_SUPPORTED,
         ErrorCode.NOT_FOUND,
+        ErrorCode.PATH_NOT_FOUND,
         ErrorCode.WORKSPACE,
     }
 )

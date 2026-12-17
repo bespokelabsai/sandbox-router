@@ -26,6 +26,7 @@ from bespokelabs.sandbox import (
     SandboxConfigurationError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxRateLimitError,
     SandboxResult,
     SandboxTimeoutError,
@@ -1151,6 +1152,56 @@ class ModalBoundedControlTests(unittest.TestCase):
                 ctrl = client.control()
                 with self.assertRaises(SandboxRateLimitError):
                     ctrl.poll("sb-throttled")
+
+    def test_control_read_file_distinguishes_path_from_sandbox_not_found(
+        self,
+    ) -> None:
+        class _NotFoundError(Exception):
+            status_code = 404
+
+        # Missing file on an attached sandbox -> SandboxPathNotFoundError.
+        for err in (
+            FileNotFoundError("no such file: /tmp/missing.txt"),
+            _NotFoundError("file /tmp/missing.txt not found"),
+        ):
+            modules, _ = _install_fake_modal(control_state={"open_error": err})
+            with mock.patch.dict(sys.modules, modules):
+                with SandboxClient("modal") as client:
+                    ctrl = client.control()
+                    with self.assertRaises(SandboxPathNotFoundError) as ctx:
+                        ctrl.read_file("sb-live", "/tmp/missing.txt")
+                    self.assertEqual(ctx.exception.context["resource"], "path")
+                    self.assertEqual(ctx.exception.provider_message, str(err))
+                    if isinstance(err, _NotFoundError):
+                        self.assertEqual(
+                            ctx.exception.context["provider_status"], 404
+                        )
+
+        # Missing sandbox during Sandbox.from_id -> SandboxNotFoundError even
+        # when op is read_file and message is bare "not found".
+        modules, _ = _install_fake_modal(
+            control_state={"from_id_error": _NotFoundError("not found")}
+        )
+        with mock.patch.dict(sys.modules, modules):
+            with SandboxClient("modal") as client:
+                ctrl = client.control()
+                with self.assertRaises(SandboxNotFoundError) as ctx:
+                    ctrl.read_file("sb-gone", "/tmp/a.txt")
+                self.assertEqual(ctx.exception.context["resource"], "sandbox")
+                self.assertEqual(ctx.exception.context["provider_status"], 404)
+
+        # Terminated/missing sandbox during open -> SandboxNotFoundError.
+        modules, _ = _install_fake_modal(
+            control_state={
+                "open_error": _NotFoundError("Sandbox sb-dead not found")
+            }
+        )
+        with mock.patch.dict(sys.modules, modules):
+            with SandboxClient("modal") as client:
+                ctrl = client.control()
+                with self.assertRaises(SandboxNotFoundError) as ctx:
+                    ctrl.read_file("sb-dead", "/tmp/a.txt")
+                self.assertEqual(ctx.exception.context["resource"], "sandbox")
 
     def test_memory_leak_regression_repeated_control_calls(self) -> None:
         modules, state = _install_fake_modal(control_state={"poll_result": 0})
