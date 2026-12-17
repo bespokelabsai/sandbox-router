@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Any
 
@@ -24,6 +25,7 @@ class ErrorCode(str, Enum):
     CONNECTION = "connection"
     AUTHENTICATION = "authentication"
     NOT_FOUND = "not_found"
+    PATH_NOT_FOUND = "path_not_found"
     CONFLICT = "conflict"
     FEATURE_NOT_SUPPORTED = "feature_not_supported"
     WORKSPACE = "workspace"
@@ -55,6 +57,7 @@ class SandboxError(Exception):
     - ``retryable`` whether retrying the operation might succeed
     - ``outcome``   whether failure is proven or provider state is unknown
     - ``context``   extra detail (exit codes, paths, …)
+    - ``provider_message`` bounded original message from the provider SDK, when available
 
     The original cause is preserved through ``raise … from`` (``__cause__``).
     Construction stays backward compatible: ``SandboxError("message")`` works
@@ -75,6 +78,7 @@ class SandboxError(Exception):
         retryable: bool | None = None,
         code: ErrorCode | None = None,
         outcome: ErrorOutcome | str = ErrorOutcome.FAILED,
+        provider_message: str | None = None,
     ) -> None:
         super().__init__(message)
         self.message = message
@@ -86,6 +90,7 @@ class SandboxError(Exception):
         if retryable is not None:
             self.retryable = retryable
         self.outcome = ErrorOutcome(outcome)
+        self.provider_message = provider_message
 
     def __str__(self) -> str:
         # Backward compatible: with no structured fields, this is the message.
@@ -150,6 +155,7 @@ class CommandFailedError(SandboxExecutionError):
         retryable: bool | None = None,
         code: ErrorCode | None = None,
         outcome: ErrorOutcome | str = ErrorOutcome.FAILED,
+        provider_message: str | None = None,
     ) -> None:
         ctx = dict(context) if context else {}
         if exit_code is not None:
@@ -162,6 +168,7 @@ class CommandFailedError(SandboxExecutionError):
             retryable=retryable,
             code=code,
             outcome=outcome,
+            provider_message=provider_message,
         )
         self.exit_code = exit_code
         self.stdout = stdout
@@ -189,9 +196,75 @@ class SandboxAuthenticationError(SandboxCreationError):
 
 
 class SandboxNotFoundError(SandboxError):
-    """A referenced sandbox, session, or snapshot does not exist."""
+    """A referenced sandbox, session, or snapshot does not exist.
+
+    Defaults ``context["resource"]`` to ``"sandbox"`` so callers can
+    distinguish a missing sandbox from a missing path via either the
+    exception class or ``context.get("resource")``.
+    """
 
     code = ErrorCode.NOT_FOUND
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        backend: str | None = None,
+        op: str | None = None,
+        context: dict[str, Any] | None = None,
+        retryable: bool | None = None,
+        code: ErrorCode | None = None,
+        outcome: ErrorOutcome | str = ErrorOutcome.FAILED,
+        provider_message: str | None = None,
+    ) -> None:
+        ctx = dict(context) if context else {}
+        ctx.setdefault("resource", "sandbox")
+        super().__init__(
+            message,
+            backend=backend,
+            op=op,
+            context=ctx,
+            retryable=retryable,
+            code=code,
+            outcome=outcome,
+            provider_message=provider_message,
+        )
+
+
+class SandboxPathNotFoundError(SandboxError):
+    """A referenced file or directory path does not exist inside a sandbox.
+
+    Defaults ``context["resource"]`` to ``"path"`` so callers can distinguish
+    a missing path from a missing sandbox via either the exception class or
+    ``context.get("resource")``.
+    """
+
+    code = ErrorCode.PATH_NOT_FOUND
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        backend: str | None = None,
+        op: str | None = None,
+        context: dict[str, Any] | None = None,
+        retryable: bool | None = None,
+        code: ErrorCode | None = None,
+        outcome: ErrorOutcome | str = ErrorOutcome.FAILED,
+        provider_message: str | None = None,
+    ) -> None:
+        ctx = dict(context) if context else {}
+        ctx.setdefault("resource", "path")
+        super().__init__(
+            message,
+            backend=backend,
+            op=op,
+            context=ctx,
+            retryable=retryable,
+            code=code,
+            outcome=outcome,
+            provider_message=provider_message,
+        )
 
 
 class SandboxConflictError(SandboxError):
@@ -232,3 +305,56 @@ class SandboxCapacityError(SandboxError):
 
     code = ErrorCode.CAPACITY_UNAVAILABLE
     retryable = True
+
+
+_MAX_PROVIDER_MESSAGE_LENGTH = 2048
+
+_FILE_OPS: frozenset[str] = frozenset(
+    {"read_file", "write_file", "list_files", "upload_file", "download_file"}
+)
+
+_MISSING_SANDBOX_RE = re.compile(
+    r"(?<![/'\"`\\])(?<!file )(?<!path )(?<!directory )(?<!dir )"
+    r"(?<!open )(?<!stat )"
+    r"\b(sandbox|container|pod)\b(?![./'\"`\\])(?!\s+/)"
+    r"(?:(?!\b(?:file|path|directory|dir)\b).){0,40}"
+    r"\b(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
+    r"|\b(no such|cannot find|could not find|unknown)\s+"
+    r"(sandbox|container|pod)\b(?![./'\"`\\])"
+    r"(?!\s+(?:file|path|directory|dir)\b)"
+    r"|\b(object_id|from_id)\b.{0,40}\b"
+    r"(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
+    r"|\b(sb|ta)-[a-z0-9]{4,}\b.{0,30}\b"
+    r"(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
+)
+
+
+def _extract_provider_message(
+    exc: BaseException, *, max_length: int = _MAX_PROVIDER_MESSAGE_LENGTH
+) -> str | None:
+    """Return a bounded, non-empty string from a provider exception."""
+    text = str(exc).strip()
+    if not text:
+        return None
+    if len(text) > max_length:
+        return text[: max_length - 3].rstrip() + "..."
+    return text
+
+
+def _append_provider_message(summary: str, provider_message: str | None) -> str:
+    """Append ``provider_message`` to ``summary`` unless already present."""
+    if not provider_message:
+        return summary
+    needle = (
+        provider_message[:-3]
+        if provider_message.endswith("...")
+        else provider_message
+    )
+    if needle and needle in summary:
+        return summary
+    return f"{summary.rstrip('.')}: {provider_message}"
+
+
+def _is_missing_sandbox_message(lower_text: str) -> bool:
+    """Return True when a lowercased error message refers to a missing sandbox."""
+    return bool(_MISSING_SANDBOX_RE.search(lower_text))

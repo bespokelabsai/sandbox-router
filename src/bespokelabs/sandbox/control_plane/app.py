@@ -21,6 +21,7 @@ from .store_postgres import PostgresStore
 if TYPE_CHECKING:
     from fastapi import FastAPI
 
+    from bespokelabs.sandbox.authority.tokens import TokenVerifier
     from bespokelabs.sandbox.common.coordination import LeaseCoordinator
     from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 
@@ -33,6 +34,7 @@ def create_postgres_app(
     lease_coordinator: LeaseCoordinator | None = None,
     control_plane_options: dict[str, Any] | None = None,
     on_shutdown: Callable[[], None] | None = None,
+    token_verifier: TokenVerifier | None = None,
     **app_options: Any,
 ) -> FastAPI:
     """Create the sandboxes API, and the jobs API when configured, on PostgreSQL.
@@ -73,5 +75,6 @@ def create_postgres_app(
         hosted_job_configuration=hosted_job_configuration,
         job_repository=job_repository,
         on_shutdown=on_shutdown,
+        token_verifier=token_verifier,
         **app_options,
     )

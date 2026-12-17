@@ -27,6 +27,7 @@ _FORBIDDEN_SDK_IMPORT_PREFIXES = (
     "starlette",
     "psycopg",
     "psycopg_pool",
+    "jwt",
     "bespokelabs.sandbox.control_plane",
     "bespokelabs.sandbox.sandboxes",
     "bespokelabs.sandbox.jobs",
@@ -38,6 +39,7 @@ _SERVER_ONLY_DEP_NAMES = {
     "starlette",
     "psycopg",
     "psycopg-pool",
+    "pyjwt",
 }
 
 
@@ -126,6 +128,11 @@ class PackageSplitTest(unittest.TestCase):
         # Preserve backward-compatible extras in root pyproject.toml.
         root_extras = root_project.get("optional-dependencies", {})
         self.assertIn("server", root_extras)
+        parsed_server_extra = dict(
+            _parse_dep_with_extras(req) for req in root_extras["server"]
+        )
+        self.assertIn("pyjwt", parsed_server_extra)
+        self.assertIn("crypto", parsed_server_extra["pyjwt"])
         self.assertIn("postgres", root_extras)
         self.assertIn("dev", root_extras)
 
@@ -140,6 +147,8 @@ class PackageSplitTest(unittest.TestCase):
         self.assertIn("psycopg", parsed_server_deps)
         self.assertIn("binary", parsed_server_deps["psycopg"])
         self.assertIn("psycopg-pool", parsed_server_deps)
+        self.assertIn("pyjwt", parsed_server_deps)
+        self.assertIn("crypto", parsed_server_deps["pyjwt"])
 
         sdk_reqs = [
             req

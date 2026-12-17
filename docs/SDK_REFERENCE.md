@@ -373,13 +373,44 @@ sb.download_dir("/workspace/output", "./results")
 > `Sandbox(files=...)`, or a `Manifest` containing `LocalDir`.
 > See [`examples/move_files_into_sandbox.py`](../examples/move_files_into_sandbox.py).
 
-Directory methods return the number of transferred files. Uploads skip symlinks
-and empty directories. `method="auto"` uses tar when available, otherwise
-`"per_file"`; the per-file download fallback does not preserve executable bits.
-`build_files_map` and `files=` carry contents only. Some provider file APIs
-require parent directories to exist, so create them before writing nested paths.
-On macOS, `COPYFILE_DISABLE=1` avoids AppleDouble metadata files in local tar
-downloads.
+Directory methods return the number of transferred files. Uploads skip symlinks,
+empty directories, and files or directories that vanish mid-walk.
+`method="auto"` uses tar when available, otherwise `"per_file"`; the per-file
+download fallback does not preserve executable bits. `build_files_map` and
+`files=` carry contents only. Some provider file APIs require parent directories
+to exist, so create them before writing nested paths. On macOS,
+`COPYFILE_DISABLE=1` avoids AppleDouble metadata files in local tar downloads.
+
+`upload_dir` accepts two optional keyword-only safety parameters (also forwarded
+on `AsyncSandbox.upload_dir`):
+
+- `exclude: Iterable[str] = ()` — glob patterns (trailing `/` stripped; bare
+  `str`/`bytes` raises `TypeError`) matched case-sensitively with
+  `fnmatch.fnmatchcase` against both the full POSIX relative path (for example,
+  `"sub/secret.txt"`) and each individual path segment/basename (for example,
+  `".env"`, `"*.pyc"`, `"__pycache__"`, `".git"`, `"node_modules"`). Matching
+  directories are pruned during traversal and never descended into.
+- `deterministic: bool = False` — when `True`, sorts entries deterministically,
+  normalizes tar metadata (`uid=0`, `gid=0`, `uname=""`, `gname=""`, `mtime=0`,
+  POSIX modes `0o755` for executable files and `0o644` otherwise, empty
+  `pax_headers`), and writes the gzip stream with `mtime=0` so identical content
+  produces byte-identical archives across runs.
+
+`download_dir` accepts three optional keyword-only safety parameters (also
+forwarded on `AsyncSandbox.download_dir`):
+
+- `allow_links: bool = False` — by default, symlink and hardlink archive members
+  are refused with `WorkspaceError`. Set `allow_links=True` to allow in-tree
+  links validated with PEP 706 `tarfile.data_filter` (links escaping `local_dir`
+  are always rejected; on interpreters without `tarfile.data_filter`, links
+  remain rejected).
+- `max_entries: int | None = None` — optional positive integer upper bound on
+  the total number of archive entries (including directories, or total file
+  count in `"per_file"` mode). Exceeding the limit raises `WorkspaceError`.
+- `max_bytes: int | None = None` — optional non-negative integer upper bound on
+  total extracted bytes, checked against both tar header sizes and streamed file
+  writes (or downloaded file sizes in `"per_file"` mode). Exceeding the limit
+  removes the partial file and raises `WorkspaceError`.
 
 ### Exposing ports
 
@@ -444,28 +475,55 @@ sources, or call `manifest.apply(sb)` on a live sandbox.
 ### Errors
 
 SDK operation errors use `SandboxError` subclasses carrying a machine-readable
-`code`, the `backend` and `op` when supplied, a `retryable` flag, `outcome`, and
-a `context` dict. Branch on these fields instead of parsing message strings:
+`code`, the `backend` and `op` when supplied, a `retryable` flag, `outcome`, a
+`context` dict, and an optional bounded `provider_message` preserving the
+underlying provider SDK's error text (also included in `str(err)` for
+classified Daytona and Modal errors). Branch on these fields instead of parsing
+message strings:
 
 ```python
-from bespokelabs.sandbox import Sandbox, SandboxError
+from bespokelabs.sandbox import (
+    Sandbox,
+    SandboxError,
+    SandboxNotFoundError,
+    SandboxPathNotFoundError,
+)
 
 try:
     with Sandbox("daytona") as sb:
-        sb.execute_command("…")
+        sb.read_file("/workspace/missing.txt")
+except SandboxPathNotFoundError as e:
+    # Missing file or directory inside a live sandbox (context["resource"] == "path").
+    print(e.code, e.context, e.provider_message)
+except SandboxNotFoundError as e:
+    # Missing or terminated sandbox/session/snapshot (context["resource"] == "sandbox").
+    print(e.code, e.context, e.provider_message)
 except SandboxError as e:
     print(e.code, e.backend, e.op, e.retryable, e.outcome, e.context)
     # Decide whether retrying this operation is safe before repeating it.
 ```
 
 Subtypes include `SandboxConfigurationError`, `SandboxCreationError`,
-`CommandFailedError` (with `exit_code` / `stdout` / `stderr`),
-`SandboxTimeoutError` and `SandboxConnectionError` (both `retryable`),
-`SandboxAuthenticationError`, `SandboxNotFoundError`, `WorkspaceError`,
-`BackendNotInstalledError`, and `FeatureNotSupportedError`. Invalid helper
-arguments can still raise standard Python exceptions, such as `KeyError` for
-an unknown preset. `RemoteSandboxError` is a separate HTTP-client exception
-and does not inherit from `SandboxError`.
+`SandboxExecutionError`, `CommandFailedError` (with `exit_code` / `stdout` /
+`stderr`), `SandboxTimeoutError` and `SandboxConnectionError` (both
+`retryable`), `SandboxAuthenticationError`, `SandboxNotFoundError`,
+`SandboxPathNotFoundError`, `SandboxConflictError`, `SandboxQuotaError`,
+`SandboxRateLimitError` (`retryable`), `SandboxCapacityError` (`retryable`),
+`WorkspaceError`, `BackendNotInstalledError`, and `FeatureNotSupportedError`.
+Invalid helper arguments can still raise standard Python exceptions, such as
+`KeyError` for an unknown preset. `RemoteSandboxError` is a separate HTTP-client
+exception and does not inherit from `SandboxError`.
+
+Common `context` keys populated by backend classifiers:
+
+- `resource` — `"path"` on `SandboxPathNotFoundError` (`ErrorCode.PATH_NOT_FOUND`)
+  and `"sandbox"` by default on `SandboxNotFoundError` (`ErrorCode.NOT_FOUND`),
+  so callers can distinguish a missing path from a missing sandbox via either
+  `isinstance(...)` or `err.context.get("resource")`.
+- `provider_status` — HTTP status code (e.g. `404`, `429`) or gRPC/provider
+  status (e.g. `"NOT_FOUND"`) when exposed on the underlying provider exception
+  (populated by Daytona and Modal classifiers, among others).
+- `provider_code` — provider-specific error code string when available.
 
 A retryable transport failure alone does not prove that repeating a create or
 command is safe. Check `outcome` and cleanup state: `"unknown"` can mean the
@@ -882,9 +940,10 @@ credentials (without mutating `os.environ` or registering on Modal's global
 fresh client in an outer `finally` block even if the operation times out. Pass
 `capture_output=False` to `execute_command` when running a wrapper command whose
 background child inherits stdout/stderr pipes, or `wait=False` to launch a
-process and return immediately without awaiting exit or reading output. Timeouts
-raise `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`, and missing
-sandboxes raise `SandboxNotFoundError`.
+process and return immediately without awaiting exit or reading output. Timeouts raise `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`,
+missing sandboxes raise `SandboxNotFoundError` (`context["resource"] == "sandbox"`),
+and missing files or directories inside a live sandbox raise
+`SandboxPathNotFoundError` (`context["resource"] == "path"`).
 
 ### Stopping a Modal app
 
@@ -1437,9 +1496,11 @@ rather than at `AsyncSandboxClient(...)` construction, which does no I/O.
 
 ```python
 from bespokelabs.sandbox import (
-    SandboxError,              # Base class for all errors
+    SandboxError,              # Base class for all errors (carries provider_message)
     SandboxCreationError,      # Sandbox failed to start
     SandboxExecutionError,     # Code or command execution failed
+    SandboxNotFoundError,      # Sandbox, session, or snapshot not found
+    SandboxPathNotFoundError,  # File or directory path not found inside a sandbox
     BackendNotInstalledError,  # pip package missing for chosen backend
     FeatureNotSupportedError,  # Backend doesn't support this operation
 )
