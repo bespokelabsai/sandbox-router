@@ -5,6 +5,14 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added additive `if_exists` (`"raise"` or `"return"`, default `"raise"`),
+  `wait` (default `False`), `timeout_secs` (defaults to `1800.0` when
+  `wait=True` and omitted or `None`), and `poll_interval_secs` (default `2.0`)
+  options to `SandboxClient.create_snapshot()` and
+  `AsyncSandboxClient.create_snapshot()` for get-or-create and wait-until-ready
+  semantics across any backend implementing `create_snapshot` and
+  `get_snapshot`.
+
 - Omitted `env_vars` from Tensorlake `session_state()` so serialized session
   handles do not persist secret values; `resume()` remains backward-compatible
   whether `env_vars` is absent or present in legacy payloads.

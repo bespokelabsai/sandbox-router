@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import math
 import re
 import shlex
 import threading
@@ -12,7 +13,7 @@ import time
 import typing
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import Any, TypeVar, overload
+from typing import Any, Literal, TypeVar, overload
 
 from bespokelabs.sandbox import _jobs, _transfer, pricing, telemetry
 from bespokelabs.sandbox._usage import (
@@ -36,9 +37,11 @@ from bespokelabs.sandbox.exceptions import (
     CommandFailedError,
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    SandboxConflictError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxTimeoutError,
 )
 from bespokelabs.sandbox.presets import (
     PRESETS,
@@ -81,6 +84,12 @@ if typing.TYPE_CHECKING:
     from bespokelabs.sandbox.workspace import Manifest
 
 T = TypeVar("T")
+
+_DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS = 1800.0
+_SNAPSHOT_READY_STATES = frozenset({"active", "ready", "available"})
+_SNAPSHOT_FAILED_STATES = frozenset(
+    {"build_failed", "failed", "error", "errored"}
+)
 
 
 class Sandbox:
@@ -1279,11 +1288,29 @@ class SandboxClient:
         disk_mb: int | None = None,
         entrypoint: list[str] | None = None,
         backend_options: dict[str, Any] | None = None,
+        if_exists: Literal["raise", "return"] = "raise",
+        wait: bool = False,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 2.0,
     ) -> SnapshotInfo:
         """Create a saved snapshot on this backend.
 
-        Supported on ``daytona``; every other backend raises
+        Supported on ``daytona`` (and any backend implementing
+        ``create_snapshot``); every other backend raises
         :class:`FeatureNotSupportedError`.
+
+        When ``if_exists="return"``, a :class:`SandboxConflictError` (such as
+        HTTP 409 for an existing snapshot with the same name) is handled by
+        fetching and returning the existing snapshot via :meth:`get_snapshot`.
+
+        When ``wait=True``, polls :meth:`get_snapshot` every
+        ``poll_interval_secs`` until the snapshot enters a ready state
+        (``"active"``, ``"ready"``, or ``"available"``).  Raises
+        :class:`SandboxCreationError` on a failed state (``"build_failed"``,
+        ``"failed"``, ``"error"``, or ``"errored"``) and
+        :class:`SandboxTimeoutError` if ``timeout_secs`` elapses first
+        (defaults to ``1800.0`` seconds when ``wait=True`` and omitted or
+        ``None``).
         """
         if not isinstance(name, str) or not name.strip():
             raise SandboxConfigurationError(
@@ -1291,20 +1318,60 @@ class SandboxClient:
                 backend=self._backend_name,
                 op="create_snapshot",
             )
+        effective_timeout, poll_interval = _validate_create_snapshot_options(
+            if_exists=if_exists,
+            wait=wait,
+            timeout_secs=timeout_secs,
+            poll_interval_secs=poll_interval_secs,
+        )
         creator = self._get_backend_method(
             "create_snapshot",
             "create_snapshot",
             f"The '{self._backend_name}' backend cannot create snapshots",
         )
-        return creator(
-            name,
-            image=image,
-            cpu=cpu,
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
-            entrypoint=entrypoint,
-            backend_options=backend_options,
-        )
+        getter: Callable[[str], SnapshotInfo] | None = None
+        if if_exists == "return" or wait:
+            getter = self._get_backend_method(
+                "get_snapshot",
+                "create_snapshot",
+                f"The '{self._backend_name}' backend cannot get snapshots",
+            )
+        try:
+            snapshot = creator(
+                name,
+                image=image,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                entrypoint=entrypoint,
+                backend_options=backend_options,
+            )
+        except SandboxConflictError:
+            if if_exists != "return":
+                raise
+            assert getter is not None
+            snapshot = getter(name)
+
+        if not wait:
+            return snapshot
+
+        assert getter is not None
+        assert effective_timeout is not None
+        target_id = snapshot.snapshot_id or name
+        deadline = time.monotonic() + effective_timeout
+        while True:
+            delay = _snapshot_wait_delay(
+                snapshot,
+                backend=self._backend_name,
+                target_id=target_id,
+                deadline=deadline,
+                timeout_secs=effective_timeout,
+                poll_interval_secs=poll_interval,
+            )
+            if delay is None:
+                return snapshot
+            time.sleep(delay)
+            snapshot = getter(target_id)
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Fetch metadata for one saved snapshot by id or name.
@@ -1580,6 +1647,98 @@ class SandboxClient:
 
     def _jobs(self, op: str) -> Any:
         return _jobs.job_runner(self._backend_name, self._backend_client, op)
+
+
+def _validate_create_snapshot_options(
+    *,
+    if_exists: Any,
+    wait: Any,
+    timeout_secs: Any,
+    poll_interval_secs: Any,
+) -> tuple[float | None, float]:
+    """Validate and normalize ``create_snapshot`` orchestration options."""
+    if if_exists not in ("raise", "return"):
+        raise ValueError(
+            f"if_exists must be 'raise' or 'return', got {if_exists!r}"
+        )
+    if not isinstance(wait, bool):
+        raise ValueError(f"wait must be a bool, got {wait!r}")
+    if timeout_secs is not None:
+        if (
+            isinstance(timeout_secs, bool)
+            or not isinstance(timeout_secs, (int, float))
+            or not math.isfinite(timeout_secs)
+            or timeout_secs <= 0
+        ):
+            raise ValueError(
+                f"timeout_secs must be a positive finite number or None, got {timeout_secs!r}"
+            )
+    if (
+        isinstance(poll_interval_secs, bool)
+        or not isinstance(poll_interval_secs, (int, float))
+        or not math.isfinite(poll_interval_secs)
+        or poll_interval_secs <= 0
+    ):
+        raise ValueError(
+            f"poll_interval_secs must be a positive finite number, got {poll_interval_secs!r}"
+        )
+    effective_timeout: float | None = None
+    if wait:
+        effective_timeout = (
+            _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS
+            if timeout_secs is None
+            else float(timeout_secs)
+        )
+    elif timeout_secs is not None:
+        effective_timeout = float(timeout_secs)
+    return effective_timeout, float(poll_interval_secs)
+
+
+def _snapshot_wait_delay(
+    snapshot: SnapshotInfo,
+    *,
+    backend: str,
+    target_id: str,
+    deadline: float,
+    timeout_secs: float,
+    poll_interval_secs: float,
+) -> float | None:
+    """Return sleep delay before the next poll, ``None`` if ready, or raise."""
+    state = (snapshot.state or "").strip().lower()
+    if state in _SNAPSHOT_READY_STATES:
+        return None
+    if state in _SNAPSHOT_FAILED_STATES:
+        error_reason = snapshot.details.get("error_reason")
+        context: dict[str, Any] = {"snapshot_id": target_id, "state": state}
+        if error_reason:
+            context["error_reason"] = str(error_reason)
+            msg = (
+                f"Snapshot '{target_id}' entered failed state '{state}': "
+                f"{error_reason}"
+            )
+        else:
+            msg = f"Snapshot '{target_id}' entered failed state '{state}'"
+        raise SandboxCreationError(
+            msg,
+            backend=backend,
+            op="create_snapshot",
+            context=context,
+        )
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        reported_state = state or "unknown"
+        raise SandboxTimeoutError(
+            f"Timed out after {timeout_secs:g}s waiting for snapshot "
+            f"'{target_id}' to become ready (last state: {reported_state})",
+            backend=backend,
+            op="create_snapshot",
+            context={
+                "snapshot_id": target_id,
+                "state": reported_state,
+                "timeout_secs": timeout_secs,
+            },
+        )
+    return min(poll_interval_secs, remaining)
 
 
 def _validate_backend_config(

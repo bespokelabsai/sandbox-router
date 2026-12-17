@@ -779,7 +779,7 @@ release any client-owned provider transport.
 
 `SandboxClient` and `AsyncSandboxClient` expose snapshot management methods:
 
-- `create_snapshot(name, *, image=..., cpu=..., memory_mb=..., disk_mb=..., entrypoint=..., backend_options=...) -> SnapshotInfo` (Daytona)
+- `create_snapshot(name, *, image=..., cpu=..., memory_mb=..., disk_mb=..., entrypoint=..., backend_options=..., if_exists="raise", wait=False, timeout_secs=None, poll_interval_secs=2.0) -> SnapshotInfo` (Daytona)
 - `get_snapshot(snapshot_id) -> SnapshotInfo` (Daytona)
 - `list_snapshots() -> list[SnapshotInfo]` (Daytona, Tensorlake)
 - `delete_snapshot(snapshot_id) -> None` (Daytona, Tensorlake; idempotent when missing)
@@ -792,17 +792,45 @@ with SandboxClient("daytona") as client:
         cpu=2,
         memory_mb=4096,
         disk_mb=10240,
+        if_exists="return",
+        wait=True,
+        timeout_secs=600,
     )
     fetched = client.get_snapshot(snap.snapshot_id)
     all_snaps = client.list_snapshots()
     client.delete_snapshot(snap.snapshot_id)
 ```
 
+`create_snapshot()` orchestration options (implemented in `SandboxClient` and
+`AsyncSandboxClient` for any backend supporting `create_snapshot` and
+`get_snapshot`):
+
+- `if_exists`: `"raise"` (default) raises `SandboxConflictError` on duplicate
+  creation; `"return"` fetches and returns the existing snapshot via
+  `get_snapshot(name)` instead.
+- `wait`: when `True` (default `False`), polls `get_snapshot(snapshot.snapshot_id or name)`
+  until the snapshot reaches a ready state (`"active"`, `"ready"`, or
+  `"available"`, matched case-insensitively). Raises `SandboxCreationError` if
+  it enters a failed state (`"build_failed"`, `"failed"`, `"error"`, or
+  `"errored"`), including `details["error_reason"]` when present.
+- `timeout_secs`: positive finite wait timeout in seconds, or `None`. Defaults
+  to `1800.0` (30 minutes) when `wait=True` and omitted or `None`. Raises
+  `SandboxTimeoutError` if the deadline elapses before the snapshot is ready.
+- `poll_interval_secs`: positive finite polling interval in seconds (default
+  `2.0`). `AsyncSandboxClient.create_snapshot()` sleeps asynchronously via
+  `asyncio.sleep()`.
+
+Invalid values for `if_exists`, `wait`, `timeout_secs`, or `poll_interval_secs`
+raise `ValueError`. If `if_exists="return"` or `wait=True` is requested on a
+backend without `get_snapshot()`, `FeatureNotSupportedError` is raised before
+creating the snapshot.
+
 On Daytona, `list_snapshots()` paginates through all pages, `state` is
 normalized to lower case, `details` carries `general`, `updated_at`,
 `last_used_at`, and `error_reason`, duplicate snapshot creation raises
-`SandboxConflictError`, missing snapshots raise `SandboxNotFoundError` on
-`get_snapshot()` and succeed idempotently on `delete_snapshot()`.
+`SandboxConflictError` (unless `if_exists="return"`), missing snapshots raise
+`SandboxNotFoundError` on `get_snapshot()` and succeed idempotently on
+`delete_snapshot()`.
 
 ### Modal image lifecycle (`ImageBuildSpec`, `ImagePullSecret`, `ImageInfo`)
 

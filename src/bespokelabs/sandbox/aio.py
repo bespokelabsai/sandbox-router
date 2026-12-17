@@ -26,9 +26,10 @@ import asyncio
 import copy
 import logging
 import threading
+import time
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from bespokelabs.sandbox import _jobs
 from bespokelabs.sandbox._callbacks import CallbackScope
@@ -42,6 +43,7 @@ from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    SandboxConflictError,
 )
 from bespokelabs.sandbox.presets import SandboxPreset
 from bespokelabs.sandbox.protocols import (
@@ -51,7 +53,9 @@ from bespokelabs.sandbox.protocols import (
 from bespokelabs.sandbox.sandbox import (
     Sandbox,
     _instantiate_backend_client,
+    _snapshot_wait_delay,
     _validate_backend_config,
+    _validate_create_snapshot_options,
 )
 from bespokelabs.sandbox.types import (
     AgentRunResult,
@@ -644,6 +648,10 @@ class AsyncSandboxClient:
         disk_mb: int | None = None,
         entrypoint: list[str] | None = None,
         backend_options: dict[str, Any] | None = None,
+        if_exists: Literal["raise", "return"] = "raise",
+        wait: bool = False,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 2.0,
     ) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.create_snapshot`."""
         if not isinstance(name, str) or not name.strip():
@@ -652,21 +660,61 @@ class AsyncSandboxClient:
                 backend=self._backend_name,
                 op="create_snapshot",
             )
+        effective_timeout, poll_interval = _validate_create_snapshot_options(
+            if_exists=if_exists,
+            wait=wait,
+            timeout_secs=timeout_secs,
+            poll_interval_secs=poll_interval_secs,
+        )
         creator = await self._get_backend_method(
             "create_snapshot",
             "create_snapshot",
             f"The '{self._backend_name}' backend cannot create snapshots",
         )
-        return await asyncio.to_thread(
-            creator,
-            name,
-            image=image,
-            cpu=cpu,
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
-            entrypoint=entrypoint,
-            backend_options=backend_options,
-        )
+        getter: Callable[[str], SnapshotInfo] | None = None
+        if if_exists == "return" or wait:
+            getter = await self._get_backend_method(
+                "get_snapshot",
+                "create_snapshot",
+                f"The '{self._backend_name}' backend cannot get snapshots",
+            )
+        try:
+            snapshot = await asyncio.to_thread(
+                creator,
+                name,
+                image=image,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                entrypoint=entrypoint,
+                backend_options=backend_options,
+            )
+        except SandboxConflictError:
+            if if_exists != "return":
+                raise
+            assert getter is not None
+            snapshot = await asyncio.to_thread(getter, name)
+
+        if not wait:
+            return snapshot
+
+        assert getter is not None
+        assert effective_timeout is not None
+        target_id = snapshot.snapshot_id or name
+        deadline = time.monotonic() + effective_timeout
+        while True:
+            delay = _snapshot_wait_delay(
+                snapshot,
+                backend=self._backend_name,
+                target_id=target_id,
+                deadline=deadline,
+                timeout_secs=effective_timeout,
+                poll_interval_secs=poll_interval,
+            )
+            if delay is None:
+                return snapshot
+            await asyncio.sleep(delay)
+            snapshot = await asyncio.to_thread(getter, target_id)
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.get_snapshot`."""

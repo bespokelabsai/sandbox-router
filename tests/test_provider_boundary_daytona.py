@@ -534,6 +534,45 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
                     "bad-disk", image="python:3.12-slim", disk_mb=-1024
                 )
 
+    def test_create_snapshot_if_exists_return_and_wait_daytona_409(
+        self,
+    ) -> None:
+        modules, _ = _install_fake_daytona()
+        with mock.patch.dict(sys.modules, modules):
+            client, api = self._make_client()
+            api.items_by_id["py312-existing"] = _FakeSnapshotItem(
+                name="py312-existing",
+                state=_FakeSnapshotState.BUILDING,
+            )
+
+            original_get = api.get
+            polls = 0
+
+            def advancing_get(snapshot_id: str) -> _FakeSnapshotItem:
+                nonlocal polls
+                polls += 1
+                item = original_get(snapshot_id)
+                if polls >= 2:
+                    item.state = _FakeSnapshotState.ACTIVE
+                return item
+
+            api.get = advancing_get  # type: ignore[method-assign]
+            with mock.patch("bespokelabs.sandbox.sandbox.time.sleep"):
+                result = client.create_snapshot(
+                    "py312-existing",
+                    image="python:3.12-slim",
+                    if_exists="return",
+                    wait=True,
+                    timeout_secs=30.0,
+                    poll_interval_secs=0.5,
+                )
+            self.assertEqual(result.snapshot_id, "py312-existing")
+            self.assertEqual(result.state, "active")
+            self.assertEqual(len(api.create_calls), 1)
+            self.assertEqual(
+                api.get_calls, ["py312-existing", "py312-existing"]
+            )
+
     def test_delete_snapshot_success_idempotent_not_found_and_auth_error(
         self,
     ) -> None:
