@@ -351,12 +351,18 @@ class AsyncSandbox:
         deterministic: bool = False,
     ) -> int:
         """Async version of :meth:`Sandbox.upload_dir`."""
+        if isinstance(exclude, (str, bytes)):
+            raise TypeError(
+                "exclude must be an iterable of glob pattern strings, "
+                f"got {type(exclude).__name__}"
+            )
+        exclude_snapshot = tuple(exclude)
         return await asyncio.to_thread(
             self._sandbox.upload_dir,
             local_dir,
             remote_dir,
             method=method,
-            exclude=exclude,
+            exclude=exclude_snapshot,
             deterministic=deterministic,
         )
 

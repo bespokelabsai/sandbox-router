@@ -21,11 +21,13 @@ on cloud backends.
 
 from __future__ import annotations
 
+import errno
 import fnmatch
 import gzip
 import io
 import os
 import shlex
+import stat
 import tarfile
 import tempfile
 import uuid
@@ -299,6 +301,9 @@ def _upload_tar(
     ordered = (
         sorted(files, key=lambda pair: pair[1]) if deterministic else files
     )
+    open_flags = (
+        os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
+    )
     buf = io.BytesIO()
     uploaded = 0
     with gzip.GzipFile(
@@ -307,7 +312,30 @@ def _upload_tar(
         with tarfile.open(fileobj=gz, mode="w") as tar:
             for abs_path, rel in ordered:
                 try:
-                    with open(abs_path, "rb") as fh:
+                    fd = os.open(abs_path, open_flags)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.ELOOP, errno.ENOENT):
+                        continue
+                    raise
+                try:
+                    st = os.fstat(fd)
+                except OSError as exc:
+                    os.close(fd)
+                    if exc.errno == errno.ENOENT:
+                        continue
+                    raise
+                if not stat.S_ISREG(st.st_mode):
+                    os.close(fd)
+                    continue
+                try:
+                    fh = os.fdopen(fd, "rb")
+                except BaseException:
+                    os.close(fd)
+                    raise
+                try:
+                    with fh:
                         info = tar.gettarinfo(fileobj=fh, arcname=rel)
                         if not info.isreg():
                             continue

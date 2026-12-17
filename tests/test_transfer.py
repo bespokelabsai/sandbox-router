@@ -548,16 +548,36 @@ class UploadDirSafetyTests(unittest.TestCase):
         keep.write_text("stay")
         gone.write_text("bye")
 
-        real_open = open
+        real_os_open = os.open
 
         def flaky_open(path, *args, **kwargs):
             if Path(path) == gone:
                 raise FileNotFoundError(path)
-            return real_open(path, *args, **kwargs)
+            return real_os_open(path, *args, **kwargs)
 
         sb = _ArchiveCaptureSandbox()
-        with mock.patch("builtins.open", side_effect=flaky_open):
+        with mock.patch("os.open", side_effect=flaky_open):
             n = _transfer.upload_dir(sb, src, "dest", method="tar")
+        self.assertEqual(n, 1)
+        with tarfile.open(
+            fileobj=io.BytesIO(sb.archives[0]), mode="r:gz"
+        ) as tar:
+            self.assertEqual([m.name for m in tar.getmembers()], ["keep.txt"])
+
+    def test_upload_tar_skips_symlink_swap_toctou(self) -> None:
+        outside = self.root / "outside_secret.txt"
+        outside.write_text("TOPSECRET")
+        src = self.root / "toctou"
+        src.mkdir()
+        keep = src / "keep.txt"
+        swapped = src / "swapped.txt"
+        keep.write_text("ok")
+        swapped.symlink_to(outside)
+
+        sb = _ArchiveCaptureSandbox()
+        n = _transfer._upload_tar(
+            sb, "dest", [(keep, "keep.txt"), (swapped, "swapped.txt")]
+        )
         self.assertEqual(n, 1)
         with tarfile.open(
             fileobj=io.BytesIO(sb.archives[0]), mode="r:gz"
@@ -571,7 +591,7 @@ class UploadDirSafetyTests(unittest.TestCase):
         gone.write_text("bye")
 
         sb = _ArchiveCaptureSandbox()
-        with mock.patch("builtins.open", side_effect=FileNotFoundError(gone)):
+        with mock.patch("os.open", side_effect=FileNotFoundError(gone)):
             n = _transfer.upload_dir(sb, src, "dest", method="tar")
         self.assertEqual(n, 0)
         self.assertEqual(sb.archives, [])
@@ -654,10 +674,15 @@ class DownloadDirSafetyTests(unittest.TestCase):
         )
 
         with tarfile.open(archive, "r:gz") as tar:
-            _transfer._safe_extract(tar, self.dest, allow_links=True)
-        self.assertTrue((self.dest / "sym.txt").is_symlink())
-        self.assertEqual((self.dest / "sym.txt").read_bytes(), b"hi")
-        self.assertEqual((self.dest / "lnk.txt").read_bytes(), b"hi")
+            if hasattr(tarfile, "data_filter"):
+                _transfer._safe_extract(tar, self.dest, allow_links=True)
+            else:
+                with self.assertRaises(WorkspaceError):
+                    _transfer._safe_extract(tar, self.dest, allow_links=True)
+        if hasattr(tarfile, "data_filter"):
+            self.assertTrue((self.dest / "sym.txt").is_symlink())
+            self.assertEqual((self.dest / "sym.txt").read_bytes(), b"hi")
+            self.assertEqual((self.dest / "lnk.txt").read_bytes(), b"hi")
 
         # Escaping symlink is still rejected even when allow_links=True.
         esc_dest = self.root / "out_esc"
@@ -683,11 +708,20 @@ class DownloadDirSafetyTests(unittest.TestCase):
             )
             with self.assertRaises(WorkspaceError):
                 sb.download_dir("src", self.root / "dl_blocked", method="tar")
-            n = sb.download_dir(
-                "src", self.root / "dl_ok", method="tar", allow_links=True
-            )
-        self.assertEqual(n, 1)
-        self.assertTrue((self.root / "dl_ok" / "b.txt").is_symlink())
+            if hasattr(tarfile, "data_filter"):
+                n = sb.download_dir(
+                    "src", self.root / "dl_ok", method="tar", allow_links=True
+                )
+                self.assertEqual(n, 1)
+                self.assertTrue((self.root / "dl_ok" / "b.txt").is_symlink())
+            else:
+                with self.assertRaises(WorkspaceError):
+                    sb.download_dir(
+                        "src",
+                        self.root / "dl_ok",
+                        method="tar",
+                        allow_links=True,
+                    )
 
     def test_max_entries_enforced(self) -> None:
         archive = self._build_archive(
@@ -792,21 +826,52 @@ class AsyncTransferSafetyForwardingTests(unittest.IsolatedAsyncioTestCase):
             (src / ".env").write_text("SECRET=1")
             out = root / "out"
             async with await AsyncSandbox.create("local") as sb:
-                n_up = await sb.upload_dir(
+                with (
+                    mock.patch.object(
+                        sb._sandbox, "upload_dir", wraps=sb._sandbox.upload_dir
+                    ) as mock_up,
+                    mock.patch.object(
+                        sb._sandbox,
+                        "download_dir",
+                        wraps=sb._sandbox.download_dir,
+                    ) as mock_down,
+                ):
+                    n_up = await sb.upload_dir(
+                        src,
+                        "rt",
+                        method="tar",
+                        exclude=[".env"],
+                        deterministic=True,
+                    )
+                    n_down = await sb.download_dir(
+                        "rt",
+                        out,
+                        method="tar",
+                        allow_links=True,
+                        max_entries=10,
+                        max_bytes=1024,
+                    )
+                mock_up.assert_called_once_with(
                     src,
                     "rt",
                     method="tar",
                     exclude=(".env",),
                     deterministic=True,
                 )
-                n_down = await sb.download_dir(
+                mock_down.assert_called_once_with(
                     "rt",
                     out,
                     method="tar",
-                    allow_links=False,
+                    allow_links=True,
                     max_entries=10,
                     max_bytes=1024,
                 )
+                with self.assertRaises(TypeError):
+                    await sb.upload_dir(src, "rt2", exclude="*.pyc")
+                with self.assertRaises(WorkspaceError):
+                    await sb.download_dir(
+                        "rt", root / "out_tiny", method="tar", max_bytes=1
+                    )
             self.assertEqual(n_up, 1)
             self.assertEqual(n_down, 1)
             self.assertFalse((out / ".env").exists())
