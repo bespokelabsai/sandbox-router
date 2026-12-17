@@ -18,7 +18,11 @@ from bespokelabs.sandbox.control_plane.errors import (
     NotFoundError,
 )
 from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import _SCHEMA, SQLiteStore
+from bespokelabs.sandbox.control_plane.store import (
+    _MIGRATIONS,
+    _SCHEMA,
+    SQLiteStore,
+)
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     SandboxExecutionError,
@@ -633,6 +637,44 @@ class SQLiteMigrationTest(unittest.TestCase):
             self.assertEqual(denial_table, ("policy_denials",))
             self.assertEqual(health_table, ("provider_health",))
             self.assertEqual(orphan_table, ("orphan_cleanups",))
+
+            # Verify a pre-v17 organization_policies row is migrated with
+            # create_approval_mode='ignored' while preserving existing columns.
+            v16_path = Path(directory) / "v16.db"
+            with sqlite3.connect(v16_path) as connection:
+                connection.executescript(_SCHEMA)
+                connection.execute(
+                    "CREATE TABLE schema_migrations ("
+                    "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+                )
+                for version, statements in _MIGRATIONS:
+                    if version >= 17:
+                        continue
+                    for statement in statements:
+                        connection.execute(statement)
+                    connection.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (?, '2026-01-01T00:00:00+00:00')",
+                        (version,),
+                    )
+                connection.execute(
+                    "INSERT INTO organizations VALUES (?, ?, ?)",
+                    ("org_old", "Legacy", "2026-01-01T00:00:00+00:00"),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO organization_policies(
+                        organization_id, max_concurrent_sandboxes, version,
+                        updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    ("org_old", 7, 2, "2026-01-01T00:00:00+00:00"),
+                )
+            migrated_v16 = SQLiteStore(v16_path, key_pepper="migration-pepper")
+            migrated_policy = migrated_v16.get_policy("org_old")
+            self.assertEqual(migrated_policy.create_approval_mode, "ignored")
+            self.assertEqual(migrated_policy.max_concurrent_sandboxes, 7)
+            self.assertEqual(migrated_policy.version, 2)
             self.assertEqual(
                 phase5_tables,
                 [

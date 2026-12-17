@@ -530,9 +530,16 @@ def enforce_approval_limits(
 
     if limits.allowed_machine_types is not None:
         if (
-            machine_type is not None
-            and machine_type not in limits.allowed_machine_types
+            machine_type is None
+            or not isinstance(machine_type, str)
+            or not machine_type.strip()
         ):
+            raise ApprovalLimitError(
+                "approval_machine_type_not_allowed",
+                "Request must specify an allowed machine type.",
+                limit="allowed_machine_types",
+            )
+        if machine_type not in limits.allowed_machine_types:
             raise ApprovalLimitError(
                 "approval_machine_type_not_allowed",
                 f"Machine type {machine_type!r} is not allowed by create approval.",

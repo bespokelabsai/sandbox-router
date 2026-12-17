@@ -467,6 +467,34 @@ class ControlPlane:
             expires_at=expires_at,
         )
 
+    @staticmethod
+    def _coerce_placement_gpu_count(raw: Any) -> int | None:
+        """Convert placement.gpu_count to a non-negative int or reject invalid values."""
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            raise ValueError(
+                "placement.gpu_count must be a non-negative integer"
+            )
+        if isinstance(raw, int):
+            count = raw
+        elif isinstance(raw, str):
+            try:
+                count = int(raw.strip())
+            except ValueError as exc:
+                raise ValueError(
+                    "placement.gpu_count must be a non-negative integer"
+                ) from exc
+        else:
+            raise ValueError(
+                "placement.gpu_count must be a non-negative integer"
+            )
+        if count < 0:
+            raise ValueError(
+                "placement.gpu_count must be a non-negative integer"
+            )
+        return count
+
     def resolve_placement(
         self,
         principal: Principal,
@@ -494,7 +522,7 @@ class ControlPlane:
             network_cidrs = tuple(opts.get("network_cidrs") or ())
         gpu = config.get("gpu")
         gpu_class: str | None = opts.get("gpu_class")
-        gpu_count = int(opts.get("gpu_count", 0))
+        gpu_count = self._coerce_placement_gpu_count(opts.get("gpu_count")) or 0
         if gpu_class is None and isinstance(gpu, str) and gpu.strip():
             parts = gpu.strip().split(":", 1)
             gpu_class = parts[0].strip()
@@ -599,7 +627,9 @@ class ControlPlane:
             raise ValueError(f"unsupported sandbox configuration: {names}")
 
         config = dict(config)
-        pre_decision: PlacementDecision | None = None
+        coerced_gpu_count: int | None = None
+        coerced_gpu_type: str | None = None
+        coerced_machine_type: str | None = None
         if approval is not None:
             effective_key = approval.idempotency_key
             if idempotency_key is not None and idempotency_key not in {
@@ -612,73 +642,23 @@ class ControlPlane:
             idempotency_key = effective_key
             opts = placement if isinstance(placement, dict) else {}
             raw_machine_type = opts.get("machine_type")
-            raw_gpu_type = opts.get("gpu_class")
-            raw_gpu_count = opts.get("gpu_count")
-            checked_backend: str | None = (
-                None if auto_route else normalized_backend
-            )
-            if auto_route and approval.limits.allowed_backends is not None:
-                extra_backends = approval.limits.allowed_backends
-                if not extra_backends or not (
-                    self._allowed_backends & extra_backends
-                ):
-                    raise ApprovalLimitError(
-                        "approval_backend_not_allowed",
-                        "No enabled backend is allowed by create approval.",
-                        limit="allowed_backends",
-                    )
-                pre_decision = self.resolve_placement(
-                    principal,
-                    config=config,
-                    placement=placement,
-                    extra_allowed_backends=extra_backends,
-                )
-                checked_backend = pre_decision.selected_backend
-            effective_timeout = enforce_approval_limits(
-                approval,
-                resource_kind="sandbox",
-                organization_id=principal.organization_id,
-                raw_body=raw_body,
-                backend=checked_backend,
-                cpu=config.get("cpu"),
-                memory_mb=config.get("memory_mb"),
-                gpu=config.get("gpu"),
-                gpu_count=(
-                    int(raw_gpu_count)
-                    if isinstance(raw_gpu_count, int)
-                    and not isinstance(raw_gpu_count, bool)
-                    else None
-                ),
-                gpu_type=(
-                    raw_gpu_type if isinstance(raw_gpu_type, str) else None
-                ),
-                machine_type=(
-                    raw_machine_type
-                    if isinstance(raw_machine_type, str)
-                    else None
-                ),
-                image=config.get("image"),
-                timeout_secs=config.get("timeout_secs"),
-            )
-            if (
-                pre_decision is not None
-                and approval.limits.allowed_backends is not None
+            if raw_machine_type is not None and not isinstance(
+                raw_machine_type, str
             ):
-                for candidate in pre_decision.fallback_backends:
-                    if (
-                        candidate.lower().strip()
-                        not in approval.limits.allowed_backends
-                    ):
-                        raise ApprovalLimitError(
-                            "approval_backend_not_allowed",
-                            f"Backend {candidate!r} is not allowed by create approval.",
-                            limit="allowed_backends",
-                        )
+                raise ValueError("placement.machine_type must be a string")
+            coerced_machine_type = raw_machine_type
+            raw_gpu_type = opts.get("gpu_class")
+            if raw_gpu_type is not None and not isinstance(raw_gpu_type, str):
+                raise ValueError("placement.gpu_class must be a string")
+            coerced_gpu_type = raw_gpu_type
+            coerced_gpu_count = self._coerce_placement_gpu_count(
+                opts.get("gpu_count")
+            )
             if (
-                effective_timeout is not None
+                approval.limits.max_lifetime_secs is not None
                 and config.get("timeout_secs") is None
             ):
-                config["timeout_secs"] = effective_timeout
+                config["timeout_secs"] = approval.limits.max_lifetime_secs
             labels = merge_approval_labels(labels, approval.labels)
             owner_ref = approval.owner_ref
             approval_id = approval.approval_id
@@ -738,17 +718,45 @@ class ControlPlane:
                 principal.organization_id, idempotency_key, request_payload
             )
             if existing is not None:
+                if approval is not None:
+                    enforce_approval_limits(
+                        approval,
+                        resource_kind="sandbox",
+                        organization_id=principal.organization_id,
+                        raw_body=raw_body,
+                        backend=existing.backend,
+                        cpu=config.get("cpu"),
+                        memory_mb=config.get("memory_mb"),
+                        gpu=config.get("gpu"),
+                        gpu_count=coerced_gpu_count,
+                        gpu_type=coerced_gpu_type,
+                        machine_type=coerced_machine_type,
+                        image=config.get("image"),
+                        timeout_secs=config.get("timeout_secs"),
+                    )
                 return existing
 
         if auto_route:
-            if pre_decision is not None:
-                decision = pre_decision
-            else:
-                decision = self.resolve_placement(
-                    principal,
-                    config=config,
-                    placement=placement,
+            extra_backends = (
+                approval.limits.allowed_backends
+                if approval is not None
+                else None
+            )
+            if extra_backends is not None and (
+                not extra_backends
+                or not (self._allowed_backends & extra_backends)
+            ):
+                raise ApprovalLimitError(
+                    "approval_backend_not_allowed",
+                    "No enabled backend is allowed by create approval.",
+                    limit="allowed_backends",
                 )
+            decision = self.resolve_placement(
+                principal,
+                config=config,
+                placement=placement,
+                extra_allowed_backends=extra_backends,
+            )
         else:
             decision = PlacementDecision(
                 selected_backend=normalized_backend,
@@ -756,6 +764,34 @@ class ControlPlane:
                 rejected={},
                 strategy="preference",
             )
+
+        if approval is not None:
+            enforce_approval_limits(
+                approval,
+                resource_kind="sandbox",
+                organization_id=principal.organization_id,
+                raw_body=raw_body,
+                backend=decision.selected_backend,
+                cpu=config.get("cpu"),
+                memory_mb=config.get("memory_mb"),
+                gpu=config.get("gpu"),
+                gpu_count=coerced_gpu_count,
+                gpu_type=coerced_gpu_type,
+                machine_type=coerced_machine_type,
+                image=config.get("image"),
+                timeout_secs=config.get("timeout_secs"),
+            )
+            if approval.limits.allowed_backends is not None:
+                for candidate in decision.fallback_backends:
+                    if (
+                        candidate.lower().strip()
+                        not in approval.limits.allowed_backends
+                    ):
+                        raise ApprovalLimitError(
+                            "approval_backend_not_allowed",
+                            f"Backend {candidate!r} is not allowed by create approval.",
+                            limit="allowed_backends",
+                        )
 
         timestamp = self._now().isoformat()
         self._accrue_active(principal, timestamp=timestamp)

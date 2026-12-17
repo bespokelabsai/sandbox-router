@@ -771,7 +771,10 @@ def test_hosted_jobs_approvals_limits_replay_and_bypass(h: _Harness) -> None:
             "binding_id": "batch-default",
             "spec": {
                 "command": ["echo", "hi"],
-                "backend_options": {"task_count": 5},
+                "backend_options": {
+                    "task_count": 5,
+                    "machine_type": "e2-standard-4",
+                },
             },
         },
     )
@@ -783,7 +786,11 @@ def test_hosted_jobs_approvals_limits_replay_and_bypass(h: _Harness) -> None:
         headers={"Authorization": f"Bearer {job_tok}"},
         json={
             "binding_id": "batch-default",
-            "spec": {"command": ["echo", "hi"], "timeout_secs": 600},
+            "spec": {
+                "command": ["echo", "hi"],
+                "timeout_secs": 600,
+                "backend_options": {"machine_type": "e2-standard-4"},
+            },
         },
     )
     assert r_ttl.status_code == 403
@@ -841,7 +848,10 @@ def test_hosted_jobs_approvals_limits_replay_and_bypass(h: _Harness) -> None:
         headers={"Authorization": f"Bearer {job_tok}"},
         json={
             "binding_id": "batch-default",
-            "spec": {"command": ["echo", "different"]},
+            "spec": {
+                "command": ["echo", "different"],
+                "backend_options": {"machine_type": "e2-standard-4"},
+            },
         },
     )
     assert r_diff.status_code == 409
@@ -1191,3 +1201,123 @@ def test_job_explicit_empty_idempotency_key_rejected_with_approval(
         },
     )
     assert resp.status_code == 409
+
+
+def test_omitted_machine_type_fails_closed_when_allowlist_set(
+    h: _Harness,
+) -> None:
+    approval = CreateApproval(
+        approval_id="apr-mt",
+        organization_id=h.org,
+        resource_kind="sandbox",
+        owner_ref=None,
+        limits=CreateApprovalLimits(
+            allowed_machine_types=frozenset({"e2-standard-4"})
+        ),
+    )
+    for missing in (None, "", "   "):
+        with pytest.raises(ApprovalLimitError) as exc_info:
+            enforce_approval_limits(
+                approval, resource_kind="sandbox", machine_type=missing
+            )
+        assert exc_info.value.code == "approval_machine_type_not_allowed"
+
+    # Explicit allowed machine type succeeds.
+    enforce_approval_limits(
+        approval, resource_kind="sandbox", machine_type="e2-standard-4"
+    )
+
+    # HTTP job request omitting machine_type is rejected when allowlist is set.
+    h.set_mode("required")
+    tok = h.sign_approval(
+        jti="apr-mt-job",
+        resource_kind="job",
+        limits={"allowed_machine_types": ["e2-standard-4"]},
+    )
+    r_missing = h.client.post(
+        "/v1/jobs",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={
+            "binding_id": "batch-default",
+            "spec": {"command": ["echo", "1"]},
+        },
+    )
+    assert r_missing.status_code == 403
+    assert (
+        r_missing.json()["detail"]["code"]
+        == "approval_machine_type_not_allowed"
+    )
+
+
+def test_placement_gpu_count_string_coercion_and_invalid_rejected(
+    h: _Harness,
+) -> None:
+    h.set_mode("accepted")
+    tok = h.sign_approval(
+        jti="apr-gpu-str",
+        limits={"max_gpu_count": 1, "allowed_gpu_types": ["A100"]},
+    )
+    # String "2" is coerced to 2 and rejected against max_gpu_count=1.
+    r_over = h.client.post(
+        "/v1/sandboxes",
+        headers={**h.auth(), "X-Create-Approval": tok},
+        json={
+            "backend": "local",
+            "placement": {"gpu_class": "A100", "gpu_count": "2"},
+        },
+    )
+    assert r_over.status_code == 403
+    assert r_over.json()["detail"]["code"] == "approval_gpu_exceeded"
+
+    # String "2" is also rejected when max_gpu_count=0.
+    tok_zero = h.sign_approval(jti="apr-gpu-zero", limits={"max_gpu_count": 0})
+    r_zero = h.client.post(
+        "/v1/sandboxes",
+        headers={**h.auth(), "X-Create-Approval": tok_zero},
+        json={
+            "backend": "local",
+            "placement": {"gpu_class": "A100", "gpu_count": "2"},
+        },
+    )
+    assert r_zero.status_code == 403
+    assert r_zero.json()["detail"]["code"] == "approval_gpu_exceeded"
+
+    # Invalid gpu_count string is rejected with 422/400 (not silently ignored).
+    r_bad = h.client.post(
+        "/v1/sandboxes",
+        headers={**h.auth(), "X-Create-Approval": tok_zero},
+        json={
+            "backend": "local",
+            "placement": {"gpu_class": "A100", "gpu_count": "not-a-number"},
+        },
+    )
+    assert r_bad.status_code in {400, 422}
+
+
+def test_approved_auto_route_replay_skips_placement_resolution(
+    h: _Harness,
+) -> None:
+    h.set_mode("required")
+    tok = h.sign_approval(
+        jti="apr-auto-replay", limits={"allowed_backends": ["local"]}
+    )
+    first = h.client.post(
+        "/v1/sandboxes",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={"backend": "auto"},
+    )
+    assert first.status_code == 201, first.text
+    first_id = first.json()["id"]
+
+    # Simulate provider health / placement becoming unavailable after creation.
+    def fail_placement(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("resolve_placement should not be called on replay")
+
+    h.cp.resolve_placement = fail_placement  # type: ignore[method-assign]
+    replayed = h.client.post(
+        "/v1/sandboxes",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={"backend": "auto"},
+    )
+    assert replayed.status_code == 201, replayed.text
+    assert replayed.json()["id"] == first_id
