@@ -35,6 +35,38 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     `POST /v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply`
     (supporting `.tar.gz` archives with traversal/link checks, SHA-256
     verification, size limits, and mid-transfer termination handling).
+- Added control-plane parity and remote-driver capabilities:
+  - **Sandbox copy:** `POST /v1/sandboxes/{sandbox_id}/copy` (snapshot +
+    restore, gated by `BackendCapabilities.sandbox_copy`, enforced against
+    organization concurrency/spend limits and `create_approval_mode`, denied for
+    per-resource tokens).
+  - **Optional Prometheus `/metrics` endpoint:** Enabled via
+    `enable_metrics_endpoint=True` or `SANDBOX_METRICS_ENABLED=1` (off by
+    default), guarded by `metrics:read` (denied for per-resource tokens),
+    exporting tenant-free HTTP request counts/latencies per route template,
+    sandbox and job counts by backend and state, watchdog/sweeper runs and
+    errors, and normalized placement failures.
+  - **API-key rotation:** `POST /v1/api-keys/{key_id}/rotate` atomically
+    issues a replacement key with the same organization and scopes and sets
+    `expires_at = now + overlap_secs` (default `3600`, max `2592000`) on the
+    previous key for zero-downtime rollover, audited as `api_key.rotate`.
+  - **Bulk terminate by label:** `POST /v1/sandboxes/bulk-terminate`
+    (org-scoped, rejects empty selector, denied for per-resource tokens,
+    returns `{"terminated": [...], "failed": [...]}`).
+  - **Build context by reference:** `POST /v1/images/build` and optional
+    `build_context_url` / `dockerfile_path` / `context_sha256` on
+    `POST /v1/sandboxes` and `SandboxConfig`, cached by `context_sha256` per
+    organization/backend, returning sanitized build logs and `build_failed`
+    errors, gated by `BackendCapabilities.build_from_context`.
+  - **Capability flags and placement enforcement:** Added `sandbox_copy`,
+    `build_from_context`, `nested_containers`, `network_egress_rules`,
+    `persistent_volumes`, and `exec_stream_reconnect` to `BackendCapabilities`
+    and `nested_containers`, `allowed_hosts`, and `volumes` to `SandboxConfig`;
+    placement rejects backends lacking requested capabilities.
+  - **Execution reconnect and cancel:** `POST /v1/sandboxes/{sandbox_id}/execute`
+    now returns `execution_id`; added
+    `GET /v1/sandboxes/{sandbox_id}/executions/{exec_id}` (offset/cursor output
+    slicing) and `POST /v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel`.
 - Added caller-provided signed token source and automatic refresh support to
   `RemoteSandboxClient` and `RemoteJobClient` (`JobClient`), keeping the core
   SDK strictly issuer-neutral and Pydantic-only (no `jwt` import):

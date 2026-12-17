@@ -184,6 +184,10 @@ def main() -> None:
             "BESPOKE_ENABLE_LOCAL_DASHBOARD_LOGIN", "0"
         )
         == "1",
+        enable_metrics_endpoint=os.environ.get("SANDBOX_METRICS_ENABLED", "")
+        .strip()
+        .lower()
+        in {"1", "true", "yes"},
         session_ttl_seconds=int(
             os.environ.get("BESPOKE_DASHBOARD_SESSION_TTL_SECS", "28800")
         ),

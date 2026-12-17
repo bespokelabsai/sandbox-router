@@ -153,6 +153,7 @@ def test_replay_after_restart_and_termination_never_calls_provider_or_billing(
     first = execute(hosted, payload)
     assert first["request_id"] == "once"
     assert set(first) == {
+        "execution_id",
         "request_id",
         "stdout",
         "stderr",

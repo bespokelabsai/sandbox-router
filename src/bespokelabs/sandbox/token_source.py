@@ -418,6 +418,15 @@ def resolve_sandbox_route_auth(
         and parts[5] == "apply"
     ):
         return ("sandbox", sandbox_id, ("write_files",))
+    if len(parts) == 4 and parts[2] == "executions" and verb == "GET":
+        return ("sandbox", sandbox_id, ("exec",))
+    if (
+        len(parts) == 5
+        and parts[2] == "executions"
+        and parts[4] == "cancel"
+        and verb == "POST"
+    ):
+        return ("sandbox", sandbox_id, ("exec",))
     return None
 
 

@@ -57,6 +57,12 @@ class BackendCapabilities:
     disk: bool | None = None
     max_labels: int | None = None
     label_value_pattern: str | None = None
+    sandbox_copy: bool | None = None
+    build_from_context: bool = False
+    nested_containers: bool | None = None
+    network_egress_rules: bool | None = None
+    persistent_volumes: bool = False
+    exec_stream_reconnect: bool = False
     signed_url_transfer: bool = False
 
     def __post_init__(self) -> None:
@@ -64,6 +70,16 @@ class BackendCapabilities:
             val = getattr(self, attr)
             if not isinstance(val, frozenset):
                 object.__setattr__(self, attr, frozenset(val))
+        if self.sandbox_copy is None:
+            object.__setattr__(self, "sandbox_copy", bool(self.snapshot_kinds))
+        if self.nested_containers is None:
+            object.__setattr__(self, "nested_containers", bool(self.docker))
+        if self.network_egress_rules is None:
+            object.__setattr__(
+                self,
+                "network_egress_rules",
+                "allowlist" in self.network_modes,
+            )
 
 
 @dataclass(frozen=True)
@@ -228,6 +244,12 @@ class SandboxConfig:
     memory_limit_mb: int | None = None
     gpu_exact: bool = True
     name: str | None = None
+    build_context_url: str | None = None
+    dockerfile_path: str | None = None
+    context_sha256: str | None = None
+    nested_containers: bool = False
+    allowed_hosts: list[str] | None = None
+    volumes: list[dict[str, Any]] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.idle_timeout_secs is not None:

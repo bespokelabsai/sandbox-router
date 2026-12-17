@@ -139,6 +139,21 @@ isolation on RunPod or `docker=True` on backends without
   `SandboxConfigurationError` if `timeout_secs > 86400` or if `disk_mb` is
   explicitly provided. Daytona, Tensorlake, RunPod, Kubernetes, and Maritime
   set `disk=True`.
+- **Additional `BackendCapabilities` and `SandboxConfig` fields:**
+  - `BackendCapabilities.sandbox_copy` (derived from `bool(snapshot_kinds)` when
+    omitted; explicitly `True` on Modal, boxd, and Maritime, and `True` via
+    `snapshot_kinds` on Tensorlake) gates `POST /v1/sandboxes/{sandbox_id}/copy`.
+  - `BackendCapabilities.build_from_context` (default `False`) gates
+    `POST /v1/images/build` and `build_context_url` on `POST /v1/sandboxes`.
+  - `BackendCapabilities.nested_containers` (derived from `bool(docker)` when
+    omitted) and `BackendCapabilities.network_egress_rules` (derived from
+    `"allowlist" in network_modes` when omitted) are enforced by control-plane
+    placement and explicit-backend checks.
+  - `BackendCapabilities.persistent_volumes` (default `False`) and
+    `BackendCapabilities.exec_stream_reconnect` (default `False`) declare
+    persistent volume and native streaming exec reconnect support.
+  - `SandboxConfig` adds optional `build_context_url`, `dockerfile_path`,
+    `context_sha256`, `nested_containers`, `allowed_hosts`, and `volumes`.
 - **Daytona `timeout_secs` and lifecycle defaults:** Passing `timeout_secs`
   explicitly on Daytona sets `ttl_minutes` (rounded up, minimum 1) and
   `auto_stop_interval=0` so long-running lifetimes (such as `86400` / 24 hours)

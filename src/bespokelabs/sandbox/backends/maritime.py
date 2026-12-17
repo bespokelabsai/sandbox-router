@@ -260,6 +260,7 @@ class MaritimeClient:
         network_option_keys=frozenset({"network"}),
         expose_port=True,
         disk=True,
+        sandbox_copy=True,
     )
 
     def __init__(self) -> None:

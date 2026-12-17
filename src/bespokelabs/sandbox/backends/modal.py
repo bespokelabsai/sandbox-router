@@ -437,6 +437,7 @@ class ModalClient:
         disk=False,
         max_labels=MODAL_MAX_LABELS,
         label_value_pattern=MODAL_LABEL_VALUE_PATTERN,
+        sandbox_copy=True,
     )
 
     _token_id: str | None = None
