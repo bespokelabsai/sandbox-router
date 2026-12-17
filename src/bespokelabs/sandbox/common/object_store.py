@@ -461,6 +461,15 @@ class InMemoryObjectStore:
                 content_type=stored.content_type,
             )
 
+    def compute_sha256(self, key: str) -> str | None:
+        """Compute and return the SHA-256 hex digest of stored bytes."""
+        validate_object_key(key)
+        with self._lock:
+            stored = self._objects.get(key)
+            if stored is None:
+                return None
+            return hashlib.sha256(stored.data).hexdigest()
+
     def delete(self, key: str) -> bool:
         validate_object_key(key)
         with self._lock:
@@ -612,19 +621,30 @@ class GCSObjectStore:
         blob = self._get_bucket().get_blob(self._full_key(key))
         if blob is None:
             return None
-        metadata = getattr(blob, "metadata", None) or {}
-        sha256 = metadata.get("sha256")
-        if isinstance(sha256, str):
-            sha256 = sha256.lower()
-        else:
-            sha256 = None
+        # Do not trust custom user metadata (e.g. x-goog-meta-sha256) as proof
+        # of the stored object's digest; callers verify via compute_sha256().
         return ObjectStat(
             key=key,
             size_bytes=int(getattr(blob, "size", 0) or 0),
-            sha256=sha256,
+            sha256=None,
             etag=getattr(blob, "etag", None),
             content_type=getattr(blob, "content_type", None),
         )
+
+    def compute_sha256(self, key: str) -> str | None:
+        """Stream stored blob bytes and return their SHA-256 hex digest."""
+        validate_object_key(key)
+        blob = self._get_bucket().get_blob(self._full_key(key))
+        if blob is None:
+            return None
+        digest = hashlib.sha256()
+        with blob.open("rb") as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
 
     def delete(self, key: str) -> bool:
         validate_object_key(key)
@@ -648,16 +668,27 @@ class GCSObjectStore:
                 rel_key = name[len(self._prefix) :]
             else:
                 rel_key = name
-            metadata = getattr(blob, "metadata", None) or {}
-            sha256 = metadata.get("sha256")
             items.append(
                 ObjectStat(
                     key=rel_key,
                     size_bytes=int(getattr(blob, "size", 0) or 0),
-                    sha256=sha256.lower() if isinstance(sha256, str) else None,
+                    sha256=None,
                     etag=getattr(blob, "etag", None),
                     content_type=getattr(blob, "content_type", None),
                 )
             )
         items.sort(key=lambda item: item.key)
         return items
+
+
+def read_object_sha256(
+    store: ObjectStore, key: str, stat: ObjectStat | None = None
+) -> str | None:
+    """Return the verified SHA-256 hex digest for *key*, or ``None``."""
+    if stat is not None and stat.sha256 is not None:
+        return stat.sha256.lower()
+    computer = getattr(store, "compute_sha256", None)
+    if callable(computer):
+        digest = computer(key)
+        return digest.lower() if isinstance(digest, str) else None
+    return None

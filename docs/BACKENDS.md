@@ -806,7 +806,7 @@ Novita's reattachment limitations are covered in the
 | `name=` (portable sandbox name) | Ignored | Ignored | Ignored | Ignored | `name` (normalized) | Ignored | `name` (normalized) | Ignored | Ignored | Ignored | Ignored | Ignored | Ignored |
 | `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata | Labels |
 | Detached jobs (`submit_job` / `wait_job` / `list_jobs`) | No | No | No | No | Yes (sandbox) | No | Yes (sandbox) | No | No | No | No | No | Yes (`batch/v1`, no `list_jobs`) |
-| `signed_url_transfer` (when `ObjectStore` is configured and egress is allowed) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| `signed_url_transfer` (requires `ObjectStore`, allowed egress, and `python3` in image) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No |
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes | No |
 | Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM | Container (or your `runtime_class`) |

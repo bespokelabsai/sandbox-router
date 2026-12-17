@@ -45,6 +45,7 @@ from bespokelabs.sandbox.common.filesets import (
 from bespokelabs.sandbox.common.object_store import (
     ObjectStore,
     org_key,
+    read_object_sha256,
     validate_sha256_hex,
 )
 from bespokelabs.sandbox.common.usage import (
@@ -461,6 +462,7 @@ class ControlPlane:
         now: Callable[[], datetime] | None = None,
         object_store: ObjectStore | None = None,
         file_set_service: FileSetService | None = None,
+        transfer_store: Any | None = None,
         max_transfer_bytes: int = DEFAULT_MAX_FILE_BYTES,
     ) -> None:
         self.store = store
@@ -607,8 +609,7 @@ class ControlPlane:
                 clock=lambda: self._now().timestamp(),
             )
         self.file_set_service = file_set_service
-        self._transfers_lock = threading.RLock()
-        self._memory_transfers: dict[str, ImportTransferRecord] = {}
+        self._transfer_store = transfer_store
         self._lock = threading.RLock()
         if (
             resource_sampling_interval_secs != 0
@@ -2425,29 +2426,27 @@ class ControlPlane:
             args=(path, content),
         )
 
-    def _save_import_transfer(self, record: ImportTransferRecord) -> None:
+    def _require_transfer_store(self) -> Any:
         if self.file_set_service is not None:
-            self.file_set_service.repository.create_transfer(record)
-            return
-        with self._transfers_lock:
-            self._memory_transfers[record.id] = record
+            return self.file_set_service.repository
+        if self._transfer_store is not None:
+            return self._transfer_store
+        raise FeatureNotSupportedError(
+            "Durable import transfer storage is not configured for this "
+            "database backend; supply file_set_service or transfer_store.",
+            op="import_file",
+            context={"http_status": 501},
+        )
+
+    def _save_import_transfer(self, record: ImportTransferRecord) -> None:
+        self._require_transfer_store().create_transfer(record)
 
     def _load_import_transfer(
         self, organization_id: str, sandbox_id: str, transfer_id: str
     ) -> ImportTransferRecord:
-        if self.file_set_service is not None:
-            return self.file_set_service.repository.get_transfer(
-                organization_id, sandbox_id, transfer_id
-            )
-        with self._transfers_lock:
-            rec = self._memory_transfers.get(transfer_id)
-            if (
-                rec is None
-                or rec.organization_id != organization_id
-                or rec.sandbox_id != sandbox_id
-            ):
-                raise NotFoundError("Import transfer not found.")
-            return rec
+        return self._require_transfer_store().get_transfer(
+            organization_id, sandbox_id, transfer_id
+        )
 
     def _set_import_transfer_state(
         self,
@@ -2456,19 +2455,9 @@ class ControlPlane:
         transfer_id: str,
         state: str,
     ) -> None:
-        if self.file_set_service is not None:
-            self.file_set_service.repository.update_transfer_state(
-                organization_id, sandbox_id, transfer_id, state
-            )
-            return
-        with self._transfers_lock:
-            rec = self._memory_transfers.get(transfer_id)
-            if (
-                rec is not None
-                and rec.organization_id == organization_id
-                and rec.sandbox_id == sandbox_id
-            ):
-                self._memory_transfers[transfer_id] = replace(rec, state=state)
+        self._require_transfer_store().update_transfer_state(
+            organization_id, sandbox_id, transfer_id, state
+        )
 
     @staticmethod
     def _allowlist_permits_host(
@@ -2619,6 +2608,18 @@ class ControlPlane:
     def _parse_transfer_output(result: Any, *, op: str, backend: str) -> dict:
         exit_code = getattr(result, "exit_code", 1)
         stdout = (getattr(result, "stdout", "") or "").strip()
+        stderr = (getattr(result, "stderr", "") or "").lower()
+        if exit_code == 127 or (
+            exit_code != 0
+            and "python3" in stderr
+            and ("not found" in stderr or "no such file" in stderr)
+        ):
+            raise FeatureNotSupportedError(
+                "Sandbox image does not have python3 installed (required for "
+                "signed-URL file transfer).",
+                backend=backend,
+                op=op,
+            )
         if exit_code != 0 or not stdout:
             raise SandboxExecutionError(
                 f"Sandbox {op} command failed.",
@@ -2738,6 +2739,7 @@ class ControlPlane:
                     "url": signed_upload.url,
                     "headers": dict(signed_upload.headers),
                     "cleanup": cleanup,
+                    "expected_size": size_bytes,
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -2767,6 +2769,9 @@ class ControlPlane:
         up = self._parse_transfer_output(
             up_res, op="export_file", backend=record.backend
         )
+        if up.get("error") == "size_changed":
+            self.object_store.delete(object_key)
+            raise ConflictError("Exported file changed during upload.")
         if not up.get("ok"):
             self.object_store.delete(object_key)
             raise SandboxExecutionError(
@@ -2775,8 +2780,20 @@ class ControlPlane:
                 backend=record.backend,
                 op="export_file",
             )
+        sent_sha = up.get("sha256")
+        sent_size = up.get("size_bytes")
+        if (sent_sha is not None and str(sent_sha).lower() != sha256_hex) or (
+            sent_size is not None and int(sent_size) != size_bytes
+        ):
+            self.object_store.delete(object_key)
+            raise ConflictError("Exported file changed during upload.")
         try:
             stat = self.object_store.stat(object_key)
+            actual_sha = (
+                read_object_sha256(self.object_store, object_key, stat)
+                if stat is not None
+                else None
+            )
         except Exception:
             try:
                 self.object_store.delete(object_key)
@@ -2786,7 +2803,8 @@ class ControlPlane:
         if (
             stat is None
             or stat.size_bytes != size_bytes
-            or (stat.sha256 is not None and stat.sha256.lower() != sha256_hex)
+            or actual_sha is None
+            or actual_sha.lower() != sha256_hex
         ):
             self.object_store.delete(object_key)
             raise ConflictError("Exported object failed integrity check.")
@@ -2822,6 +2840,7 @@ class ControlPlane:
             raise FileTooLargeError(path)
         digest = validate_sha256_hex(sha256)
         self._require_transfer_allowed(principal, sandbox_id, op="import_file")
+        self._require_transfer_store()
         assert self.object_store is not None
         now = self._now().timestamp()
         transfer_id = f"imp_{uuid.uuid4().hex}"
@@ -2891,7 +2910,10 @@ class ControlPlane:
             raise ConflictError("Import object has not been uploaded yet.")
         if stat.size_bytes != transfer.size_bytes:
             raise ConflictError("Import object size does not match transfer.")
-        if stat.sha256 is not None and stat.sha256.lower() != transfer.sha256:
+        actual_sha = read_object_sha256(
+            self.object_store, transfer.object_key, stat
+        )
+        if actual_sha is None or actual_sha.lower() != transfer.sha256:
             raise ConflictError(
                 "Import object SHA-256 does not match transfer."
             )
@@ -2949,6 +2971,7 @@ class ControlPlane:
             "sha256_mismatch",
             "unsafe_archive_path",
             "unsafe_archive_link",
+            "target_is_directory",
         }:
             raise ConflictError(f"Sandbox import rejected: {err}")
         if not parsed.get("ok"):

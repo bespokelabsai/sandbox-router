@@ -1692,6 +1692,14 @@ def create_app(
                 expires_in_secs=body.expires_in_secs,
             )
         except FeatureNotSupportedError as exc:
+            if exc.context.get("http_status") == 501:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "code": "feature_not_supported",
+                        "message": str(exc),
+                    },
+                ) from None
             raise HTTPException(
                 status_code=422,
                 detail=str(exc),
@@ -1721,6 +1729,14 @@ def create_app(
                 expires_in_secs=body.expires_in_secs,
             )
         except FeatureNotSupportedError as exc:
+            if exc.context.get("http_status") == 501:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "code": "feature_not_supported",
+                        "message": str(exc),
+                    },
+                ) from None
             raise HTTPException(
                 status_code=422,
                 detail=str(exc),
@@ -1743,6 +1759,14 @@ def create_app(
                 transfer_id,
             )
         except FeatureNotSupportedError as exc:
+            if exc.context.get("http_status") == 501:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "code": "feature_not_supported",
+                        "message": str(exc),
+                    },
+                ) from None
             raise HTTPException(
                 status_code=422,
                 detail=str(exc),

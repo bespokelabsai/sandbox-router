@@ -34,6 +34,7 @@ from bespokelabs.sandbox.authority.errors import (
 from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.common.filesets import (
     FILE_SETS_ENV_VAR,
+    check_no_path_conflicts,
     wrap_command_with_file_set_staging,
 )
 from bespokelabs.sandbox.common.usage import DEFAULT_USAGE_LIMIT
@@ -392,6 +393,14 @@ class HostedJobService:
                     backend=configured.binding.backend,
                     op="submit_job",
                 )
+            check_no_path_conflicts(str(item["path"]) for item in staged_files)
+            wrapped_command = wrap_command_with_file_set_staging(
+                runtime_spec.command
+            )
+            adapter.validate(
+                replace(runtime_spec, command=wrapped_command),
+                configured.binding,
+            )
         caps: JobCapLimits | None = None
         if self._get_policy is not None:
             policy = self._get_policy(principal.organization_id)

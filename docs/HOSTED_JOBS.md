@@ -925,16 +925,20 @@ consuming an idempotency key. Resolved `(file_set_id, content_digest)` pairs
 are included in the job's canonical idempotency fingerprint, so reusing an
 `Idempotency-Key` with different file sets or modified contents returns HTTP
 `409`. Before dispatch to the provider adapter (including `gcp_batch` and
-`kubernetes`), validated file sets are materialized as a signed-URL download
-manifest in `BESPOKE_FILE_SETS_JSON` (not included in the idempotency
-fingerprint) and `command` is wrapped with a `python3` bootstrap that downloads
-and verifies each file's size and SHA-256 into the working directory, removes
-`BESPOKE_FILE_SETS_JSON` from the environment, and execs the original command
-(requires `python3` and `allow_internet=true`; caller-supplied
-`BESPOKE_FILE_SETS_JSON` or adapters with `supports_file_sets = False` are
-rejected with HTTP `422` before reservation). When a terminal job has objects
-under `orgs/{organization_id}/jobs/{job_id}/outputs/`, `GET /v1/jobs/{job_id}/result`
-(and terminal job responses) include `output_files` with signed download URLs.
+`kubernetes`), validated file sets are checked for conflicting
+ancestor/descendant paths, materialized as a signed-URL download manifest in
+`BESPOKE_FILE_SETS_JSON` (not included in the idempotency fingerprint), and
+`command` is wrapped with a `python3` bootstrap that downloads and verifies each
+file's size and SHA-256 into the working directory, removes
+`BESPOKE_FILE_SETS_JSON` from the environment, and runs the original command
+(string commands remain strings so script jobs such as Cloud Batch
+`runnable="script"` keep working; argv lists remain argv lists). Requires
+`python3` and `allow_internet=true`; caller-supplied `BESPOKE_FILE_SETS_JSON`
+or adapters with `supports_file_sets = False` are rejected with HTTP `422`
+before reservation. When a terminal job has objects under
+`orgs/{organization_id}/jobs/{job_id}/outputs/`, `GET /v1/jobs/{job_id}/result`
+(and terminal job responses when the caller holds `jobs:result`) include
+`output_files` with signed download URLs.
 
 ## Offline verification
 

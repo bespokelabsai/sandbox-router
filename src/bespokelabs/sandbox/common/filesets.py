@@ -10,10 +10,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import shlex
 import sqlite3
 import time
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from .object_store import (
     SignedUpload,
     org_key,
     org_prefix,
+    read_object_sha256,
     validate_org_id,
     validate_relative_path,
     validate_sha256_hex,
@@ -651,6 +653,29 @@ class FileSetRepository:
             return keys
 
 
+def check_no_path_conflicts(paths: Iterable[str]) -> None:
+    """Reject duplicate or ancestor/descendant relative path pairs."""
+    seen: set[str] = set()
+    ancestors: set[str] = set()
+    for path in paths:
+        if path in seen:
+            raise ValueError(f"Duplicate staged file path: {path}")
+        if path in ancestors:
+            raise ValueError(
+                f"Conflicting ancestor/descendant staged path: {path}"
+            )
+        parts = path.split("/")
+        for i in range(1, len(parts)):
+            anc = "/".join(parts[:i])
+            if anc in seen:
+                raise ValueError(
+                    f"Conflicting ancestor/descendant staged path: "
+                    f"{anc} and {path}"
+                )
+            ancestors.add(anc)
+        seen.add(path)
+
+
 def compute_content_digest(files: tuple[FileSetFileRecord, ...]) -> str:
     """Compute a deterministic SHA-256 digest over sorted file descriptors."""
     ordered = sorted(files, key=lambda item: item.path)
@@ -761,7 +786,10 @@ class FileSetService:
                 raise ConflictError(
                     f"Object size mismatch for path: {entry.path}"
                 )
-            if meta.sha256 is None or meta.sha256.lower() != entry.sha256:
+            actual_sha = read_object_sha256(
+                self.object_store, entry.object_key, meta
+            )
+            if actual_sha is None or actual_sha.lower() != entry.sha256:
                 raise ConflictError(
                     f"Object SHA-256 mismatch for path: {entry.path}"
                 )
@@ -774,6 +802,10 @@ class FileSetService:
             return current
         if current.expires_at <= now:
             raise ConflictError("File set has expired.")
+        try:
+            check_no_path_conflicts(entry.path for entry in current.files)
+        except ValueError as exc:
+            raise ConflictError(str(exc)) from None
         self._verify_objects(current.files)
         digest = compute_content_digest(current.files)
         return self.repository.mark_sealed(
@@ -845,16 +877,11 @@ class FileSetService:
             else expires_in_secs
         )
         manifest: list[dict[str, Any]] = []
-        seen_paths: set[str] = set()
+        all_paths: list[str] = []
         for fs_id in sorted(dict.fromkeys(file_set_ids)):
             record = self.repository.get(org, fs_id, include_files=True)
             for entry in sorted(record.files, key=lambda item: item.path):
-                if entry.path in seen_paths:
-                    raise ValueError(
-                        f"Duplicate staged file path across file sets: "
-                        f"{entry.path}"
-                    )
-                seen_paths.add(entry.path)
+                all_paths.append(entry.path)
                 url = self.object_store.sign_download_url(
                     entry.object_key, expires_in_secs=ttl
                 )
@@ -867,6 +894,7 @@ class FileSetService:
                         "download_url": url,
                     }
                 )
+        check_no_path_conflicts(all_paths)
         return manifest
 
     def list_job_output_files(
@@ -1085,16 +1113,39 @@ def install_fileset_routes(
 
 def wrap_command_with_file_set_staging(
     command: str | list[str],
-) -> list[str]:
-    """Wrap *command* so staged file sets are downloaded and verified first."""
+) -> str | list[str]:
+    """Wrap *command* so staged file sets are downloaded and verified first.
+
+    String commands (such as shell script jobs) remain strings with a leading
+    staging invocation (placed after any ``#!`` shebang). Argv lists remain
+    argv lists executing the bootstrap before ``os.execvp``.
+    """
+    if isinstance(command, str):
+        script_b64 = base64.b64encode(STAGE_ONLY_SCRIPT.encode("utf-8")).decode(
+            "ascii"
+        )
+        runner = (
+            f"import base64; "
+            f"exec(base64.b64decode({script_b64!r}).decode('utf-8'))"
+        )
+        preamble = (
+            f"python3 -c {shlex.quote(runner)} || exit $?\n"
+            f"unset {FILE_SETS_ENV_VAR}\n"
+        )
+        if command.startswith("#!"):
+            first, sep, rest = command.partition("\n")
+            return (
+                f"{first}\n{preamble}{rest}" if sep else f"{first}\n{preamble}"
+            )
+        return preamble + command
     encoded = base64.b64encode(
         json.dumps(command, separators=(",", ":")).encode("utf-8")
     ).decode("ascii")
     return ["python3", "-c", STAGE_AND_EXEC_SCRIPT, encoded]
 
 
-STAGE_AND_EXEC_SCRIPT = """
-import base64, hashlib, json, os, sys, urllib.request
+STAGE_ONLY_SCRIPT = """
+import hashlib, json, os, urllib.request
 raw = os.environ.pop("BESPOKE_FILE_SETS_JSON", "[]")
 manifest = json.loads(raw)
 root = os.path.realpath(os.getcwd())
@@ -1110,6 +1161,8 @@ for item in manifest:
     dest = os.path.realpath(os.path.join(root, rel))
     if dest != root and not dest.startswith(root + os.sep):
         raise SystemExit(f"Staged file escapes workdir: {rel!r}")
+    if os.path.isdir(dest):
+        raise SystemExit(f"Staged file conflicts with directory: {rel!r}")
     parent = os.path.dirname(dest)
     if parent:
         os.makedirs(parent, exist_ok=True)
@@ -1132,12 +1185,21 @@ for item in manifest:
         raise SystemExit(f"Staged file size mismatch: {rel}")
     if h.hexdigest() != expected_sha:
         raise SystemExit(f"Staged file SHA-256 mismatch: {rel}")
+""".strip()
+
+
+STAGE_AND_EXEC_SCRIPT = (
+    STAGE_ONLY_SCRIPT
+    + "\n"
+    + """
+import base64, sys
 cmd = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 if isinstance(cmd, list):
     os.execvp(cmd[0], cmd)
 else:
     os.execvp("sh", ["sh", "-c", str(cmd)])
 """.strip()
+)
 
 
 EXPORT_PREPARE_SCRIPT = """
@@ -1188,26 +1250,75 @@ print(json.dumps({
 """.strip()
 
 EXPORT_UPLOAD_SCRIPT = """
-import base64, json, os, sys, urllib.request
+import base64, hashlib, http.client, json, os, sys
+from urllib.parse import urlsplit
 cfg = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
 upload_path = cfg["upload_path"]
 url = cfg["url"]
-headers = cfg.get("headers") or {}
+headers = dict(cfg.get("headers") or {})
 cleanup = bool(cfg.get("cleanup"))
+expected_size = cfg.get("expected_size")
+timeout = int(cfg.get("timeout_secs", 300))
+conn = None
 try:
     with open(upload_path, "rb") as f:
-        data = f.read()
-    req = urllib.request.Request(url, data=data, headers=headers, method="PUT")
-    timeout = int(cfg.get("timeout_secs", 300))
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        code = resp.getcode()
+        size = os.fstat(f.fileno()).st_size
+        if expected_size is not None and size != int(expected_size):
+            print(json.dumps({"error": "size_changed", "size_bytes": size}))
+            sys.exit(0)
+        parsed = urlsplit(url)
+        target = parsed.path or "/"
+        if parsed.query:
+            target = f"{target}?{parsed.query}"
+        if parsed.scheme == "https":
+            conn = http.client.HTTPSConnection(
+                parsed.hostname, parsed.port or 443, timeout=timeout
+            )
+        else:
+            conn = http.client.HTTPConnection(
+                parsed.hostname, parsed.port or 80, timeout=timeout
+            )
+        conn.putrequest("PUT", target)
+        has_cl = False
+        for k, v in headers.items():
+            if k.lower() == "content-length":
+                has_cl = True
+                conn.putheader(k, str(size))
+            else:
+                conn.putheader(k, str(v))
+        if not has_cl:
+            conn.putheader("Content-Length", str(size))
+        conn.endheaders()
+        h = hashlib.sha256()
+        sent = 0
+        while sent < size:
+            chunk = f.read(min(1024 * 1024, size - sent))
+            if not chunk:
+                print(json.dumps({"error": "size_changed", "size_bytes": sent}))
+                sys.exit(0)
+            conn.send(chunk)
+            h.update(chunk)
+            sent += len(chunk)
+        resp = conn.getresponse()
+        resp.read()
+        code = resp.status
     if code < 200 or code >= 300:
         print(json.dumps({"error": "upload_failed", "status": code}))
         sys.exit(0)
-    print(json.dumps({"ok": True, "status": code}))
+    print(json.dumps({
+        "ok": True,
+        "status": code,
+        "size_bytes": sent,
+        "sha256": h.hexdigest(),
+    }))
 except Exception as exc:
     print(json.dumps({"error": "upload_failed", "detail": str(exc)}))
 finally:
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
     if cleanup and os.path.exists(upload_path):
         try:
             os.unlink(upload_path)
@@ -1274,6 +1385,9 @@ try:
             else:
                 tf.extractall(real_target)
     else:
+        if os.path.isdir(target):
+            print(json.dumps({"error": "target_is_directory"}))
+            sys.exit(0)
         parent = os.path.dirname(os.path.abspath(target))
         if parent:
             os.makedirs(parent, exist_ok=True)

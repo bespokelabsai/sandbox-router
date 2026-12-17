@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -108,6 +109,7 @@ class _FakeTransferRuntime:
         self.destroyed = False
         self.on_command = on_command
         self.commands: list[tuple[str, list[str] | None]] = []
+        self.upload_chunks: list[int] = []
 
     def _resolve(self, arg: str) -> str:
         if os.path.isabs(arg):
@@ -128,13 +130,44 @@ class _FakeTransferRuntime:
         def fake_urlopen(req, timeout=300):
             del timeout
             url = req.full_url if hasattr(req, "full_url") else str(req)
-            method = req.get_method() if hasattr(req, "get_method") else "GET"
-            if method == "PUT":
-                body = req.data if req.data is not None else b""
-                self.object_store.fulfill_upload(url, body)
-                return _FakeHTTPResponse(b"", status=200)
             data = self.object_store.fulfill_download(url)
             return _FakeHTTPResponse(data, status=200)
+
+        store = self.object_store
+        runtime_self = self
+
+        class _FakeHTTPConnection:
+
+            def __init__(self, host, port=None, timeout=300):
+                del port, timeout
+                self._host = host
+                self._target = ""
+                self._chunks: list[bytes] = []
+
+            def putrequest(self, method, url):
+                assert method == "PUT"
+                self._target = url
+
+            def putheader(self, header, value):
+                del header, value
+
+            def endheaders(self):
+                pass
+
+            def send(self, data):
+                chunk = bytes(data)
+                self._chunks.append(chunk)
+                runtime_self.upload_chunks.append(len(chunk))
+
+            def getresponse(self):
+                full_url = f"memory://{self._host}{self._target}"
+                body = b"".join(self._chunks)
+                store.fulfill_upload(full_url, body)
+                resp = SimpleNamespace(status=200, read=lambda: b"")
+                return resp
+
+            def close(self):
+                pass
 
         stdout = io.StringIO()
         stderr = io.StringIO()
@@ -145,6 +178,12 @@ class _FakeTransferRuntime:
             with (
                 patch.object(
                     urllib.request, "urlopen", side_effect=fake_urlopen
+                ),
+                patch.object(
+                    http.client, "HTTPConnection", _FakeHTTPConnection
+                ),
+                patch.object(
+                    http.client, "HTTPSConnection", _FakeHTTPConnection
                 ),
                 contextlib.redirect_stdout(stdout),
                 contextlib.redirect_stderr(stderr),
@@ -294,6 +333,7 @@ class ObjectStoreContractTest(unittest.TestCase):
         blob.etag = '"etag1"'
         blob.content_type = "text/plain"
         blob.name = "pfx/orgs/org_1/file-sets/fs_1/files/a.txt"
+        blob.open.side_effect = lambda mode="rb": io.BytesIO(b"hello")
 
         bucket = MagicMock()
         bucket.blob.return_value = blob
@@ -338,12 +378,17 @@ class ObjectStoreContractTest(unittest.TestCase):
         self.assertEqual(dl_kwargs["version"], "v4")
         self.assertEqual(dl_kwargs["method"], "GET")
 
-        # Stat & list_prefix & delete.
+        # Stat omits custom metadata sha256; compute_sha256 reads actual bytes.
         stat = gcs.stat(key)
         self.assertIsNotNone(stat)
         assert stat is not None
         self.assertEqual(stat.size_bytes, 5)
-        self.assertEqual(stat.sha256, digest)
+        self.assertIsNone(stat.sha256)
+        self.assertEqual(gcs.compute_sha256(key), digest)
+
+        # Same-length tampered bytes are caught even when custom metadata lies.
+        blob.open.side_effect = lambda mode="rb": io.BytesIO(b"HELLO")
+        self.assertNotEqual(gcs.compute_sha256(key), digest)
         listed = gcs.list_prefix(org_prefix("org_1", "file-sets"))
         self.assertEqual(len(listed), 1)
         self.assertEqual(listed[0].key, key)
@@ -942,6 +987,91 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
         )
         self.assertEqual(rn.status_code, 422)
 
+    def test_ancestor_descendant_paths_and_script_job_and_output_scope(
+        self,
+    ) -> None:
+        # Ancestor/descendant in the same file set rejected at seal (409).
+        r = self.client.post(
+            "/v1/file-sets", headers=self._hdr(self.key_a.secret)
+        )
+        fs_conflict = r.json()["id"]
+        for p, d in (("data", b"a"), ("data/input", b"b")):
+            reg = self.client.post(
+                f"/v1/file-sets/{fs_conflict}/files",
+                headers=self._hdr(self.key_a.secret),
+                json={"path": p, "size_bytes": 1, "sha256": _sha256(d)},
+            )
+            self.object_store.fulfill_upload(reg.json()["upload_url"], d)
+        self.assertEqual(
+            self.client.post(
+                f"/v1/file-sets/{fs_conflict}/seal",
+                headers=self._hdr(self.key_a.secret),
+            ).status_code,
+            409,
+        )
+
+        # Ancestor/descendant across two sealed file sets rejected at submit (422).
+        fs_anc = self._create_and_seal(self.key_a.secret, {"data": b"a"})
+        fs_desc = self._create_and_seal(self.key_a.secret, {"data/sub": b"b"})
+        self.assertEqual(
+            self.client.post(
+                "/v1/jobs",
+                headers=self._hdr(self.key_a.secret, "anc-desc"),
+                json={
+                    "binding_id": self.harness.binding.id,
+                    "spec": {"command": "echo hi"},
+                    "file_set_ids": [fs_anc, fs_desc],
+                },
+            ).status_code,
+            422,
+        )
+
+        # String script command stays a string (with shebang preserved) for Cloud Batch script jobs.
+        submitted: list = []
+        orig_submit = self.harness.backend.submit_job
+        with patch.object(
+            self.harness.backend,
+            "submit_job",
+            side_effect=lambda s: submitted.append(s) or orig_submit(s),
+        ):
+            rs = self.client.post(
+                "/v1/jobs",
+                headers=self._hdr(self.key_a.secret, "script-job"),
+                json={
+                    "binding_id": self.harness.binding.id,
+                    "spec": {
+                        "command": "#!/bin/bash\necho hello\n",
+                        "backend_options": {"runnable": "script"},
+                    },
+                    "file_set_ids": [fs_anc],
+                },
+            )
+        self.assertEqual(rs.status_code, 202, rs.text)
+        self.assertIsInstance(submitted[0].command, str)
+        self.assertTrue(
+            submitted[0].command.startswith("#!/bin/bash\npython3 -c ")
+        )
+        self.assertIn(f"unset {FILE_SETS_ENV_VAR}\n", submitted[0].command)
+
+        # jobs:read-only key does NOT receive output_files signed URLs on GET /v1/jobs/{id}.
+        job_id = rs.json()["id"]
+        self.object_store.put(
+            org_key(self.org_a, "jobs", job_id, "outputs", "out.txt"), b"secret"
+        )
+        self.harness.finish(self.harness.repository.get(self.org_a, job_id))
+        read_only_key = self.store.issue_api_key(
+            self.org_a, name="jobs-read-only", scopes=("jobs:read",)
+        )
+        g_ro = self.client.get(
+            f"/v1/jobs/{job_id}", headers=self._hdr(read_only_key.secret)
+        )
+        self.assertEqual(g_ro.status_code, 200)
+        self.assertNotIn("output_files", g_ro.json()["result"])
+        g_full = self.client.get(
+            f"/v1/jobs/{job_id}", headers=self._hdr(self.key_a.secret)
+        )
+        self.assertIn("output_files", g_full.json()["result"])
+
 
 class SandboxSignedUrlTransferTest(unittest.TestCase):
     """Tests for sandbox export/import by signed URL and admission checks."""
@@ -1328,3 +1458,90 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             ),
             [],
         )
+
+    def test_missing_python3_dir_import_changed_export_and_501_no_transfer_store(
+        self,
+    ) -> None:
+        # 1. Single-file import targeting an existing directory -> 409.
+        sb_id, rt = self._create_sandbox()
+        os.makedirs(os.path.join(rt.workdir, "existing_dir"), exist_ok=True)
+        payload = b"hello"
+        imp = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/existing_dir",
+                "size_bytes": len(payload),
+                "sha256": _sha256(payload),
+            },
+        )
+        self.object_store.fulfill_upload(imp.json()["upload_url"], payload)
+        applied = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import/{imp.json()['transfer_id']}/apply",
+            headers=self._hdr(self.key_a.secret),
+        )
+        self.assertEqual(applied.status_code, 409)
+        self.assertEqual(
+            os.listdir(os.path.join(rt.workdir, "existing_dir")), []
+        )
+
+        # 2. Missing python3 (exit code 127) -> 422.
+        with patch.object(
+            rt,
+            "execute_command",
+            return_value=SandboxResult(
+                stdout="", stderr="python3: not found", exit_code=127
+            ),
+        ):
+            r_nopy = self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/export",
+                headers=self._hdr(self.key_a.secret),
+                json={"path": "/any.txt"},
+            )
+        self.assertEqual(r_nopy.status_code, 422)
+        self.assertIn("python3", r_nopy.json()["detail"].lower())
+
+        # 3. File changed between prepare and upload -> 409 and object deleted.
+        call_n = [0]
+
+        def mutate_before_upload(runtime, cmd, args):
+            del cmd, args
+            call_n[0] += 1
+            if call_n[0] == 2:
+                runtime.write_file("/mut.txt", b"CHANGED!")
+
+        rt.write_file("/mut.txt", b"initial")
+        rt.on_command = mutate_before_upload
+        r_mut = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/export",
+            headers=self._hdr(self.key_a.secret),
+            json={"path": "/mut.txt"},
+        )
+        rt.on_command = None
+        self.assertEqual(r_mut.status_code, 409)
+        self.assertEqual(
+            self.object_store.list_prefix(
+                org_prefix(self.org_a, "sandboxes", sb_id, "exports")
+            ),
+            [],
+        )
+
+        # 4. Non-SQLite store without durable file_set_service / transfer_store -> 501.
+        orig_fs = self.cp.file_set_service
+        self.cp.file_set_service = None
+        try:
+            r_501 = self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import",
+                headers=self._hdr(self.key_a.secret),
+                json={
+                    "path": "/x.txt",
+                    "size_bytes": 5,
+                    "sha256": _sha256(b"hello"),
+                },
+            )
+            self.assertEqual(r_501.status_code, 501)
+            self.assertEqual(
+                r_501.json()["detail"]["code"], "feature_not_supported"
+            )
+        finally:
+            self.cp.file_set_service = orig_fs

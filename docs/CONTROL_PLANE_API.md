@@ -639,9 +639,15 @@ Requests are refused at admission with HTTP `422` when no `ObjectStore` is
 configured, when the backend lacks `BackendCapabilities.signed_url_transfer`,
 when the sandbox disables outbound network (`allow_internet=false` or
 `network.mode="none"`), or when `network.mode="allowlist"` does not permit the
-object-store host (fail-closed when the host cannot be determined). Expired transfers, missing uploads, or sandboxes
-terminated mid-transfer return `409` (or `404` when deleted or owned by another
-organization).
+object-store host (fail-closed when the host cannot be determined). Transfer
+commands require `python3` inside the sandbox image and return HTTP `422` if
+`python3` is missing. Import routes require a durable transfer store (auto-wired
+on SQLite via `FileSetService`, or supplied explicitly via `file_set_service` /
+`transfer_store` on PostgreSQL); without one they return HTTP `501`
+(`feature_not_supported`) rather than falling back to process-local memory.
+Single-file imports targeting an existing directory, expired transfers, missing
+uploads, files modified during export, or sandboxes terminated mid-transfer
+return `409` (or `404` when deleted or owned by another organization).
 
 **Files.** `path` is a required query parameter of 1 to 4096 characters
 (optional for a listing, where it defaults to `/`); relative paths resolve as

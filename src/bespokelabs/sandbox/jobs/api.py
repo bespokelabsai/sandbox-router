@@ -579,7 +579,11 @@ def install_job_routes(
             else DEFAULT_FAILURE_REASONS
         )
         payload = _job_response(record, expose_resource, safe_reasons=reasons)
-        if record.phase is JobPhase.TERMINAL and payload.get("result"):
+        if (
+            record.phase is JobPhase.TERMINAL
+            and payload.get("result")
+            and principal.allows("jobs:result")
+        ):
             attach_output_files(principal, record.id, payload["result"])
         return payload
 
