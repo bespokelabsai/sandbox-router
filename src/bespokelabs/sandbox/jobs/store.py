@@ -1024,10 +1024,13 @@ class HostedJobRepository(HostedJobRepositoryBase):
             ).fetchall()
         return {str(row[0]) for row in rows}
 
-    def list_unfinished_job_ids(self) -> set[str]:
-        """Return IDs of all hosted jobs not yet in the terminal phase."""
+    def list_in_flight_secret_job_ids(self, now: float) -> set[str]:
+        """Return IDs of jobs still within their active ``submitting`` window."""
         with self._transaction() as connection:
             rows = connection.execute(
-                "SELECT id FROM hosted_jobs WHERE phase != 'terminal'"
+                "SELECT id FROM hosted_jobs "
+                "WHERE phase = 'submitting' AND cap_released = 0 "
+                "AND (submit_deadline IS NULL OR submit_deadline > ?)",
+                (now,),
             ).fetchall()
         return {str(row[0]) for row in rows}

@@ -344,10 +344,10 @@ class HostedJobService:
         with self._secret_refs_lock:
             return set(self._secret_refs.values())
 
-    def _unfinished_job_ids(self) -> set[str]:
-        lister = getattr(self.repository, "list_unfinished_job_ids", None)
+    def _in_flight_secret_job_ids(self, now: float) -> set[str]:
+        lister = getattr(self.repository, "list_in_flight_secret_job_ids", None)
         if callable(lister):
-            return set(lister())
+            return set(lister(now))
         return set()
 
     def _cleanup_job_secret(self, job_id: str) -> None:
@@ -375,25 +375,22 @@ class HostedJobService:
         effective_prefix = validate_secret_prefix(
             self._secret_prefix if prefix is None else prefix
         )
-        # List secrets BEFORE querying active/unfinished rows so a secret
+        # List secrets BEFORE querying active/in-flight rows so a secret
         # created concurrently after listing is not in `refs`, while one created
-        # before listing already has its job row committed as non-terminal.
+        # before listing already has its job row committed as `submitting`.
         refs = self._secret_store.list_secrets(effective_prefix)
         active_normalized = {
             normalize_secret_ref(ref) for ref in self._active_secret_refs()
         }
-        unfinished_names = {
+        in_flight_names = {
             secret_name_for_job(effective_prefix, job_id)
-            for job_id in self._unfinished_job_ids()
+            for job_id in self._in_flight_secret_job_ids(self._clock())
         }
         deleted = 0
         for ref in refs:
             normalized = normalize_secret_ref(ref)
             short_name = normalized.removeprefix("memory://").rsplit("/", 1)[-1]
-            if (
-                normalized in active_normalized
-                or short_name in unfinished_names
-            ):
+            if normalized in active_normalized or short_name in in_flight_names:
                 continue
             try:
                 self._secret_store.delete_secret(ref)

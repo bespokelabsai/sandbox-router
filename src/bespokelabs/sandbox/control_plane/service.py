@@ -61,6 +61,11 @@ from bespokelabs.sandbox.control_plane.errors import (
     normalize_provider_error,
     provider_error_payload,
 )
+from bespokelabs.sandbox.control_plane.images import ImageService
+from bespokelabs.sandbox.control_plane.images_store import (
+    SQLiteImageStore,
+    derive_credential_key,
+)
 from bespokelabs.sandbox.control_plane.interfaces import SandboxStore
 from bespokelabs.sandbox.control_plane.labels import validate_labels
 from bespokelabs.sandbox.control_plane.metrics import MetricsRegistry
@@ -170,6 +175,7 @@ _SANDBOX_CONFIG_FIELDS = {
     "timeout_secs",
     "idle_timeout_secs",
     "image",
+    "image_id",
     "env_vars",
     "allow_internet",
     "network",
@@ -434,6 +440,7 @@ class ControlPlane:
         reconciliation_backoff_max_secs: float = 300.0,
         webhook_url_resolver: WebhookResolver | None = None,
         webhook_sender: WebhookSender | None = None,
+        image_service: ImageService | None = None,
         image_builders: (
             dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None
         ) = None,
@@ -600,6 +607,8 @@ class ControlPlane:
         self._reconciliation_cursors: dict[str, tuple[str, str]] = {}
         self._webhook_url_resolver = webhook_url_resolver
         self._webhook_sender = webhook_sender
+        self._image_service = image_service
+        self._owns_image_service = False
         self._now = now or (lambda: datetime.now(timezone.utc))
         self._lock = threading.RLock()
         if (
@@ -1241,6 +1250,18 @@ class ControlPlane:
         # A control-plane setting, recorded with the sandbox but never passed
         # to the provider.
         idle_timeout = config.pop("idle_timeout_secs", None)
+        image_id = config.pop("image_id", None)
+        if image_id is not None:
+            if not isinstance(image_id, str) or not image_id.strip():
+                raise ValueError("image_id must be a non-empty string")
+            image_id = image_id.strip()
+            if (
+                config.get("image") is not None
+                or config.get("template") is not None
+            ):
+                raise ValueError(
+                    "Pass either image_id or image/template, not both"
+                )
         if idle_timeout is not None and (
             isinstance(idle_timeout, bool)
             or not isinstance(idle_timeout, int)
@@ -1401,6 +1422,34 @@ class ControlPlane:
             config["image"] = built["image"]
             persisted_config["image"] = built["image"]
 
+        resolved_image_variant = False
+        if image_id is not None:
+            img_svc = self.image_service
+            if img_svc is None:
+                raise FeatureNotSupportedError(
+                    "Image management is not configured on this control plane.",
+                    backend=decision.selected_backend,
+                    op="create",
+                )
+            resolved_image_variant = bool(
+                config.get("gpu")
+                or persisted_config.get("gpu")
+                or (persisted_config.get("gpu_count") or 0) > 0
+                or (coerced_gpu_count or 0) > 0
+            )
+            resolved_image = img_svc.resolve_sandbox_image(
+                principal,
+                image_id,
+                backend=decision.selected_backend,
+                gpu_variant=resolved_image_variant,
+            )
+            persisted_config["resolved_artifact_id"] = resolved_image[
+                "artifact_id"
+            ]
+            config[resolved_image["target_field"]] = resolved_image[
+                "artifact_id"
+            ]
+
         if approval is not None:
             enforce_approval_limits(
                 approval,
@@ -1524,7 +1573,28 @@ class ControlPlane:
                     and current_incarnation_id
                     else None
                 )
-                runtime_config = apply_provider_labels(chosen, config, labels)
+                attempt_config = dict(config)
+                if (
+                    image_id is not None
+                    and chosen != decision.selected_backend
+                    and self.image_service is not None
+                ):
+                    attempt_config.pop("image", None)
+                    attempt_config.pop("template", None)
+                    fallback_resolved = (
+                        self.image_service.resolve_sandbox_image(
+                            principal,
+                            image_id,
+                            backend=chosen,
+                            gpu_variant=resolved_image_variant,
+                        )
+                    )
+                    attempt_config[fallback_resolved["target_field"]] = (
+                        fallback_resolved["artifact_id"]
+                    )
+                runtime_config = apply_provider_labels(
+                    chosen, attempt_config, labels
+                )
                 if chosen_account is not None:
                     acct_obj = self._accounts.get(chosen_account)
                     if acct_obj is not None and acct_obj.credentials:
@@ -4195,9 +4265,44 @@ class ControlPlane:
             ),
         }
 
+    @property
+    def image_service(self) -> ImageService | None:
+        """Return the configured ``ImageService``, initializing lazily on SQLite."""
+        if self._image_service is not None:
+            return self._image_service
+        connect = getattr(self.store, "connect", None)
+        if not callable(connect):
+            return None
+        with self._lock:
+            if self._image_service is None:
+                enc_key = (
+                    derive_credential_key(self._provenance_key)
+                    if self._provenance_key is not None
+                    else None
+                )
+                self._image_service = ImageService(
+                    SQLiteImageStore(connect, encryption_key=enc_key)
+                )
+                self._owns_image_service = True
+            return self._image_service
+
+    def set_image_service(self, service: ImageService) -> None:
+        """Attach an ``ImageService`` if unset, rejecting conflicting instances."""
+        with self._lock:
+            if (
+                self._image_service is not None
+                and self._image_service is not service
+            ):
+                raise ValueError(
+                    "ControlPlane already has a different image_service configured"
+                )
+            self._image_service = service
+
     def close(self) -> None:
         """Stop background workers and clean up or detach process-owned runtimes."""
         self.stop_supervision()
+        if self._owns_image_service and self._image_service is not None:
+            self._image_service.close()
         with self._runtime_lock:
             sandbox_ids = list(self._runtimes)
         if not self._destroy_on_close:

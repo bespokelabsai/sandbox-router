@@ -454,16 +454,16 @@ def test_ephemeral_secret_never_leaks_and_cleans_up(
     )
     assert secret_val not in repr(sub_model)
 
-    with caplog.at_level(logging.DEBUG):
-        resp = client.post(
-            "/v1/jobs",
-            headers={**headers, "Idempotency-Key": "k-success"},
-            json={
-                "binding_id": "b1",
-                "spec": {"command": ["echo", "hi"]},
-                "ephemeral_secret": {"API_TOKEN": secret_val},
-            },
-        )
+    caplog.set_level(logging.DEBUG)
+    resp = client.post(
+        "/v1/jobs",
+        headers={**headers, "Idempotency-Key": "k-success"},
+        json={
+            "binding_id": "b1",
+            "spec": {"command": ["echo", "hi"]},
+            "ephemeral_secret": {"API_TOKEN": secret_val},
+        },
+    )
     assert resp.status_code == 202
     job_id = resp.json()["id"]
     assert secret_val not in resp.text
@@ -605,6 +605,17 @@ def test_ephemeral_secret_never_leaks_and_cleans_up(
     )
     assert r_err.status_code == 202
     assert secret_store.list_secrets("test-job-sec-") == []
+
+    # Logs must NEVER contain any secret value across the entire lifecycle.
+    for leaked in (
+        secret_val,
+        "DIFFERENT_SECRET",
+        "secret-fail",
+        "secret-cancel",
+        "secret-sweep",
+        "secret-err",
+    ):
+        assert leaked not in caplog.text
 
 
 def test_ephemeral_secret_validation_and_unsupported_backend(
@@ -872,13 +883,32 @@ def test_gcp_versioned_ref_not_swept_and_in_flight_protected(
     assert svc.sweep_orphan_secrets("test-job-sec-") == 0
     assert len(vstore.list_secrets("test-job-sec-")) == 1
 
-    # Even if hosted_job_secrets row hasn't been committed yet, non-terminal job protects it.
+    # Simulate an in-flight create_secret before hosted_job_secrets is committed:
+    # phase='submitting' with unexpired submit_deadline protects it.
+    import time as _time
+
     with sqlite3.connect(db) as conn:
         conn.execute(
             "DELETE FROM hosted_job_secrets WHERE job_id = ?", (job_id,)
         )
+        conn.execute(
+            "UPDATE hosted_jobs SET phase = 'submitting', cap_released = 0, "
+            "submit_deadline = ? WHERE id = ?",
+            (_time.time() + 60.0, job_id),
+        )
     assert svc.sweep_orphan_secrets("test-job-sec-") == 0
     assert len(vstore.list_secrets("test-job-sec-")) == 1
+
+    # Once a partial-create fails (uncertain + cap_released=1, no secret_ref),
+    # sweep_orphan_secrets MUST clean up the orphaned secret.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "UPDATE hosted_jobs SET phase = 'uncertain', cap_released = 1 "
+            "WHERE id = ?",
+            (job_id,),
+        )
+    assert svc.sweep_orphan_secrets("test-job-sec-") == 1
+    assert vstore.list_secrets("test-job-sec-") == []
 
 
 def test_secret_name_prefix_validation_and_long_id_uniqueness() -> None:
