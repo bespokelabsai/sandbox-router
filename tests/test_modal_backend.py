@@ -56,7 +56,7 @@ class ModalClientGpuTests(unittest.TestCase):
             timeout=600,
             cpu=1.0,
             memory=1024,
-            gpu="H100:2",
+            gpu="H100!:2",
         )
 
     def test_create_omits_gpu_when_not_requested(self) -> None:

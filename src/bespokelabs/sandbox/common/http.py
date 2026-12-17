@@ -78,9 +78,14 @@ def token_scopes_for_request(
     template = matched_route_template(request)
     method = request.method.upper() if request is not None else ""
     is_create_approval_route = (method, template) in _CREATE_APPROVAL_ROUTES
-    if not (
-        is_create_approval_route and is_create_approval_claims(claims)
-    ) and is_per_resource_token(claims):
+    if is_create_approval_claims(claims):
+        if not is_create_approval_route:
+            raise TokenScopeError(
+                "token_route_not_allowed",
+                "Create approval tokens are only valid on create routes.",
+            )
+        return frozenset()
+    if is_per_resource_token(claims):
         authorize_per_resource_token(
             claims,
             method=method,

@@ -216,6 +216,7 @@ class RunpodClient:
 
     capabilities = BackendCapabilities(
         resource_usage=True,
+        disk=True,
     )
 
     def __init__(self) -> None:

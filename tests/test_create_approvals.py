@@ -1415,6 +1415,14 @@ def test_flat_bearer_create_approval_not_misclassified_as_per_resource(
     )
     assert session_resp.status_code == 403
 
+    # A nested create-approval token must also be rejected (403) on GET /v1/session.
+    nested_tok = h.sign_approval(jti="apr-nested-bearer", nested=True)
+    nested_session_resp = h.client.get(
+        "/v1/session",
+        headers={"Authorization": f"Bearer {nested_tok}"},
+    )
+    assert nested_session_resp.status_code == 403
+
     # Flat create-approval token is also accepted on POST /v1/jobs.
     flat_job_tok = h.sign_approval(
         jti="apr-flat-job", resource_kind="job", nested=False

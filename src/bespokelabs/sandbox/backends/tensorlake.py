@@ -284,6 +284,7 @@ class TensorlakeClient:
         suspend_wake=True,
         resource_usage=True,
         image_based=True,
+        disk=True,
     )
 
     def _ensure_client(self) -> object:
