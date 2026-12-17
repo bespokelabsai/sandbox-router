@@ -27,6 +27,10 @@ from bespokelabs.sandbox.common.postgres import (
     sql_module,
     transaction,
 )
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    validate_usage_list_args,
+)
 
 from .accounting import LifecycleAccounting
 from .attachments import (
@@ -745,6 +749,30 @@ _SANDBOX_MIGRATIONS = (
             "ON orphan_quarantine(organization_id, status, last_seen_at)",
         ),
     ),
+    (
+        4,
+        (
+            "ALTER TABLE sandboxes "
+            "ADD COLUMN IF NOT EXISTS change_seq BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS owner_ref TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS approval_id TEXT",
+            "CREATE SEQUENCE IF NOT EXISTS sandbox_change_seq",
+            """WITH ranked AS (
+                SELECT id, row_number() OVER (ORDER BY created_at, id) AS seq
+                FROM sandboxes
+                WHERE change_seq = 0
+            )
+            UPDATE sandboxes s SET change_seq = r.seq
+            FROM ranked r WHERE s.id = r.id""",
+            """SELECT setval(
+                'sandbox_change_seq',
+                GREATEST(COALESCE((SELECT MAX(change_seq) FROM sandboxes), 0), 1),
+                COALESCE((SELECT MAX(change_seq) FROM sandboxes), 0) > 0
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_sandboxes_org_change_seq "
+            "ON sandboxes(organization_id, change_seq, id)",
+        ),
+    ),
 )
 
 # Complete statements, repeated rather than assembled from parts.
@@ -950,6 +978,9 @@ class PostgresSandboxRecordStore:
                 # A concurrent claim of this key blocks here until the other
                 # transaction ends, then inserts nothing; the read below runs in
                 # a new statement snapshot and so sees the winner's committed row.
+                change_seq = self._next_sandbox_change_seq(
+                    cursor, organization_id
+                )
                 cursor.execute(
                     """INSERT INTO sandboxes(
                            id, organization_id, backend, status, config_json,
@@ -957,9 +988,10 @@ class PostgresSandboxRecordStore:
                            requested_at, provisioning_at, hourly_rate_usd,
                            currency, pricing_source, creator_api_key_id,
                            expires_at, last_activity_at, idle_timeout_secs,
-                           labels_json, desired_state, incarnation_id
+                           labels_json, desired_state, incarnation_id,
+                           change_seq
                        ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
-                                 %s, %s, %s, %s, %s, %s, %s, %s, 'running', %s)
+                                 %s, %s, %s, %s, %s, %s, %s, %s, 'running', %s, %s)
                        ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
                     (
                         sandbox_id,
@@ -982,6 +1014,7 @@ class PostgresSandboxRecordStore:
                         else None,
                         json.dumps(labels or {}, sort_keys=True),
                         incarnation_token,
+                        change_seq,
                     ),
                 )
                 claimed = cursor.rowcount == 1
@@ -1061,7 +1094,7 @@ class PostgresSandboxRecordStore:
         error_json = json.dumps(error, sort_keys=True) if error else None
         with transaction(self._connections) as cursor:
             cursor.execute(
-                "SELECT status FROM sandboxes WHERE id=%s FOR UPDATE",
+                "SELECT status, organization_id FROM sandboxes WHERE id=%s FOR UPDATE",
                 (sandbox_id,),
             )
             current = cursor.fetchone()
@@ -1098,12 +1131,16 @@ class PostgresSandboxRecordStore:
                 """,
                 (_id("att"), sandbox_id, latest + 1, now, incarnation_token),
             )
+            change_seq = self._next_sandbox_change_seq(
+                cursor, current["organization_id"]
+            )
             cursor.execute(
                 """
                 UPDATE sandboxes
                 SET backend = %s, hourly_rate_usd = %s,
                     latest_error_json = %s, retry_status = %s,
-                    cleanup_status = %s, incarnation_id = %s, version = version + 1
+                    cleanup_status = %s, incarnation_id = %s,
+                    change_seq = %s, version = version + 1
                 WHERE id = %s
                 """,
                 (
@@ -1113,9 +1150,24 @@ class PostgresSandboxRecordStore:
                     retry_status,
                     cleanup_status,
                     incarnation_token,
+                    change_seq,
                     sandbox_id,
                 ),
             )
+
+    @staticmethod
+    def _next_sandbox_change_seq(cursor: Any, organization_id: str) -> int:
+        # Serialize sequence assignment per organization so concurrent
+        # transactions commit in the same order as their assigned change_seq.
+        key = hashlib.sha256(
+            f"sandbox-change-seq\0{organization_id}".encode()
+        ).digest()[:8]
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (int.from_bytes(key, "big", signed=True),),
+        )
+        cursor.execute("SELECT nextval('sandbox_change_seq') AS seq")
+        return int(cursor.fetchone()["seq"])
 
     @staticmethod
     def _lock_organization_policy(cursor: Any, organization_id: str) -> None:
@@ -1165,7 +1217,7 @@ class PostgresSandboxRecordStore:
         attempt_status = "succeeded" if status == "running" else status
         with transaction(self._connections) as cursor:
             cursor.execute(
-                "SELECT status FROM sandboxes WHERE id=%s FOR UPDATE",
+                "SELECT status, organization_id FROM sandboxes WHERE id=%s FOR UPDATE",
                 (sandbox_id,),
             )
             current = cursor.fetchone()
@@ -1203,18 +1255,22 @@ class PostgresSandboxRecordStore:
                 # A late allocation/failure must not reverse a stop or terminal
                 # observation, but its known identity still needs durable
                 # cleanup metadata. Never overwrite an authoritative identity.
+                change_seq = self._next_sandbox_change_seq(
+                    cursor, current["organization_id"]
+                )
                 cursor.execute(
                     """UPDATE sandboxes SET
                        provider_resource_id=COALESCE(provider_resource_id, %s),
                        provider_uid=COALESCE(provider_uid, %s),
                        latest_error_json=%s, retry_status=%s,
-                       cleanup_status=%s, version=version+1 WHERE id=%s""",
+                       cleanup_status=%s, change_seq=%s, version=version+1 WHERE id=%s""",
                     (
                         provider_resource_id,
                         provider_uid,
                         error_json,
                         retry_status,
                         cleanup_status,
+                        change_seq,
                         sandbox_id,
                     ),
                 )
@@ -1222,6 +1278,9 @@ class PostgresSandboxRecordStore:
                 return
             running_at = completed_at if status == "running" else None
             failed_at = completed_at if status == "failed" else None
+            change_seq = self._next_sandbox_change_seq(
+                cursor, current["organization_id"]
+            )
             cursor.execute(
                 """UPDATE sandboxes
                    SET status=%s, latest_error_json=%s, retry_status=%s,
@@ -1231,7 +1290,7 @@ class PostgresSandboxRecordStore:
                        running_at=COALESCE(%s, running_at),
                        last_activity_at=COALESCE(%s, last_activity_at),
                        failed_at=COALESCE(%s, failed_at),
-                       resource_hold=%s, version=version+1
+                       resource_hold=%s, change_seq=%s, version=version+1
                    WHERE id=%s""",
                 (
                     status,
@@ -1258,6 +1317,7 @@ class PostgresSandboxRecordStore:
                             )
                         )
                     ),
+                    change_seq,
                     sandbox_id,
                 ),
             )
@@ -1291,6 +1351,57 @@ class PostgresSandboxRecordStore:
             record for record in records if labels_match(record.labels, labels)
         ]
 
+    def list_sandbox_changes(
+        self,
+        organization_id: str,
+        *,
+        limit: int = DEFAULT_USAGE_LIMIT,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[SandboxRecord], tuple[int, str] | None, bool]:
+        """Return sandboxes ordered by ``(change_seq ASC, id ASC)``."""
+        limit, keyset = validate_usage_list_args(limit=limit, cursor=cursor)
+        with transaction(self._connections) as cursor_db:
+            if keyset is not None:
+                cursor_db.execute(
+                    """
+                    SELECT s.*,
+                           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                            WHERE a.sandbox_id = s.id) AS attempt_count,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                    FROM sandboxes s
+                    WHERE s.organization_id = %s
+                      AND (s.change_seq, s.id) > (%s, %s)
+                    ORDER BY s.change_seq ASC, s.id ASC
+                    LIMIT %s
+                    """,
+                    (organization_id, keyset[0], keyset[1], limit + 1),
+                )
+            else:
+                cursor_db.execute(
+                    """
+                    SELECT s.*,
+                           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                            WHERE a.sandbox_id = s.id) AS attempt_count,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                    FROM sandboxes s
+                    WHERE s.organization_id = %s
+                    ORDER BY s.change_seq ASC, s.id ASC
+                    LIMIT %s
+                    """,
+                    (organization_id, limit + 1),
+                )
+            rows = cursor_db.fetchall()
+        has_more = len(rows) > limit
+        items = [SQLiteStore._sandbox_from_row(row) for row in rows[:limit]]
+        next_cursor = (items[-1].change_seq, items[-1].id) if items else keyset
+        return items, next_cursor, has_more
+
     def list_accruable_sandboxes(
         self, organization_id: str
     ) -> list[SandboxRecord]:
@@ -1318,11 +1429,13 @@ class PostgresSandboxRecordStore:
             config = json.loads(row["config_json"])
             config["network"] = network
             config.pop("allow_internet", None)
+            change_seq = self._next_sandbox_change_seq(cursor, organization_id)
             cursor.execute(
-                "UPDATE sandboxes SET config_json=%s, version=version+1 "
+                "UPDATE sandboxes SET config_json=%s, change_seq=%s, version=version+1 "
                 "WHERE id=%s AND organization_id=%s",
                 (
                     json.dumps(config, sort_keys=True),
+                    change_seq,
                     sandbox_id,
                     organization_id,
                 ),
@@ -1380,10 +1493,11 @@ class PostgresSandboxRecordStore:
                 raise ConflictError(
                     "sandbox termination is already in progress"
                 )
+            change_seq = self._next_sandbox_change_seq(cursor, organization_id)
             cursor.execute(
                 "UPDATE sandboxes SET status='stopping', desired_state='terminated', "
-                "stopping_at=%s, version=version+1 WHERE id=%s AND organization_id=%s",
-                (timestamp, sandbox_id, organization_id),
+                "stopping_at=%s, change_seq=%s, version=version+1 WHERE id=%s AND organization_id=%s",
+                (timestamp, change_seq, sandbox_id, organization_id),
             )
             self._invalidate_attachment(cursor, sandbox_id)
             return self._load(cursor, sandbox_id, organization_id)
@@ -1400,9 +1514,19 @@ class PostgresSandboxRecordStore:
         # message. Fence late callbacks against both closure and newer attempts.
         with transaction(self._connections) as cursor:
             cursor.execute(
+                "SELECT organization_id FROM sandboxes WHERE id=%s FOR UPDATE",
+                (sandbox_id,),
+            )
+            owner_row = cursor.fetchone()
+            if owner_row is None:
+                return
+            change_seq = self._next_sandbox_change_seq(
+                cursor, owner_row["organization_id"]
+            )
+            cursor.execute(
                 """UPDATE sandboxes SET status='failed', failed_at=%s,
                    latest_error_json=%s, retry_status='not_retryable',
-                   resource_hold=1, version=version+1
+                   resource_hold=1, change_seq=%s, version=version+1
                    WHERE id=%s AND (status IN ('creating', 'running', 'stopping')
                                     OR resource_hold=1)
                    AND terminated_at IS NULL AND destroyed_at IS NULL
@@ -1410,6 +1534,7 @@ class PostgresSandboxRecordStore:
                 (
                     timestamp,
                     json.dumps(error, sort_keys=True),
+                    change_seq,
                     sandbox_id,
                     expected_version,
                     expected_version,
@@ -1440,7 +1565,7 @@ class PostgresSandboxRecordStore:
         destroyed = status == "destroyed"
         with transaction(self._connections) as cursor:
             cursor.execute(
-                "SELECT status, resource_hold FROM sandboxes "
+                "SELECT status, resource_hold, organization_id FROM sandboxes "
                 "WHERE id=%s FOR UPDATE",
                 (sandbox_id,),
             )
@@ -1450,6 +1575,9 @@ class PostgresSandboxRecordStore:
                 and not current["resource_hold"]
             ):
                 return
+            change_seq = self._next_sandbox_change_seq(
+                cursor, current["organization_id"]
+            )
             cursor.execute(
                 sql.SQL(
                     """UPDATE sandboxes SET status=%s, {}=%s,
@@ -1460,7 +1588,7 @@ class PostgresSandboxRecordStore:
                        termination_reason=CASE WHEN %s
                            THEN %s ELSE termination_reason END,
                        supervision_owner=NULL, supervision_claimed_at=NULL,
-                       version=version+1 WHERE id=%s"""
+                       change_seq=%s, version=version+1 WHERE id=%s"""
                 ).format(sql.Identifier(column)),
                 (
                     status,
@@ -1471,6 +1599,7 @@ class PostgresSandboxRecordStore:
                     actor_api_key_id,
                     destroyed,
                     reason,
+                    change_seq,
                     sandbox_id,
                 ),
             )
@@ -1496,14 +1625,24 @@ class PostgresSandboxRecordStore:
     ) -> list[SandboxRecord]:
         """Mark rows this transaction has locked as claimed by *owner*."""
         cursor.execute(
-            """UPDATE sandboxes SET status='stopping',
-               desired_state='terminated',
-               stopping_at=COALESCE(stopping_at, %s),
-               supervision_owner=%s, supervision_claimed_at=%s,
-               supervision_reason=%s, version=version+1
-               WHERE id = ANY(%s)""",
-            (timestamp, owner, timestamp, reason, sandbox_ids),
+            "SELECT id, organization_id FROM sandboxes "
+            "WHERE id = ANY(%s) ORDER BY organization_id, id",
+            (sandbox_ids,),
         )
+        # Sorted by organization_id so per-org advisory locks never cycle.
+        for row in cursor.fetchall():
+            change_seq = self._next_sandbox_change_seq(
+                cursor, row["organization_id"]
+            )
+            cursor.execute(
+                """UPDATE sandboxes SET status='stopping',
+                   desired_state='terminated',
+                   stopping_at=COALESCE(stopping_at, %s),
+                   supervision_owner=%s, supervision_claimed_at=%s,
+                   supervision_reason=%s, change_seq=%s, version=version+1
+                   WHERE id = %s""",
+                (timestamp, owner, timestamp, reason, change_seq, row["id"]),
+            )
         # Sorted, so two transactions never take these locks in a cycle.
         for sandbox_id in sorted(sandbox_ids):
             self._invalidate_attachment(cursor, sandbox_id)
@@ -3016,6 +3155,7 @@ class PostgresStore(
         observed_state: str | None = None,
         provider_uid: str | None = None,
     ) -> int:
+        change_seq = self._next_sandbox_change_seq(tx, organization_id)
         tx.execute(
             """UPDATE sandboxes SET last_provider_observed_at=%(at)s,
                    provider_missing=%(missing)s,
@@ -3036,6 +3176,7 @@ class PostgresStore(
                        THEN %(at)s ELSE failed_at END,
                    terminated_at=CASE WHEN %(to)s::text = 'destroyed'
                        THEN %(at)s ELSE terminated_at END,
+                   change_seq=%(seq)s,
                    version=version+1
                WHERE id=%(id)s AND organization_id=%(org)s""",
             {
@@ -3044,6 +3185,7 @@ class PostgresStore(
                 "to": normalized,
                 "obs": observed_state,
                 "uid": provider_uid,
+                "seq": change_seq,
                 "id": sandbox_id,
                 "org": organization_id,
             },
@@ -3118,11 +3260,40 @@ class PostgresStore(
                    updated_at=excluded.updated_at""",
             (sandbox_id, organization_id, *cost),
         )
+        change_seq = self._next_sandbox_change_seq(tx, organization_id)
         tx.execute(
             "UPDATE sandboxes SET cost_state=%s, currency=%s, "
-            "pricing_source=%s WHERE id=%s",
-            (state, currency, pricing_source, sandbox_id),
+            "pricing_source=%s, change_seq=%s WHERE id=%s",
+            (state, currency, pricing_source, change_seq, sandbox_id),
         )
+
+    def sandbox_lifecycle_costs(
+        self, organization_id: str, sandbox_ids: Iterable[str]
+    ) -> dict[str, dict[str, str | None]]:
+        """Return latest lifecycle cost rows keyed by ``sandbox_id``."""
+        ids = list(dict.fromkeys(sandbox_ids))
+        if not ids:
+            return {}
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """
+                SELECT sandbox_id, billable_seconds, estimated_cost_usd,
+                       effective_cost_usd
+                FROM lifecycle_costs
+                WHERE organization_id = %s
+                  AND sandbox_id = ANY(%s)
+                """,
+                (organization_id, ids),
+            )
+            rows = cursor.fetchall()
+        return {
+            row["sandbox_id"]: {
+                "billable_seconds": row["billable_seconds"],
+                "estimated_cost_usd": row["estimated_cost_usd"],
+                "effective_cost_usd": row["effective_cost_usd"],
+            }
+            for row in rows
+        }
 
     def sandbox_detail(self, organization_id: str, sandbox_id: str) -> dict:
         """Return tenant-scoped operational history for a sandbox."""

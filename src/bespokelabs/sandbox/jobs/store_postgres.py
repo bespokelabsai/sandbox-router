@@ -8,9 +8,10 @@ the SQL differs. Connections are expected at the default READ COMMITTED level.
 
 from __future__ import annotations
 
+import hashlib
 import time
 import uuid
-from typing import Callable
+from typing import Any, Callable
 
 from bespokelabs.sandbox.authority.errors import (
     ConflictError,
@@ -22,9 +23,14 @@ from bespokelabs.sandbox.common.postgres import (
     sql_module,
     transaction,
 )
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    validate_usage_list_args,
+)
 
 from .models import DEFAULT_LIST_LIMIT, HostedJob, JobBinding, JobPhase
 from .store import (
+    _LEASE_ONLY_COLUMNS,
     STALE_JOB,
     HostedJobRepositoryBase,
     canonical,
@@ -84,6 +90,28 @@ _MIGRATIONS = (
             "ADD COLUMN created_at DOUBLE PRECISION NOT NULL DEFAULT 0",
             "CREATE INDEX hosted_jobs_org_created "
             "ON hosted_jobs(organization_id, created_at DESC, id DESC)",
+        ),
+    ),
+    (
+        5,
+        (
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS change_seq BIGINT NOT NULL DEFAULT 0",
+            "CREATE SEQUENCE IF NOT EXISTS hosted_job_change_seq",
+            """WITH ranked AS (
+                SELECT id, row_number() OVER (ORDER BY created_at, id) AS seq
+                FROM hosted_jobs
+                WHERE change_seq = 0
+            )
+            UPDATE hosted_jobs j SET change_seq = r.seq
+            FROM ranked r WHERE j.id = r.id""",
+            """SELECT setval(
+                'hosted_job_change_seq',
+                GREATEST(COALESCE((SELECT MAX(change_seq) FROM hosted_jobs), 0), 1),
+                COALESCE((SELECT MAX(change_seq) FROM hosted_jobs), 0) > 0
+            )""",
+            "CREATE INDEX IF NOT EXISTS idx_hosted_jobs_org_change_seq "
+            "ON hosted_jobs(organization_id, change_seq, id)",
         ),
     ),
 )
@@ -180,6 +208,49 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         )
         return items, next_cursor
 
+    def list_changes(
+        self,
+        organization_id: str,
+        *,
+        limit: int = DEFAULT_USAGE_LIMIT,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[int, str] | None, bool]:
+        limit, keyset = validate_usage_list_args(limit=limit, cursor=cursor)
+        with transaction(self._connections) as cursor_db:
+            if keyset is not None:
+                cursor_db.execute(
+                    "SELECT * FROM hosted_jobs "
+                    "WHERE organization_id=%s AND (change_seq, id) > (%s, %s) "
+                    "ORDER BY change_seq ASC, id ASC LIMIT %s",
+                    (organization_id, keyset[0], keyset[1], limit + 1),
+                )
+            else:
+                cursor_db.execute(
+                    "SELECT * FROM hosted_jobs "
+                    "WHERE organization_id=%s "
+                    "ORDER BY change_seq ASC, id ASC LIMIT %s",
+                    (organization_id, limit + 1),
+                )
+            rows = cursor_db.fetchall()
+        has_more = len(rows) > limit
+        items = [self._decode(row) for row in rows[:limit]]
+        next_cursor = (items[-1].change_seq, items[-1].id) if items else keyset
+        return items, next_cursor, has_more
+
+    @staticmethod
+    def _next_change_seq(cursor: Any, organization_id: str) -> int:
+        # Serialize sequence assignment per organization so concurrent
+        # transactions commit in the same order as their assigned change_seq.
+        key = hashlib.sha256(
+            f"hosted-job-change-seq\0{organization_id}".encode()
+        ).digest()[:8]
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(%s)",
+            (int.from_bytes(key, "big", signed=True),),
+        )
+        cursor.execute("SELECT nextval('hosted_job_change_seq') AS seq")
+        return int(cursor.fetchone()["seq"])
+
     def reserve(
         self,
         organization_id: str,
@@ -200,12 +271,13 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             # A concurrent reservation of this key blocks here until the other
             # transaction ends, then inserts nothing; the read below runs in a
             # new statement snapshot and so sees the winner's committed row.
+            change_seq = self._next_change_seq(cursor, organization_id)
             cursor.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name,
-                 ownership_marker, phase, created_at)
-                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s)
+                 ownership_marker, phase, created_at, change_seq)
+                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s)
                 ON CONFLICT (organization_id, operation, key_digest)
                 DO NOTHING""",
                 (
@@ -219,6 +291,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     resource_name,
                     marker,
                     time.time(),
+                    change_seq,
                 ),
             )
             cursor.execute(
@@ -261,11 +334,18 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         re-check its predicate, so at most one of two racing updates applies.
         """
         check_column_names(changes)
+        bump_seq = bool(set(changes) - _LEASE_ONLY_COLUMNS)
         sql = sql_module()
-        assignments = sql.SQL(", ").join(
-            sql.SQL("{}=%s").format(sql.Identifier(key)) for key in changes
-        )
         with transaction(self._connections) as cursor:
+            updated_changes = dict(changes)
+            if bump_seq:
+                updated_changes["change_seq"] = self._next_change_seq(
+                    cursor, record.organization_id
+                )
+            assignments = sql.SQL(", ").join(
+                sql.SQL("{}=%s").format(sql.Identifier(key))
+                for key in updated_changes
+            )
             cursor.execute(
                 sql.SQL(
                     "UPDATE hosted_jobs SET {}, version=version+1 "
@@ -276,7 +356,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     "AND phase=%s AND phase != 'terminal'"
                 ).format(assignments),
                 (
-                    *changes.values(),
+                    *updated_changes.values(),
                     record.id,
                     record.organization_id,
                     record.version,

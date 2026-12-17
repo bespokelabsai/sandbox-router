@@ -377,6 +377,7 @@ The registered routes are:
 | --- | --- | --- |
 | `POST /v1/jobs` | `jobs:submit` | 202 job DTO (accepts optional positive integer `binding_version` for pinned replay) |
 | `GET /v1/jobs` (no `Idempotency-Key` header) | `jobs:read` | 200 `{"items": [...], "next_cursor": string\|null}`; keyset-paginated list (`phase`, `state`, `backend`, `cursor`, `limit`) |
+| `GET /v1/usage/jobs` | `usage:read` | 200 `{"items": [...], "next_cursor": string\|null, "has_more": bool}`; monotonic change feed (`cursor`, `limit` 1–500) |
 | `GET /v1/jobs` with an `Idempotency-Key` header | `jobs:read` | 200 job DTO of the job this organization submitted under that key, or 404 |
 | `GET /v1/jobs/{id}` | `jobs:read` | 200 job DTO |
 | `GET /v1/jobs/{id}/wait` | `jobs:read` | 200 job DTO after server-side wait (`timeout_secs`, `poll_interval_secs`) |
@@ -634,6 +635,16 @@ only in a submit request, so a replay of that request is still what runs it.
 Without an `Idempotency-Key` header, `GET /v1/jobs` returns a keyset-cursor
 paginated list of the organization's jobs (`phase`, `state`, `backend`,
 `cursor`, `limit`).
+
+For incremental usage consumers, `GET /v1/usage/jobs` (scope `usage:read`)
+returns jobs ordered strictly by `(change_seq ASC, id ASC)` using an opaque
+base64url JSON cursor (`{"seq": <int>, "id": <str>}`) and `limit` (default `100`,
+range `1`–`500`). It rejects unknown query parameters and malformed cursors with
+`422`, and rejects per-resource tokens with `403`. Observation-lease-only updates
+(`claim_observation`, `release_observation`, `claim_stale`) do not advance
+`change_seq`. Because the repository does not retain submitted `JobSpec`
+payloads, usage items report `labels: {}`, `null` `machine_shape` fields, and
+`task_count: 1` unless a verified terminal multi-task summary is present.
 
 ## Ownership, observation, and results
 

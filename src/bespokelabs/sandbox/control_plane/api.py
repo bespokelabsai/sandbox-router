@@ -36,6 +36,14 @@ from bespokelabs.sandbox.common.http import (
     install_exception_handlers,
     job_route_action,
     path_job_mutation_action,
+    reject_per_resource_token,
+)
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    MAX_USAGE_LIMIT,
+    UsageChangePage,
+    decode_usage_cursor,
+    encode_usage_cursor,
 )
 from bespokelabs.sandbox.control_plane.errors import (
     AuthenticationError,
@@ -365,6 +373,8 @@ def create_app(
             ("PUT", "/v1/alerts/configuration"): "alerts.configure",
             ("PUT", "/v1/retention/current"): "retention.configure",
             ("POST", "/v1/retention/apply"): "retention.apply",
+            ("GET", "/v1/usage/sandboxes"): "usage.list_sandboxes",
+            ("GET", "/v1/usage/jobs"): "usage.list_jobs",
         }
         return names.get(
             (request.method, template), f"{request.method.lower()} {template}"
@@ -1187,6 +1197,32 @@ def create_app(
                 sandbox_id,
                 expected_version=_if_match_version(if_match),
             )
+        )
+
+    @app.get("/v1/usage/sandboxes", response_model=UsageChangePage)
+    def list_sandbox_usage_changes(
+        request: Request,
+        cursor: Annotated[str | None, Query()] = None,
+        limit: Annotated[
+            int, Query(ge=1, le=MAX_USAGE_LIMIT)
+        ] = DEFAULT_USAGE_LIMIT,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> UsageChangePage:
+        principal = authenticate(authorization, "usage:read")
+        reject_per_resource_token(request, principal)
+        try:
+            keyset = decode_usage_cursor(cursor) if cursor is not None else None
+        except ValueError:
+            raise HTTPException(422, "Invalid pagination cursor") from None
+        items, next_keyset, has_more = control_plane.list_sandbox_usage_changes(
+            principal, limit=limit, cursor=keyset
+        )
+        return UsageChangePage(
+            items=items,
+            next_cursor=encode_usage_cursor(next_keyset[0], next_keyset[1])
+            if next_keyset is not None
+            else None,
+            has_more=has_more,
         )
 
     @app.get("/v1/costs")

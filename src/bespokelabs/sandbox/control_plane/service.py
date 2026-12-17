@@ -22,6 +22,11 @@ from weakref import WeakValueDictionary
 from bespokelabs.sandbox import pricing
 from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.common.coordination import Lease, LeaseCoordinator
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    MachineShape,
+    UsageChangeItem,
+)
 from bespokelabs.sandbox.control_plane.agent_usage import (
     add_agent_usage,
     agent_usage_record,
@@ -212,6 +217,109 @@ def _invoke_terminator(
         terminator(organization_id, provider_resource_id)
     else:
         terminator(provider_resource_id)
+
+
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(
+            f"{value[:-1]}+00:00" if value.endswith("Z") else value
+        )
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _sandbox_usage_item(
+    record: SandboxRecord,
+    cost: dict[str, str | None] | None,
+    *,
+    now: datetime,
+) -> UsageChangeItem:
+    config = record.config if isinstance(record.config, dict) else {}
+    raw_cpu = config.get("cpu")
+    raw_memory = config.get("memory_mb")
+    raw_gpu = config.get("gpu")
+    raw_gpu_count = config.get("gpu_count")
+    raw_region = config.get("region")
+    shape = MachineShape(
+        cpu=float(raw_cpu)
+        if isinstance(raw_cpu, (int, float)) and not isinstance(raw_cpu, bool)
+        else None,
+        memory_mb=raw_memory if type(raw_memory) is int else None,
+        gpu=raw_gpu if isinstance(raw_gpu, str) else None,
+        gpu_count=raw_gpu_count if type(raw_gpu_count) is int else None,
+    )
+    started_at = record.running_at
+    ended_at = record.terminated_at or record.destroyed_at or record.failed_at
+    candidates = [
+        ts
+        for ts in (
+            record.terminated_at,
+            record.destroyed_at,
+            record.failed_at,
+            record.stopping_at,
+            record.running_at,
+            record.provisioning_at,
+            record.last_provider_observed_at,
+            record.created_at,
+        )
+        if ts is not None
+    ]
+    updated_at = max(candidates) if candidates else record.created_at
+    running_secs: float = 0.0
+    if cost is not None and cost.get("billable_seconds") is not None:
+        try:
+            running_secs = max(0.0, float(cost["billable_seconds"]))  # type: ignore[arg-type]
+        except ValueError:
+            running_secs = 0.0
+    elif started_at is not None:
+        start_dt = _parse_iso_utc(started_at)
+        end_dt = _parse_iso_utc(ended_at) if ended_at is not None else now
+        if start_dt is not None and end_dt is not None:
+            running_secs = max(0.0, (end_dt - start_dt).total_seconds())
+    estimated_cost_usd: str | None = None
+    if cost is not None:
+        estimated_cost_usd = cost.get("effective_cost_usd") or cost.get(
+            "estimated_cost_usd"
+        )
+    final_state = (
+        record.status
+        if record.status in {"destroyed", "terminated", "failed"}
+        else None
+    )
+    reason = record.termination_reason
+    if reason is None and isinstance(record.latest_error, dict):
+        err_code = record.latest_error.get("code")
+        if isinstance(err_code, str) and err_code:
+            reason = err_code
+    return UsageChangeItem(
+        id=record.id,
+        kind="sandbox",
+        organization_id=record.organization_id,
+        owner_ref=record.owner_ref,
+        approval_id=record.approval_id,
+        labels=dict(record.labels),
+        backend=record.backend,
+        region=raw_region if isinstance(raw_region, str) else None,
+        machine_shape=shape,
+        task_count=1,
+        created_at=record.created_at,
+        started_at=started_at,
+        ended_at=ended_at,
+        updated_at=updated_at,
+        state=record.status,
+        final_state=final_state,
+        reason=reason,
+        running_secs=running_secs,
+        suspended_secs=0.0,
+        estimated_cost_usd=estimated_cost_usd,
+        version=record.version,
+        change_seq=record.change_seq,
+    )
 
 
 class ControlPlane:
@@ -877,6 +985,28 @@ class ControlPlane:
             principal.organization_id,
             labels=validate_labels(labels, allow_reserved=True),
         )
+
+    def list_sandbox_usage_changes(
+        self,
+        principal: Principal,
+        *,
+        limit: int = DEFAULT_USAGE_LIMIT,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[UsageChangeItem], tuple[int, str] | None, bool]:
+        """List sandboxes ordered by monotonic ``(change_seq, id)``."""
+        self.require(principal, "usage:read")
+        records, next_cursor, has_more = self.store.list_sandbox_changes(
+            principal.organization_id, limit=limit, cursor=cursor
+        )
+        costs = self.store.sandbox_lifecycle_costs(
+            principal.organization_id, [rec.id for rec in records]
+        )
+        now = datetime.now(timezone.utc)
+        items = [
+            _sandbox_usage_item(rec, costs.get(rec.id), now=now)
+            for rec in records
+        ]
+        return items, next_cursor, has_more
 
     def get_sandbox(
         self, principal: Principal, sandbox_id: str

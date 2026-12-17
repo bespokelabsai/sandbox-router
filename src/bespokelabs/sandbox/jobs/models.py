@@ -290,6 +290,8 @@ class HostedJob:
     checked_at: float | None = None
     #: Epoch seconds when the job row was reserved (0 for pre-migration rows).
     created_at: float | None = None
+    #: Monotonic change sequence assigned on reserve and non-lease mutations.
+    change_seq: int = 0
 
 
 @dataclass(frozen=True)
