@@ -2066,6 +2066,7 @@ class SQLiteStore(LifecycleAccounting):
         operational_days: int,
         audit_days: int,
         snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
         timestamp: str | None = None,
     ) -> RetentionPolicy:
         updated_at = timestamp or _now()
@@ -2079,7 +2080,10 @@ class SQLiteStore(LifecycleAccounting):
                    ON CONFLICT(organization_id) DO UPDATE SET
                    operational_days=excluded.operational_days,
                    audit_days=excluded.audit_days,
-                   snapshot_retention_days=excluded.snapshot_retention_days,
+                   snapshot_retention_days=CASE
+                       WHEN ? THEN excluded.snapshot_retention_days
+                       ELSE retention_policies.snapshot_retention_days
+                   END,
                    version=retention_policies.version+1,
                    updated_at=excluded.updated_at,
                    updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -2087,9 +2091,12 @@ class SQLiteStore(LifecycleAccounting):
                     organization_id,
                     operational_days,
                     audit_days,
-                    snapshot_retention_days,
+                    snapshot_retention_days
+                    if update_snapshot_retention
+                    else None,
                     updated_at,
                     actor_api_key_id,
+                    1 if update_snapshot_retention else 0,
                 ),
             )
         return self.get_retention_policy(organization_id)

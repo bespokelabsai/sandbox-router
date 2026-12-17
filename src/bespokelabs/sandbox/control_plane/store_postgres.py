@@ -4616,6 +4616,7 @@ class PostgresStore(
         operational_days: int,
         audit_days: int,
         snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
         timestamp: str | None = None,
     ) -> RetentionPolicy:
         with transaction(self._connections) as cursor:
@@ -4628,7 +4629,10 @@ class PostgresStore(
                    ON CONFLICT (organization_id) DO UPDATE SET
                        operational_days=excluded.operational_days,
                        audit_days=excluded.audit_days,
-                       snapshot_retention_days=excluded.snapshot_retention_days,
+                       snapshot_retention_days=CASE
+                           WHEN %s THEN excluded.snapshot_retention_days
+                           ELSE r.snapshot_retention_days
+                       END,
                        version=r.version+1,
                        updated_at=excluded.updated_at,
                        updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -4636,9 +4640,12 @@ class PostgresStore(
                     organization_id,
                     operational_days,
                     audit_days,
-                    snapshot_retention_days,
+                    snapshot_retention_days
+                    if update_snapshot_retention
+                    else None,
                     timestamp or _now(),
                     actor_api_key_id,
+                    bool(update_snapshot_retention),
                 ),
             )
         return self.get_retention_policy(organization_id)

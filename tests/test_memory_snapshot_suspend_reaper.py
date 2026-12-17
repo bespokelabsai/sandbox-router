@@ -982,3 +982,169 @@ def test_review_regressions_reaper_retention_lifecycle_and_sandbox(
     assert sb.snapshot(kind="filesystem").snapshot_id == "s-1"
     assert sb.snapshot(memory=False).snapshot_id == "s-1"
     assert calls == ["no-arg", "no-arg"]
+
+
+def test_reaper_empty_backend_lock_and_atomic_retention(tmp_path) -> None:
+    from contextlib import contextmanager
+
+    clock = _Clock()
+    store = SQLiteStore(tmp_path / "r2.db", key_pepper="test-pepper")
+    coordinator = LocalLeaseCoordinator()
+    service = ControlPlane(
+        store,
+        sandbox_factory=_FakeRuntime,
+        allowed_backends={"tensorlake"},
+        lease_coordinator=coordinator,
+        resource_sampling_interval_secs=0,
+        supervision_interval_secs=0,
+        now=clock,
+    )
+    org_row, key = service.bootstrap_organization("Lock Org")
+    org = org_row["id"]
+    principal = store.authenticate(key.secret)
+    assert principal is not None
+    try:
+        # 1. Empty-backend lister candidate resolves to its configured backend.
+        deleted_backends: list[tuple[str, str]] = []
+        reaper = StorageReaper(
+            store,
+            deleters={
+                "tensorlake": lambda c: deleted_backends.append(
+                    (c.backend, c.resource_id)
+                )
+            },
+            listers={
+                "tensorlake": lambda: [
+                    StorageReapCandidate(
+                        resource_id="tpl-empty-backend",
+                        backend="",
+                        kind="template",
+                        organization_id=org,
+                        created_at=clock.now - timedelta(days=2),
+                        labels={"managed_by": "bespokelabs-sandbox"},
+                        labels_complete=True,
+                    )
+                ]
+            },
+            ownership_labels={"managed_by": "bespokelabs-sandbox"},
+            grace_period=timedelta(hours=1),
+            now=clock,
+        )
+        rep = reaper.run_once(dry_run=False)
+        assert rep.deleted == ("tpl-empty-backend",)
+        assert deleted_backends == [("tensorlake", "tpl-empty-backend")]
+
+        # 2. Reaper holds lock_snapshot across re-check + delete; contention defers.
+        src = service.create_sandbox(principal, "tensorlake", {})
+        store.record_snapshot(
+            org,
+            backend="tensorlake",
+            snapshot_id="snap-locked",
+            sandbox_id=src.id,
+            kind="filesystem",
+            created_at=(clock.now - timedelta(days=2)).isoformat(),
+        )
+        # Holding the HA lease from another replica defers deletion.
+        held = coordinator.try_acquire(
+            "snapshot:tensorlake:snap-locked", "other-replica", ttl_secs=30.0
+        )
+        assert held is not None
+        deferred = service.run_storage_reap_once(dry_run=False)
+        assert deferred.deleted == ()
+        assert any(
+            k["resource_id"] == "snap-locked" and k["reason"] == "snapshot_busy"
+            for k in deferred.kept
+        )
+        coordinator.release(
+            "snapshot:tensorlake:snap-locked",
+            "other-replica",
+            fencing_token=held.fencing_token,
+        )
+
+        # Verify custom lock_snapshot is held during both re-check and delete.
+        events: list[str] = []
+
+        @contextmanager
+        def _trace_lock(backend: str, snap_id: str):
+            events.append(f"lock:{backend}:{snap_id}")
+            try:
+                yield True
+            finally:
+                events.append(f"unlock:{backend}:{snap_id}")
+
+        traced = StorageReaper(
+            store,
+            deleters={
+                "tensorlake": lambda c: events.append(f"del:{c.resource_id}")
+            },
+            lock_snapshot=_trace_lock,
+            grace_period=timedelta(hours=1),
+            now=clock,
+        )
+        traced.run_once(dry_run=False)
+        assert events == [
+            "lock:tensorlake:snap-locked",
+            "del:snap-locked",
+            "unlock:tensorlake:snap-locked",
+        ]
+
+        # 2b. create_sandbox holds lock_snapshot across validation + claim.
+        store.record_snapshot(
+            org,
+            backend="tensorlake",
+            snapshot_id="snap-create-lock",
+            sandbox_id=src.id,
+            kind="filesystem",
+            created_at=clock.now.isoformat(),
+        )
+        create_events: list[str] = []
+        orig_lock = service.lock_snapshot
+        orig_claim = store.claim_sandbox_creation
+
+        @contextmanager
+        def _spy_lock(backend: str, snap_id: str, *, blocking: bool = True):
+            create_events.append(f"lock:{snap_id}")
+            with orig_lock(backend, snap_id, blocking=blocking) as ok:
+                yield ok
+            create_events.append(f"unlock:{snap_id}")
+
+        def _spy_claim(*args, **kwargs):
+            create_events.append("claim")
+            return orig_claim(*args, **kwargs)
+
+        with (
+            mock.patch.object(service, "lock_snapshot", _spy_lock),
+            mock.patch.object(store, "claim_sandbox_creation", _spy_claim),
+        ):
+            service.create_sandbox(
+                principal, "tensorlake", {"snapshot_id": "snap-create-lock"}
+            )
+        assert create_events == [
+            "lock:snap-create-lock",
+            "claim",
+            "unlock:snap-create-lock",
+        ]
+
+        # 3. Atomic retention update in store preserves snapshot_retention_days without read.
+        store.set_retention_policy(
+            org,
+            actor_api_key_id=principal.api_key_id,
+            operational_days=30,
+            audit_days=90,
+            snapshot_retention_days=21,
+        )
+        with mock.patch.object(
+            store, "get_retention_policy", wraps=store.get_retention_policy
+        ) as spy_get:
+            updated = service.set_retention_policy(
+                principal,
+                operational_days=45,
+                audit_days=120,
+                update_snapshot_retention=False,
+            )
+            assert updated.snapshot_retention_days == 21
+            assert updated.operational_days == 45
+            # Only the single post-UPDATE return fetch inside store.set_retention_policy ran.
+            assert spy_get.call_count == 1
+    finally:
+        service.close()

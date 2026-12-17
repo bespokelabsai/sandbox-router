@@ -767,6 +767,7 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         operational_days: int,
         audit_days: int,
         snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
         timestamp: str | None = None,
     ) -> RetentionPolicy:
         ...

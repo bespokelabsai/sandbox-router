@@ -14,7 +14,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -500,6 +500,7 @@ class ControlPlane:
         self._storage_reaper = storage_reaper
         self._snapshot_pins_lock = threading.Lock()
         self._snapshot_pins: Counter[tuple[str, str]] = Counter()
+        self._snapshot_locks: dict[tuple[str, str], threading.Lock] = {}
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
             raise ValueError("customer_markup must be non-negative")
@@ -1073,6 +1074,61 @@ class ControlPlane:
         with self._snapshot_pins_lock:
             return set(self._snapshot_pins.keys())
 
+    @contextmanager
+    def lock_snapshot(
+        self, backend: str, snapshot_id: str, *, blocking: bool = True
+    ) -> Iterator[bool]:
+        """Serialize snapshot restore admission and deletion across threads and replicas."""
+        normalized = backend.lower().strip()
+        key = (normalized, snapshot_id)
+        with self._snapshot_pins_lock:
+            local_lock = self._snapshot_locks.setdefault(key, threading.Lock())
+        if not local_lock.acquire(blocking=blocking):
+            yield False
+            return
+        snap_lease: Lease | None = None
+        lease_name = f"snapshot:{normalized}:{snapshot_id}"
+        holder = f"{self._supervisor_owner}:{uuid.uuid4().hex[:8]}"
+        try:
+            coordinator = self._lease_coordinator
+            if coordinator is not None:
+                ttl = max(10.0, min(self._lease_ttl_secs, 60.0))
+                if not blocking:
+                    snap_lease = coordinator.try_acquire(
+                        lease_name, holder, ttl_secs=ttl
+                    )
+                    if snap_lease is None:
+                        yield False
+                        return
+                else:
+                    deadline = time.monotonic() + 5.0
+                    while True:
+                        snap_lease = coordinator.try_acquire(
+                            lease_name, holder, ttl_secs=ttl
+                        )
+                        if snap_lease is not None:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise SandboxCreationError(
+                                "Snapshot is currently busy; retry sandbox creation.",
+                                backend=normalized,
+                                op="create",
+                                retryable=True,
+                            )
+                        time.sleep(0.05)
+            yield True
+        finally:
+            if snap_lease is not None and self._lease_coordinator is not None:
+                try:
+                    self._lease_coordinator.release(
+                        lease_name,
+                        holder,
+                        fencing_token=snap_lease.fencing_token,
+                    )
+                except Exception:
+                    pass
+            local_lock.release()
+
     def create_sandbox(
         self,
         principal: Principal,
@@ -1091,7 +1147,17 @@ class ControlPlane:
         snap_id = (
             config.get("snapshot_id") if isinstance(config, dict) else None
         )
-        with self._pin_snapshot(backend, snap_id):
+        normalized = backend.lower().strip() if isinstance(backend, str) else ""
+        with self._pin_snapshot(backend, snap_id), ExitStack() as lock_stack:
+            if (
+                normalized
+                and normalized != "auto"
+                and isinstance(snap_id, str)
+                and snap_id
+            ):
+                lock_stack.enter_context(
+                    self.lock_snapshot(normalized, snap_id, blocking=True)
+                )
             return self._create_sandbox_impl(
                 principal,
                 backend,
@@ -1103,6 +1169,7 @@ class ControlPlane:
                 raw_body=raw_body,
                 owner_ref=owner_ref,
                 approval_id=approval_id,
+                release_snapshot_lock=lock_stack.close,
             )
 
     def _create_sandbox_impl(
@@ -1118,6 +1185,7 @@ class ControlPlane:
         raw_body: bytes | None = None,
         owner_ref: str | None = None,
         approval_id: str | None = None,
+        release_snapshot_lock: Callable[[], None] | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
         # Validated caller labels are persisted on the sandbox record and
@@ -1486,6 +1554,10 @@ class ControlPlane:
             labels=labels,
             **approval_kwargs,
         )
+        # Durable 'creating' row is now committed (or idempotent hit returned);
+        # release the per-snapshot admission lock before calling the provider.
+        if release_snapshot_lock is not None:
+            release_snapshot_lock()
         if not claimed:
             return record
 
@@ -2836,6 +2908,7 @@ class ControlPlane:
             self.store,
             deleters=deleters,
             referenced_ids=self._active_snapshot_pins,
+            lock_snapshot=lambda b, s: self.lock_snapshot(b, s, blocking=False),
             lease_coordinator=self._lease_coordinator,
             owner_id=self._supervisor_owner,
             now=self._now,
@@ -3827,22 +3900,19 @@ class ControlPlane:
             raise ValueError("operational retention must be 1 to 3650 days")
         if not 1 <= audit_days <= 3650:
             raise ValueError("audit retention must be 1 to 3650 days")
-        if not update_snapshot_retention:
-            effective_snapshot_days = self.store.get_retention_policy(
-                principal.organization_id
-            ).snapshot_retention_days
-        else:
-            if snapshot_retention_days is not None and not (
-                1 <= snapshot_retention_days <= 3650
-            ):
-                raise ValueError("snapshot retention must be 1 to 3650 days")
-            effective_snapshot_days = snapshot_retention_days
+        if (
+            update_snapshot_retention
+            and snapshot_retention_days is not None
+            and not (1 <= snapshot_retention_days <= 3650)
+        ):
+            raise ValueError("snapshot retention must be 1 to 3650 days")
         return self.store.set_retention_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
             operational_days=operational_days,
             audit_days=audit_days,
-            snapshot_retention_days=effective_snapshot_days,
+            snapshot_retention_days=snapshot_retention_days,
+            update_snapshot_retention=update_snapshot_retention,
             timestamp=self._now().isoformat(),
         )
 

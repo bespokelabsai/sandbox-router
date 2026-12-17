@@ -18,7 +18,8 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from contextlib import AbstractContextManager, contextmanager, nullcontext
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Literal
@@ -115,6 +116,9 @@ class StorageReaper:
         referenced_ids: (
             Callable[[], Iterable[str | tuple[str, str]]] | None
         ) = None,
+        lock_snapshot: (
+            Callable[[str, str], AbstractContextManager[bool]] | None
+        ) = None,
         ownership_labels: Mapping[str, str] | None = None,
         grace_period: timedelta = DEFAULT_STORAGE_GRACE_PERIOD,
         default_retention_days: int | None = None,
@@ -142,6 +146,7 @@ class StorageReaper:
         self._deleters = dict(deleters or {})
         self._listers = dict(listers or {})
         self._referenced_ids = referenced_ids
+        self._lock_snapshot = lock_snapshot
         self._ownership_labels = wanted
         self._grace_period = grace_period
         self._default_retention_days = default_retention_days
@@ -185,6 +190,32 @@ class StorageReaper:
                 return retention_delta, "within_retention"
         return self._grace_period, "within_grace_period"
 
+    @contextmanager
+    def _default_lock_snapshot(self, backend: str, snapshot_id: str):
+        if self._lease_coordinator is None:
+            with nullcontext(True) as ok:
+                yield ok
+            return
+        lease_name = f"snapshot:{backend}:{snapshot_id}"
+        holder = f"{self._owner_id}:{uuid.uuid4().hex[:8]}"
+        snap_lease = self._lease_coordinator.try_acquire(
+            lease_name, holder, ttl_secs=self._lease_ttl_secs
+        )
+        if snap_lease is None:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            try:
+                self._lease_coordinator.release(
+                    lease_name,
+                    holder,
+                    fencing_token=snap_lease.fencing_token,
+                )
+            except Exception:
+                pass
+
     def _gather_candidates(self) -> list[StorageReapCandidate]:
         candidates: list[StorageReapCandidate] = []
         seen_recorded: set[tuple[str, str]] = set()
@@ -210,7 +241,11 @@ class StorageReaper:
                     and (item_backend, item.resource_id) in seen_recorded
                 ):
                     continue
-                candidates.append(item)
+                candidates.append(
+                    item
+                    if item.backend
+                    else replace(item, backend=item_backend)
+                )
         return candidates
 
     def run_once(self, *, dry_run: bool = True) -> StorageReapReport:
@@ -357,34 +392,46 @@ class StorageReaper:
                     break
                 current_lease = renewed
 
-            # Re-check references right before deletion to fence against
-            # concurrent sandbox creates or newly attached pins.
-            live_pairs, live_bare = self._collect_references()
-            if self._is_referenced(candidate, live_pairs, live_bare):
-                kept.append(
-                    {
-                        "resource_id": candidate.resource_id,
-                        "backend": candidate.backend,
-                        "kind": candidate.kind,
-                        "reason": "referenced",
-                    }
-                )
-                continue
+            lock_fn = self._lock_snapshot or self._default_lock_snapshot
+            with lock_fn(candidate.backend, candidate.resource_id) as acquired:
+                if not acquired:
+                    kept.append(
+                        {
+                            "resource_id": candidate.resource_id,
+                            "backend": candidate.backend,
+                            "kind": candidate.kind,
+                            "reason": "snapshot_busy",
+                        }
+                    )
+                    continue
 
-            deleter = self._deleters.get(candidate.backend) or (
-                self._deleters.get("*")
-            )
-            if deleter is None:
-                failed.append(
-                    {
-                        "resource_id": candidate.resource_id,
-                        "backend": candidate.backend,
-                        "kind": candidate.kind,
-                        "error": "no deleter configured",
-                    }
+                # Re-check references right before deletion while holding the
+                # per-snapshot lock/lease to serialize with concurrent creates.
+                live_pairs, live_bare = self._collect_references()
+                if self._is_referenced(candidate, live_pairs, live_bare):
+                    kept.append(
+                        {
+                            "resource_id": candidate.resource_id,
+                            "backend": candidate.backend,
+                            "kind": candidate.kind,
+                            "reason": "referenced",
+                        }
+                    )
+                    continue
+
+                deleter = self._deleters.get(candidate.backend) or (
+                    self._deleters.get("*")
                 )
-                continue
-            if deleter is not None:
+                if deleter is None:
+                    failed.append(
+                        {
+                            "resource_id": candidate.resource_id,
+                            "backend": candidate.backend,
+                            "kind": candidate.kind,
+                            "error": "no deleter configured",
+                        }
+                    )
+                    continue
                 try:
                     deleter(candidate)
                 except Exception as exc:
@@ -398,16 +445,16 @@ class StorageReaper:
                             }
                         )
                         continue
-            if (
-                candidate.has_ownership_record
-                and candidate.kind == "snapshot"
-                and candidate.organization_id is not None
-            ):
-                self._store.delete_snapshot(
-                    candidate.organization_id,
-                    candidate.resource_id,
-                    backend=candidate.backend,
-                )
+                if (
+                    candidate.has_ownership_record
+                    and candidate.kind == "snapshot"
+                    and candidate.organization_id is not None
+                ):
+                    self._store.delete_snapshot(
+                        candidate.organization_id,
+                        candidate.resource_id,
+                        backend=candidate.backend,
+                    )
             deleted.append(candidate.resource_id)
             if candidate.organization_id is not None:
                 self._store.record_audit(
