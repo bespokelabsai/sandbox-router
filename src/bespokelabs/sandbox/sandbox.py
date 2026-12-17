@@ -285,6 +285,10 @@ class Sandbox:
         )
         self._capabilities = caps
         self._destroyed = False
+        self._destroy_lock = threading.Lock()
+        self._pending_destroy: (
+            tuple[threading.Event, list[BaseException]] | None
+        ) = None
         self._usage = Usage()
         self._usage_lock = threading.Lock()
 
@@ -985,8 +989,9 @@ class Sandbox:
         failed cleanup for a confirmed deletion (``is_alive`` stays ``True``).
         """
         _validate_destroy_args(timeout_secs, retries)
-        if self._destroyed:
-            return DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)
+        with self._destroy_lock:
+            if self._destroyed:
+                return DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)
 
         created = getattr(self, "_created_at", None)
         deadline = (
@@ -1017,9 +1022,7 @@ class Sandbox:
                                 outcome=ErrorOutcome.UNKNOWN,
                             )
 
-                    completed, exc = _invoke_session_destroy(
-                        self._session, remaining
-                    )
+                    completed, exc = self._await_session_destroy(remaining)
                     if not completed:
                         timed_out_sentinel.append(True)
                         raise SandboxTimeoutError(
@@ -1030,7 +1033,8 @@ class Sandbox:
                             outcome=ErrorOutcome.UNKNOWN,
                         )
                     if exc is None:
-                        self._destroyed = True
+                        with self._destroy_lock:
+                            self._destroyed = True
                         return DestroyResult(
                             gone=True, outcome=ErrorOutcome.SUCCEEDED
                         )
@@ -1038,7 +1042,8 @@ class Sandbox:
                         isinstance(exc, SandboxNotFoundError)
                         and exc.outcome is not ErrorOutcome.UNKNOWN
                     ):
-                        self._destroyed = True
+                        with self._destroy_lock:
+                            self._destroyed = True
                         return DestroyResult(
                             gone=True, outcome=ErrorOutcome.SUCCEEDED
                         )
@@ -1079,6 +1084,55 @@ class Sandbox:
                 return DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)
             raise
         return DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)
+
+    def _await_session_destroy(
+        self, timeout: float | None
+    ) -> tuple[bool, BaseException | None]:
+        """Run or join the in-flight ``self._session.destroy()`` daemon worker."""
+        with self._destroy_lock:
+            if self._destroyed:
+                return True, None
+            pending = self._pending_destroy
+            if pending is None:
+                done = threading.Event()
+                caught: list[BaseException] = []
+                pending = (done, caught)
+                self._pending_destroy = pending
+                destroy_fn = self._session.destroy
+                pass_timeout = timeout is not None and _accepts_timeout(
+                    destroy_fn
+                )
+
+                def _run() -> None:
+                    try:
+                        try:
+                            if pass_timeout:
+                                destroy_fn(timeout=timeout)  # type: ignore[call-arg]
+                            else:
+                                destroy_fn()
+                        except BaseException as exc:
+                            caught.append(exc)
+                        if not caught or (
+                            isinstance(caught[0], SandboxNotFoundError)
+                            and caught[0].outcome is not ErrorOutcome.UNKNOWN
+                        ):
+                            with self._destroy_lock:
+                                self._destroyed = True
+                                if self._pending_destroy is pending:
+                                    self._pending_destroy = None
+                    finally:
+                        done.set()
+
+                threading.Thread(target=_run, daemon=True).start()
+            else:
+                done, caught = pending
+
+        if not done.wait(timeout):
+            return False, None
+        with self._destroy_lock:
+            if self._pending_destroy is pending:
+                self._pending_destroy = None
+        return True, (caught[0] if caught else None)
 
     # -- Context manager ---------------------------------------------------
 
@@ -1195,6 +1249,8 @@ class Sandbox:
             BACKENDS.get(config.backend)
         )
         sb._destroyed = False
+        sb._destroy_lock = threading.Lock()
+        sb._pending_destroy = None
         sb._usage = Usage()
         sb._usage_lock = threading.Lock()
         sb._created_at = time.monotonic()
@@ -2107,46 +2163,3 @@ def _validate_destroy_args(timeout_secs: float | None, retries: int) -> None:
         raise SandboxConfigurationError(
             "retries must be a non-negative integer"
         )
-
-
-def _invoke_session_destroy(
-    session: SandboxBackendSession,
-    timeout: float | None,
-) -> tuple[bool, BaseException | None]:
-    """Run ``session.destroy()`` with an optional daemon-thread deadline.
-
-    Returns ``(completed, error)``.  When ``completed`` is ``False``, the
-    background daemon thread is still running after *timeout* seconds elapsed.
-    """
-    destroy_fn = session.destroy
-    pass_timeout = timeout is not None and _accepts_timeout(destroy_fn)
-
-    def _call() -> None:
-        if pass_timeout:
-            destroy_fn(timeout=timeout)  # type: ignore[call-arg]
-        else:
-            destroy_fn()
-
-    if timeout is None:
-        try:
-            _call()
-        except BaseException as exc:
-            return True, exc
-        return True, None
-
-    done = threading.Event()
-    caught: list[BaseException] = []
-
-    def _run() -> None:
-        try:
-            _call()
-        except BaseException as exc:
-            caught.append(exc)
-        finally:
-            done.set()
-
-    thread = threading.Thread(target=_run, daemon=True)
-    thread.start()
-    if not done.wait(timeout):
-        return False, None
-    return True, (caught[0] if caught else None)

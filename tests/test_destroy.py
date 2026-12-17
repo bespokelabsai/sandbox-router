@@ -16,6 +16,7 @@ from bespokelabs.sandbox import (
     SandboxAuthenticationError,
     SandboxConfig,
     SandboxConfigurationError,
+    SandboxError,
     SandboxNotFoundError,
     SandboxRateLimitError,
     SandboxTimeoutError,
@@ -67,8 +68,15 @@ class DestroyResultTests(unittest.TestCase):
 
 class SandboxDestroyTests(unittest.TestCase):
 
+    def test_sandbox_error_rejects_succeeded_outcome(self) -> None:
+        with self.assertRaises(ValueError):
+            SandboxError("cannot succeed", outcome=ErrorOutcome.SUCCEEDED)
+        with self.assertRaises(ValueError):
+            SandboxError("cannot succeed", outcome="succeeded")
+
     def test_validation_rejects_invalid_args(self) -> None:
-        sb = _sandbox(_StubSession())
+        session = _StubSession()
+        sb = _sandbox(session)
         for bad_timeout in (
             0,
             -1,
@@ -84,6 +92,8 @@ class SandboxDestroyTests(unittest.TestCase):
         for bad_retries in (-1, -5, True, False, 1.5, "1"):
             with self.assertRaises(SandboxConfigurationError):
                 sb.destroy(retries=bad_retries)  # type: ignore[arg-type]
+        self.assertEqual(session.calls, 0)
+        self.assertTrue(sb.is_alive)
 
     def test_success_and_idempotent_second_call(self) -> None:
         session = _StubSession()
@@ -148,13 +158,13 @@ class SandboxDestroyTests(unittest.TestCase):
         try:
             res = sb.destroy(timeout_secs=0.05, retries=3)
             elapsed = time.monotonic() - start
+            self.assertTrue(sb.is_alive)
         finally:
             release.set()
 
         self.assertEqual(
             res, DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)
         )
-        self.assertTrue(sb.is_alive)
         self.assertEqual(session.calls, 1)
         self.assertLess(elapsed, 0.5)
 
@@ -233,15 +243,74 @@ class SandboxDestroyTests(unittest.TestCase):
         self.assertEqual(session.calls, 1)
         sleep_mock.assert_not_called()
 
-    def test_timeout_secs_none_runs_unbounded(self) -> None:
-        session = _TimeoutAwareSession()
+    def test_second_destroy_reuses_inflight_worker_after_timeout(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+
+        def _slow(_n: int) -> None:
+            started.set()
+            release.wait(timeout=5.0)
+
+        session = _StubSession(_slow)
         sb = _sandbox(session)
 
-        res = sb.destroy(timeout_secs=None)
+        first = sb.destroy(timeout_secs=0.05, retries=3)
         self.assertEqual(
-            res, DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)
+            first, DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)
         )
-        self.assertEqual(session.timeouts, [None])
+        self.assertTrue(started.is_set())
+        self.assertEqual(session.calls, 1)
+
+        second_result: list[DestroyResult] = []
+        second_thread = threading.Thread(
+            target=lambda: second_result.append(sb.destroy(timeout_secs=5.0)),
+            daemon=True,
+        )
+        second_thread.start()
+        second_thread.join(timeout=0.05)
+        self.assertTrue(second_thread.is_alive())
+        self.assertEqual(session.calls, 1)
+
+        release.set()
+        second_thread.join(timeout=5.0)
+        self.assertFalse(second_thread.is_alive())
+        self.assertEqual(
+            second_result,
+            [DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)],
+        )
+        self.assertEqual(session.calls, 1)
+        self.assertFalse(sb.is_alive)
+
+    def test_timeout_secs_none_runs_unbounded(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        timeouts: list[float | None] = []
+
+        class _BlockingTimeoutSession:
+
+            def destroy(self, *, timeout: float | None = None) -> None:
+                timeouts.append(timeout)
+                started.set()
+                release.wait(timeout=5.0)
+
+        sb = _sandbox(_BlockingTimeoutSession())
+        results: list[DestroyResult] = []
+        caller = threading.Thread(
+            target=lambda: results.append(sb.destroy(timeout_secs=None)),
+            daemon=True,
+        )
+        caller.start()
+        self.assertTrue(started.wait(timeout=2.0))
+        caller.join(timeout=0.1)
+        self.assertTrue(caller.is_alive())
+
+        release.set()
+        caller.join(timeout=5.0)
+        self.assertFalse(caller.is_alive())
+        self.assertEqual(
+            results, [DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)]
+        )
+        self.assertEqual(timeouts, [None])
 
     def test_timeout_forwarded_to_timeout_aware_session(self) -> None:
         session = _TimeoutAwareSession()
@@ -289,6 +358,11 @@ class SandboxDestroyTests(unittest.TestCase):
         s1.destroy(timeout=7.5)
         self.assertEqual(len(c1.calls), 1)
         self.assertEqual(c1.calls[0][1], 7.5)
+
+        s1_unbounded = DaytonaSession(client=c1, sandbox=object())
+        s1_unbounded.destroy(timeout=None)
+        self.assertEqual(len(c1.calls), 2)
+        self.assertEqual(c1.calls[1][1], 0)
 
         c2 = _ClientWithoutTimeout()
         s2 = DaytonaSession(client=c2, sandbox=object())
@@ -350,6 +424,7 @@ class AsyncSandboxDestroyTests(unittest.IsolatedAsyncioTestCase):
 
         try:
             res = await sb.destroy(timeout_secs=0.05, retries=3)
+            self.assertTrue(sb.is_alive)
         finally:
             release.set()
 

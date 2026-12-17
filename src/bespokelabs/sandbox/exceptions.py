@@ -88,7 +88,12 @@ class SandboxError(Exception):
             self.code = code
         if retryable is not None:
             self.retryable = retryable
-        self.outcome = ErrorOutcome(outcome)
+        resolved_outcome = ErrorOutcome(outcome)
+        if resolved_outcome is ErrorOutcome.SUCCEEDED:
+            raise ValueError(
+                "SandboxError outcome cannot be ErrorOutcome.SUCCEEDED"
+            )
+        self.outcome = resolved_outcome
 
     def __str__(self) -> str:
         # Backward compatible: with no structured fields, this is the message.

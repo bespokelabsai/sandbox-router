@@ -1571,10 +1571,11 @@ class DaytonaSession:
                     max_gap = self._max_gap
         try:
             if self._sandbox and self._client:
-                if timeout is not None and _accepts_timeout(
-                    self._client.delete
-                ):
-                    self._client.delete(self._sandbox, timeout=timeout)
+                if _accepts_timeout(self._client.delete):
+                    self._client.delete(
+                        self._sandbox,
+                        timeout=0 if timeout is None else timeout,
+                    )
                 else:
                     self._client.delete(self._sandbox)
         except Exception as exc:
