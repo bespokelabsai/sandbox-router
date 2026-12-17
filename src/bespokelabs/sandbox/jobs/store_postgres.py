@@ -172,7 +172,11 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 "Hosted jobs require the organization authority database"
             ),
         )
+        lock_key = int.from_bytes(
+            hashlib.sha256(_JOURNAL.encode()).digest()[:8], "big", signed=True
+        )
         with transaction(self._connections) as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
             cursor.execute(
                 """CREATE TABLE IF NOT EXISTS hosted_job_secrets (
                     job_id TEXT PRIMARY KEY REFERENCES hosted_jobs(id),
