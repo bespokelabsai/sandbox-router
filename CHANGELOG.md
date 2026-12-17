@@ -5,6 +5,12 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added configurable `api_prefix` (default `"/v1"`) on `RemoteSandboxClient`
+  and `RemoteJobClient` (`JobClient`), plus `extra_headers` (mapping or
+  zero-argument callable with client-owned header protection) and `trust_env`
+  (default `True`) on `RemoteSandboxClient` to support gateway deployments and
+  proxies without hardcoded `/v1` route prefixes (`docs/CONTROL_PLANE_GUIDE.md`,
+  `docs/CONTROL_PLANE_API.md`, `docs/REMOTE_JOBS.md`).
 - Omitted `env_vars` from Tensorlake `session_state()` so serialized session
   handles do not persist secret values; `resume()` remains backward-compatible
   whether `env_vars` is absent or present in legacy payloads.

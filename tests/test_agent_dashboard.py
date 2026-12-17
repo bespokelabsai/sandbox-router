@@ -376,7 +376,7 @@ class AgentDashboardTests(unittest.TestCase):
             if idempotency_key:
                 headers["Idempotency-Key"] = idempotency_key
             response = client.request(
-                method, path, json=payload, headers=headers
+                method, remote._api_prefix + path, json=payload, headers=headers
             )
             self.assertEqual(response.status_code, 200, response.text)
             return response.json()

@@ -141,7 +141,13 @@ parse as before.
 
 - `base_url` must be an HTTP(S) origin with an optional plain path prefix, such
   as `https://jobs.example.test/gateway`. No userinfo, query, fragment, encoded
-  paths, or dot segments are accepted. Job IDs must be bounded opaque
+  paths, or dot segments are accepted. `api_prefix` defaults to `"/v1"` and is
+  prepended to every route path after `base_url` (for example, `api_prefix=""`
+  or `"/"` sends `POST https://gw.example/x/jobs` when
+  `base_url="https://gw.example/x"`, while `"/custom/v2/"` or `"custom/v2"`
+  normalizes to `"/custom/v2"`). Consecutive slashes, dot segments (`.` / `..`),
+  whitespace, control characters, percent-encoding, backslashes, queries, and
+  fragments are rejected with `ValueError`. Job IDs must be bounded opaque
   ASCII letters/digits/underscore/hyphen identifiers, never paths or URLs.
 - Use HTTPS outside trusted local tests. The client sends only the explicit
   bearer key; no dashboard cookies, CSRF tokens, ambient API credentials, or
