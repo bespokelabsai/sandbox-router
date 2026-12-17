@@ -873,13 +873,22 @@ class DaytonaKeepaliveTests(unittest.TestCase):
 
         self.assertTrue(callable(DaytonaSandbox.refresh_activity))
         sig = inspect.signature(DaytonaSandbox.refresh_activity)
-        self.assertTrue(
-            "request_timeout" in sig.parameters
-            or any(
-                p.kind is inspect.Parameter.VAR_KEYWORD
-                for p in sig.parameters.values()
+        param = sig.parameters.get("request_timeout")
+        if param is not None:
+            self.assertIn(
+                param.kind,
+                (
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.KEYWORD_ONLY,
+                ),
             )
-        )
+        else:
+            self.assertTrue(
+                any(
+                    p.kind is inspect.Parameter.VAR_KEYWORD
+                    for p in sig.parameters.values()
+                )
+            )
 
     def test_heartbeat_runs_during_a_long_call_and_stops_after(self) -> None:
         sandbox = _SlowSandbox()

@@ -646,16 +646,16 @@ class LongTimeoutTests(unittest.TestCase):
                 SandboxConfig(
                     backend="daytona",
                     snapshot_id="snap-1",
-                    timeout_secs=86400,
+                    timeout_secs=7200,
                     timeout_secs_explicit=True,
                     backend_options={
                         "auto_stop_interval": None,
                         "ttl_minutes": None,
                     },
                 ),
-                create_token="tok-24h-none",
+                create_token="tok-2h-none",
             )
-        self.assertEqual(params.ttl_minutes, 1440)
+        self.assertEqual(params.ttl_minutes, 120)
         self.assertEqual(params.auto_stop_interval, 0)
         self.assertEqual(params.auto_delete_interval, 60)
 

@@ -92,9 +92,24 @@ def _connect_statsd(path: str, host: str, port: str) -> socket.socket | None:
             sock.setblocking(False)
             sock.connect(path)
         elif host:
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-            sock.setblocking(False)
-            sock.connect((host, _port(port)))
+            port_num = _port(port)
+            try:
+                ip = ipaddress.ip_address(host)
+            except ValueError:
+                infos = socket.getaddrinfo(
+                    host, port_num, type=socket.SOCK_DGRAM
+                )
+                if not infos:
+                    return None
+                family, socktype, proto, _, sockaddr = infos[0]
+                sock = socket.socket(family, socktype, proto)
+                sock.setblocking(False)
+                sock.connect(sockaddr)
+            else:
+                family = socket.AF_INET6 if ip.version == 6 else socket.AF_INET
+                sock = socket.socket(family, socket.SOCK_DGRAM)
+                sock.setblocking(False)
+                sock.connect((host, port_num))
     except OSError:
         if sock is not None:
             try:
