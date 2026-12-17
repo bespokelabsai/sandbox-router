@@ -7,6 +7,7 @@ hosted-job database, logs, error messages, ``repr()``, or API responses.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import threading
 from collections.abc import Mapping
@@ -23,7 +24,9 @@ DEFAULT_EPHEMERAL_SECRET_PREFIX = "hosted-job-secret-"
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
-_MAX_SECRET_NAME_LEN = 255
+_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+MAX_SECRET_NAME_LEN = 255
+MAX_SECRET_PREFIX_LEN = 128
 
 
 @runtime_checkable
@@ -220,11 +223,33 @@ def validate_ephemeral_secret(
     return cleaned
 
 
+def normalize_secret_ref(ref: str) -> str:
+    """Return the canonical secret resource ref (stripping any ``/versions/...``)."""
+    return ref.split("/versions/", 1)[0]
+
+
+def validate_secret_prefix(prefix: object) -> str:
+    """Validate that a secret name prefix leaves room for unique job IDs."""
+    if not isinstance(prefix, str) or not _PREFIX_RE.fullmatch(prefix):
+        raise ValueError(
+            f"secret_prefix must be 1 to {MAX_SECRET_PREFIX_LEN} ASCII "
+            "alphanumeric, underscore, or hyphen characters"
+        )
+    return prefix
+
+
 def secret_name_for_job(prefix: str, job_id: str) -> str:
-    """Build a provider-safe secret name for *job_id* under *prefix*."""
-    safe_id = _SAFE_NAME_RE.sub("-", job_id).strip("-") or "job"
-    name = f"{prefix}{safe_id}"
-    return name[:_MAX_SECRET_NAME_LEN]
+    """Build a provider-safe, unique secret name for *job_id* under *prefix*."""
+    validate_secret_prefix(prefix)
+    safe_id = _SAFE_NAME_RE.sub("-", job_id).strip("-")
+    if not safe_id:
+        raise ValueError("job_id must contain alphanumeric characters")
+    max_id_len = MAX_SECRET_NAME_LEN - len(prefix)
+    if len(safe_id) > max_id_len:
+        digest = hashlib.sha256(job_id.encode("utf-8")).hexdigest()[:16]
+        keep = max_id_len - len(digest) - 1
+        safe_id = f"{safe_id[:keep]}-{digest}"
+    return f"{prefix}{safe_id}"
 
 
 def adapter_supports_ephemeral_secret(adapter: object) -> bool:

@@ -1092,7 +1092,6 @@ class ControlPlane:
             if (
                 "max_account_concurrent_sandboxes" in claim_params
                 and selected_acct is not None
-                and selected_acct.remaining_capacity is None
                 and selected_acct.max_concurrent_sandboxes is not None
             ):
                 capacity_kwargs["max_account_concurrent_sandboxes"] = (
@@ -1287,27 +1286,51 @@ class ControlPlane:
                         current_index + 1
                     ]
                     next_incarnation_id = f"inc_{uuid.uuid4().hex}"
+                    failover_params = inspect.signature(
+                        self.store.advance_sandbox_creation_failover
+                    ).parameters
                     failover_kwargs: dict[str, Any] = {}
-                    if (
-                        "next_account"
-                        in inspect.signature(
-                            self.store.advance_sandbox_creation_failover
-                        ).parameters
-                    ):
+                    if "next_account" in failover_params:
                         failover_kwargs["next_account"] = next_account
-                    self.store.advance_sandbox_creation_failover(
-                        record.id,
-                        next_backend=next_backend,
-                        next_hourly_rate_usd=self._estimate_hourly_rate(
-                            next_backend, config
-                        ),
-                        error=payload,
-                        retry_status=retry_status,
-                        cleanup_status=cleanup_status,
-                        timestamp=completed_at,
-                        next_incarnation_id=next_incarnation_id,
-                        **failover_kwargs,
+                    next_acct = (
+                        self._accounts.get(next_account)
+                        if next_account is not None
+                        else None
                     )
+                    if (
+                        "next_max_account_concurrent_sandboxes"
+                        in failover_params
+                        and next_acct is not None
+                        and next_acct.max_concurrent_sandboxes is not None
+                    ):
+                        failover_kwargs[
+                            "next_max_account_concurrent_sandboxes"
+                        ] = next_acct.max_concurrent_sandboxes
+                    try:
+                        self.store.advance_sandbox_creation_failover(
+                            record.id,
+                            next_backend=next_backend,
+                            next_hourly_rate_usd=self._estimate_hourly_rate(
+                                next_backend, config
+                            ),
+                            error=payload,
+                            retry_status=retry_status,
+                            cleanup_status=cleanup_status,
+                            timestamp=completed_at,
+                            next_incarnation_id=next_incarnation_id,
+                            **failover_kwargs,
+                        )
+                    except NoBackendCapacityError:
+                        self.store.complete_sandbox_creation(
+                            record.id,
+                            status="failed",
+                            error=payload,
+                            retry_status=retry_status,
+                            cleanup_status=cleanup_status,
+                            provider_resource_id=provider_resource_id,
+                            timestamp=completed_at,
+                        )
+                        raise
                     current_incarnation_id = next_incarnation_id
                 else:
                     self.store.complete_sandbox_creation(

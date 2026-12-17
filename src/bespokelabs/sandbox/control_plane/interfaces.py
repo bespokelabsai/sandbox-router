@@ -164,6 +164,7 @@ class SandboxRecordStore(Protocol):
         timestamp: str | None = None,
         next_incarnation_id: str | None = None,
         next_account: str | None = None,
+        next_max_account_concurrent_sandboxes: int | None = None,
     ) -> None:
         """Record a failed attempt and atomically switch to *next_backend*."""
         ...

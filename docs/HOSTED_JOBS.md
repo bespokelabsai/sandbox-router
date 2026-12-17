@@ -909,10 +909,12 @@ and at most `16384` bytes / 16 KiB total UTF-8 across keys and values).
   are `InMemorySecretStore` (tests/local) and `GCPSecretManagerStore` (lazy
   `google.cloud.secretmanager` import).
 - **Zero persistence of secret values:** Secret values are never written to
-  SQLite, logs, error messages, `repr()`, or API responses. Only the opaque
-  secret reference name is stored (in `hosted_job_secrets`) and passed to the
-  adapter via `spec.backend_options["ephemeral_secret_ref"]`. Callers cannot
-  inject `ephemeral_secret` or `ephemeral_secret_ref` via `backend_options`.
+  SQLite/PostgreSQL, logs, error messages, `repr()`, or API responses. Only the
+  opaque secret reference name is stored (in `hosted_job_secrets`) and passed to
+  the adapter via `spec.backend_options["ephemeral_secret_ref"]` (on
+  `GcpBatchHostedAdapter`, wired into `secret_env_vars["BESPOKE_EPHEMERAL_SECRET_JSON"]`
+  containing the JSON-encoded mapping). Callers cannot inject `ephemeral_secret`,
+  `ephemeral_secret_ref`, or `ephemeral_secret_keys` via `backend_options`.
 - **Idempotency:** The submission fingerprint hashes the sorted
   `ephemeral_secret` mapping using the repository's keyed HMAC-SHA256
   (`domain="ephemeral-secret"`), so identical replays succeed and mismatched

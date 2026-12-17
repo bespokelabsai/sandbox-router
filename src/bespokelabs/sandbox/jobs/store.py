@@ -1005,10 +1005,12 @@ class HostedJobRepository(HostedJobRepositoryBase):
 
     def delete_secret_ref_by_ref(self, secret_ref: str) -> None:
         """Remove any stored secret reference mapping matching *secret_ref*."""
+        base = secret_ref.split("/versions/", 1)[0]
         with self._transaction() as connection:
             connection.execute(
-                "DELETE FROM hosted_job_secrets WHERE secret_ref = ?",
-                (secret_ref,),
+                "DELETE FROM hosted_job_secrets "
+                "WHERE secret_ref = ? OR secret_ref = ? OR secret_ref LIKE ?",
+                (secret_ref, base, f"{base}/versions/%"),
             )
 
     def list_active_secret_refs(self) -> set[str]:
@@ -1019,5 +1021,13 @@ class HostedJobRepository(HostedJobRepositoryBase):
                    FROM hosted_job_secrets s
                    JOIN hosted_jobs j ON j.id = s.job_id
                    WHERE j.phase != 'terminal'"""
+            ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def list_unfinished_job_ids(self) -> set[str]:
+        """Return IDs of all hosted jobs not yet in the terminal phase."""
+        with self._transaction() as connection:
+            rows = connection.execute(
+                "SELECT id FROM hosted_jobs WHERE phase != 'terminal'"
             ).fetchall()
         return {str(row[0]) for row in rows}

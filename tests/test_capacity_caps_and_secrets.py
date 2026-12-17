@@ -769,3 +769,208 @@ def test_gcp_secret_manager_store_with_fake_client() -> None:
     assert store.list_secrets("hosted-job-secret-") == []
     # Idempotent delete.
     store.delete_secret(ref)
+
+
+def test_account_cap_enforced_even_when_hook_reports_room(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "cap_hook.db"
+    accounts = [
+        AccountCandidate(
+            name="modal-1",
+            backend="modal",
+            max_concurrent_sandboxes=1,
+            remaining_capacity=lambda: 99,
+        ),
+    ]
+    cp, _ = _make_cp(db, accounts=accounts, allowed_backends=("modal",))
+    _, key = cp.bootstrap_organization("org-a")
+    headers = {"Authorization": f"Bearer {key.secret}"}
+    with TestClient(create_app(cp)) as client:
+        assert (
+            client.post("/v1/sandboxes", headers=headers, json={}).status_code
+            == 201
+        )
+        r2 = client.post("/v1/sandboxes", headers=headers, json={})
+        assert r2.status_code == 503
+        assert r2.json()["detail"]["code"] == "no_backend_capacity"
+
+
+def test_failover_rechecks_target_account_cap(tmp_path: Path) -> None:
+    from bespokelabs.sandbox.control_plane.router import NoBackendCapacityError
+
+    db = tmp_path / "failover_cap.db"
+    store = SQLiteStore(db, key_pepper="pepper")
+    org = store.create_organization("org-a")
+    rec_b, _ = store.claim_sandbox_creation(
+        org["id"],
+        "modal",
+        {},
+        account="modal-2",
+        max_account_concurrent_sandboxes=1,
+    )
+    rec_a, _ = store.claim_sandbox_creation(
+        org["id"],
+        "modal",
+        {},
+        account="modal-1",
+        max_account_concurrent_sandboxes=1,
+    )
+    assert rec_b.account == "modal-2"
+    with pytest.raises(NoBackendCapacityError):
+        store.advance_sandbox_creation_failover(
+            rec_a.id,
+            next_backend="modal",
+            next_hourly_rate_usd=store.get_sandbox(org["id"], rec_a.id).hourly_rate_usd,  # type: ignore[arg-type]
+            next_account="modal-2",
+            next_max_account_concurrent_sandboxes=1,
+        )
+
+
+def test_gcp_versioned_ref_not_swept_and_in_flight_protected(
+    tmp_path: Path,
+) -> None:
+    class _VersionedStore:
+
+        def __init__(self) -> None:
+            self.items: dict[str, str] = {}
+
+        def create_secret(
+            self, name: str, value: str, *, reader_identity: str | None = None
+        ) -> str:
+            del value, reader_identity
+            base = f"projects/p/secrets/{name}"
+            self.items[base] = "v"
+            return f"{base}/versions/1"
+
+        def delete_secret(self, ref: str) -> None:
+            self.items.pop(ref.split("/versions/", 1)[0], None)
+
+        def list_secrets(self, prefix: str) -> list[str]:
+            return [
+                name
+                for name in self.items
+                if name.rsplit("/", 1)[-1].startswith(prefix)
+            ]
+
+    vstore = _VersionedStore()
+    client, headers, _, svc, db = _make_jobs_app(
+        tmp_path, secret_store=vstore  # type: ignore[arg-type]
+    )
+    resp = client.post(
+        "/v1/jobs",
+        headers={**headers, "Idempotency-Key": "k-v"},
+        json={
+            "binding_id": "b1",
+            "spec": {"command": ["sleep", "60"]},
+            "ephemeral_secret": {"K": "V"},
+        },
+    )
+    assert resp.status_code == 202
+    job_id = resp.json()["id"]
+    # Active versioned secret must NOT be deleted when list_secrets returns base name.
+    assert svc.sweep_orphan_secrets("test-job-sec-") == 0
+    assert len(vstore.list_secrets("test-job-sec-")) == 1
+
+    # Even if hosted_job_secrets row hasn't been committed yet, non-terminal job protects it.
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "DELETE FROM hosted_job_secrets WHERE job_id = ?", (job_id,)
+        )
+    assert svc.sweep_orphan_secrets("test-job-sec-") == 0
+    assert len(vstore.list_secrets("test-job-sec-")) == 1
+
+
+def test_secret_name_prefix_validation_and_long_id_uniqueness() -> None:
+    from bespokelabs.sandbox.jobs.secrets import (
+        secret_name_for_job,
+        validate_secret_prefix,
+    )
+
+    with pytest.raises(ValueError):
+        validate_secret_prefix("p" * 200)
+    with pytest.raises(ValueError):
+        validate_secret_prefix("")
+    n1 = secret_name_for_job("p-" * 20, "job-" + "a" * 300)
+    n2 = secret_name_for_job("p-" * 20, "job-" + "b" * 300)
+    assert len(n1) <= 255
+    assert len(n2) <= 255
+    assert n1 != n2
+
+
+def test_create_secret_failure_releases_cap_without_502(tmp_path: Path) -> None:
+    class _FailingStore(InMemorySecretStore):
+
+        def create_secret(
+            self, name: str, value: str, *, reader_identity: str | None = None
+        ) -> str:
+            del name, value, reader_identity
+            raise RuntimeError("secret manager unavailable")
+
+    fstore = _FailingStore()
+    client, headers, adapter, _, _ = _make_jobs_app(
+        tmp_path, secret_store=fstore
+    )
+    resp = client.post(
+        "/v1/jobs",
+        headers={**headers, "Idempotency-Key": "k-fail-sec"},
+        json={
+            "binding_id": "b1",
+            "spec": {"command": ["echo", "hi"]},
+            "ephemeral_secret": {"K": "V"},
+        },
+    )
+    # Handled as unconfirmed/proven-not-created rather than 502; adapter not called.
+    assert resp.status_code == 202
+    assert adapter.submitted_specs == []
+
+
+def test_gcp_batch_adapter_delivers_ephemeral_secret_ref() -> None:
+    from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
+        GcpBatchHostedAdapter,
+    )
+    from bespokelabs.sandbox.jobs.models import JobPhase
+
+    submitted: list[JobSpec] = []
+
+    class _FakeBatchClient:
+
+        def submit_job(self, spec: JobSpec) -> str:
+            submitted.append(spec)
+            return f"projects/p/locations/us-central1/jobs/{spec.backend_options['job_id']}"
+
+    binding = JobBinding(
+        id="b1",
+        version=1,
+        backend="gcp_batch",
+        account="acct",
+        project="p",
+        region="us-central1",
+    )
+    adapter = GcpBatchHostedAdapter(
+        binding, lambda: _FakeBatchClient()  # type: ignore[arg-type,return-value]
+    )
+    record = HostedJob(
+        id="j1",
+        organization_id="o1",
+        binding=binding,
+        resource_name="projects/p/locations/us-central1/jobs/hosted-123",
+        ownership_marker="a" * 32,
+        phase=JobPhase.SUBMITTING,
+        version=1,
+        fingerprint="f" * 64,
+    )
+    ref = "projects/p/secrets/hosted-job-secret-j1/versions/1"
+    spec = JobSpec(
+        command=["echo", "hi"],
+        backend_options={
+            "ephemeral_secret_ref": ref,
+            "ephemeral_secret_keys": ["API_TOKEN"],
+        },
+    )
+    adapter.submit(record, spec)
+    assert len(submitted) == 1
+    assert submitted[0].backend_options["secret_env_vars"] == {
+        "BESPOKE_EPHEMERAL_SECRET_JSON": ref
+    }
+    assert "ephemeral_secret_ref" not in submitted[0].backend_options

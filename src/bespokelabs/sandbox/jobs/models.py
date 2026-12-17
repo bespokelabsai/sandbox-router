@@ -37,6 +37,7 @@ COMMON_RESERVED_OPTIONS: frozenset[str] = frozenset(
         "job_id_prefix",
         "ephemeral_secret",
         "ephemeral_secret_ref",
+        "ephemeral_secret_keys",
     }
 )
 DEFAULT_RESERVED_OPTIONS: frozenset[str] = frozenset(
@@ -47,6 +48,7 @@ DEFAULT_RESERVED_OPTIONS: frozenset[str] = frozenset(
         "job_id_prefix",
         "ephemeral_secret",
         "ephemeral_secret_ref",
+        "ephemeral_secret_keys",
     }
 )
 COMMON_FAILURE_REASONS: frozenset[str] = frozenset(

@@ -2292,6 +2292,7 @@ class SQLiteStore(LifecycleAccounting):
         timestamp: str | None = None,
         next_incarnation_id: str | None = None,
         next_account: str | None = None,
+        next_max_account_concurrent_sandboxes: int | None = None,
     ) -> None:
         """Record a failed attempt and switch the sandbox to *next_backend*.
 
@@ -2308,6 +2309,26 @@ class SQLiteStore(LifecycleAccounting):
             ).fetchone()
             if current is None or current[0] != "creating":
                 raise ConflictError("sandbox creation is no longer active")
+            if (
+                next_account is not None
+                and next_max_account_concurrent_sandboxes is not None
+            ):
+                active_next = int(
+                    connection.execute(
+                        "SELECT COUNT(*) FROM sandboxes s "
+                        "JOIN sandbox_accounts sa ON sa.sandbox_id = s.id "
+                        "WHERE sa.account = ? AND s.id != ? "
+                        "AND (s.status IN ('creating', 'running', 'stopping') "
+                        "OR s.resource_hold=1)",
+                        (next_account, sandbox_id),
+                    ).fetchone()[0]
+                )
+                if active_next >= next_max_account_concurrent_sandboxes:
+                    raise NoBackendCapacityError(
+                        rejected={next_account: "at_capacity"},
+                        current=active_next,
+                        limit=next_max_account_concurrent_sandboxes,
+                    )
             latest = connection.execute(
                 """SELECT COALESCE(MAX(attempt_number), 0)
                    FROM sandbox_creation_attempts WHERE sandbox_id=?""",

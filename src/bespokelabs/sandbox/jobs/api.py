@@ -79,7 +79,11 @@ from .models import (
     JobPhase,
     bounded_task_summary,
 )
-from .secrets import DEFAULT_EPHEMERAL_SECRET_PREFIX, SecretStore
+from .secrets import (
+    DEFAULT_EPHEMERAL_SECRET_PREFIX,
+    SecretStore,
+    validate_secret_prefix,
+)
 from .service import HostedJobService, _accepts_stop_event
 from .store import HostedJobRepository, hosted_job_hmac
 
@@ -243,6 +247,9 @@ class HostedJobConfiguration:
             raise ValueError("Invalid hosted-job submission binding versions")
         object.__setattr__(self, "bindings", bindings)
         object.__setattr__(self, "submit_bindings", dict(self.submit_bindings))
+        object.__setattr__(
+            self, "secret_prefix", validate_secret_prefix(self.secret_prefix)
+        )
 
 
 class _Spec(BaseModel):

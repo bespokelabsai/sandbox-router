@@ -1113,9 +1113,13 @@ class PostgresSandboxRecordStore:
         timestamp: str | None = None,
         next_incarnation_id: str | None = None,
         next_account: str | None = None,
+        next_max_account_concurrent_sandboxes: int | None = None,
     ) -> None:
         """Record a failed attempt and switch the sandbox to *next_backend*."""
-        if next_account is not None:
+        if (
+            next_account is not None
+            or next_max_account_concurrent_sandboxes is not None
+        ):
             raise NotImplementedError(
                 "Multi-account failover is not yet implemented for the "
                 "PostgreSQL store."

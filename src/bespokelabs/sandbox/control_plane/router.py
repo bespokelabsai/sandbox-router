@@ -789,15 +789,13 @@ def _rejection_reason(
             remaining = candidate.remaining_capacity()
         except Exception:
             remaining = None
-        if isinstance(remaining, int) and not isinstance(remaining, bool):
-            if remaining <= 0:
-                return "at_capacity", 2
-        elif candidate.max_concurrent_sandboxes is not None:
-            active_key = candidate.account or candidate.backend
-            active = (active_by_account or {}).get(active_key, 0)
-            if active >= candidate.max_concurrent_sandboxes:
-                return "at_capacity", 2
-    elif candidate.max_concurrent_sandboxes is not None:
+        if (
+            isinstance(remaining, int)
+            and not isinstance(remaining, bool)
+            and remaining <= 0
+        ):
+            return "at_capacity", 2
+    if candidate.max_concurrent_sandboxes is not None:
         active_key = candidate.account or candidate.backend
         active = (active_by_account or {}).get(active_key, 0)
         if active >= candidate.max_concurrent_sandboxes:

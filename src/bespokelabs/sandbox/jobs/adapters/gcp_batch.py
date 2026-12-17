@@ -268,7 +268,8 @@ class GcpBatchHostedAdapter:
     def submit(self, record: HostedJob, spec: JobSpec) -> str:
         self._check_record(record)
         options = copy.deepcopy(spec.backend_options)
-        options.pop("ephemeral_secret_ref", None)
+        ephemeral_secret_ref = options.pop("ephemeral_secret_ref", None)
+        options.pop("ephemeral_secret_keys", None)
         # Revalidation after dispatch authorization fails closed if policy
         # changed. It must never reset the consumed authorization for retry.
         self.validate(replace(spec, backend_options=options), record.binding)
@@ -288,6 +289,15 @@ class GcpBatchHostedAdapter:
             region=region,
             job_id=record.resource_name.rsplit("/", 1)[-1],
         )
+        if isinstance(ephemeral_secret_ref, str) and ephemeral_secret_ref:
+            merged_secrets = dict(options.get("secret_env_vars") or {})
+            env_name = "BESPOKE_EPHEMERAL_SECRET_JSON"
+            if env_name in spec.env_vars or env_name in merged_secrets:
+                raise ValueError(
+                    f"{env_name} is reserved for ephemeral job secrets"
+                )
+            merged_secrets[env_name] = ephemeral_secret_ref
+            options["secret_env_vars"] = merged_secrets
         runtime_spec = replace(
             spec,
             backend_options=options,
