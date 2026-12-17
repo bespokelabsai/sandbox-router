@@ -503,6 +503,22 @@ class SQLiteMigrationTest(unittest.TestCase):
                 versions = connection.execute(
                     "SELECT version FROM schema_migrations ORDER BY version"
                 ).fetchall()
+                policy_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(organization_policies)"
+                    ).fetchall()
+                }
+                sandbox_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(sandboxes)"
+                    ).fetchall()
+                }
+                approval_index = connection.execute(
+                    "SELECT name FROM sqlite_schema "
+                    "WHERE type='index' AND name='sandboxes_approval_idx'"
+                ).fetchone()
 
             # Assert the new tip and retain every original phase-5 assertion.
             self.assertEqual(versions.pop(), (17,))
@@ -510,6 +526,10 @@ class SQLiteMigrationTest(unittest.TestCase):
                 versions,
                 [(n,) for n in range(1, 17)],
             )
+            self.assertIn("create_approval_mode", policy_columns)
+            self.assertIn("owner_ref", sandbox_columns)
+            self.assertIn("approval_id", sandbox_columns)
+            self.assertEqual(approval_index, ("sandboxes_approval_idx",))
             self.assertIsNone(alerts.budget_threshold_percent)
             self.assertTrue(alerts.provider_degradation_enabled)
             self.assertEqual(retention.operational_days, 90)
@@ -577,7 +597,32 @@ class SQLiteMigrationTest(unittest.TestCase):
                        'web_sessions', 'alert_configurations', 'alert_events',
                        'audit_log', 'retention_policies') ORDER BY name"""
                 ).fetchall()
+                policy_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(organization_policies)"
+                    ).fetchall()
+                }
+                sandbox_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(sandboxes)"
+                    ).fetchall()
+                }
+                approval_index = connection.execute(
+                    "SELECT name FROM sqlite_schema "
+                    "WHERE type='index' AND name='sandboxes_approval_idx'"
+                ).fetchone()
             self.assertFalse(store.resource_is_held(record.id))
+            self.assertIsNone(record.owner_ref)
+            self.assertIsNone(record.approval_id)
+            self.assertEqual(
+                store.get_policy("org_old").create_approval_mode, "ignored"
+            )
+            self.assertIn("create_approval_mode", policy_columns)
+            self.assertIn("owner_ref", sandbox_columns)
+            self.assertIn("approval_id", sandbox_columns)
+            self.assertEqual(approval_index, ("sandboxes_approval_idx",))
             self.assertEqual(versions.pop(), (17,))
             self.assertEqual(
                 versions,

@@ -1114,7 +1114,7 @@ class SQLiteStore(LifecycleAccounting):
         allowed_gpu_types: Iterable[str] | None,
         max_sandbox_lifetime_secs: int | None,
         create_approval_mode: str = "ignored",
-        update_create_approval_mode: bool = True,
+        update_create_approval_mode: bool = False,
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
         if create_approval_mode not in {"ignored", "accepted", "required"}:

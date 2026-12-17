@@ -549,6 +549,20 @@ def create_app(
             )
         return principal
 
+    def pinned_approval_mode(organization_id: str) -> str:
+        state = request_auth.get({})
+        pinned: dict[str, str] | None = state.get("create_approval_modes")
+        if pinned is not None and organization_id in pinned:
+            return pinned[organization_id]
+        mode = control_plane.store.get_policy(
+            organization_id
+        ).create_approval_mode
+        if pinned is None:
+            pinned = {}
+            state["create_approval_modes"] = pinned
+        pinned[organization_id] = mode
+        return mode
+
     def authenticate(authorization: str | None, scope: str) -> Principal:
         principal = current_principal(authorization)
         if scope in {"sandboxes:create", "jobs:submit"}:
@@ -557,9 +571,7 @@ def create_app(
             if token_claims is not None and is_create_approval_claims(
                 token_claims
             ):
-                mode = control_plane.store.get_policy(
-                    principal.organization_id
-                ).create_approval_mode
+                mode = pinned_approval_mode(principal.organization_id)
                 if mode in {"accepted", "required"}:
                     principal = Principal(
                         organization_id=principal.organization_id,
@@ -589,9 +601,7 @@ def create_app(
             # same audit trail whichever repository holds the jobs.
             audit=control_plane.store.record_audit,
             token_verifier=token_verifier,
-            get_approval_mode=lambda org_id: control_plane.store.get_policy(
-                org_id
-            ).create_approval_mode,
+            get_approval_mode=pinned_approval_mode,
         )
 
     @app.get("/", include_in_schema=False)
@@ -1037,9 +1047,7 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
         raw_body = await request.body()
-        mode = control_plane.store.get_policy(
-            principal.organization_id
-        ).create_approval_mode
+        mode = pinned_approval_mode(principal.organization_id)
         approval: CreateApproval | None = None
         if mode in {"accepted", "required"}:
             bearer_claims = request_auth.get({}).get("bearer_approval_claims")

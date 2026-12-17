@@ -447,10 +447,14 @@ def install_job_routes(
                         limit="create_approval",
                     )
 
+        has_idempotency_header = "idempotency-key" in request.headers
         raw_key = request.headers.get("idempotency-key", "")
         if approval is not None:
             key = approval.idempotency_key
-            if raw_key and raw_key not in {key, approval.approval_id}:
+            if has_idempotency_header and raw_key not in {
+                key,
+                approval.approval_id,
+            }:
                 raise HTTPException(
                     409,
                     "Idempotency-Key conflicts with create approval identifier",

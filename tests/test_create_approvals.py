@@ -901,3 +901,293 @@ def test_standalone_job_app_supports_approvals(h: _Harness) -> None:
     assert r_ok.status_code == 202, r_ok.text
     assert r_ok.json()["approval_id"] == "apr-standalone-1"
     assert r_ok.json()["owner_ref"] == "standalone-owner"
+
+
+def test_auto_backend_and_gpu_type_fail_closed(h: _Harness) -> None:
+    # Direct call to enforce_approval_limits with backend="auto" or None fails closed.
+    approval = CreateApproval(
+        approval_id="apr-auto",
+        organization_id=h.org,
+        resource_kind="sandbox",
+        owner_ref=None,
+        limits=CreateApprovalLimits(
+            allowed_backends=frozenset({"local"}),
+            allowed_gpu_types=frozenset({"A100"}),
+        ),
+    )
+    for bad_backend in ("auto", "AUTO", None, "docker"):
+        with pytest.raises(ApprovalLimitError) as exc_info:
+            enforce_approval_limits(
+                approval, resource_kind="sandbox", backend=bad_backend
+            )
+        assert exc_info.value.code == "approval_backend_not_allowed"
+
+    # config["gpu"]="H100:1" cannot be bypassed by placement.gpu_class="A100".
+    h.set_mode("accepted")
+    gpu_tok = h.sign_approval(
+        jti="apr-gpu-1", limits={"allowed_gpu_types": ["A100"]}
+    )
+    r_spoof = h.client.post(
+        "/v1/sandboxes",
+        headers={**h.auth(), "X-Create-Approval": gpu_tok},
+        json={
+            "backend": "local",
+            "gpu": "H100:1",
+            "placement": {"gpu_class": "A100"},
+        },
+    )
+    assert r_spoof.status_code == 403
+    assert r_spoof.json()["detail"]["code"] == "approval_gpu_type_not_allowed"
+
+    # Positive gpu_count without a GPU type fails closed when allowed_gpu_types is set.
+    r_untyped = h.client.post(
+        "/v1/sandboxes",
+        headers={**h.auth(), "X-Create-Approval": gpu_tok},
+        json={
+            "backend": "local",
+            "placement": {"gpu_count": 1},
+        },
+    )
+    assert r_untyped.status_code == 403
+    assert r_untyped.json()["detail"]["code"] == "approval_gpu_type_not_allowed"
+
+    # Auto-routing via HTTP constrains placement to allowed_backends.
+    auto_tok = h.sign_approval(
+        jti="apr-auto-http", limits={"allowed_backends": ["local"]}
+    )
+    r_auto = h.client.post(
+        "/v1/sandboxes",
+        headers={**h.auth(), "X-Create-Approval": auto_tok},
+        json={"backend": "auto"},
+    )
+    assert r_auto.status_code == 201, r_auto.text
+    assert r_auto.json()["backend"] == "local"
+
+
+def test_direct_set_policy_and_store_preserve_mode_by_default(
+    h: _Harness,
+) -> None:
+    principal = h.store.authenticate(h.api_key.secret)
+    h.cp.set_policy(
+        principal,
+        max_concurrent_sandboxes=3,
+        hourly_spend_limit_usd=None,
+        daily_spend_limit_usd=None,
+        allowed_backends=None,
+        allowed_gpu_types=None,
+        max_sandbox_lifetime_secs=None,
+        create_approval_mode="required",
+    )
+    assert h.store.get_policy(h.org).create_approval_mode == "required"
+
+    # Direct ControlPlane.set_policy omitting create_approval_mode preserves "required".
+    updated = h.cp.set_policy(
+        principal,
+        max_concurrent_sandboxes=8,
+        hourly_spend_limit_usd=None,
+        daily_spend_limit_usd=None,
+        allowed_backends=None,
+        allowed_gpu_types=None,
+        max_sandbox_lifetime_secs=None,
+    )
+    assert updated.create_approval_mode == "required"
+    assert updated.max_concurrent_sandboxes == 8
+
+    # Direct store.set_policy omitting update_create_approval_mode preserves "required".
+    store_updated = h.store.set_policy(
+        h.org,
+        actor_api_key_id=principal.api_key_id,
+        max_concurrent_sandboxes=12,
+        hourly_spend_limit_usd=None,
+        daily_spend_limit_usd=None,
+        allowed_backends=None,
+        allowed_gpu_types=None,
+        max_sandbox_lifetime_secs=None,
+    )
+    assert store_updated.create_approval_mode == "required"
+    assert store_updated.max_concurrent_sandboxes == 12
+
+    # Explicit downgrade to "ignored" still works.
+    downgraded = h.cp.set_policy(
+        principal,
+        max_concurrent_sandboxes=12,
+        hourly_spend_limit_usd=None,
+        daily_spend_limit_usd=None,
+        allowed_backends=None,
+        allowed_gpu_types=None,
+        max_sandbox_lifetime_secs=None,
+        create_approval_mode="ignored",
+    )
+    assert downgraded.create_approval_mode == "ignored"
+
+
+def test_organization_policy_positional_field_order() -> None:
+    from bespokelabs.sandbox.control_plane.models import OrganizationPolicy
+
+    policy = OrganizationPolicy(
+        "org_1",
+        5,
+        None,
+        None,
+        None,
+        None,
+        600,
+        3,
+        "2026-01-01T00:00:00+00:00",
+        "key_1",
+    )
+    assert policy.version == 3
+    assert policy.updated_by_api_key_id == "key_1"
+    assert policy.create_approval_mode == "ignored"
+
+
+def test_pinned_approval_mode_prevents_mid_request_flip(h: _Harness) -> None:
+    from bespokelabs.sandbox.control_plane.models import OrganizationPolicy
+
+    calls = {"count": 0}
+    real_get_policy = h.store.get_policy
+
+    def flipping_get_policy(org_id: str) -> OrganizationPolicy:
+        calls["count"] += 1
+        policy = real_get_policy(org_id)
+        if org_id == h.org and calls["count"] == 1:
+            return OrganizationPolicy(
+                organization_id=org_id, create_approval_mode="accepted"
+            )
+        if org_id == h.org:
+            return OrganizationPolicy(
+                organization_id=org_id, create_approval_mode="ignored"
+            )
+        return policy
+
+    h.store.get_policy = flipping_get_policy  # type: ignore[method-assign]
+    tok = h.sign_approval(jti="apr-flip", limits={"max_cpu": 1})
+    # Because mode is pinned to "accepted" on first read, the approval limit
+    # (max_cpu=1) is still enforced even though the policy flipped to "ignored"
+    # immediately after authentication.
+    resp = h.client.post(
+        "/v1/sandboxes",
+        headers={"Authorization": f"Bearer {tok}"},
+        json={"backend": "local", "cpu": 4},
+    )
+    assert resp.status_code == 403
+    assert resp.json()["detail"]["code"] == "approval_cpu_exceeded"
+    assert len(h.created) == 0
+
+
+def test_legacy_custom_store_compatibility(tmp_path: Path) -> None:
+    base_store = SQLiteStore(tmp_path / "legacy.sqlite", key_pepper="p")
+    org = base_store.create_organization("Legacy")["id"]
+    key = base_store.issue_api_key(org, name="k", scopes=("*",))
+    principal = base_store.authenticate(key.secret)
+
+    class _LegacyStoreWrapper:
+
+        def __init__(self, inner: SQLiteStore) -> None:
+            self._inner = inner
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        def claim_sandbox_creation(
+            self,
+            organization_id: str,
+            backend: str,
+            config: dict[str, Any],
+            *,
+            idempotency_key: str | None = None,
+            request_payload: dict[str, Any] | None = None,
+            timestamp: str | None = None,
+            hourly_rate_usd: Any = 0,
+            currency: str = "USD",
+            pricing_source: str = "bundled",
+            creator_api_key_id: str | None = None,
+            enforce_policy: bool = False,
+            labels: dict[str, str] | None = None,
+            incarnation_id: str | None = None,
+        ) -> Any:
+            return self._inner.claim_sandbox_creation(
+                organization_id,
+                backend,
+                config,
+                idempotency_key=idempotency_key,
+                request_payload=request_payload,
+                timestamp=timestamp,
+                hourly_rate_usd=hourly_rate_usd,
+                currency=currency,
+                pricing_source=pricing_source,
+                creator_api_key_id=creator_api_key_id,
+                enforce_policy=enforce_policy,
+                labels=labels,
+                incarnation_id=incarnation_id,
+            )
+
+        def set_policy(
+            self,
+            organization_id: str,
+            *,
+            actor_api_key_id: str,
+            max_concurrent_sandboxes: int | None,
+            hourly_spend_limit_usd: Any,
+            daily_spend_limit_usd: Any,
+            allowed_backends: Any,
+            allowed_gpu_types: Any,
+            max_sandbox_lifetime_secs: int | None,
+            timestamp: str | None = None,
+        ) -> Any:
+            return self._inner.set_policy(
+                organization_id,
+                actor_api_key_id=actor_api_key_id,
+                max_concurrent_sandboxes=max_concurrent_sandboxes,
+                hourly_spend_limit_usd=hourly_spend_limit_usd,
+                daily_spend_limit_usd=daily_spend_limit_usd,
+                allowed_backends=allowed_backends,
+                allowed_gpu_types=allowed_gpu_types,
+                max_sandbox_lifetime_secs=max_sandbox_lifetime_secs,
+                timestamp=timestamp,
+            )
+
+    legacy = _LegacyStoreWrapper(base_store)
+    cp = ControlPlane(
+        legacy,  # type: ignore[arg-type]
+        sandbox_factory=lambda b, **kw: _FakeSandbox(b, "prov-legacy", **kw),
+        allowed_backends=["local"],
+        destroy_on_close=False,
+        resource_sampling_interval_secs=0,
+    )
+    try:
+        # Approval-free create succeeds without passing owner_ref/approval_id.
+        record = cp.create_sandbox(principal, "local", {})
+        assert record.status == "running"
+        # set_policy without create_approval_mode succeeds without passing new kwargs.
+        policy = cp.set_policy(
+            principal,
+            max_concurrent_sandboxes=2,
+            hourly_spend_limit_usd=None,
+            daily_spend_limit_usd=None,
+            allowed_backends=None,
+            allowed_gpu_types=None,
+            max_sandbox_lifetime_secs=None,
+        )
+        assert policy.max_concurrent_sandboxes == 2
+    finally:
+        cp.close()
+
+
+def test_job_explicit_empty_idempotency_key_rejected_with_approval(
+    h: _Harness,
+) -> None:
+    h.set_mode("required")
+    tok = h.sign_approval(jti="apr-job-empty-idem", resource_kind="job")
+    resp = h.client.post(
+        "/v1/jobs",
+        headers={
+            "Authorization": f"Bearer {tok}",
+            "Idempotency-Key": "",
+        },
+        json={
+            "binding_id": "batch-default",
+            "spec": {"command": ["echo", "1"]},
+        },
+    )
+    assert resp.status_code == 409

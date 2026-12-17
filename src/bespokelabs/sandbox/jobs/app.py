@@ -156,12 +156,24 @@ def create_job_app(
     install_exception_handlers(app)
 
     def resolve_approval_mode(organization_id: str) -> str:
+        state = request_auth.get({})
+        pinned: dict[str, str] | None = state.get("create_approval_modes")
+        if pinned is not None and organization_id in pinned:
+            return pinned[organization_id]
         if get_approval_mode is not None:
-            return get_approval_mode(organization_id)
-        get_policy = getattr(authority, "get_policy", None)
-        if callable(get_policy):
-            return get_policy(organization_id).create_approval_mode
-        return "ignored"
+            mode = get_approval_mode(organization_id)
+        else:
+            get_policy = getattr(authority, "get_policy", None)
+            mode = (
+                get_policy(organization_id).create_approval_mode
+                if callable(get_policy)
+                else "ignored"
+            )
+        if pinned is None:
+            pinned = {}
+            state["create_approval_modes"] = pinned
+        pinned[organization_id] = mode
+        return mode
 
     def authenticate(authorization: str | None, scope: str) -> Principal:
         state = request_auth.get({})

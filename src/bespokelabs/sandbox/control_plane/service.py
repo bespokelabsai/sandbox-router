@@ -583,6 +583,7 @@ class ControlPlane:
             raise ValueError(f"unsupported sandbox configuration: {names}")
 
         config = dict(config)
+        pre_decision: PlacementDecision | None = None
         if approval is not None:
             effective_key = approval.idempotency_key
             if idempotency_key is not None and idempotency_key not in {
@@ -597,12 +598,32 @@ class ControlPlane:
             raw_machine_type = opts.get("machine_type")
             raw_gpu_type = opts.get("gpu_class")
             raw_gpu_count = opts.get("gpu_count")
+            checked_backend: str | None = (
+                None if auto_route else normalized_backend
+            )
+            if auto_route and approval.limits.allowed_backends is not None:
+                extra_backends = approval.limits.allowed_backends
+                if not extra_backends or not (
+                    self._allowed_backends & extra_backends
+                ):
+                    raise ApprovalLimitError(
+                        "approval_backend_not_allowed",
+                        "No enabled backend is allowed by create approval.",
+                        limit="allowed_backends",
+                    )
+                pre_decision = self.resolve_placement(
+                    principal,
+                    config=config,
+                    placement=placement,
+                    extra_allowed_backends=extra_backends,
+                )
+                checked_backend = pre_decision.selected_backend
             effective_timeout = enforce_approval_limits(
                 approval,
                 resource_kind="sandbox",
                 organization_id=principal.organization_id,
                 raw_body=raw_body,
-                backend=normalized_backend,
+                backend=checked_backend,
                 cpu=config.get("cpu"),
                 memory_mb=config.get("memory_mb"),
                 gpu=config.get("gpu"),
@@ -623,6 +644,20 @@ class ControlPlane:
                 image=config.get("image"),
                 timeout_secs=config.get("timeout_secs"),
             )
+            if (
+                pre_decision is not None
+                and approval.limits.allowed_backends is not None
+            ):
+                for candidate in pre_decision.fallback_backends:
+                    if (
+                        candidate.lower().strip()
+                        not in approval.limits.allowed_backends
+                    ):
+                        raise ApprovalLimitError(
+                            "approval_backend_not_allowed",
+                            f"Backend {candidate!r} is not allowed by create approval.",
+                            limit="allowed_backends",
+                        )
             if (
                 effective_timeout is not None
                 and config.get("timeout_secs") is None
@@ -690,25 +725,14 @@ class ControlPlane:
                 return existing
 
         if auto_route:
-            extra_backends = (
-                approval.limits.allowed_backends
-                if approval is not None
-                else None
-            )
-            if extra_backends is not None and not (
-                self._allowed_backends & extra_backends
-            ):
-                raise ApprovalLimitError(
-                    "approval_backend_not_allowed",
-                    "No enabled backend is allowed by create approval.",
-                    limit="allowed_backends",
+            if pre_decision is not None:
+                decision = pre_decision
+            else:
+                decision = self.resolve_placement(
+                    principal,
+                    config=config,
+                    placement=placement,
                 )
-            decision = self.resolve_placement(
-                principal,
-                config=config,
-                placement=placement,
-                extra_allowed_backends=extra_backends,
-            )
         else:
             decision = PlacementDecision(
                 selected_backend=normalized_backend,
@@ -727,6 +751,10 @@ class ControlPlane:
             if principal.api_key_id.startswith("tok:")
             else principal.api_key_id
         )
+        approval_kwargs: dict[str, Any] = {}
+        if owner_ref is not None or approval_id is not None:
+            approval_kwargs["owner_ref"] = owner_ref
+            approval_kwargs["approval_id"] = approval_id
         record, claimed = self.store.claim_sandbox_creation(
             principal.organization_id,
             decision.selected_backend,
@@ -739,8 +767,7 @@ class ControlPlane:
             creator_api_key_id=creator_api_key_id,
             enforce_policy=True,
             labels=labels,
-            owner_ref=owner_ref,
-            approval_id=approval_id,
+            **approval_kwargs,
         )
         if not claimed:
             return record
@@ -2022,12 +2049,13 @@ class ControlPlane:
         allowed_backends: Iterable[str] | None,
         allowed_gpu_types: Iterable[str] | None,
         max_sandbox_lifetime_secs: int | None,
-        create_approval_mode: str = "ignored",
+        create_approval_mode: str | None = None,
         preserve_omitted_fields: frozenset[str] = frozenset(),
     ) -> OrganizationPolicy:
         self.require(principal, "policies:write")
         update_approval_mode = (
-            "create_approval_mode" not in preserve_omitted_fields
+            create_approval_mode is not None
+            and "create_approval_mode" not in preserve_omitted_fields
         )
         if update_approval_mode and (
             create_approval_mode not in CREATE_APPROVAL_MODES
@@ -2071,6 +2099,11 @@ class ControlPlane:
             not item for item in normalized_gpus
         ):
             raise ValueError("allowed GPU types must not be empty strings")
+        policy_kwargs: dict[str, Any] = {}
+        if update_approval_mode:
+            assert create_approval_mode is not None
+            policy_kwargs["create_approval_mode"] = create_approval_mode
+            policy_kwargs["update_create_approval_mode"] = True
         return self.store.set_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
@@ -2080,9 +2113,8 @@ class ControlPlane:
             allowed_backends=normalized_backends,
             allowed_gpu_types=normalized_gpus,
             max_sandbox_lifetime_secs=max_sandbox_lifetime_secs,
-            create_approval_mode=create_approval_mode,
-            update_create_approval_mode=update_approval_mode,
             timestamp=self._now().isoformat(),
+            **policy_kwargs,
         )
 
     def policy_summary(self, principal: Principal) -> dict:

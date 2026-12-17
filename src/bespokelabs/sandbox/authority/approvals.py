@@ -466,17 +466,19 @@ def enforce_approval_limits(
         normalized_backend = (
             backend.lower().strip() if isinstance(backend, str) else None
         )
-        if normalized_backend is not None and normalized_backend != "auto":
-            if normalized_backend not in limits.allowed_backends:
-                raise ApprovalLimitError(
-                    "approval_backend_not_allowed",
-                    f"Backend {normalized_backend!r} is not allowed by create approval.",
-                    limit="allowed_backends",
-                )
-        elif not limits.allowed_backends:
+        if not limits.allowed_backends:
             raise ApprovalLimitError(
                 "approval_backend_not_allowed",
                 "Create approval allows no backends.",
+                limit="allowed_backends",
+            )
+        if (
+            normalized_backend is None
+            or normalized_backend not in limits.allowed_backends
+        ):
+            raise ApprovalLimitError(
+                "approval_backend_not_allowed",
+                f"Backend {normalized_backend!r} is not allowed by create approval.",
                 limit="allowed_backends",
             )
 
@@ -499,8 +501,8 @@ def enforce_approval_limits(
             )
 
     parsed_gpu_type, parsed_gpu_count = parse_gpu_spec(gpu)
+    effective_gpu_count = max(parsed_gpu_count, int(gpu_count or 0))
     if limits.max_gpu_count is not None:
-        effective_gpu_count = max(parsed_gpu_count, int(gpu_count or 0))
         if effective_gpu_count > limits.max_gpu_count:
             raise ApprovalLimitError(
                 "approval_gpu_exceeded",
@@ -509,18 +511,22 @@ def enforce_approval_limits(
             )
 
     if limits.allowed_gpu_types is not None:
-        effective_gpu_type = (
-            gpu_type if gpu_type is not None else parsed_gpu_type
-        )
-        if (
-            effective_gpu_type is not None
-            and effective_gpu_type not in limits.allowed_gpu_types
-        ):
+        requested_gpu_types = [
+            item for item in (parsed_gpu_type, gpu_type) if item is not None
+        ]
+        if effective_gpu_count > 0 and not requested_gpu_types:
             raise ApprovalLimitError(
                 "approval_gpu_type_not_allowed",
-                f"GPU type {effective_gpu_type!r} is not allowed by create approval.",
+                "GPU request must specify an allowed GPU type.",
                 limit="allowed_gpu_types",
             )
+        for requested_type in requested_gpu_types:
+            if requested_type not in limits.allowed_gpu_types:
+                raise ApprovalLimitError(
+                    "approval_gpu_type_not_allowed",
+                    f"GPU type {requested_type!r} is not allowed by create approval.",
+                    limit="allowed_gpu_types",
+                )
 
     if limits.allowed_machine_types is not None:
         if (
