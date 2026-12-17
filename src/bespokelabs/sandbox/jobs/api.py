@@ -31,6 +31,14 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
 
+from bespokelabs.sandbox.authority.approvals import (
+    APPROVAL_BYPASS_SCOPE,
+    ApprovalLimitError,
+    CreateApproval,
+    enforce_approval_limits,
+    merge_approval_labels,
+    parse_create_approval,
+)
 from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     ConflictError,
@@ -74,6 +82,8 @@ from .store import HostedJobRepository, hosted_job_hmac
 
 if TYPE_CHECKING:
     import sqlite3
+
+    from bespokelabs.sandbox.authority.tokens import TokenVerifier
 
     class _SQLiteAuthorityStore(AuthorityStore, Protocol):
 
@@ -323,6 +333,12 @@ def _job_response(
         and re.fullmatch(r"[A-Za-z0-9_.:/-]{1,1024}", record.resource_name)
     ):
         response["provider_resource_id"] = record.resource_name
+    if record.owner_ref is not None:
+        response["owner_ref"] = record.owner_ref
+    if record.approval_id is not None:
+        response["approval_id"] = record.approval_id
+    if record.labels:
+        response["labels"] = dict(record.labels)
     return response
 
 
@@ -415,6 +431,8 @@ def install_job_routes(
     *,
     repository: JobRepository | None = None,
     audit: Callable[..., object] | None = None,
+    token_verifier: TokenVerifier | None = None,
+    get_approval_mode: Callable[[str], str] | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
 ) -> HostedJobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
@@ -465,6 +483,8 @@ def install_job_routes(
     def invoke(operation: Callable):
         try:
             return operation()
+        except ApprovalLimitError:
+            raise
         except AuthorizationError:
             raise HTTPException(403, "Hosted-job access denied") from None
         except NotFoundError:
@@ -493,11 +513,72 @@ def install_job_routes(
         principal = authenticate(
             request.headers.get("authorization"), "jobs:submit"
         )
-        key = request.headers.get("idempotency-key", "")
-        if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
-            raise HTTPException(
-                422, "A bounded Idempotency-Key header is required"
+        mode = (
+            get_approval_mode(principal.organization_id)
+            if get_approval_mode is not None
+            else "ignored"
+        )
+        approval: CreateApproval | None = None
+        bypassed_approval = False
+        if mode in {"accepted", "required"}:
+            bearer_claims = getattr(
+                request.state, "bearer_approval_claims", None
             )
+            x_create_approval = request.headers.get("x-create-approval")
+            if bearer_claims is not None:
+                if x_create_approval is not None:
+                    raise ApprovalLimitError(
+                        "approval_invalid",
+                        "Provide a create approval in either Authorization or "
+                        "X-Create-Approval, not both.",
+                        limit="create_approval",
+                    )
+                approval = parse_create_approval(bearer_claims)
+            elif x_create_approval is not None:
+                raw_token = x_create_approval.strip()
+                if not raw_token:
+                    raise ApprovalLimitError(
+                        "approval_invalid",
+                        "X-Create-Approval header must not be empty.",
+                        limit="create_approval",
+                    )
+                if token_verifier is None:
+                    raise ApprovalLimitError(
+                        "approval_invalid",
+                        "Signed create approval verification is not configured.",
+                        limit="create_approval",
+                    )
+                approval = parse_create_approval(
+                    token_verifier.verify(raw_token)
+                )
+            elif mode == "required":
+                if APPROVAL_BYPASS_SCOPE in principal.scopes:
+                    bypassed_approval = True
+                else:
+                    raise ApprovalLimitError(
+                        "approval_required",
+                        "A signed create approval is required for this organization.",
+                        limit="create_approval",
+                    )
+
+        has_idempotency_header = "idempotency-key" in request.headers
+        raw_key = request.headers.get("idempotency-key", "")
+        if approval is not None:
+            key = approval.idempotency_key
+            if has_idempotency_header and raw_key not in {
+                key,
+                approval.approval_id,
+            }:
+                raise HTTPException(
+                    409,
+                    "Idempotency-Key conflicts with create approval identifier",
+                )
+        else:
+            key = raw_key
+            if not re.fullmatch(r"[\x21-\x7e]{1,512}", key):
+                raise HTTPException(
+                    422, "A bounded Idempotency-Key header is required"
+                )
         data = bytearray()
         async for chunk in request.stream():
             if len(data) + len(chunk) > _MAX_REQUEST_BYTES:
@@ -539,7 +620,59 @@ def install_job_routes(
                 raise HTTPException(403, "Hosted-job binding not allowed")
             pinned_replay = True
 
+        merged_labels: dict[str, str] | None = None
+        if approval is not None:
+            raw_machine_type = spec.backend_options.get("machine_type")
+            raw_task_count = spec.backend_options.get("task_count")
+            explicit_timeout = (
+                body.spec.timeout_secs
+                if "timeout_secs" in body.spec.model_fields_set
+                else None
+            )
+            effective_timeout = enforce_approval_limits(
+                approval,
+                resource_kind="job",
+                organization_id=principal.organization_id,
+                raw_body=bytes(data),
+                backend=binding.binding.backend,
+                cpu=spec.cpu,
+                memory_mb=spec.memory_mb,
+                gpu=spec.gpu,
+                machine_type=(
+                    raw_machine_type
+                    if isinstance(raw_machine_type, str)
+                    else None
+                ),
+                image=spec.image,
+                timeout_secs=explicit_timeout,
+                task_count=(
+                    raw_task_count
+                    if isinstance(raw_task_count, int)
+                    and not isinstance(raw_task_count, bool)
+                    else None
+                ),
+            )
+            if effective_timeout is not None and explicit_timeout is None:
+                spec.timeout_secs = effective_timeout
+            merged_labels = merge_approval_labels(spec.labels, approval.labels)
+            spec.labels = merged_labels
+
         def dispatch():
+            if bypassed_approval and audit is not None:
+                audit(
+                    principal.organization_id,
+                    api_key_id=(
+                        None
+                        if principal.api_key_id.startswith("tok:")
+                        else principal.api_key_id
+                    ),
+                    action="approval.bypass",
+                    outcome="success",
+                    resource_type="hosted_job",
+                    resource_id=body.binding_id,
+                    details={"resource_kind": "job", "mode": mode},
+                    created_at=datetime.now(timezone.utc).isoformat(),
+                )
             if pinned_replay:
                 try:
                     existing = repository.find(principal.organization_id, key)
@@ -568,6 +701,12 @@ def install_job_routes(
                     idempotency_key=key,
                     binding_id=body.binding_id,
                     binding_version=version,
+                    owner_ref=approval.owner_ref if approval else None,
+                    approval_id=approval.approval_id if approval else None,
+                    labels=merged_labels,
+                    max_lifetime_secs=(
+                        approval.limits.max_lifetime_secs if approval else None
+                    ),
                 ),
             )
 

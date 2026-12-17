@@ -773,6 +773,14 @@ _SANDBOX_MIGRATIONS = (
             "ON sandboxes(organization_id, change_seq, id)",
         ),
     ),
+    (
+        5,
+        (
+            "CREATE INDEX IF NOT EXISTS sandboxes_approval_idx "
+            "ON sandboxes(organization_id, approval_id) "
+            "WHERE approval_id IS NOT NULL",
+        ),
+    ),
 )
 
 # Complete statements, repeated rather than assembled from parts.
@@ -915,6 +923,8 @@ class PostgresSandboxRecordStore:
         enforce_policy: bool = False,
         labels: dict[str, str] | None = None,
         incarnation_id: str | None = None,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt.
 
@@ -989,9 +999,10 @@ class PostgresSandboxRecordStore:
                            currency, pricing_source, creator_api_key_id,
                            expires_at, last_activity_at, idle_timeout_secs,
                            labels_json, desired_state, incarnation_id,
-                           change_seq
+                           change_seq, owner_ref, approval_id
                        ) VALUES (%s, %s, %s, 'creating', %s, %s, %s, %s, %s, %s,
-                                 %s, %s, %s, %s, %s, %s, %s, %s, 'running', %s, %s)
+                                 %s, %s, %s, %s, %s, %s, %s, %s, 'running', %s,
+                                 %s, %s, %s)
                        ON CONFLICT (organization_id, idempotency_key) DO NOTHING""",
                     (
                         sandbox_id,
@@ -1015,6 +1026,8 @@ class PostgresSandboxRecordStore:
                         json.dumps(labels or {}, sort_keys=True),
                         incarnation_token,
                         change_seq,
+                        owner_ref,
+                        approval_id,
                     ),
                 )
                 claimed = cursor.rowcount == 1
@@ -2455,6 +2468,15 @@ _CONTROL_PLANE_MIGRATIONS = (
             "ON webhook_deliveries(organization_id, created_at)",
         ),
     ),
+    (
+        6,
+        (
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN IF NOT EXISTS create_approval_mode TEXT NOT NULL "
+            "DEFAULT 'ignored' "
+            "CHECK(create_approval_mode IN ('ignored', 'accepted', 'required'))",
+        ),
+    ),
 )
 
 
@@ -2596,8 +2618,14 @@ class PostgresStore(
         allowed_backends: Iterable[str] | None,
         allowed_gpu_types: Iterable[str] | None,
         max_sandbox_lifetime_secs: int | None,
+        create_approval_mode: str = "ignored",
+        update_create_approval_mode: bool = False,
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
+        if create_approval_mode not in {"ignored", "accepted", "required"}:
+            raise ValueError(
+                "create_approval_mode must be one of: ignored, accepted, required"
+            )
         backend_values = normalized_policy_values(allowed_backends)
         gpu_values = normalized_policy_values(allowed_gpu_types)
         with transaction(self._connections) as cursor:
@@ -2608,9 +2636,9 @@ class PostgresStore(
                        organization_id, max_concurrent_sandboxes,
                        hourly_spend_limit_usd, daily_spend_limit_usd,
                        allowed_backends_json, allowed_gpu_types_json,
-                       max_sandbox_lifetime_secs, version, updated_at,
-                       updated_by_api_key_id
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                       max_sandbox_lifetime_secs, create_approval_mode,
+                       version, updated_at, updated_by_api_key_id
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
                    ON CONFLICT (organization_id) DO UPDATE SET
                        max_concurrent_sandboxes=excluded.max_concurrent_sandboxes,
                        hourly_spend_limit_usd=excluded.hourly_spend_limit_usd,
@@ -2618,6 +2646,10 @@ class PostgresStore(
                        allowed_backends_json=excluded.allowed_backends_json,
                        allowed_gpu_types_json=excluded.allowed_gpu_types_json,
                        max_sandbox_lifetime_secs=excluded.max_sandbox_lifetime_secs,
+                       create_approval_mode=CASE
+                           WHEN %s THEN excluded.create_approval_mode
+                           ELSE p.create_approval_mode
+                       END,
                        version=p.version+1,
                        updated_at=excluded.updated_at,
                        updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -2635,8 +2667,10 @@ class PostgresStore(
                     else None,
                     json.dumps(gpu_values) if gpu_values is not None else None,
                     max_sandbox_lifetime_secs,
+                    create_approval_mode,
                     timestamp or _now(),
                     actor_api_key_id,
+                    bool(update_create_approval_mode),
                 ),
             )
         return self.get_policy(organization_id)

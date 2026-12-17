@@ -260,7 +260,8 @@ organization-scoped product keys through `RemoteSandboxClient`, `JobClient`
 (`RemoteJobClient`), or HTTP. Embedded servers can also opt into offline
 verification of asymmetrically signed Bearer JWTs from configured trusted
 issuers via `TokenVerifier` (see
-[signed-token authentication](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md#signed-token-authentication-optional)
+[signed-token authentication](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md#signed-token-authentication-optional),
+[single-use signed create approvals](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md#single-use-signed-create-approvals),
 and
 [issuer & JWKS rotation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md#trusted-signed-token-issuers-and-jwks-rotation)).
 The direct SDK works independently, and its runs are not automatically uploaded.

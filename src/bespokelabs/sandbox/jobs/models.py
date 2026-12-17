@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field, fields
 from enum import Enum
+from types import MappingProxyType
 from typing import Callable, Collection, Protocol
 
 from bespokelabs.sandbox.types import JobSpec, JobStatus
@@ -294,6 +295,27 @@ class HostedJob:
     updated_at: float | None = None
     #: Monotonic change sequence assigned on reserve and non-lease mutations.
     change_seq: int = 0
+    owner_ref: str | None = None
+    approval_id: str | None = None
+    labels: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.labels, MappingProxyType):
+            object.__setattr__(
+                self, "labels", MappingProxyType(dict(self.labels))
+            )
+
+    def __hash__(self) -> int:
+        return hash(
+            tuple(
+                tuple(sorted(self.labels.items()))
+                if item.name == "labels"
+                else getattr(self, item.name)
+                for item in fields(self)
+            )
+        )
 
 
 @dataclass(frozen=True)

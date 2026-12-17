@@ -5,6 +5,24 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added single-use signed create approvals with limit enforcement and per-org
+  modes (`"ignored"`, `"accepted"`, `"required"`) in
+  `bespokelabs.sandbox.authority.approvals` (`CreateApproval`,
+  `CreateApprovalLimits`, `ApprovalLimitError`, `parse_create_approval`,
+  `enforce_approval_limits`, `merge_approval_labels`, `APPROVAL_BYPASS_SCOPE`,
+  `CREATE_APPROVAL_MODES`, `APPROVAL_ERROR_CODES`). Supports passing approvals
+  via `X-Create-Approval` or `Authorization: Bearer <jwt>` on
+  `POST /v1/sandboxes` (including `snapshot_id` restores) and `POST /v1/jobs`,
+  with `create_approval_mode` exposed on `GET/PUT /v1/policies/current`
+  (omitted-field preserved, defaulting to `"ignored"`), explicit
+  `approvals:bypass` break-glass auditing (`action="approval.bypass"`),
+  `approval:<jti>` single-use idempotency replay/conflict enforcement, stamped
+  non-overridable labels, `max_lifetime_secs` persistence across restarts,
+  structured `403` error responses, and SQLite/PostgreSQL migrations adding
+  `create_approval_mode` on `organization_policies`, `sandboxes_approval_idx` on
+  `sandboxes` (reusing `owner_ref` and `approval_id`), and `owner_ref`,
+  `approval_id`, and `labels_json` on `hosted_jobs` (SQLite v18 / hosted_jobs
+  v7; PostgreSQL sandbox v5 / control_plane v6 / hosted_jobs v6).
 - Added portable lifecycle/resource options, capability limits, and readiness
   waiting:
   - Added optional, validated `idle_timeout_secs`, `delete_on_stop`,

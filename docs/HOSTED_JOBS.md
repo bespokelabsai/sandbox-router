@@ -388,7 +388,17 @@ The registered routes are:
 
 Submission requires a printable, nonempty `Idempotency-Key` header (at most 512
 characters) and a JSON body (optional `binding_version` pins admission/replay to
-that binding version):
+that binding version). When a signed create approval is used (see
+[Single-use signed create approvals](CONTROL_PLANE_API.md#single-use-signed-create-approvals)),
+`Idempotency-Key` is optional and defaults to `approval:<jti>` (a conflicting
+`Idempotency-Key` is rejected with `409`). When present, `owner_ref`,
+`approval_id`, and stamped `labels` are persisted on `hosted_jobs` and included
+on `POST /v1/jobs` and `GET /v1/jobs/{id}` responses; jobs submitted without an
+approval keep the unchanged minimal response keys. `max_task_count` and
+`allowed_machine_types` are checked against `spec.backend_options`, and
+`max_lifetime_secs` caps `spec.timeout_secs` (when omitted) as well as the
+stored job `deadline`. Standalone `create_job_app(...)` honors
+`get_approval_mode` (or `authority.get_policy` when available).
 
 ```json
 {"binding_id": "batch", "spec": {"command": ["python", "worker.py"]}}
