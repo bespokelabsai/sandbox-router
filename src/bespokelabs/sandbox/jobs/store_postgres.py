@@ -136,8 +136,10 @@ _MIGRATIONS = (
     (
         7,
         (
+            # Leave reserved_gpus NULL on pre-migration rows (hosted_jobs never
+            # persists raw specs) so active_gpus conservatively counts them as 1.
             "ALTER TABLE hosted_jobs "
-            "ADD COLUMN IF NOT EXISTS reserved_gpus INTEGER NOT NULL DEFAULT 0",
+            "ADD COLUMN IF NOT EXISTS reserved_gpus INTEGER",
             "ALTER TABLE hosted_jobs "
             "ADD COLUMN IF NOT EXISTS reserved_spend_usd TEXT",
             "ALTER TABLE hosted_jobs "
@@ -349,7 +351,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
 
                 def _active_gpus() -> int:
                     cursor.execute(
-                        "SELECT COALESCE(SUM(reserved_gpus), 0) AS total "
+                        "SELECT COALESCE(SUM(COALESCE(reserved_gpus, 1)), 0) AS total "
                         "FROM hosted_jobs "
                         "WHERE organization_id=%s AND phase != 'terminal' "
                         "AND cap_released = 0",

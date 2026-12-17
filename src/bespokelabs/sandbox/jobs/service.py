@@ -25,6 +25,7 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.common.usage import DEFAULT_USAGE_LIMIT
+from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxError
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -93,14 +94,19 @@ def _job_task_count(spec: JobSpec) -> int:
     return 1
 
 
+_EXTERNAL_COST_BACKENDS = frozenset({"kubernetes", "ray"})
+
+
 def default_job_hourly_rate(
     binding: JobBinding, spec: JobSpec
 ) -> Decimal | None:
     """Estimate per-task hourly USD rate from bundled pricing, or ``None``.
 
-    Returns ``None`` when the backend is absent from bundled pricing or when
-    GPUs are requested without a configured GPU hourly rate, so spend-capped
-    submissions fail closed instead of being treated as free.
+    Returns ``None`` when the backend is absent from bundled pricing, when the
+    backend's bundled rates are zero placeholder entries for externally billed
+    clusters (such as ``kubernetes`` or ``ray``), or when GPUs are requested
+    without a configured GPU hourly rate, so spend-capped submissions fail
+    closed instead of being treated as free.
     """
     info = pricing.get_backend_pricing(binding.backend)
     if info is None:
@@ -113,12 +119,17 @@ def default_job_hourly_rate(
         gpu_rate = Decimal(str(gpu_rates[gpu_type])) * Decimal(gpus_per_task)
     else:
         gpu_rate = Decimal("0")
-    vcpu_rate = Decimal(str(info.get("vcpu_per_hour_usd", 0))) * Decimal(
-        str(spec.cpu)
-    )
-    ram_rate = Decimal(str(info.get("ram_gib_per_hour_usd", 0))) * (
-        Decimal(str(spec.memory_mb)) / Decimal("1024")
-    )
+    raw_vcpu = Decimal(str(info.get("vcpu_per_hour_usd", 0)))
+    raw_ram = Decimal(str(info.get("ram_gib_per_hour_usd", 0)))
+    if (
+        binding.backend in _EXTERNAL_COST_BACKENDS
+        and raw_vcpu == 0
+        and raw_ram == 0
+        and gpu_rate == 0
+    ):
+        return None
+    vcpu_rate = raw_vcpu * Decimal(str(spec.cpu))
+    ram_rate = raw_ram * (Decimal(str(spec.memory_mb)) / Decimal("1024"))
     return vcpu_rate + ram_rate + gpu_rate
 
 
@@ -474,10 +485,21 @@ class HostedJobService:
                 accepted = adapter.submit(record, runtime_spec)
                 if accepted != record.resource_name:
                     raise OwnershipConflict()
-            except Exception:
-                self.repository.dispatch_unconfirmed(
-                    principal.organization_id, record.id
+            except Exception as exc:
+                proven_not_created = (
+                    isinstance(exc, SandboxError)
+                    and exc.outcome is ErrorOutcome.FAILED
                 )
+                if proven_not_created and _accepts_kwarg(
+                    self.repository.dispatch_unconfirmed, "release_cap"
+                ):
+                    self.repository.dispatch_unconfirmed(
+                        principal.organization_id, record.id, release_cap=True
+                    )
+                else:
+                    self.repository.dispatch_unconfirmed(
+                        principal.organization_id, record.id
+                    )
         return self._refresh(
             principal, self.repository.get(principal.organization_id, record.id)
         )

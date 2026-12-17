@@ -2324,9 +2324,11 @@ class ControlPlane:
                 if (
                     isinstance(value, bool)
                     or not isinstance(value, int)
-                    or value < 0
+                    or not 0 <= value <= 2_147_483_647
                 ):
-                    raise ValueError(f"{name} must be a non-negative integer")
+                    raise ValueError(
+                        f"{name} must be an integer between 0 and 2147483647"
+                    )
         for name, should_update, value in (
             (
                 "max_job_spend_hourly_usd",

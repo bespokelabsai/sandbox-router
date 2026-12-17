@@ -116,7 +116,9 @@ class JobRepository(Protocol):
     ) -> HostedJob | None:
         ...
 
-    def dispatch_unconfirmed(self, organization_id: str, job_id: str) -> None:
+    def dispatch_unconfirmed(
+        self, organization_id: str, job_id: str, *, release_cap: bool = False
+    ) -> None:
         ...
 
     def complete_observation(

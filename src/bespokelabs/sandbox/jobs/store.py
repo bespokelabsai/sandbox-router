@@ -471,19 +471,23 @@ class HostedJobRepositoryBase:
         claimed = self.get(record.organization_id, record.id)
         return claimed if claimed.lease_token == token else None
 
-    def dispatch_unconfirmed(self, organization_id: str, job_id: str) -> None:
+    def dispatch_unconfirmed(
+        self, organization_id: str, job_id: str, *, release_cap: bool = False
+    ) -> None:
         while True:
             record = self.get(organization_id, job_id)
             if record.phase is not JobPhase.SUBMITTING:
                 return
-            if self._update(
-                record,
-                {
-                    "phase": JobPhase.UNCERTAIN.value,
-                    "confidence": ObservationConfidence.UNAVAILABLE.value,
-                    "error_code": "submit_unconfirmed",
-                },
-            ):
+            changes: dict[str, Any] = {
+                "phase": JobPhase.UNCERTAIN.value,
+                "confidence": ObservationConfidence.UNAVAILABLE.value,
+                "error_code": "submit_unconfirmed",
+            }
+            if release_cap and not record.cap_released:
+                changes["cap_released"] = 1
+                if record.reserved_spend_usd is not None:
+                    changes["reserved_spend_usd"] = "0"
+            if self._update(record, changes):
                 return
 
     def complete_observation(
@@ -546,20 +550,6 @@ class HostedJobRepositoryBase:
                     hourly_rate_usd=record.hourly_rate_usd,
                     result=result,
                 )
-        elif (
-            not pending_submit
-            and confidence is ObservationConfidence.MISSING
-            and not record.cap_released
-        ):
-            changes["cap_released"] = 1
-            if next_uid is None and record.reserved_spend_usd is not None:
-                changes["reserved_spend_usd"] = "0"
-        elif (
-            next_phase == JobPhase.ACTIVE.value
-            and confidence is ObservationConfidence.VERIFIED
-            and record.cap_released
-        ):
-            changes["cap_released"] = 0
         return self._update(record, changes)
 
     def release_observation(self, record: HostedJob) -> bool:
@@ -669,8 +659,10 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (7, CURRENT_TIMESTAMP)"
             )
+            # Leave reserved_gpus NULL on pre-migration rows (hosted_jobs never
+            # persists raw specs) so active_gpus conservatively counts them as 1.
             for column, col_type in (
-                ("reserved_gpus", "INTEGER NOT NULL DEFAULT 0"),
+                ("reserved_gpus", "INTEGER"),
                 ("reserved_spend_usd", "TEXT"),
                 ("hourly_rate_usd", "TEXT"),
                 ("cap_released", "INTEGER NOT NULL DEFAULT 0"),
@@ -860,7 +852,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     ),
                     active_gpus=lambda: int(
                         connection.execute(
-                            "SELECT COALESCE(SUM(reserved_gpus), 0) "
+                            "SELECT COALESCE(SUM(COALESCE(reserved_gpus, 1)), 0) "
                             "FROM hosted_jobs "
                             "WHERE organization_id=? AND phase != 'terminal' "
                             "AND cap_released = 0",

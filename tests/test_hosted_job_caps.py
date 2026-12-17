@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import copy
 import secrets
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 import pytest
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from bespokelabs.sandbox.authority.errors import JobCapExceededError
@@ -18,7 +20,11 @@ from bespokelabs.sandbox.control_plane.api import create_app
 from bespokelabs.sandbox.control_plane.models import OrganizationPolicy
 from bespokelabs.sandbox.control_plane.service import ControlPlane
 from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
+from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxCreationError
+from bespokelabs.sandbox.jobs.api import (
+    HostedJobConfiguration,
+    install_job_routes,
+)
 from bespokelabs.sandbox.jobs.app import create_job_app
 from bespokelabs.sandbox.jobs.models import (
     ConfiguredJobBinding,
@@ -453,35 +459,65 @@ def test_concurrent_submit_race_only_one_passes_limit_1(tmp_path):
     "terminal_state", [JobState.SUCCEEDED, JobState.FAILED]
 )
 def test_release_on_terminal_success_and_failure(tmp_path, terminal_state):
-    h = Harness(tmp_path)
-    h.set_caps(max_concurrent_jobs=1, max_concurrent_job_gpus=2)
-
-    j1 = h.submit_svc("t-1", gpu="A100:2")
-    with pytest.raises(JobCapExceededError):
-        h.submit_svc("t-2", gpu="A100:2")
-
-    h.adapter.finish(
-        j1,
-        terminal_state,
-        exit_code=0 if terminal_state is JobState.SUCCEEDED else 1,
+    h = Harness(tmp_path, estimate_hourly_rate=_flat_rate("10"))
+    h.set_caps(
+        max_concurrent_jobs=1,
+        max_concurrent_job_gpus=2,
+        max_job_spend_hourly_usd=Decimal("10"),
     )
-    refreshed = h.service.get(h.principal_a, j1.id)
+
+    j1 = h.submit_svc("t-1", gpu="A100:2", timeout_secs=3600)
+    assert Decimal(j1.reserved_spend_usd) == Decimal("10")
+    with pytest.raises(JobCapExceededError):
+        h.submit_svc("t-2", gpu="A100:2", timeout_secs=3600)
+
+    # Claim a valid observation lease so the duplicate call exercises the DB
+    # terminal/version fence rather than returning early on a cleared lease.
+    leased = h.repo.claim_observation(j1, h.now, 60.0)
+    assert leased is not None
+    assert leased.lease_until is not None and leased.lease_until > h.now
+
+    t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = t0 + timedelta(seconds=900)  # 15 min -> $2.50
+    t2 = t0 + timedelta(seconds=3600)  # 60 min -> $10.00 (must not overwrite)
+    first_applied = h.repo.complete_observation(
+        leased,
+        now=h.now,
+        uid=leased.uid,
+        state=terminal_state.value,
+        result={
+            "state": terminal_state.value,
+            "exit_code": 0 if terminal_state is JobState.SUCCEEDED else 1,
+            "reason": None,
+            "started_at": t0.isoformat(),
+            "finished_at": t1.isoformat(),
+        },
+    )
+    assert first_applied is True
+
+    # Retry with the same still-valid lease snapshot: rejected by DB fence.
+    second_applied = h.repo.complete_observation(
+        leased,
+        now=h.now,
+        uid=leased.uid,
+        state=terminal_state.value,
+        result={
+            "state": terminal_state.value,
+            "exit_code": 0 if terminal_state is JobState.SUCCEEDED else 1,
+            "reason": None,
+            "started_at": t0.isoformat(),
+            "finished_at": t2.isoformat(),
+        },
+    )
+    assert second_applied is False
+
+    refreshed = h.repo.get(h.org_a, j1.id)
     assert refreshed.phase is JobPhase.TERMINAL
     assert refreshed.cap_released is True
+    assert Decimal(refreshed.reserved_spend_usd) == Decimal("2.5")
 
-    # Calling complete_observation again is idempotent (returns False).
-    assert (
-        h.repo.complete_observation(
-            refreshed,
-            now=h.now,
-            state=terminal_state.value,
-            result={"state": terminal_state.value},
-        )
-        is False
-    )
-
-    # New job succeeds now that the slot and GPUs are released.
-    j2 = h.submit_svc("t-2", gpu="A100:2")
+    # New job succeeds using the released slot, GPUs, and remaining $7.50 budget.
+    j2 = h.submit_svc("t-2", gpu="A100:2", timeout_secs=1800)
     assert j2.phase is JobPhase.ACTIVE
 
 
@@ -519,15 +555,16 @@ def test_release_on_cancel_active_and_pre_dispatch(tmp_path):
     assert pre_cancelled.reserved_spend_usd == "0"
 
 
-def test_release_on_swept_and_lost_jobs(tmp_path):
-    h = Harness(tmp_path)
-    h.set_caps(max_concurrent_jobs=1)
+def test_transient_missing_keeps_reservation_until_terminal(tmp_path):
+    h = Harness(tmp_path, estimate_hourly_rate=_flat_rate("10"))
+    h.set_caps(max_concurrent_jobs=1, max_job_spend_hourly_usd=Decimal("10"))
 
-    j1 = h.submit_svc("lost-1")
+    j1 = h.submit_svc("lost-1", timeout_secs=3600)
+    saved_obs = copy.deepcopy(h.adapter.jobs[j1.resource_name])
     with pytest.raises(JobCapExceededError):
-        h.submit_svc("lost-2")
+        h.submit_svc("lost-2", timeout_secs=3600)
 
-    # Job vanishes from provider; sweeper observes ProviderMissing -> released.
+    # Transient ProviderMissing must NOT release the reservation or zero spend.
     h.adapter.drop(j1)
     h.now += 120
     sweep = h.service.sweep_once(stale_after_secs=60)
@@ -535,35 +572,72 @@ def test_release_on_swept_and_lost_jobs(tmp_path):
 
     refreshed = h.repo.get(h.org_a, j1.id)
     assert refreshed.confidence is ObservationConfidence.MISSING
-    assert refreshed.cap_released is True
+    assert refreshed.cap_released is False
+    assert Decimal(refreshed.reserved_spend_usd) == Decimal("10")
 
-    j2 = h.submit_svc("lost-2")
+    # Cap still blocks a second job so a re-appearing job cannot exceed the cap.
+    with pytest.raises(JobCapExceededError):
+        h.submit_svc("lost-2", timeout_secs=3600)
+
+    # Job re-appears and finishes -> now the reservation is released.
+    h.adapter.jobs[j1.resource_name] = saved_obs
+    t0 = datetime(2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc)
+    h.adapter.finish(
+        j1,
+        JobState.SUCCEEDED,
+        started_at=t0,
+        finished_at=t0 + timedelta(seconds=1800),
+    )
+    h.now += 120
+    h.service.sweep_once(stale_after_secs=60)
+    done = h.repo.get(h.org_a, j1.id)
+    assert done.phase is JobPhase.TERMINAL
+    assert done.cap_released is True
+    assert Decimal(done.reserved_spend_usd) == Decimal("5")
+
+    j2 = h.submit_svc("lost-2", timeout_secs=1800)
     assert j2.phase is JobPhase.ACTIVE
 
 
-def test_release_on_submit_failure_and_keep_on_lost_response(tmp_path):
+def test_proven_submit_failure_releases_and_ambiguous_keeps_reservation(
+    tmp_path,
+):
     h = Harness(tmp_path, estimate_hourly_rate=_flat_rate("10"))
     h.set_caps(max_concurrent_jobs=1, max_job_spend_hourly_usd=Decimal("10"))
 
-    # Submit fails before creating at provider -> observe sees ProviderMissing -> released & spend=0.
-    h.adapter.submit_error = RuntimeError("provider rejected")
-    failed = h.submit_svc("fail-1", timeout_secs=3600)
+    # Proven non-creation (ErrorOutcome.FAILED) releases reservation immediately.
+    h.adapter.submit_error = SandboxCreationError(
+        "rejected", outcome=ErrorOutcome.FAILED
+    )
+    failed = h.submit_svc("fail-proven", timeout_secs=3600)
     assert failed.phase is JobPhase.UNCERTAIN
     assert failed.confidence is ObservationConfidence.MISSING
     assert failed.cap_released is True
     assert failed.reserved_spend_usd == "0"
 
-    # Next submit succeeds with full concurrency & spend budget available.
-    h.adapter.submit_error = None
-    h.adapter.lost_response = True
-    adopted = h.submit_svc("adopt-1", timeout_secs=3600)
-    assert adopted.phase is JobPhase.ACTIVE
-    assert adopted.cap_released is False
-
-    # Because it was adopted as ACTIVE, the slot stays reserved.
-    h.adapter.lost_response = False
+    # Ambiguous failure (RuntimeError / unknown outcome) keeps reservation.
+    h.adapter.submit_error = RuntimeError("network reset")
+    ambiguous = h.submit_svc("fail-ambiguous", timeout_secs=3600)
+    assert ambiguous.phase is JobPhase.UNCERTAIN
+    assert ambiguous.cap_released is False
+    assert Decimal(ambiguous.reserved_spend_usd) == Decimal("10")
     with pytest.raises(JobCapExceededError):
         h.submit_svc("blocked-1", timeout_secs=3600)
+
+    # On org_b, lost_response where job IS created keeps reservation as ACTIVE.
+    h.set_caps(
+        h.org_b, max_concurrent_jobs=1, max_job_spend_hourly_usd=Decimal("10")
+    )
+    h.adapter.submit_error = None
+    h.adapter.lost_response = True
+    adopted = h.submit_svc(
+        "adopt-1", principal=h.principal_b, timeout_secs=3600
+    )
+    assert adopted.phase is JobPhase.ACTIVE
+    assert adopted.cap_released is False
+    h.adapter.lost_response = False
+    with pytest.raises(JobCapExceededError):
+        h.submit_svc("blocked-b", principal=h.principal_b, timeout_secs=3600)
 
 
 def test_actual_runtime_spend_reconciliation(tmp_path):
@@ -754,3 +828,174 @@ def test_legacy_repository_without_cap_kwargs_still_works(tmp_path):
         binding_version=1,
     )
     assert job.id == "hjob_legacy"
+
+
+def test_kubernetes_bundled_zero_rate_fails_closed_when_spend_cap_set(tmp_path):
+    k8s_binding = JobBinding(
+        id="k8s-default",
+        version=1,
+        backend="kubernetes",
+        account="cluster-1",
+        namespace="default",
+    )
+    local_binding = JobBinding(
+        id="local-default", version=1, backend="local", account="host"
+    )
+    spec = JobSpec(command=["echo"], cpu=2, memory_mb=2048, timeout_secs=3600)
+    assert default_job_hourly_rate(k8s_binding, spec) is None
+    assert default_job_hourly_rate(local_binding, spec) == Decimal("0")
+
+    h = Harness(tmp_path, estimate_hourly_rate=None)
+    h.set_caps(max_job_spend_hourly_usd=Decimal("10"))
+    k8s_adapter = FakeJobAdapter(k8s_binding)
+    k8s_cfg = ConfiguredJobBinding(
+        binding=k8s_binding,
+        organizations=frozenset({h.org_a}),
+        adapter_factory=lambda: k8s_adapter,
+    )
+    svc = HostedJobService(
+        h.repo, (k8s_cfg,), get_policy=h.store.get_policy, clock=lambda: h.now
+    )
+    with pytest.raises(JobCapExceededError) as exc_info:
+        svc.submit(
+            h.principal_a,
+            spec,
+            idempotency_key="k8s-1",
+            binding_id="k8s-default",
+            binding_version=1,
+        )
+    assert exc_info.value.code == "job_shape_unpriced"
+    assert exc_info.value.status_code == 422
+
+    # Explicit host-provided estimator overrides bundled placeholder.
+    svc_priced = HostedJobService(
+        h.repo,
+        (k8s_cfg,),
+        get_policy=h.store.get_policy,
+        estimate_hourly_rate=_flat_rate("2"),
+        clock=lambda: h.now,
+    )
+    job = svc_priced.submit(
+        h.principal_a,
+        spec,
+        idempotency_key="k8s-1",
+        binding_id="k8s-default",
+        binding_version=1,
+    )
+    assert job.phase is JobPhase.ACTIVE
+    assert Decimal(job.reserved_spend_usd) == Decimal("2")
+
+
+def test_direct_install_job_routes_maps_cap_errors_without_shared_handlers(
+    tmp_path,
+):
+    h = Harness(tmp_path, estimate_hourly_rate=None)
+    h.set_caps(max_concurrent_jobs=1)
+    bare_app = FastAPI()
+
+    def auth(authorization, scope):
+        del authorization, scope
+        return h.principal_a
+
+    install_job_routes(bare_app, h.store, h.config, auth)
+    client = TestClient(bare_app)
+
+    r1 = client.post(
+        "/v1/jobs",
+        json={"binding_id": "batch-default", "spec": {"command": ["echo"]}},
+        headers={"Idempotency-Key": "bare-1"},
+    )
+    assert r1.status_code == 202
+    r2 = client.post(
+        "/v1/jobs",
+        json={"binding_id": "batch-default", "spec": {"command": ["echo"]}},
+        headers={"Idempotency-Key": "bare-2"},
+    )
+    assert r2.status_code == 429
+    assert r2.json()["detail"]["code"] == "job_concurrency_limit_exceeded"
+
+    # Unpriced shape with spend cap returns 422 directly too.
+    h.set_caps(max_concurrent_jobs=5, max_job_spend_hourly_usd=Decimal("10"))
+    r3 = client.post(
+        "/v1/jobs",
+        json={"binding_id": "batch-default", "spec": {"command": ["echo"]}},
+        headers={"Idempotency-Key": "bare-3"},
+    )
+    assert r3.status_code == 422
+    assert r3.json()["detail"]["code"] == "job_shape_unpriced"
+
+
+def test_pre_migration_active_job_counts_conservatively_toward_gpu_cap(
+    tmp_path,
+):
+    h = Harness(tmp_path)
+    j1 = h.submit_svc("legacy-active")
+    assert j1.phase is JobPhase.ACTIVE
+
+    # Simulate pre-v8 schema by dropping the v8 columns/index and journal row.
+    with sqlite3.connect(h.path) as conn:
+        conn.execute("DROP INDEX hosted_jobs_org_active_caps")
+        for col in (
+            "reserved_gpus",
+            "reserved_spend_usd",
+            "hourly_rate_usd",
+            "cap_released",
+        ):
+            conn.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {col}")
+        conn.execute(
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version = 8"
+        )
+
+    migrated_repo = HostedJobRepository(
+        h.store.connect, hosted_job_hmac(h.secret)
+    )
+    with sqlite3.connect(h.path) as conn:
+        raw_gpus = conn.execute(
+            "SELECT reserved_gpus FROM hosted_jobs WHERE id = ?", (j1.id,)
+        ).fetchone()[0]
+    assert raw_gpus is None
+
+    h.set_caps(max_concurrent_job_gpus=1)
+    svc = HostedJobService(
+        migrated_repo,
+        (h.configured,),
+        clock=lambda: h.now,
+        get_policy=h.store.get_policy,
+    )
+    # Pre-migration active row conservatively counts as 1 GPU -> blocks 1-GPU job.
+    with pytest.raises(JobCapExceededError) as exc_info:
+        svc.submit(
+            h.principal_a,
+            JobSpec(command=["echo"], gpu="T4"),
+            idempotency_key="gpu-after-mig",
+            binding_id="batch-default",
+            binding_version=1,
+        )
+    assert exc_info.value.code == "job_gpu_limit_exceeded"
+    assert exc_info.value.current == 1
+
+    # Newly created CPU-only job gets reserved_gpus=0 (allowed).
+    cpu_job = svc.submit(
+        h.principal_a,
+        JobSpec(command=["echo"]),
+        idempotency_key="cpu-after-mig",
+        binding_id="batch-default",
+        binding_version=1,
+    )
+    with sqlite3.connect(h.path) as conn:
+        cpu_raw = conn.execute(
+            "SELECT reserved_gpus FROM hosted_jobs WHERE id = ?", (cpu_job.id,)
+        ).fetchone()[0]
+    assert cpu_raw == 0
+
+
+def test_policy_count_rejects_int32_overflow(tmp_path):
+    h = Harness(tmp_path)
+    resp = h.client.put(
+        "/v1/policies/current",
+        headers=h.headers(h.key_a),
+        json={"max_concurrent_jobs": 2_147_483_648},
+    )
+    assert resp.status_code == 422
+    with pytest.raises(ValueError, match="2147483647"):
+        h.set_caps(max_concurrent_job_gpus=2_147_483_648)

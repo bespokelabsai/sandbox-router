@@ -525,7 +525,9 @@ Per-organization hosted-job caps add:
 - **PostgreSQL control plane (`control_plane_schema_migrations` v7):** adds the
   same four nullable columns to `organization_policies`.
 - **SQLite hosted jobs (`hosted_jobs_schema_migrations` v8) and PostgreSQL
-  hosted jobs (`hosted_jobs_schema_migrations` v7):** add `reserved_gpus`,
+  hosted jobs (`hosted_jobs_schema_migrations` v7):** add `reserved_gpus`
+  (nullable for pre-migration rows because `hosted_jobs` does not persist raw
+  job specs; counted conservatively as `1` GPU while active until terminal),
   `reserved_spend_usd`, `hourly_rate_usd`, and `cap_released` to `hosted_jobs`,
   plus partial index `hosted_jobs_org_active_caps ON hosted_jobs(organization_id) WHERE phase != 'terminal' AND cap_released = 0`.
 

@@ -504,8 +504,12 @@ def install_job_routes(
     def invoke(operation: Callable):
         try:
             return operation()
-        except (ApprovalLimitError, JobCapExceededError):
+        except ApprovalLimitError:
             raise
+        except JobCapExceededError as exc:
+            raise HTTPException(
+                status_code=exc.status_code, detail=exc.payload()
+            ) from None
         except AuthorizationError:
             raise HTTPException(403, "Hosted-job access denied") from None
         except NotFoundError:

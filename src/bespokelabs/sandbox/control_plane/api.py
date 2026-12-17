@@ -67,6 +67,7 @@ from bespokelabs.sandbox.control_plane.labels import (
     validate_labels,
 )
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
+from bespokelabs.sandbox.control_plane.policy import MAX_POLICY_COUNT
 from bespokelabs.sandbox.control_plane.router import NoEligibleBackendError
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
@@ -192,8 +193,12 @@ class OrganizationPolicyUpdate(BaseModel):
     allowed_gpu_types: list[str] | None = None
     max_sandbox_lifetime_secs: int | None = Field(default=None, gt=0)
     create_approval_mode: Literal["ignored", "accepted", "required"] = "ignored"
-    max_concurrent_jobs: int | None = Field(default=None, ge=0)
-    max_concurrent_job_gpus: int | None = Field(default=None, ge=0)
+    max_concurrent_jobs: int | None = Field(
+        default=None, ge=0, le=MAX_POLICY_COUNT
+    )
+    max_concurrent_job_gpus: int | None = Field(
+        default=None, ge=0, le=MAX_POLICY_COUNT
+    )
     max_job_spend_hourly_usd: Decimal | None = Field(default=None, ge=0)
     max_job_spend_daily_usd: Decimal | None = Field(default=None, ge=0)
 

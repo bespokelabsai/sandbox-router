@@ -678,10 +678,48 @@ class SQLiteMigrationTest(unittest.TestCase):
                     ("org_old", 7, 2, "2026-01-01T00:00:00+00:00"),
                 )
             migrated_v17 = SQLiteStore(v17_path, key_pepper="migration-pepper")
+            with sqlite3.connect(v17_path) as connection:
+                v17_policy_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(organization_policies)"
+                    ).fetchall()
+                }
+            for col in (
+                "max_concurrent_jobs",
+                "max_concurrent_job_gpus",
+                "max_job_spend_hourly_usd",
+                "max_job_spend_daily_usd",
+            ):
+                self.assertIn(col, v17_policy_columns)
             migrated_policy = migrated_v17.get_policy("org_old")
             self.assertEqual(migrated_policy.create_approval_mode, "ignored")
             self.assertEqual(migrated_policy.max_concurrent_sandboxes, 7)
             self.assertEqual(migrated_policy.version, 2)
+            self.assertIsNone(migrated_policy.max_concurrent_jobs)
+            self.assertIsNone(migrated_policy.max_concurrent_job_gpus)
+            self.assertIsNone(migrated_policy.max_job_spend_hourly_usd)
+            self.assertIsNone(migrated_policy.max_job_spend_daily_usd)
+            migrated_key = migrated_v17.issue_api_key(
+                "org_old", name="migration-admin", scopes=("*",)
+            )
+            updated_migrated = migrated_v17.set_policy(
+                "org_old",
+                actor_api_key_id=migrated_key.id,
+                max_concurrent_sandboxes=7,
+                hourly_spend_limit_usd=None,
+                daily_spend_limit_usd=None,
+                allowed_backends=None,
+                allowed_gpu_types=None,
+                max_sandbox_lifetime_secs=None,
+                max_concurrent_jobs=4,
+                update_max_concurrent_jobs=True,
+                max_concurrent_job_gpus=2,
+                update_max_concurrent_job_gpus=True,
+            )
+            self.assertEqual(updated_migrated.version, 3)
+            self.assertEqual(updated_migrated.max_concurrent_jobs, 4)
+            self.assertEqual(updated_migrated.max_concurrent_job_gpus, 2)
             self.assertEqual(
                 phase5_tables,
                 [

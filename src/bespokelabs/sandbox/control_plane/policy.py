@@ -16,6 +16,9 @@ from typing import Any
 from .errors import PolicyDeniedError
 from .models import OrganizationPolicy
 
+#: Maximum value for signed 32-bit INTEGER policy count columns (PostgreSQL).
+MAX_POLICY_COUNT = 2_147_483_647
+
 
 def policy_from_row(row: Mapping[str, Any]) -> OrganizationPolicy:
     """Build a policy from an ``organization_policies`` row of any store."""

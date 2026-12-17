@@ -834,11 +834,13 @@ when `authority` provides `get_policy`, and `install_job_routes` with a
 `store`), organizations can configure optional hosted-job caps on
 `GET/PUT /v1/policies/current` without restarting the server:
 
-- `max_concurrent_jobs` (`int | null`, `>= 0`): maximum active (non-terminal,
-  unreleased) hosted jobs.
-- `max_concurrent_job_gpus` (`int | null`, `>= 0`): maximum GPUs across active
-  hosted jobs (counting `gpu` count × `task_count`). A cap of `0` blocks GPU
-  jobs while still allowing CPU-only jobs.
+- `max_concurrent_jobs` (`int | null`, `0`–`2147483647`): maximum active
+  (non-terminal, unreleased) hosted jobs.
+- `max_concurrent_job_gpus` (`int | null`, `0`–`2147483647`): maximum GPUs
+  across active hosted jobs (counting `gpu` count × `task_count`). A cap of `0`
+  blocks GPU jobs while still allowing CPU-only jobs. Pre-migration active rows
+  (whose specs are not persisted) leave `reserved_gpus` as `NULL` and
+  conservatively count as `1` GPU each until terminal.
 - `max_job_spend_hourly_usd` (`Decimal | null`, `>= 0`): rolling 1-hour
   estimated/reconciled spend cap in USD.
 - `max_job_spend_daily_usd` (`Decimal | null`, `>= 0`): UTC-day
@@ -855,20 +857,24 @@ reservation and succeed even when the organization is currently at its cap).
 For new reservations, the active counts and spend windows are checked and
 reserved atomically inside a transaction (`BEGIN IMMEDIATE` on SQLite;
 per-organization `pg_advisory_xact_lock` on PostgreSQL) so concurrent submits
-cannot both pass a limit of 1. When a job reaches a terminal state (`SUCCEEDED`,
-`FAILED`, `CANCELLED`), is cancelled before dispatch, or is observed missing at
-the provider (including after a submit failure that never created the job), its
-concurrency and GPU reservation is released idempotently and its reserved spend
-is reconciled to actual runtime × hourly rate (clamped to `[0, reserved]`, or
-`0` when cancelled before dispatch or never created; preserved when timestamps
-are unavailable).
+cannot both pass a limit of 1. When a job reaches a confirmed terminal state
+(`SUCCEEDED`, `FAILED`, `CANCELLED`), is cancelled before dispatch, or fails
+submission with proven non-creation (`ErrorOutcome.FAILED`), its concurrency
+and GPU reservation is released idempotently and its reserved spend is
+reconciled to actual runtime × hourly rate (clamped to `[0, reserved]`, or `0`
+when cancelled before dispatch or proven not created; preserved when timestamps
+are unavailable). Transient or ambiguous `ProviderMissing` observations keep
+the reservation intact until terminal confirmation so a later `ACTIVE`
+observation cannot exceed the organization's cap.
 
 **Pricing and fail-closed behavior:** Estimated spend is computed as
 `per_task_hourly_rate × task_count × max_duration_secs / 3600`, where
 `max_duration_secs` is `spec.timeout_secs` (clamped by `max_lifetime_secs` when
 set via a create approval). By default, `default_job_hourly_rate` reads bundled
-`pricing.json`; hosts can supply `estimate_hourly_rate(binding, spec)` on
-`HostedJobConfiguration` or `HostedJobService` for custom machine/GPU shapes.
+`pricing.json` (treating backends with zero placeholder rates for externally
+billed clusters, such as `kubernetes` and `ray`, as unpriced); hosts can supply
+`estimate_hourly_rate(binding, spec)` on `HostedJobConfiguration` or
+`HostedJobService` for custom machine/GPU shapes.
 When a spend cap is enabled and the shape has no configured price (returns
 `None`), new submissions are refused with HTTP `422` (`code: "job_shape_unpriced"`).
 
