@@ -392,6 +392,31 @@ This is a deployment setting rather than an organization policy on purpose: an
 organization can change its own policy, and this decision protects other
 organizations' data.
 
+## Managed images and registry credentials
+
+`SQLiteImageStore` (`bespokelabs.sandbox.control_plane.images_store`) uses its
+own migration table, `images_schema_migrations` (currently schema version `1`),
+sharing the SQLite connection factory without altering the core control-plane
+tables.
+
+- **Credential encryption:** `bespokelabs-sandbox-api` encrypts stored registry
+  credentials using `BESPOKE_IMAGE_CREDENTIAL_KEY` when set, falling back to a
+  key derived from `BESPOKE_API_KEY_PEPPER`. When `cryptography` is installed
+  (included with `bespokelabs-sandbox[server]`), secrets are wrapped with
+  Fernet; otherwise a stdlib HMAC-SHA256 authenticated envelope is used.
+- **Tenant isolation:** During image import, only the requesting organization's
+  credential is passed into a clean environment dict (or isolated subprocess).
+  `os.environ` is never mutated, and raw secrets are scrubbed from errors,
+  logs, `repr()`, and API responses.
+- **Registry allow-list:** Set `BESPOKE_IMAGE_ALLOWED_REGISTRIES` to a
+  comma-separated list of permitted source registry hostnames (supports leading
+  wildcards such as `*.gcr.io`). Programmatic callers can also configure
+  per-organization overrides on `ImageService`.
+- **Reconciliation safety:** `POST /v1/images/reconcile` marks stored records
+  missing from provider inventory as `missing` and reports unrecognized
+  provider images under `unknown`. It never deletes an image the service cannot
+  prove it owns.
+
 ## Supervisor and reconciler operation
 
 The in-process supervisor scans durable sandbox state at the configured

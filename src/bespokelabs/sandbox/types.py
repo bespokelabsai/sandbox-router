@@ -63,6 +63,8 @@ class BackendCapabilities:
     network_egress_rules: bool | None = None
     persistent_volumes: bool = False
     exec_stream_reconnect: bool = False
+    image_import: bool = False
+    image_prepare: bool = False
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):
