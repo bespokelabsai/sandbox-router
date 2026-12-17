@@ -504,7 +504,7 @@ class RunpodSessionTests(unittest.TestCase):
         )
 
         with self.assertRaises(SandboxConnectionError):
-            sandbox.destroy()
+            sandbox.destroy(retries=0)
         self.assertTrue(sandbox.is_alive)
 
         api.delete_error = None

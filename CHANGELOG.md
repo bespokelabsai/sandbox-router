@@ -22,6 +22,20 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   `owner_ref` and `approval_id` on `sandboxes` and `owner_ref`, `approval_id`,
   and `labels_json` on `hosted_jobs` (SQLite v17 / hosted_jobs v6; PostgreSQL
   sandbox v4 / control_plane v6 / hosted_jobs v5).
+- Made `Sandbox.destroy()` and `AsyncSandbox.destroy()` bounded, idempotent,
+  and retrying (`timeout_secs: float | None = 30.0`, `retries: int = 3`),
+  returning a new frozen `DestroyResult(gone, outcome)` dataclass (exported from
+  `bespokelabs.sandbox`) and adding `ErrorOutcome.SUCCEEDED` (rejected on
+  `SandboxError` construction). Confirmed `SandboxNotFoundError` responses and
+  repeat calls return `gone=True`; hung providers (bounded via a single reused
+  daemon worker per sandbox) and `SandboxTimeoutError` with
+  `outcome=ErrorOutcome.UNKNOWN` return `DestroyResult(gone=False,
+  outcome=ErrorOutcome.UNKNOWN)` without retrying; retryable `SandboxError`
+  failures retry with exponential backoff and jitter within the remaining budget
+  while non-retryable and exhausted failures continue to raise. `DaytonaSession.destroy()`
+  now forwards `timeout` (`0` when `None`) to the SDK `delete()` method when
+  accepted, and `ControlPlane` treats `DestroyResult(gone=False, ...)` as a
+  failed termination.
 - Added configurable `api_prefix` (default `"/v1"`) on `RemoteSandboxClient`
   and `RemoteJobClient` (`JobClient`), plus `extra_headers` (mapping or
   zero-argument callable with client-owned header protection) and `trust_env`
