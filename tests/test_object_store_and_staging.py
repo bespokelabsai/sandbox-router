@@ -39,6 +39,7 @@ from bespokelabs.sandbox.common.object_store import (  # noqa: E402
     SignedUrlMismatchError,
     org_key,
     org_prefix,
+    read_object_sha256,
     validate_object_key,
     validate_relative_path,
 )
@@ -414,6 +415,14 @@ class ObjectStoreContractTest(unittest.TestCase):
             gcs = GCSObjectStore("my-bucket")
             with self.assertRaises(ImportError):
                 gcs.stat(org_key("org_1", "a", "b"))
+
+    def test_read_object_sha256_without_compute_method_returns_none(
+        self,
+    ) -> None:
+        store_without_hash = SimpleNamespace()
+        self.assertIsNone(
+            read_object_sha256(store_without_hash, org_key("org_1", "a", "b"))  # type: ignore[arg-type]
+        )
 
 
 class FileSetsAndHostedJobsTest(unittest.TestCase):

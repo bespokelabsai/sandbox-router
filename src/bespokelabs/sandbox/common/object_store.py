@@ -687,8 +687,16 @@ class GCSObjectStore:
 def read_object_sha256(
     store: ObjectStore, key: str, stat: ObjectStat | None = None
 ) -> str | None:
-    """Return the verified SHA-256 hex digest for *key*, or ``None``."""
+    """Return the verified SHA-256 hex digest for *key*, or ``None``.
+
+    ``ObjectStore`` requires ``compute_sha256``; if a non-conforming custom
+    store omits it, return ``None`` rather than raising ``AttributeError`` so
+    callers fail closed on missing digest verification.
+    """
     if stat is not None and stat.sha256 is not None:
         return stat.sha256.lower()
-    digest = store.compute_sha256(key)
-    return digest.lower() if isinstance(digest, str) else None
+    compute = getattr(store, "compute_sha256", None)
+    if callable(compute):
+        digest = compute(key)
+        return digest.lower() if isinstance(digest, str) else None
+    return None
