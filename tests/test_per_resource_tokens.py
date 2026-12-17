@@ -689,7 +689,13 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         pulls = 0
         pull_lock = threading.Lock()
 
-        def delayed_then_fail(record: Any, *, tail: int, follow: bool):
+        def delayed_then_fail(
+            record: Any,
+            *,
+            tail: int,
+            follow: bool,
+            stop_event: threading.Event | None = None,
+        ):
             nonlocal pulls
             with pull_lock:
                 pulls += 1
