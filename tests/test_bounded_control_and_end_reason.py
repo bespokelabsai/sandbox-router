@@ -759,20 +759,17 @@ class DaytonaControlTests(unittest.TestCase):
             description="test preset",
             setup_commands=["echo setup"],
         )
+        fake_sb_none = _FakeDaytonaSandbox(
+            exec_response=types.SimpleNamespace(result="ok", exit_code=None)
+        )
         sb_none = Sandbox._from_session(
             "daytona",
-            DaytonaSession(
-                client=object(),
-                sandbox=_FakeDaytonaSandbox(
-                    exec_response=types.SimpleNamespace(
-                        result="ok", exit_code=None
-                    )
-                ),
-            ),
+            DaytonaSession(client=object(), sandbox=fake_sb_none),
             SandboxConfig(backend="daytona"),
         )
         # Unknown exit_code (None) must not abort preset setup as nonzero.
         sb_none._run_preset_setup(preset)
+        self.assertEqual(fake_sb_none.exec_calls, ["echo setup"])
 
         sb_fail = Sandbox._from_session(
             "daytona",
