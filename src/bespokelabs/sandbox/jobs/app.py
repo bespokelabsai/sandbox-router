@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from bespokelabs.sandbox.authority.approvals import is_create_approval_claims
 from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     NotFoundError,
@@ -58,6 +59,7 @@ def create_job_app(
     sweep_stale_after_secs: float = 60,
     sweep_limit: int = 100,
     token_verifier: TokenVerifier | None = None,
+    get_approval_mode: Callable[[str], str] | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
 ) -> FastAPI:
     """Create the hosted-jobs API over caller-owned stores.
@@ -158,6 +160,26 @@ def create_job_app(
 
     install_exception_handlers(app)
 
+    def resolve_approval_mode(organization_id: str) -> str:
+        state = request_auth.get({})
+        pinned: dict[str, str] | None = state.get("create_approval_modes")
+        if pinned is not None and organization_id in pinned:
+            return pinned[organization_id]
+        if get_approval_mode is not None:
+            mode = get_approval_mode(organization_id)
+        else:
+            get_policy = getattr(authority, "get_policy", None)
+            mode = (
+                get_policy(organization_id).create_approval_mode
+                if callable(get_policy)
+                else "ignored"
+            )
+        if pinned is None:
+            pinned = {}
+            state["create_approval_modes"] = pinned
+        pinned[organization_id] = mode
+        return mode
+
     def authenticate(authorization: str | None, scope: str) -> Principal:
         state = request_auth.get({})
         credential = bearer(authorization)
@@ -175,6 +197,16 @@ def create_job_app(
             scopes = token_scopes_for_request(
                 claims, request_obj, require_mapped_route=True
             )
+            if (
+                scope == "jobs:submit"
+                and is_create_approval_claims(claims)
+                and resolve_approval_mode(claims.organization_id)
+                in {"accepted", "required"}
+            ):
+                scopes = frozenset({"jobs:submit"})
+                state["bearer_approval_claims"] = claims
+                if request_obj is not None:
+                    request_obj.state.bearer_approval_claims = claims
             principal = Principal(
                 organization_id=claims.organization_id,
                 api_key_id=f"tok:{claims.token_id}",
@@ -194,6 +226,8 @@ def create_job_app(
         authenticate,
         repository=repository,
         audit=authority.record_audit,
+        token_verifier=token_verifier,
+        get_approval_mode=resolve_approval_mode,
         token_stream_grace_secs=token_stream_grace_secs,
     )
 

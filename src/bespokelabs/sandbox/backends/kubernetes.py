@@ -45,6 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from bespokelabs.sandbox._labels import ALNUM_EDGE_LABEL_VALUE_PATTERN
 from bespokelabs.sandbox.backends import _kubernetes_build as _build
 from bespokelabs.sandbox.backends import _kubernetes_job as _job
 from bespokelabs.sandbox.backends import _kubernetes_pod as _pod
@@ -232,6 +233,7 @@ class KubernetesClient:
         image_based=True,
         docker=True,
         disk=True,
+        label_value_pattern=ALNUM_EDGE_LABEL_VALUE_PATTERN,
     )
 
     def __init__(self) -> None:

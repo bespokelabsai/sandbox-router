@@ -9,6 +9,10 @@ from __future__ import annotations
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
+from bespokelabs.sandbox.authority.approvals import (
+    ApprovalLimitError,
+    is_create_approval_claims,
+)
 from bespokelabs.sandbox.authority.errors import (
     AuthenticationError,
     AuthorizationError,
@@ -50,6 +54,14 @@ def matched_route_template(request: Request | None) -> str | None:
     return template if isinstance(template, str) else None
 
 
+_CREATE_APPROVAL_ROUTES = frozenset(
+    {
+        ("POST", "/v1/sandboxes"),
+        ("POST", "/v1/jobs"),
+    }
+)
+
+
 def token_scopes_for_request(
     claims: VerifiedTokenClaims,
     request: Request | None,
@@ -65,6 +77,14 @@ def token_scopes_for_request(
     """
     template = matched_route_template(request)
     method = request.method.upper() if request is not None else ""
+    is_create_approval_route = (method, template) in _CREATE_APPROVAL_ROUTES
+    if is_create_approval_claims(claims):
+        if not is_create_approval_route:
+            raise TokenScopeError(
+                "token_route_not_allowed",
+                "Create approval tokens are only valid on create routes.",
+            )
+        return frozenset()
     if is_per_resource_token(claims):
         authorize_per_resource_token(
             claims,
@@ -155,6 +175,21 @@ def audit_outcome(status_code: int) -> str:
 
 def install_exception_handlers(app: FastAPI) -> None:
     """Map control-plane errors to fixed JSON responses."""
+
+    @app.exception_handler(ApprovalLimitError)
+    async def approval_limit_error(
+        _: Request, exc: ApprovalLimitError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": {
+                    "code": exc.code,
+                    "limit": exc.limit,
+                    "message": exc.message,
+                }
+            },
+        )
 
     @app.exception_handler(TokenVerificationError)
     async def token_verification_error(

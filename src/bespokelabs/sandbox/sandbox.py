@@ -151,6 +151,7 @@ class Sandbox:
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
+        name: str | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -241,6 +242,12 @@ class Sandbox:
                     op="create",
                 )
             normalized_labels = dict(labels)
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise SandboxConfigurationError(
+                "name must be a non-empty string",
+                backend=backend,
+                op="create",
+            )
 
         # Pick the preset image for this backend: tensorlake uses a
         # project-scoped name (tensorlake_image), while RunPod uses its
@@ -298,6 +305,7 @@ class Sandbox:
             cpu_limit=cpu_limit,
             memory_limit_mb=memory_limit_mb,
             gpu_exact=gpu_exact,
+            name=name,
         )
         self._preset = resolved_preset
         # Capabilities are class attributes, so check them before the
@@ -1544,6 +1552,7 @@ class SandboxClient:
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
+        name: str | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -1580,6 +1589,7 @@ class SandboxClient:
             workdir=workdir,
             docker=docker,
             labels=labels,
+            name=name,
             backend_options=backend_options,
             files=files,
             git_repo=git_repo,
@@ -1607,19 +1617,25 @@ class SandboxClient:
         and ``tensorlake`` (which has
         no labels: the sandbox name is the only key, ``{"name": ...}``);
         every other backend raises :class:`FeatureNotSupportedError`.
-        *labels* must name at least one non-empty label: an unfiltered
-        listing is refused, so a caller can never act on sandboxes it did
-        not mark.  Provider failures raise; a partial list is never
+        *labels* must contain at least one label with a non-empty key: an
+        unfiltered listing is refused, so a caller can never act on sandboxes
+        it did not mark.  Empty string label values (``""``) are allowed on
+        backends that support empty values (Tensorlake still requires a
+        non-empty ``name``).  Provider failures raise; a partial list is never
         returned.  Pass a listing's ``session_state`` to :meth:`resume` to
         act on that sandbox.
         """
-        wanted = {str(k): str(v) for k, v in dict(labels or {}).items()}
-        if not wanted or any(not k or not v for k, v in wanted.items()):
+        raw_labels = dict(labels or {})
+        if not raw_labels or any(
+            not str(k) or v is None for k, v in raw_labels.items()
+        ):
             raise SandboxConfigurationError(
-                "list_sandboxes needs at least one non-empty label to filter by",
+                "list_sandboxes needs at least one label with a non-empty key"
+                " to filter by",
                 backend=self._backend_name,
                 op="list",
             )
+        wanted = {str(k): str(v) for k, v in raw_labels.items()}
         lister = getattr(type(self._backend_client), "list_sandboxes", None)
         if not callable(lister):
             raise FeatureNotSupportedError(

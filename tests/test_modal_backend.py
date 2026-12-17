@@ -181,9 +181,9 @@ class SandboxClientListSandboxesTests(unittest.TestCase):
         client = object.__new__(SandboxClient)
         client._backend_name = "modal"
         client._backend_client = mock.MagicMock()
-        for labels in ({}, {"team": ""}):
+        for labels in ({}, {"": "x"}, {"team": None}):
             with self.assertRaises(SandboxConfigurationError):
-                client.list_sandboxes(labels)
+                client.list_sandboxes(labels)  # type: ignore[arg-type]
         client._backend_client.list_sandboxes.assert_not_called()
 
     def test_a_backend_that_cannot_list_says_so(self) -> None:

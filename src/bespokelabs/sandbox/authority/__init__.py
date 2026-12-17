@@ -1,5 +1,18 @@
 """Shared authority primitives for control-plane, jobs, and HTTP layers."""
 
+from .approvals import (
+    APPROVAL_BYPASS_SCOPE,
+    APPROVAL_ERROR_CODES,
+    CREATE_APPROVAL_MODES,
+    ApprovalLimitError,
+    CreateApproval,
+    CreateApprovalLimits,
+    enforce_approval_limits,
+    is_create_approval_claims,
+    merge_approval_labels,
+    parse_create_approval,
+    parse_gpu_spec,
+)
 from .crypto import api_key_digest
 from .errors import (
     AuthenticationError,
@@ -44,11 +57,17 @@ from .tokens import (
 __all__ = [
     "ACTION_TO_API_KEY_SCOPE",
     "ALLOWED_TOKEN_ALGORITHMS",
+    "APPROVAL_BYPASS_SCOPE",
+    "APPROVAL_ERROR_CODES",
+    "ApprovalLimitError",
     "AuthenticationError",
     "AuthorizationError",
     "AuthorityStore",
+    "CREATE_APPROVAL_MODES",
     "ConflictError",
     "ControlPlaneError",
+    "CreateApproval",
+    "CreateApprovalLimits",
     "DEFAULT_TOKEN_STREAM_GRACE_SECS",
     "FileTooLargeError",
     "IssuedAPIKey",
@@ -74,8 +93,13 @@ __all__ = [
     "api_key_scope_for",
     "api_key_scopes_for",
     "authorize_per_resource_token",
+    "enforce_approval_limits",
+    "is_create_approval_claims",
     "is_per_resource_token",
     "looks_like_jwt",
+    "merge_approval_labels",
+    "parse_create_approval",
+    "parse_gpu_spec",
     "parse_per_resource_scope",
     "provider_error_payload",
 ]

@@ -25,7 +25,50 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     `SandboxTimeoutError` with `context["stopped"] = True` when triggered), and
     jittered backoff for retryable rate-limit/capacity errors (HTTP 429/503)
     that does not count toward the 5-failure budget before the job is seen.
-
+- Added portable label-value normalization and `name=` support for Daytona and
+  Modal, plus label capability metadata:
+  - Added `SandboxConfig.name` and keyword-only `name: str | None = None` on
+    `Sandbox`, `SandboxClient.create`, `AsyncSandbox.create`, and
+    `AsyncSandboxClient.create` (rejecting empty or whitespace-only strings
+    with `SandboxConfigurationError`, before initializing the backend client on
+    async callers, and raising `FeatureNotSupportedError` on Modal SDKs older
+    than `1.1.1` whose `Sandbox.create` does not accept `name`).
+  - Added deterministic normalization in `bespokelabs.sandbox._labels` for
+    Daytona and Modal label values and sandbox names: already-valid short values
+    are kept unchanged, while values that exceed provider length limits or
+    contain disallowed characters are sanitized and suffixed with
+    `-<8-hex-sha256>` of the raw value (encoded with `utf-8` / `surrogatepass`)
+    so distinct inputs sharing a prefix never collide.
+  - Updated `DaytonaClient.list_sandboxes` and `ModalClient.list_sandboxes` to
+    apply the same label-value normalization to query filters so callers can
+    look up sandboxes by their original raw values (`SandboxListing.labels`
+    returns the provider-stored normalized values, as neither provider exposes
+    a separate unbounded annotation map). `SandboxClient.list_sandboxes` and
+    `AsyncSandboxClient.list_sandboxes` now accept empty string label values
+    (`""`) while still rejecting empty selectors, empty keys, and `None` values.
+  - Added `BackendCapabilities.max_labels` and
+    `BackendCapabilities.label_value_pattern` (defaulting to `None`), populated
+    for Modal (`max_labels=10`, `^[A-Za-z0-9._-]{0,63}$`), Daytona
+    (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`), and Kubernetes
+    (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`).
+- Added single-use signed create approvals with limit enforcement and per-org
+  modes (`"ignored"`, `"accepted"`, `"required"`) in
+  `bespokelabs.sandbox.authority.approvals` (`CreateApproval`,
+  `CreateApprovalLimits`, `ApprovalLimitError`, `parse_create_approval`,
+  `enforce_approval_limits`, `merge_approval_labels`, `APPROVAL_BYPASS_SCOPE`,
+  `CREATE_APPROVAL_MODES`, `APPROVAL_ERROR_CODES`). Supports passing approvals
+  via `X-Create-Approval` or `Authorization: Bearer <jwt>` on
+  `POST /v1/sandboxes` (including `snapshot_id` restores) and `POST /v1/jobs`,
+  with `create_approval_mode` exposed on `GET/PUT /v1/policies/current`
+  (omitted-field preserved, defaulting to `"ignored"`), explicit
+  `approvals:bypass` break-glass auditing (`action="approval.bypass"`),
+  `approval:<jti>` single-use idempotency replay/conflict enforcement, stamped
+  non-overridable labels, `max_lifetime_secs` persistence across restarts,
+  structured `403` error responses, and SQLite/PostgreSQL migrations adding
+  `create_approval_mode` on `organization_policies`, `sandboxes_approval_idx` on
+  `sandboxes` (reusing `owner_ref` and `approval_id`), and `owner_ref`,
+  `approval_id`, and `labels_json` on `hosted_jobs` (SQLite v18 / hosted_jobs
+  v7; PostgreSQL sandbox v5 / control_plane v6 / hosted_jobs v6).
 - Added portable lifecycle/resource options, capability limits, and readiness
   waiting:
   - Added optional, validated `idle_timeout_secs`, `delete_on_stop`,

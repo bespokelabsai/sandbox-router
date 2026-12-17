@@ -76,6 +76,7 @@ class OrganizationPolicy:
     version: int = 1
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None
+    create_approval_mode: str = "ignored"
 
 
 @dataclass(frozen=True)
