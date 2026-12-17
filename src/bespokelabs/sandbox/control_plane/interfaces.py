@@ -134,6 +134,8 @@ class SandboxRecordStore(Protocol):
         enforce_policy: bool = False,
         labels: dict[str, str] | None = None,
         incarnation_id: str | None = None,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt."""
         ...
@@ -523,6 +525,8 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         allowed_backends: Iterable[str] | None,
         allowed_gpu_types: Iterable[str] | None,
         max_sandbox_lifetime_secs: int | None,
+        create_approval_mode: str = "ignored",
+        update_create_approval_mode: bool = False,
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
         ...

@@ -18,7 +18,11 @@ from bespokelabs.sandbox.control_plane.errors import (
     NotFoundError,
 )
 from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import _SCHEMA, SQLiteStore
+from bespokelabs.sandbox.control_plane.store import (
+    _MIGRATIONS,
+    _SCHEMA,
+    SQLiteStore,
+)
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     SandboxExecutionError,
@@ -503,13 +507,33 @@ class SQLiteMigrationTest(unittest.TestCase):
                 versions = connection.execute(
                     "SELECT version FROM schema_migrations ORDER BY version"
                 ).fetchall()
+                policy_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(organization_policies)"
+                    ).fetchall()
+                }
+                sandbox_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(sandboxes)"
+                    ).fetchall()
+                }
+                approval_index = connection.execute(
+                    "SELECT name FROM sqlite_schema "
+                    "WHERE type='index' AND name='sandboxes_approval_idx'"
+                ).fetchone()
 
             # Assert the new tip and retain every original phase-5 assertion.
-            self.assertEqual(versions.pop(), (17,))
+            self.assertEqual(versions.pop(), (18,))
             self.assertEqual(
                 versions,
-                [(n,) for n in range(1, 17)],
+                [(n,) for n in range(1, 18)],
             )
+            self.assertIn("create_approval_mode", policy_columns)
+            self.assertIn("owner_ref", sandbox_columns)
+            self.assertIn("approval_id", sandbox_columns)
+            self.assertEqual(approval_index, ("sandboxes_approval_idx",))
             self.assertIsNone(alerts.budget_threshold_percent)
             self.assertTrue(alerts.provider_degradation_enabled)
             self.assertEqual(retention.operational_days, 90)
@@ -577,17 +601,80 @@ class SQLiteMigrationTest(unittest.TestCase):
                        'web_sessions', 'alert_configurations', 'alert_events',
                        'audit_log', 'retention_policies') ORDER BY name"""
                 ).fetchall()
+                policy_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(organization_policies)"
+                    ).fetchall()
+                }
+                sandbox_columns = {
+                    row[1]
+                    for row in connection.execute(
+                        "PRAGMA table_info(sandboxes)"
+                    ).fetchall()
+                }
+                approval_index = connection.execute(
+                    "SELECT name FROM sqlite_schema "
+                    "WHERE type='index' AND name='sandboxes_approval_idx'"
+                ).fetchone()
             self.assertFalse(store.resource_is_held(record.id))
-            self.assertEqual(versions.pop(), (17,))
+            self.assertIsNone(record.owner_ref)
+            self.assertIsNone(record.approval_id)
+            self.assertEqual(
+                store.get_policy("org_old").create_approval_mode, "ignored"
+            )
+            self.assertIn("create_approval_mode", policy_columns)
+            self.assertIn("owner_ref", sandbox_columns)
+            self.assertIn("approval_id", sandbox_columns)
+            self.assertEqual(approval_index, ("sandboxes_approval_idx",))
+            self.assertEqual(versions.pop(), (18,))
             self.assertEqual(
                 versions,
-                [(n,) for n in range(1, 17)],
+                [(n,) for n in range(1, 18)],
             )
             self.assertEqual(observation_table, ("provider_observations",))
             self.assertEqual(policy_table, ("organization_policies",))
             self.assertEqual(denial_table, ("policy_denials",))
             self.assertEqual(health_table, ("provider_health",))
             self.assertEqual(orphan_table, ("orphan_cleanups",))
+
+            # Verify a pre-v18 organization_policies row is migrated with
+            # create_approval_mode='ignored' while preserving existing columns.
+            v17_path = Path(directory) / "v17.db"
+            with sqlite3.connect(v17_path) as connection:
+                connection.executescript(_SCHEMA)
+                connection.execute(
+                    "CREATE TABLE schema_migrations ("
+                    "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
+                )
+                for version, statements in _MIGRATIONS:
+                    if version >= 18:
+                        continue
+                    for statement in statements:
+                        connection.execute(statement)
+                    connection.execute(
+                        "INSERT INTO schema_migrations(version, applied_at) "
+                        "VALUES (?, '2026-01-01T00:00:00+00:00')",
+                        (version,),
+                    )
+                connection.execute(
+                    "INSERT INTO organizations VALUES (?, ?, ?)",
+                    ("org_old", "Legacy", "2026-01-01T00:00:00+00:00"),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO organization_policies(
+                        organization_id, max_concurrent_sandboxes, version,
+                        updated_at
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    ("org_old", 7, 2, "2026-01-01T00:00:00+00:00"),
+                )
+            migrated_v17 = SQLiteStore(v17_path, key_pepper="migration-pepper")
+            migrated_policy = migrated_v17.get_policy("org_old")
+            self.assertEqual(migrated_policy.create_approval_mode, "ignored")
+            self.assertEqual(migrated_policy.max_concurrent_sandboxes, 7)
+            self.assertEqual(migrated_policy.version, 2)
             self.assertEqual(
                 phase5_tables,
                 [

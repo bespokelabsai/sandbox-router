@@ -35,6 +35,11 @@ def policy_from_row(row: Mapping[str, Any]) -> OrganizationPolicy:
             else None
         ),
         max_sandbox_lifetime_secs=row["max_sandbox_lifetime_secs"],
+        create_approval_mode=(
+            row["create_approval_mode"]
+            if "create_approval_mode" in row.keys()
+            else "ignored"
+        ),
         version=row["version"],
         updated_at=row["updated_at"],
         updated_by_api_key_id=row["updated_by_api_key_id"],

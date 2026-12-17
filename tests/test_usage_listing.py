@@ -637,12 +637,16 @@ def test_migration_backfills_existing_rows_and_advances_sequence(tmp_path):
 
     # Simulate pre-v17 / pre-v6 tables
     with sqlite3.connect(path) as conn:
+        conn.execute("DROP INDEX sandboxes_approval_idx")
+        conn.execute(
+            "ALTER TABLE organization_policies DROP COLUMN create_approval_mode"
+        )
         conn.execute("DROP INDEX idx_sandboxes_org_change_seq")
         conn.execute("DROP TABLE sandbox_change_seq")
         conn.execute("ALTER TABLE sandboxes DROP COLUMN change_seq")
         conn.execute("ALTER TABLE sandboxes DROP COLUMN owner_ref")
         conn.execute("ALTER TABLE sandboxes DROP COLUMN approval_id")
-        conn.execute("DELETE FROM schema_migrations WHERE version = 17")
+        conn.execute("DELETE FROM schema_migrations WHERE version >= 17")
 
         conn.execute("DROP INDEX idx_hosted_jobs_org_change_seq")
         conn.execute("DROP TABLE hosted_job_change_seq")

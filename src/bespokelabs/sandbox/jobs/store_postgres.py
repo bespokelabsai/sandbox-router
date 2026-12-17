@@ -116,6 +116,14 @@ _MIGRATIONS = (
             "ON hosted_jobs(organization_id, change_seq, id)",
         ),
     ),
+    (
+        6,
+        (
+            "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS owner_ref TEXT",
+            "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS approval_id TEXT",
+            "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS labels_json TEXT",
+        ),
+    ),
 )
 
 
@@ -261,6 +269,10 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         binding: JobBinding,
         resource_name: str,
         marker: str,
+        *,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+        labels: dict[str, str] | None = None,
     ) -> HostedJob:
         key_digest = self.digest("submit-key", key)
         binding_json = canonical(binding.to_dict())
@@ -279,8 +291,9 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name,
-                 ownership_marker, phase, created_at, updated_at, change_seq)
-                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s)
+                 ownership_marker, phase, created_at, updated_at, change_seq,
+                 owner_ref, approval_id, labels_json)
+                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (organization_id, operation, key_digest)
                 DO NOTHING""",
                 (
@@ -296,6 +309,9 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     now_ts,
                     now_ts,
                     change_seq,
+                    owner_ref,
+                    approval_id,
+                    canonical(dict(labels)) if labels else None,
                 ),
             )
             cursor.execute(
