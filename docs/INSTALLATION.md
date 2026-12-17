@@ -85,6 +85,9 @@ Maritime needs no extra package: set `MARITIME_API_KEY` and use
 or `[dev]`. Install `'bespokelabs-sandbox[server,e2b]'`, for example, to run
 the API with E2B support. The remote HTTP client needs only the core package.
 
+The Tensorlake extra installs `tensorlake>=0.5.1`, the first SDK release whose
+sandbox creation methods accept `disk_mb`.
+
 The Novita extra installs `novita-sandbox>=2.1.3,<2.2`, the inspected SDK baseline
 for the Code Interpreter adapter. Set `NOVITA_API_KEY`; optionally select an
 endpoint with `NOVITA_DOMAIN`. See [Novita setup and limitations](BACKENDS.md#novita-code-interpreter),

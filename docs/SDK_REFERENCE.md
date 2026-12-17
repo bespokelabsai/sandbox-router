@@ -703,7 +703,7 @@ destroying either affects the other.
 | Docker | container id (`containers.get`) | `container_id` |
 | E2B | sandbox id (`Sandbox.connect`) | `sandbox_id` |
 | Modal | sandbox id (`Sandbox.from_id`) | `sandbox_id` |
-| Tensorlake | sandbox id (`client.connect`) | `sandbox_id` |
+| Tensorlake | sandbox id (`client.connect`) | `sandbox_id`, `workdir`, `snapshot_timeout_secs` (when non-default); `env_vars` are omitted |
 | Daytona | sandbox id (`client.get`) | `sandbox_id`, `workdir` (when set) |
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |
 | boxd | machine id (`machines.get`) | `machine_id`, workdir, env vars, org |
