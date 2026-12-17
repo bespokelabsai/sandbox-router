@@ -293,6 +293,26 @@ in [token usage and cost](AGENT_GUIDE.md#token-usage--cost).
 `client.create(..., timeout_secs=60)` sets the sandbox timeout. Allow enough
 HTTP time for provider creation. A client timeout does not cancel server work.
 
+When routing through an API gateway or authenticating proxy, `RemoteSandboxClient`
+also accepts three optional keyword arguments:
+
+- `api_prefix: str = "/v1"` — path prefix prepended to every route after
+  `base_url`. Pass `""` or `"/"` when the gateway mounts routes directly under
+  `base_url` (for example, `RemoteSandboxClient("https://gw.example/x", key, api_prefix="").create(...)`
+  sends `POST https://gw.example/x/sandboxes`). Leading/trailing slashes are
+  normalized (`"v2"` and `"/v2/"` become `"/v2"`); consecutive slashes, dot
+  segments, whitespace, control characters, queries, fragments, backslashes, and
+  percent-encoding raise `ValueError`.
+- `extra_headers` — optional mapping (copied at construction) or zero-argument
+  callable returning a mapping (evaluated per request for short-lived tokens).
+  Follows the same validation rules as `RemoteJobClient`: it cannot set
+  client-owned headers (`Authorization`, `Accept`, `Content-Type`,
+  `Idempotency-Key`, `Host`, `Content-Length`, `Transfer-Encoding`,
+  `Connection`, `User-Agent`, in any case), and violations raise
+  `RemoteSandboxError` with `code="extra_headers"` before any request is sent.
+- `trust_env: bool = True` — honors urllib's environment proxy settings by
+  default; pass `trust_env=False` to bypass environment proxies.
+
 The remote surface currently supports creation, inventory (`list` / `get`),
 code/command execution, `run_agent`, destruction, costs, and reconciliation.
 A remote handle also has the SDK's file, snapshot, suspend and port methods:

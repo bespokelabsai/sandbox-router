@@ -22,7 +22,33 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   `owner_ref` and `approval_id` on `sandboxes` and `owner_ref`, `approval_id`,
   and `labels_json` on `hosted_jobs` (SQLite v17 / hosted_jobs v6; PostgreSQL
   sandbox v4 / control_plane v6 / hosted_jobs v5).
-
+- Added configurable `api_prefix` (default `"/v1"`) on `RemoteSandboxClient`
+  and `RemoteJobClient` (`JobClient`), plus `extra_headers` (mapping or
+  zero-argument callable with client-owned header protection) and `trust_env`
+  (default `True`) on `RemoteSandboxClient` to support gateway deployments and
+  proxies without hardcoded `/v1` route prefixes (`docs/CONTROL_PLANE_GUIDE.md`,
+  `docs/CONTROL_PLANE_API.md`, `docs/REMOTE_JOBS.md`).
+- Improved error classification and distinguished missing paths from missing
+  sandboxes:
+  - Added `ErrorCode.PATH_NOT_FOUND` (`"path_not_found"`) and
+    `SandboxPathNotFoundError` (exported from `bespokelabs.sandbox` and
+    `bespokelabs.sandbox.exceptions`), defaulting `context["resource"]` to
+    `"path"` on `SandboxPathNotFoundError` and `"sandbox"` on
+    `SandboxNotFoundError`.
+  - Updated Modal (session and bounded fresh-client control classifiers),
+    Daytona, E2B, and Docker file operations to raise
+    `SandboxPathNotFoundError` for missing files/paths in a live sandbox while
+    preserving `SandboxNotFoundError` when the sandbox itself is missing or
+    terminated.
+  - Added `SandboxError.provider_message` (bounded original provider exception
+    text, also preserved in `str(err)`) and populated `context["provider_status"]`
+    on Modal classified errors when available.
+  - Updated Modal error classification to inspect exception types and
+    structured status codes first, limiting message-text matching to a
+    conservative fallback on the base `modal.exception.Error` and generic
+    `RuntimeError` / `Exception` wrappers (avoiding false positives such as
+    treating `"Permission denied for volume x"` as authentication failure or
+    `"Config key foo not found"` as `SandboxNotFoundError`).
 - Added optional offline signed-token (JWT) verification from configured trusted
   issuers in `bespokelabs.sandbox.authority.tokens` (`TrustedIssuerConfig`,
   `VerifiedTokenClaims`, `TokenVerificationError`, `TokenVerifier`,
