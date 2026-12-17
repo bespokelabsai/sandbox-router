@@ -700,6 +700,8 @@ class BackendErrorClassificationTests(unittest.TestCase):
             "Modal task ta-12345 not found",
             "Sandbox sb-99999 terminated",
             "Container abc123 not found",
+            "Sandbox not found while opening file /x",
+            "Container deleted while reading path /y",
         ):
             with self.subTest(msg=msg):
                 err = _classify_modal_error(
