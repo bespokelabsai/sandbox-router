@@ -266,6 +266,25 @@ and
 [issuer & JWKS rotation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md#trusted-signed-token-issuers-and-jwks-rotation)).
 The direct SDK works independently, and its runs are not automatically uploaded.
 
+When connecting with short-lived, caller-issued signed tokens instead of (or alongside) a static API key, pass a `token_source` implementing `TokenSource` to `RemoteSandboxClient` or `RemoteJobClient`:
+
+```python
+import hashlib
+from bespokelabs.sandbox import CreateApprovalRequest, RemoteSandboxClient
+
+class StubTokenSource:
+    def get_create_approval(self, request: CreateApprovalRequest) -> str:
+        digest = hashlib.sha256(request.body).hexdigest()
+        return fetch_signed_approval(request.resource_kind, request_sha256=digest)
+
+    def get_resource_token(self, resource_kind: str, resource_id: str, actions) -> str:
+        return fetch_signed_resource_token(resource_kind, resource_id, sorted(actions))
+
+client = RemoteSandboxClient("https://sandbox.example", token_source=StubTokenSource())
+with client.create("e2b") as sb:
+    print(sb.execute_code("print('ok')").stdout)
+```
+
 The dashboard shows resource usage, compute spend, hosted agent token and model
 cost records, execution history, and cleanup state. Provisioning policies cover
 concurrency, compute spend, allowed providers and GPUs, and requested lifetimes.
