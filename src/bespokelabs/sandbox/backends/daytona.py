@@ -13,12 +13,19 @@ import shlex
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
 from bespokelabs.sandbox import _metrics
+from bespokelabs.sandbox._labels import (
+    ALNUM_EDGE_LABEL_VALUE_PATTERN,
+    DAYTONA_MAX_LABEL_VALUE_LENGTH,
+    DAYTONA_MAX_NAME_LENGTH,
+    normalize_label_values,
+    normalize_provider_value,
+)
 from bespokelabs.sandbox.exceptions import (
     _FILE_OPS,
     BackendNotInstalledError,
@@ -56,6 +63,28 @@ from bespokelabs.sandbox.types import (
 
 logger = logging.getLogger(__name__)
 T = TypeVar("T")
+
+
+def _normalize_labels(labels: Mapping[str, str]) -> dict[str, str]:
+    """Normalize Daytona label values to <= 63 ASCII chars with alnum edges."""
+    return normalize_label_values(
+        labels,
+        max_length=DAYTONA_MAX_LABEL_VALUE_LENGTH,
+        require_alnum_edges=True,
+    )
+
+
+def _normalize_name(name: str) -> str:
+    """Normalize a Daytona sandbox name to a lowercase DNS-style slug."""
+    return normalize_provider_value(
+        name,
+        max_length=DAYTONA_MAX_NAME_LENGTH,
+        allowed_chars="a-z0-9-",
+        require_alnum_edges=True,
+        lowercase=True,
+        allow_empty=False,
+    )
+
 
 # Label stamped on every sandbox this backend creates, carrying a token unique
 # to the create call.  Daytona filters on labels server-side, so this token is
@@ -335,6 +364,7 @@ class DaytonaClient:
         image_based=True,
         docker=True,
         disk=True,
+        label_value_pattern=ALNUM_EDGE_LABEL_VALUE_PATTERN,
     )
 
     _api_key: str | None = None
@@ -463,10 +493,15 @@ class DaytonaClient:
         """Every sandbox, in any state, that carries all of *labels*.
 
         Daytona filters on labels server-side and the SDK's ``list()`` pages
-        through every result.  A sandbox whose own labels do not match is
-        dropped rather than trusted, and any failure raises instead of
-        returning part of the list.
+        through every result.  Filter values are normalized with the same rules
+        used on creation so callers can query with original raw values.  A
+        sandbox whose own labels do not match is dropped rather than trusted,
+        and any failure raises instead of returning part of the list.  Because
+        Daytona exposes only ``sandbox.labels`` (no separate annotation map),
+        ``SandboxListing.labels`` carries the normalized values stored by
+        Daytona.
         """
+        normalized = _normalize_labels(labels)
         client = self._ensure_client(op="list")
         try:
             from daytona import (
@@ -480,7 +515,9 @@ class DaytonaClient:
             ) from exc
         try:
             # list() is a generator, so materialize it inside the guard.
-            found = list(client.list(ListSandboxesQuery(labels=dict(labels))))
+            found = list(
+                client.list(ListSandboxesQuery(labels=dict(normalized)))
+            )
         except Exception as exc:
             raise _classify_daytona_error(exc, op="list") from exc
         listings: list[SandboxListing] = []
@@ -498,7 +535,7 @@ class DaytonaClient:
                     getattr(sandbox, "labels", None) or {}
                 ).items()
             }
-            if any(own.get(key) != value for key, value in labels.items()):
+            if any(own.get(key) != value for key, value in normalized.items()):
                 continue
             state = getattr(sandbox, "state", None)
             state = getattr(state, "value", state)
@@ -1337,6 +1374,9 @@ def _build_params(config: SandboxConfig, *, create_token: str) -> object:
         # (and backend_options["ephemeral"] still applies below if given).
         common["ephemeral"] = config.delete_on_stop
 
+    if config.name is not None:
+        common["name"] = _normalize_name(config.name)
+
     if config.labels:
         common["labels"] = dict(config.labels)
 
@@ -1359,6 +1399,10 @@ def _build_params(config: SandboxConfig, *, create_token: str) -> object:
 
     # After backend_options, so a value the caller passed there always wins.
     _apply_lifecycle_defaults(common)
+
+    # Normalize caller label values before stamping the internal create token.
+    if isinstance(common.get("labels"), dict):
+        common["labels"] = _normalize_labels(common["labels"])
 
     # Stamped after backend_options so a caller's labels can add to the reap
     # handle but never replace it.
