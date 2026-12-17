@@ -982,9 +982,6 @@ class TensorlakeSession:
         }
         if self._snapshot_timeout_secs != _DEFAULT_SNAPSHOT_TIMEOUT_SECS:
             state["snapshot_timeout_secs"] = self._snapshot_timeout_secs
-        if self._env_vars:
-            # Carried across resume: the sandbox itself does not hold them.
-            state["env_vars"] = dict(self._env_vars)
         return state
 
     def destroy(self) -> None:
