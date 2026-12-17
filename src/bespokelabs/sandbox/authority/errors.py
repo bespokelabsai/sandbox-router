@@ -114,3 +114,39 @@ class PolicyDeniedError(ControlPlaneError):
             "current": self.current,
             "limit": self.limit,
         }
+
+
+class JobCapExceededError(ControlPlaneError):
+    """A hosted-job submission exceeded an organization cap or pricing requirement."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        code: str,
+        policy: str,
+        current: str | int | None = None,
+        limit: str | int | None = None,
+        requested: str | int | None = None,
+        retryable: bool = True,
+        status_code: int = 429,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.policy = policy
+        self.current = current
+        self.limit = limit
+        self.requested = requested
+        self.retryable = retryable
+        self.status_code = status_code
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "message": str(self),
+            "code": self.code,
+            "policy": self.policy,
+            "retryable": self.retryable,
+            "current": self.current,
+            "limit": self.limit,
+            "requested": self.requested,
+        }

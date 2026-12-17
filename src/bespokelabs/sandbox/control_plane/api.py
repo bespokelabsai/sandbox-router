@@ -192,6 +192,10 @@ class OrganizationPolicyUpdate(BaseModel):
     allowed_gpu_types: list[str] | None = None
     max_sandbox_lifetime_secs: int | None = Field(default=None, gt=0)
     create_approval_mode: Literal["ignored", "accepted", "required"] = "ignored"
+    max_concurrent_jobs: int | None = Field(default=None, ge=0)
+    max_concurrent_job_gpus: int | None = Field(default=None, ge=0)
+    max_job_spend_hourly_usd: Decimal | None = Field(default=None, ge=0)
+    max_job_spend_daily_usd: Decimal | None = Field(default=None, ge=0)
 
 
 class DashboardLogin(BaseModel):
@@ -636,6 +640,7 @@ def create_app(
             audit=control_plane.store.record_audit,
             token_verifier=token_verifier,
             get_approval_mode=pinned_approval_mode,
+            get_policy=control_plane.store.get_policy,
             token_stream_grace_secs=token_stream_grace_secs,
         )
 
@@ -808,7 +813,13 @@ def create_app(
         principal = authenticate(authorization, "policies:write")
         omitted = frozenset(
             field
-            for field in ("create_approval_mode",)
+            for field in (
+                "create_approval_mode",
+                "max_concurrent_jobs",
+                "max_concurrent_job_gpus",
+                "max_job_spend_hourly_usd",
+                "max_job_spend_daily_usd",
+            )
             if field not in body.model_fields_set
         )
         policy = dataclasses.asdict(

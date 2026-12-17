@@ -2477,6 +2477,21 @@ _CONTROL_PLANE_MIGRATIONS = (
             "CHECK(create_approval_mode IN ('ignored', 'accepted', 'required'))",
         ),
     ),
+    (
+        7,
+        (
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN IF NOT EXISTS max_concurrent_jobs INTEGER "
+            "CHECK(max_concurrent_jobs IS NULL OR max_concurrent_jobs >= 0)",
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN IF NOT EXISTS max_concurrent_job_gpus INTEGER "
+            "CHECK(max_concurrent_job_gpus IS NULL OR max_concurrent_job_gpus >= 0)",
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN IF NOT EXISTS max_job_spend_hourly_usd TEXT",
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN IF NOT EXISTS max_job_spend_daily_usd TEXT",
+        ),
+    ),
 )
 
 
@@ -2620,6 +2635,14 @@ class PostgresStore(
         max_sandbox_lifetime_secs: int | None,
         create_approval_mode: str = "ignored",
         update_create_approval_mode: bool = False,
+        max_concurrent_jobs: int | None = None,
+        update_max_concurrent_jobs: bool = False,
+        max_concurrent_job_gpus: int | None = None,
+        update_max_concurrent_job_gpus: bool = False,
+        max_job_spend_hourly_usd: Decimal | None = None,
+        update_max_job_spend_hourly_usd: bool = False,
+        max_job_spend_daily_usd: Decimal | None = None,
+        update_max_job_spend_daily_usd: bool = False,
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
         if create_approval_mode not in {"ignored", "accepted", "required"}:
@@ -2637,8 +2660,10 @@ class PostgresStore(
                        hourly_spend_limit_usd, daily_spend_limit_usd,
                        allowed_backends_json, allowed_gpu_types_json,
                        max_sandbox_lifetime_secs, create_approval_mode,
+                       max_concurrent_jobs, max_concurrent_job_gpus,
+                       max_job_spend_hourly_usd, max_job_spend_daily_usd,
                        version, updated_at, updated_by_api_key_id
-                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
                    ON CONFLICT (organization_id) DO UPDATE SET
                        max_concurrent_sandboxes=excluded.max_concurrent_sandboxes,
                        hourly_spend_limit_usd=excluded.hourly_spend_limit_usd,
@@ -2649,6 +2674,22 @@ class PostgresStore(
                        create_approval_mode=CASE
                            WHEN %s THEN excluded.create_approval_mode
                            ELSE p.create_approval_mode
+                       END,
+                       max_concurrent_jobs=CASE
+                           WHEN %s THEN excluded.max_concurrent_jobs
+                           ELSE p.max_concurrent_jobs
+                       END,
+                       max_concurrent_job_gpus=CASE
+                           WHEN %s THEN excluded.max_concurrent_job_gpus
+                           ELSE p.max_concurrent_job_gpus
+                       END,
+                       max_job_spend_hourly_usd=CASE
+                           WHEN %s THEN excluded.max_job_spend_hourly_usd
+                           ELSE p.max_job_spend_hourly_usd
+                       END,
+                       max_job_spend_daily_usd=CASE
+                           WHEN %s THEN excluded.max_job_spend_daily_usd
+                           ELSE p.max_job_spend_daily_usd
                        END,
                        version=p.version+1,
                        updated_at=excluded.updated_at,
@@ -2668,9 +2709,21 @@ class PostgresStore(
                     json.dumps(gpu_values) if gpu_values is not None else None,
                     max_sandbox_lifetime_secs,
                     create_approval_mode,
+                    max_concurrent_jobs,
+                    max_concurrent_job_gpus,
+                    str(max_job_spend_hourly_usd)
+                    if max_job_spend_hourly_usd is not None
+                    else None,
+                    str(max_job_spend_daily_usd)
+                    if max_job_spend_daily_usd is not None
+                    else None,
                     timestamp or _now(),
                     actor_api_key_id,
                     bool(update_create_approval_mode),
+                    bool(update_max_concurrent_jobs),
+                    bool(update_max_concurrent_job_gpus),
+                    bool(update_max_job_spend_hourly_usd),
+                    bool(update_max_job_spend_daily_usd),
                 ),
             )
         return self.get_policy(organization_id)

@@ -17,6 +17,7 @@ import time
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from decimal import Decimal
 from typing import (
     TYPE_CHECKING,
     Annotated,
@@ -42,6 +43,7 @@ from bespokelabs.sandbox.authority.approvals import (
 from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     ConflictError,
+    JobCapExceededError,
     NotFoundError,
 )
 from bespokelabs.sandbox.authority.interfaces import AuthorityStore
@@ -179,9 +181,11 @@ class HostedJobConfiguration:
     ``submit_bindings`` maps opaque binding IDs to current submission versions;
     older versions stay in ``bindings`` for observation/cancellation. Empty
     containers grant nothing. ``admit`` must return exactly True before any key
-    reservation or provider access, or raise/return False to deny. It must enforce
-    the host's resource, image, account, deadline, option, and spend/rate policies.
-    It is not a replacement billing ledger or a new quota authority.
+    reservation or provider access, or raise/return False to deny. It enforces
+    additional host-specific resource, image, account, deadline, and option
+    policies. Per-organization concurrency, GPU, and spend-window caps are
+    enforced atomically at reservation time from ``OrganizationPolicy`` when
+    a policy store is configured; this is not a replacement billing ledger.
     """
 
     bindings: tuple[ConfiguredJobBinding, ...]
@@ -197,6 +201,12 @@ class HostedJobConfiguration:
     #: organization, as ``provider_resource_id``. The name carries the
     #: binding's project and region, so it is withheld unless enabled.
     expose_provider_resource_id: bool = False
+    #: Optional per-task hourly USD rate estimator ``(binding, spec) -> Decimal | None``
+    #: used when enforcing hosted-job spend caps. Returning ``None`` marks the
+    #: shape unpriced and fails closed when a spend cap is enabled.
+    estimate_hourly_rate: (
+        Callable[[JobBinding, JobSpec], Decimal | None] | None
+    ) = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if (
@@ -210,6 +220,10 @@ class HostedJobConfiguration:
             or not callable(self.admit)
             or not (self.job_lifetime is None or callable(self.job_lifetime))
             or not isinstance(self.expose_provider_resource_id, bool)
+            or not (
+                self.estimate_hourly_rate is None
+                or callable(self.estimate_hourly_rate)
+            )
         ):
             raise ValueError("Invalid hosted-job server configuration")
         bindings = tuple(self.bindings)
@@ -433,6 +447,7 @@ def install_job_routes(
     audit: Callable[..., object] | None = None,
     token_verifier: TokenVerifier | None = None,
     get_approval_mode: Callable[[str], str] | None = None,
+    get_policy: Callable[[str], object] | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
 ) -> HostedJobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
@@ -473,17 +488,23 @@ def install_job_routes(
         repository = HostedJobRepository(store.connect, hosted_job_hmac(secret))
     if audit is None and store is not None:
         audit = store.record_audit
+    if get_policy is None and store is not None:
+        candidate = getattr(store, "get_policy", None)
+        if callable(candidate):
+            get_policy = candidate
     service = HostedJobService(
         repository,
         bindings,
         audit=audit,
         job_lifetime=configuration.job_lifetime,
+        get_policy=get_policy,
+        estimate_hourly_rate=configuration.estimate_hourly_rate,
     )
 
     def invoke(operation: Callable):
         try:
             return operation()
-        except ApprovalLimitError:
+        except (ApprovalLimitError, JobCapExceededError):
             raise
         except AuthorizationError:
             raise HTTPException(403, "Hosted-job access denied") from None

@@ -346,7 +346,7 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/usage/sandboxes` | `usage:read` | Cursor-paginated sandbox changes ordered by `(change_seq ASC, id ASC)` |
 | `GET /v1/usage/jobs` | `usage:read` | Cursor-paginated hosted-job changes ordered by `(change_seq ASC, id ASC)` (when hosted jobs are enabled) |
 | `GET /v1/costs` | `usage:read` | Group by `sandbox`, `backend`, or `day` |
-| `GET/PUT /v1/policies/current` | policy scope | Tenant guardrails |
+| `GET/PUT /v1/policies/current` | policy scope | Tenant guardrails (including optional `max_concurrent_jobs`, `max_concurrent_job_gpus`, `max_job_spend_hourly_usd`, `max_job_spend_daily_usd`; omitted fields are preserved on `PUT`, explicit `null` clears them) |
 | `GET /v1/policy-summary` | policy + usage read | Limits, utilization, denials |
 | `GET /v1/providers` | `providers:read` | Redacted configuration/health |
 | `POST /v1/providers/{backend}/health-check` | `providers:write` | Run configured checker |

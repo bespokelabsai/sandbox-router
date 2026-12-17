@@ -796,7 +796,7 @@ def test_namespaced_schema_and_same_authority_database(h, tmp_path):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations"
-        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
         versions = connection.execute(
             "SELECT * FROM schema_migrations"
         ).fetchall()
@@ -1232,6 +1232,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
         )
         connection.execute("DROP INDEX hosted_jobs_unfinished")
         connection.execute("DROP INDEX hosted_jobs_org_created")
+        connection.execute("DROP INDEX hosted_jobs_org_active_caps")
         for column in (
             "region",
             "deadline",
@@ -1240,6 +1241,10 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
             "owner_ref",
             "approval_id",
             "labels_json",
+            "reserved_gpus",
+            "reserved_spend_usd",
+            "hourly_rate_usd",
+            "cap_released",
         ):
             connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(
@@ -1257,7 +1262,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)]
 
 
 def test_update_rejects_a_change_key_that_is_not_a_column_name():

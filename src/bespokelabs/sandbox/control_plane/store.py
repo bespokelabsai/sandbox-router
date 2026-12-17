@@ -611,6 +611,21 @@ _MIGRATIONS = (
             "WHERE approval_id IS NOT NULL",
         ),
     ),
+    (
+        19,
+        (
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN max_concurrent_jobs INTEGER "
+            "CHECK(max_concurrent_jobs IS NULL OR max_concurrent_jobs >= 0)",
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN max_concurrent_job_gpus INTEGER "
+            "CHECK(max_concurrent_job_gpus IS NULL OR max_concurrent_job_gpus >= 0)",
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN max_job_spend_hourly_usd TEXT",
+            "ALTER TABLE organization_policies "
+            "ADD COLUMN max_job_spend_daily_usd TEXT",
+        ),
+    ),
 )
 
 _LIFECYCLE_ISSUE_TYPES = frozenset(
@@ -1145,6 +1160,14 @@ class SQLiteStore(LifecycleAccounting):
         max_sandbox_lifetime_secs: int | None,
         create_approval_mode: str = "ignored",
         update_create_approval_mode: bool = False,
+        max_concurrent_jobs: int | None = None,
+        update_max_concurrent_jobs: bool = False,
+        max_concurrent_job_gpus: int | None = None,
+        update_max_concurrent_job_gpus: bool = False,
+        max_job_spend_hourly_usd: Decimal | None = None,
+        update_max_job_spend_hourly_usd: bool = False,
+        max_job_spend_daily_usd: Decimal | None = None,
+        update_max_job_spend_daily_usd: bool = False,
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
         if create_approval_mode not in {"ignored", "accepted", "required"}:
@@ -1162,8 +1185,10 @@ class SQLiteStore(LifecycleAccounting):
                    hourly_spend_limit_usd, daily_spend_limit_usd,
                    allowed_backends_json, allowed_gpu_types_json,
                    max_sandbox_lifetime_secs, create_approval_mode,
+                   max_concurrent_jobs, max_concurrent_job_gpus,
+                   max_job_spend_hourly_usd, max_job_spend_daily_usd,
                    version, updated_at, updated_by_api_key_id
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                    ON CONFLICT(organization_id) DO UPDATE SET
                    max_concurrent_sandboxes=excluded.max_concurrent_sandboxes,
                    hourly_spend_limit_usd=excluded.hourly_spend_limit_usd,
@@ -1174,6 +1199,22 @@ class SQLiteStore(LifecycleAccounting):
                    create_approval_mode=CASE
                        WHEN ? THEN excluded.create_approval_mode
                        ELSE organization_policies.create_approval_mode
+                   END,
+                   max_concurrent_jobs=CASE
+                       WHEN ? THEN excluded.max_concurrent_jobs
+                       ELSE organization_policies.max_concurrent_jobs
+                   END,
+                   max_concurrent_job_gpus=CASE
+                       WHEN ? THEN excluded.max_concurrent_job_gpus
+                       ELSE organization_policies.max_concurrent_job_gpus
+                   END,
+                   max_job_spend_hourly_usd=CASE
+                       WHEN ? THEN excluded.max_job_spend_hourly_usd
+                       ELSE organization_policies.max_job_spend_hourly_usd
+                   END,
+                   max_job_spend_daily_usd=CASE
+                       WHEN ? THEN excluded.max_job_spend_daily_usd
+                       ELSE organization_policies.max_job_spend_daily_usd
                    END,
                    version=organization_policies.version+1,
                    updated_at=excluded.updated_at,
@@ -1193,9 +1234,21 @@ class SQLiteStore(LifecycleAccounting):
                     json.dumps(gpu_values) if gpu_values is not None else None,
                     max_sandbox_lifetime_secs,
                     create_approval_mode,
+                    max_concurrent_jobs,
+                    max_concurrent_job_gpus,
+                    str(max_job_spend_hourly_usd)
+                    if max_job_spend_hourly_usd is not None
+                    else None,
+                    str(max_job_spend_daily_usd)
+                    if max_job_spend_daily_usd is not None
+                    else None,
                     updated_at,
                     actor_api_key_id,
                     int(update_create_approval_mode),
+                    int(update_max_concurrent_jobs),
+                    int(update_max_concurrent_job_gpus),
+                    int(update_max_job_spend_hourly_usd),
+                    int(update_max_job_spend_daily_usd),
                 ),
             )
         return self.get_policy(organization_id)

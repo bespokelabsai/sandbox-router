@@ -2262,6 +2262,8 @@ class ControlPlane:
         self.require(principal, "policies:read")
         return self.store.get_policy(principal.organization_id)
 
+    _UNSET: Any = object()
+
     def set_policy(
         self,
         principal: Principal,
@@ -2273,6 +2275,10 @@ class ControlPlane:
         allowed_gpu_types: Iterable[str] | None,
         max_sandbox_lifetime_secs: int | None,
         create_approval_mode: str | None = None,
+        max_concurrent_jobs: Any = _UNSET,
+        max_concurrent_job_gpus: Any = _UNSET,
+        max_job_spend_hourly_usd: Any = _UNSET,
+        max_job_spend_daily_usd: Any = _UNSET,
         preserve_omitted_fields: frozenset[str] = frozenset(),
     ) -> OrganizationPolicy:
         self.require(principal, "policies:write")
@@ -2286,6 +2292,62 @@ class ControlPlane:
             raise ValueError(
                 "create_approval_mode must be one of: ignored, accepted, required"
             )
+        update_max_concurrent_jobs = (
+            max_concurrent_jobs is not self._UNSET
+            and "max_concurrent_jobs" not in preserve_omitted_fields
+        )
+        update_max_concurrent_job_gpus = (
+            max_concurrent_job_gpus is not self._UNSET
+            and "max_concurrent_job_gpus" not in preserve_omitted_fields
+        )
+        update_max_job_spend_hourly_usd = (
+            max_job_spend_hourly_usd is not self._UNSET
+            and "max_job_spend_hourly_usd" not in preserve_omitted_fields
+        )
+        update_max_job_spend_daily_usd = (
+            max_job_spend_daily_usd is not self._UNSET
+            and "max_job_spend_daily_usd" not in preserve_omitted_fields
+        )
+        for name, should_update, value in (
+            (
+                "max_concurrent_jobs",
+                update_max_concurrent_jobs,
+                max_concurrent_jobs,
+            ),
+            (
+                "max_concurrent_job_gpus",
+                update_max_concurrent_job_gpus,
+                max_concurrent_job_gpus,
+            ),
+        ):
+            if should_update and value is not None:
+                if (
+                    isinstance(value, bool)
+                    or not isinstance(value, int)
+                    or value < 0
+                ):
+                    raise ValueError(f"{name} must be a non-negative integer")
+        for name, should_update, value in (
+            (
+                "max_job_spend_hourly_usd",
+                update_max_job_spend_hourly_usd,
+                max_job_spend_hourly_usd,
+            ),
+            (
+                "max_job_spend_daily_usd",
+                update_max_job_spend_daily_usd,
+                max_job_spend_daily_usd,
+            ),
+        ):
+            if should_update and value is not None:
+                if (
+                    not isinstance(value, Decimal)
+                    or not value.is_finite()
+                    or value < 0
+                ):
+                    raise ValueError(
+                        f"{name} must be a finite non-negative amount"
+                    )
         if (
             max_concurrent_sandboxes is not None
             and max_concurrent_sandboxes < 0
@@ -2327,6 +2389,18 @@ class ControlPlane:
             assert create_approval_mode is not None
             policy_kwargs["create_approval_mode"] = create_approval_mode
             policy_kwargs["update_create_approval_mode"] = True
+        if update_max_concurrent_jobs:
+            policy_kwargs["max_concurrent_jobs"] = max_concurrent_jobs
+            policy_kwargs["update_max_concurrent_jobs"] = True
+        if update_max_concurrent_job_gpus:
+            policy_kwargs["max_concurrent_job_gpus"] = max_concurrent_job_gpus
+            policy_kwargs["update_max_concurrent_job_gpus"] = True
+        if update_max_job_spend_hourly_usd:
+            policy_kwargs["max_job_spend_hourly_usd"] = max_job_spend_hourly_usd
+            policy_kwargs["update_max_job_spend_hourly_usd"] = True
+        if update_max_job_spend_daily_usd:
+            policy_kwargs["max_job_spend_daily_usd"] = max_job_spend_daily_usd
+            policy_kwargs["update_max_job_spend_daily_usd"] = True
         return self.store.set_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,

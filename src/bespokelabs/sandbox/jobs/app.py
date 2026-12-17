@@ -219,6 +219,7 @@ def create_job_app(
             raise AuthorizationError(f"API key requires scope: {scope}")
         return principal
 
+    policy_reader = getattr(authority, "get_policy", None)
     install_job_routes(
         app,
         None,
@@ -228,6 +229,7 @@ def create_job_app(
         audit=authority.record_audit,
         token_verifier=token_verifier,
         get_approval_mode=resolve_approval_mode,
+        get_policy=policy_reader if callable(policy_reader) else None,
         token_stream_grace_secs=token_stream_grace_secs,
     )
 

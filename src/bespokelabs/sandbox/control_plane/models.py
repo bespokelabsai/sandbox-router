@@ -77,6 +77,10 @@ class OrganizationPolicy:
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None
     create_approval_mode: str = "ignored"
+    max_concurrent_jobs: int | None = None
+    max_concurrent_job_gpus: int | None = None
+    max_job_spend_hourly_usd: str | None = None
+    max_job_spend_daily_usd: str | None = None
 
 
 @dataclass(frozen=True)
