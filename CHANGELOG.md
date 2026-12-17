@@ -5,6 +5,12 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added configurable `api_prefix` (default `"/v1"`) on `RemoteSandboxClient`
+  and `RemoteJobClient` (`JobClient`), plus `extra_headers` (mapping or
+  zero-argument callable with client-owned header protection) and `trust_env`
+  (default `True`) on `RemoteSandboxClient` to support gateway deployments and
+  proxies without hardcoded `/v1` route prefixes (`docs/CONTROL_PLANE_GUIDE.md`,
+  `docs/CONTROL_PLANE_API.md`, `docs/REMOTE_JOBS.md`).
 - Improved error classification and distinguished missing paths from missing
   sandboxes:
   - Added `ErrorCode.PATH_NOT_FOUND` (`"path_not_found"`) and

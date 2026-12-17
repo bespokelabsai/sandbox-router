@@ -21,7 +21,13 @@ from typing import Annotated, Literal, TypeVar
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from bespokelabs.sandbox.remote import RemoteSandboxError
+from bespokelabs.sandbox.remote import (
+    ExtraHeaders,
+    RemoteSandboxError,
+    _normalize_api_prefix,
+    _resolve_extra_headers,
+    _validate_extra_headers,
+)
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 _MAX_REQUEST_BYTES = 64 * 1024
@@ -34,25 +40,6 @@ _VALID_PHASES = frozenset(
 )
 _VALID_STATES = frozenset(s.value for s in JobState)
 _ID_PATTERN = r"[A-Za-z0-9_-]{1,255}"
-_MAX_EXTRA_HEADERS = 32
-_MAX_HEADER_NAME_CHARS = 256
-_MAX_HEADER_VALUE_CHARS = 8192
-# Headers this client or its urllib transport sets; a caller cannot replace them.
-_PROTECTED_HEADERS = frozenset(
-    {
-        "authorization",
-        "accept",
-        "content-type",
-        "idempotency-key",
-        "host",
-        "content-length",
-        "transfer-encoding",
-        "connection",
-        "user-agent",
-    }
-)
-
-ExtraHeaders = Mapping[str, str] | Callable[[], Mapping[str, str]]
 
 
 class RemoteJobError(RemoteSandboxError):
@@ -214,52 +201,9 @@ def _header(value: str, name: str, maximum: int) -> str:
     return value
 
 
-def _extra_headers_error(message: str) -> RemoteJobError:
-    # Raised before any request is sent; messages never contain header values.
-    return RemoteJobError(message, code="extra_headers", op="extra_headers")
-
-
 def _extra_headers(value: object) -> dict[str, str]:
     """Validate caller headers; errors never reflect caller input."""
-    if not isinstance(value, Mapping):
-        raise _extra_headers_error(
-            "extra_headers must be a mapping or a callable returning one"
-        )
-    if len(value) > _MAX_EXTRA_HEADERS:
-        raise _extra_headers_error(
-            f"extra_headers accepts at most {_MAX_EXTRA_HEADERS} headers"
-        )
-    headers: dict[str, str] = {}
-    seen: set[str] = set()
-    for name, item in value.items():
-        # An HTTP token; excludes CR, LF, spaces and separators.
-        if not isinstance(name, str) or not re.fullmatch(
-            rf"[!#$%&'*+.^_`|~0-9A-Za-z-]{{1,{_MAX_HEADER_NAME_CHARS}}}", name
-        ):
-            raise _extra_headers_error(
-                "extra_headers names must be HTTP tokens of 1 to"
-                f" {_MAX_HEADER_NAME_CHARS} characters"
-            )
-        folded = name.lower()
-        if folded in _PROTECTED_HEADERS:
-            raise _extra_headers_error(
-                f"extra_headers cannot set the client-owned header {folded!r}"
-            )
-        if folded in seen:
-            raise _extra_headers_error(
-                "extra_headers names must be unique ignoring case"
-            )
-        seen.add(folded)
-        if not isinstance(item, str) or not re.fullmatch(
-            rf"[\t\x20-\x7e]{{1,{_MAX_HEADER_VALUE_CHARS}}}", item
-        ):
-            raise _extra_headers_error(
-                "extra_headers values must be 1 to"
-                f" {_MAX_HEADER_VALUE_CHARS} printable ASCII characters"
-                " without line breaks"
-            )
-        headers[name] = item
-    return headers
+    return _validate_extra_headers(value, error_cls=RemoteJobError)
 
 
 def _base_url(value: str) -> str:
@@ -300,6 +244,9 @@ class RemoteJobClient:
 
     ``base_url`` is an HTTP(S) origin with an optional plain path prefix; it
     must not contain credentials, query parameters, fragments or dot segments.
+    ``api_prefix`` defaults to ``"/v1"`` and is prepended to every route path
+    after ``base_url`` (pass ``""`` or ``"/"`` when routing through a gateway
+    that mounts the routes directly under ``base_url``).
     Use HTTPS except for trusted local testing. Only the supplied bearer key is
     sent: no dashboard cookies, CSRF tokens, admin headers or ambient API keys.
     ``extra_headers`` optionally adds caller-supplied headers, for a platform
@@ -322,8 +269,10 @@ class RemoteJobClient:
         timeout_secs: float = 60,
         trust_env: bool = True,
         extra_headers: ExtraHeaders | None = None,
+        api_prefix: str = "/v1",
     ) -> None:
         self._base_url = _base_url(base_url)
+        self._api_prefix = _normalize_api_prefix(api_prefix)
         self._api_key = _header(api_key, "api_key", 4096)
         if (
             isinstance(timeout_secs, bool)
@@ -384,7 +333,7 @@ class RemoteJobClient:
             raise ValueError("Hosted-job request exceeds 64 KiB")
         return self._request(
             "POST",
-            "/v1/jobs",
+            "/jobs",
             RemoteJobStatus,
             body=body,
             key=key,
@@ -429,7 +378,7 @@ class RemoteJobClient:
                 raise ValueError("Invalid pagination cursor")
             params["cursor"] = cursor
         query = urllib.parse.urlencode(params)
-        return self._request("GET", f"/v1/jobs?{query}", RemoteJobList)
+        return self._request("GET", f"/jobs?{query}", RemoteJobList)
 
     def find(self, idempotency_key: str) -> RemoteJobStatus | None:
         """Return the job submitted under this key, or None if there is none.
@@ -442,7 +391,7 @@ class RemoteJobClient:
         """
         key = _header(idempotency_key, "idempotency_key", 512)
         try:
-            return self._request("GET", "/v1/jobs", RemoteJobStatus, key=key)
+            return self._request("GET", "/jobs", RemoteJobStatus, key=key)
         except RemoteJobError as exc:
             if exc.status_code == 404:
                 return None
@@ -451,13 +400,13 @@ class RemoteJobClient:
     def status(self, job_id: str) -> RemoteJobStatus:
         """Read/refresh a hosted observation; uncertainty is not completion."""
         return self._request(
-            "GET", f"/v1/jobs/{_identifier(job_id)}", RemoteJobStatus
+            "GET", f"/jobs/{_identifier(job_id)}", RemoteJobStatus
         )
 
     def result(self, job_id: str) -> RemoteJobResult | None:
         """Return the terminal snapshot, or None (not a success assertion)."""
         return self._request(
-            "GET", f"/v1/jobs/{_identifier(job_id)}/result", _ResultResponse
+            "GET", f"/jobs/{_identifier(job_id)}/result", _ResultResponse
         ).result
 
     def logs(self, job_id: str, *, tail: int = 1000) -> str:
@@ -466,7 +415,7 @@ class RemoteJobClient:
         if type(tail) is not int or not 0 <= tail <= 1000:
             raise ValueError("tail must be an integer between 0 and 1000")
         return self._request(
-            "GET", f"/v1/jobs/{job_id}/logs?tail={tail}", _LogsResponse
+            "GET", f"/jobs/{job_id}/logs?tail={tail}", _LogsResponse
         ).logs
 
     def stream_logs(
@@ -487,7 +436,7 @@ class RemoteJobClient:
         )
         follow_param = "true" if follow else "false"
         request = urllib.request.Request(
-            f"{self._base_url}/v1/jobs/{job_id}/logs/stream"
+            f"{self._base_url}{self._api_prefix}/jobs/{job_id}/logs/stream"
             f"?tail={tail}&follow={follow_param}",
             headers=headers,
             method="GET",
@@ -708,7 +657,7 @@ class RemoteJobClient:
             )
             status = self._request(
                 "GET",
-                f"/v1/jobs/{job_id}/wait?{query}",
+                f"/jobs/{job_id}/wait?{query}",
                 RemoteJobStatus,
                 timeout_secs=max(self._timeout_secs, wait_for + 15.0),
             )
@@ -720,24 +669,13 @@ class RemoteJobClient:
     def cancel(self, job_id: str) -> RemoteJobStatus:
         """Persist cancellation intent; response is not proof of cloud closure."""
         return self._request(
-            "POST", f"/v1/jobs/{_identifier(job_id)}/cancel", RemoteJobStatus
+            "POST", f"/jobs/{_identifier(job_id)}/cancel", RemoteJobStatus
         )
 
     def _caller_headers(self) -> dict[str, str]:
-        extra = self._extra_headers
-        if extra is None:
-            return {}
-        if not callable(extra):
-            return dict(extra)
-        try:
-            produced = extra()
-        except Exception as exc:
-            # The message may hold a credential; report only the type.
-            raise _extra_headers_error(
-                "extra_headers callable raised "
-                f"{type(exc).__name__}; no request was sent"
-            ) from None
-        return _extra_headers(produced)
+        return _resolve_extra_headers(
+            self._extra_headers, error_cls=RemoteJobError
+        )
 
     def _request(
         self,
@@ -762,7 +700,10 @@ class RemoteJobClient:
         if key is not None:
             headers["Idempotency-Key"] = key
         request = urllib.request.Request(
-            self._base_url + path, data=body, headers=headers, method=method
+            self._base_url + self._api_prefix + path,
+            data=body,
+            headers=headers,
+            method=method,
         )
         request_timeout = (
             self._timeout_secs if timeout_secs is None else timeout_secs
