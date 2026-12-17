@@ -54,6 +54,14 @@ def matched_route_template(request: Request | None) -> str | None:
     return template if isinstance(template, str) else None
 
 
+_CREATE_APPROVAL_ROUTES = frozenset(
+    {
+        ("POST", "/v1/sandboxes"),
+        ("POST", "/v1/jobs"),
+    }
+)
+
+
 def token_scopes_for_request(
     claims: VerifiedTokenClaims,
     request: Request | None,
@@ -69,7 +77,10 @@ def token_scopes_for_request(
     """
     template = matched_route_template(request)
     method = request.method.upper() if request is not None else ""
-    if not is_create_approval_claims(claims) and is_per_resource_token(claims):
+    is_create_approval_route = (method, template) in _CREATE_APPROVAL_ROUTES
+    if not (
+        is_create_approval_route and is_create_approval_claims(claims)
+    ) and is_per_resource_token(claims):
         authorize_per_resource_token(
             claims,
             method=method,

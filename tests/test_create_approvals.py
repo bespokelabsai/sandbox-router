@@ -1406,3 +1406,26 @@ def test_flat_bearer_create_approval_not_misclassified_as_per_resource(
     )
     assert resp.status_code == 201, resp.text
     assert resp.json()["approval_id"] == "apr-flat-bearer"
+
+    # A flat create-approval token carrying top-level resource_kind must be
+    # rejected (403) on non-create routes like GET /v1/session.
+    session_resp = h.client.get(
+        "/v1/session",
+        headers={"Authorization": f"Bearer {flat_tok}"},
+    )
+    assert session_resp.status_code == 403
+
+    # Flat create-approval token is also accepted on POST /v1/jobs.
+    flat_job_tok = h.sign_approval(
+        jti="apr-flat-job", resource_kind="job", nested=False
+    )
+    job_resp = h.client.post(
+        "/v1/jobs",
+        headers={"Authorization": f"Bearer {flat_job_tok}"},
+        json={
+            "binding_id": "batch-default",
+            "spec": {"command": ["echo", "1"]},
+        },
+    )
+    assert job_resp.status_code == 202, job_resp.text
+    assert job_resp.json()["approval_id"] == "apr-flat-job"
