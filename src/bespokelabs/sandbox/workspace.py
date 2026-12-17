@@ -87,7 +87,7 @@ class LocalFile(WorkspaceEntry):
             result = sb.execute_command(
                 "sh", ["-c", f"chmod +x {shlex.quote(dest)}"]
             )
-            if result.exit_code != 0:
+            if result.exit_code is not None and result.exit_code != 0:
                 raise WorkspaceError(
                     f"failed to set executable bit on {dest!r} (exit {result.exit_code})",
                     backend=getattr(sb, "backend_name", None),
@@ -139,7 +139,7 @@ class GitRepo(WorkspaceEntry):
         # working like File / LocalFile / LocalDir do.
         script = f'mkdir -p "$(dirname {shlex.quote(dest)})" && {clone}'
         result = sb.execute_command("sh", ["-c", script])
-        if result.exit_code != 0:
+        if result.exit_code is not None and result.exit_code != 0:
             raise WorkspaceError(
                 f"git clone of '{self.repo}' failed (exit {result.exit_code})",
                 backend=getattr(sb, "backend_name", None),

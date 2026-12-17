@@ -362,7 +362,9 @@ class Sandbox:
             return {}
         script = Path(_resource_probe.__file__).read_text()
         result = self._session.execute_command("python3", ["-c", script])
-        if result.exit_code != 0 or len(result.stdout) > 65536:
+        if (result.exit_code is not None and result.exit_code != 0) or len(
+            result.stdout
+        ) > 65536:
             return {}
         try:
             value = json.loads(result.stdout)
@@ -1255,7 +1257,7 @@ class Sandbox:
         )
         for cmd in setup_commands:
             result = self._session.execute_command(cmd)
-            if result.exit_code != 0:
+            if result.exit_code is not None and result.exit_code != 0:
                 raise SandboxCreationError(
                     f"Preset '{preset.name}' setup failed on command: {cmd}\n"
                     f"exit_code={result.exit_code}\nstderr={result.stderr}",
@@ -1279,7 +1281,7 @@ class Sandbox:
             cmd += f"--branch {shlex.quote(ref)} "
         cmd += f"{shlex.quote(repo)} {shlex.quote(dest)}"
         result = self._session.execute_command(cmd, None)
-        if result.exit_code != 0:
+        if result.exit_code is not None and result.exit_code != 0:
             raise SandboxCreationError(
                 f"git clone of '{repo}' failed (exit {result.exit_code}):\n{result.stderr[:500]}",
                 backend=self._config.backend,
@@ -1786,7 +1788,7 @@ class SandboxClient:
     def control(self) -> SandboxControl:
         """Return a synchronous bounded control client for this backend.
 
-        Supported on ``modal``; every other backend raises
+        Supported on ``modal`` and ``daytona``; every other backend raises
         :class:`FeatureNotSupportedError`.
         """
         factory = self._get_backend_method(
@@ -2314,7 +2316,7 @@ def _try_construct(data: dict, return_type: type[T]) -> T:
 
 def _parse_result(result: SandboxResult, return_type: type[T]) -> T:
     """Parse a SandboxResult's stdout into *return_type*."""
-    if result.exit_code != 0:
+    if result.exit_code is not None and result.exit_code != 0:
         raise CommandFailedError(
             f"Command failed (exit {result.exit_code}) before parsing return_type.\n"
             f"stderr: {result.stderr[:500]}",

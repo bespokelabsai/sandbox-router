@@ -77,6 +77,12 @@ class StructuredContextTests(unittest.TestCase):
             "retryable", str(SandboxCreationError("c", op="create"))
         )
 
+    def test_timeout_error_inherits_builtin_timeout_error(self) -> None:
+        err = SandboxTimeoutError("x")
+        self.assertIsInstance(err, TimeoutError)
+        self.assertIsInstance(err, SandboxError)
+        self.assertIsInstance(SandboxTimeoutError(), TimeoutError)
+
     def test_cause_is_preserved(self) -> None:
         root = ValueError("root")
         try:

@@ -210,10 +210,14 @@ argument and call their Python code endpoints. Other adapters invoke an
 installed interpreter as `<language> -c <code>`; for runtimes with different
 flags, use `execute_command` explicitly.
 
-By default, inspect `exit_code` on the returned `SandboxResult`; a nonzero
-exit is not uniformly converted into an exception. Local, Safehouse, Docker,
-and Ray return exit code `124` on execution timeout. Provider/transport
-failures can instead raise `SandboxError` subclasses.
+By default, inspect `exit_code` (`int | None`) on the returned `SandboxResult`;
+a nonzero exit is not uniformly converted into an exception. When a provider
+does not report an exit code (such as `DaytonaSession.execute_code`,
+`DaytonaSession.execute_command`, `DaytonaControl.execute_command`, or
+`ModalControl.execute_command`), `exit_code` is `None` rather than being
+coerced to `0`. Local, Safehouse, Docker, and Ray return exit code `124` on
+execution timeout. Provider/transport failures can instead raise `SandboxError`
+subclasses.
 
 ### Monty host callbacks
 
@@ -505,7 +509,8 @@ except SandboxError as e:
 
 Subtypes include `SandboxConfigurationError`, `SandboxCreationError`,
 `SandboxExecutionError`, `CommandFailedError` (with `exit_code` / `stdout` /
-`stderr`), `SandboxTimeoutError` and `SandboxConnectionError` (both
+`stderr`), `SandboxTimeoutError` (which also inherits from builtin
+`TimeoutError`) and `SandboxConnectionError` (both
 `retryable`), `SandboxAuthenticationError`, `SandboxNotFoundError`,
 `SandboxPathNotFoundError`, `SandboxConflictError`, `SandboxQuotaError`,
 `SandboxRateLimitError` (`retryable`), `SandboxCapacityError` (`retryable`),
@@ -523,6 +528,9 @@ Common `context` keys populated by backend classifiers:
 - `provider_status` — HTTP status code (e.g. `404`, `429`) or gRPC/provider
   status (e.g. `"NOT_FOUND"`) when exposed on the underlying provider exception
   (populated by Daytona and Modal classifiers, among others).
+- `end` — a `SandboxEnd` instance attached to `SandboxNotFoundError` raised by
+  `ModalControl` or `DaytonaControl` when termination details are known for the
+  attached sandbox.
 - `provider_code` — provider-specific error code string when available.
 
 A retryable transport failure alone does not prove that repeating a create or
@@ -934,12 +942,12 @@ structured image keys (mutually exclusive with `image=`, `dockerfile=`, and
 - `image_pull_secret`: an `ImagePullSecret` or mapping passed as `secret=` to
   `Image.from_registry(...)` or `Image.from_gcp_artifact_registry(...)`.
 
-### Bounded fresh-client control (`SandboxClient.control()` / `AsyncSandboxClient.control()`)
+### Bounded control (`SandboxClient.control()` / `AsyncSandboxClient.control()`)
 
-For control-plane and orchestrator workloads that need strict per-call timeouts
-and isolated transports, `SandboxClient.control()` (sync, `SandboxControl`) and
+For control-plane and orchestrator workloads that need strict per-call timeouts,
+`SandboxClient.control()` (sync, `SandboxControl`) and
 `await AsyncSandboxClient.control()` (async, `AsyncSandboxControl`) return a
-bounded control client (supported on `modal`; other backends raise
+bounded control client (supported on `modal` and `daytona`; other backends raise
 `FeatureNotSupportedError`):
 
 - `read_file(sandbox_id, path, *, timeout=30.0) -> bytes`
@@ -948,6 +956,7 @@ bounded control client (supported on `modal`; other backends raise
 - `execute_command(sandbox_id, command, *, args=None, timeout=30.0, capture_output=True, wait=True) -> SandboxResult`
 - `terminate(sandbox_id, *, timeout=30.0, wait=False) -> None`
 - `poll(sandbox_id, *, timeout=30.0) -> int | None`
+- `end(sandbox_id, *, timeout=5.0) -> SandboxEnd | None`
 - `is_scheduled(sandbox_id, *, timeout=40.0, probe_timeout=10.0) -> bool | None`
 
 ```python
@@ -959,18 +968,37 @@ async with AsyncSandboxClient(
     res = await ctrl.execute_command(
         "sb-123", "echo ready", timeout=15.0, capture_output=True
     )
+    end = await ctrl.end("sb-123", timeout=5.0)
     await ctrl.terminate("sb-123", timeout=15.0, wait=False)
 ```
 
-Every call opens a fresh `modal.Client` using the parent client's configured
-credentials (without mutating `os.environ` or registering on Modal's global
-`on_shutdown` list), enforces `timeout` via `asyncio.wait_for`, and closes the
-fresh client in an outer `finally` block even if the operation times out. Pass
+On **Modal** (`ModalControl` / `AsyncModalControl`), every call opens a fresh
+`modal.Client` using the parent client's configured credentials (without
+mutating `os.environ` or registering on Modal's global `on_shutdown` list),
+enforces `timeout` via `asyncio.wait_for`, and closes the fresh client in an
+outer `finally` block even if the operation times out. `read_file` and
+`write_file` prefer `sandbox.filesystem` (`read_bytes` / `write_bytes`) when
+exposed by the installed Modal SDK and fall back to chunked `sandbox.open`
+transfers on older SDKs, with `timeout` covering the full transfer. Pass
 `capture_output=False` to `execute_command` when running a wrapper command whose
 background child inherits stdout/stderr pipes, or `wait=False` to launch a
-process and return immediately without awaiting exit or reading output. Timeouts raise `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`,
-missing sandboxes raise `SandboxNotFoundError` (`context["resource"] == "sandbox"`),
-and missing files or directories inside a live sandbox raise
+process and return immediately without awaiting exit or reading output.
+
+On **Daytona** (`DaytonaControl` / `AsyncDaytonaControl`), every call runs in a
+daemon thread bounded by `timeout` (never waiting in
+`ThreadPoolExecutor.__exit__(wait=True)` on timeout) and supports context
+management via `close()` / `aclose()` (without closing the parent client).
+
+`end()` returns a frozen `SandboxEnd(status, exit_code, message, oom_suspected)`
+(exported from `bespokelabs.sandbox`) when termination details are available, or
+`None` if the sandbox is still running (or transitioning) or the provider does
+not expose enough termination information. `oom_suspected` is `True` only when
+`status == "FAILURE"` (or an OOM status) and `exit_code == 137` or OOM is
+indicated in the status/message; caller-initiated terminations and clean exits
+set `oom_suspected=False`. Timeouts raise `SandboxTimeoutError` with
+`outcome=ErrorOutcome.UNKNOWN`, missing sandboxes raise `SandboxNotFoundError`
+(`context["resource"] == "sandbox"`, plus `context["end"]` when known), and
+missing files or directories inside a live sandbox raise
 `SandboxPathNotFoundError` (`context["resource"] == "path"`).
 
 ### Stopping a Modal app
