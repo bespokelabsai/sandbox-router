@@ -131,6 +131,7 @@ class AsyncSandbox:
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
+        name: str | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -163,6 +164,7 @@ class AsyncSandbox:
             workdir=workdir,
             docker=docker,
             labels=labels,
+            name=name,
             backend_options=backend_options,
             files=files,
             git_repo=git_repo,
@@ -582,6 +584,7 @@ class AsyncSandboxClient:
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
+        name: str | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -592,6 +595,12 @@ class AsyncSandboxClient:
 
         Accepts the same keyword arguments as ``Sandbox(...)``.
         """
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise SandboxConfigurationError(
+                "name must be a non-empty string",
+                backend=self._backend_name,
+                op="create",
+            )
         backend_client = await self._get_backend_client()
         lock = threading.Lock()
         cancelled = False
@@ -628,6 +637,7 @@ class AsyncSandboxClient:
                 workdir=workdir,
                 docker=docker,
                 labels=labels,
+                name=name,
                 backend_options=backend_options,
                 files=files,
                 git_repo=git_repo,
@@ -687,14 +697,17 @@ class AsyncSandboxClient:
         self, labels: Mapping[str, str]
     ) -> list[SandboxListing]:
         """Async version of :meth:`SandboxClient.list_sandboxes`."""
-        wanted = {str(k): str(v) for k, v in dict(labels or {}).items()}
-        if not wanted or any(not k or not v for k, v in wanted.items()):
+        raw_labels = dict(labels or {})
+        if not raw_labels or any(
+            not str(k) or v is None for k, v in raw_labels.items()
+        ):
             raise SandboxConfigurationError(
-                "list_sandboxes needs at least one non-empty label to filter"
-                " by",
+                "list_sandboxes needs at least one label with a non-empty key"
+                " to filter by",
                 backend=self._backend_name,
                 op="list",
             )
+        wanted = {str(k): str(v) for k, v in raw_labels.items()}
         lister = await self._get_backend_method(
             "list_sandboxes",
             "list",

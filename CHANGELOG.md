@@ -5,6 +5,32 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added portable label-value normalization and `name=` support for Daytona and
+  Modal, plus label capability metadata:
+  - Added `SandboxConfig.name` and keyword-only `name: str | None = None` on
+    `Sandbox`, `SandboxClient.create`, `AsyncSandbox.create`, and
+    `AsyncSandboxClient.create` (rejecting empty or whitespace-only strings
+    with `SandboxConfigurationError`, before initializing the backend client on
+    async callers, and raising `FeatureNotSupportedError` on Modal SDKs older
+    than `1.1.1` whose `Sandbox.create` does not accept `name`).
+  - Added deterministic normalization in `bespokelabs.sandbox._labels` for
+    Daytona and Modal label values and sandbox names: already-valid short values
+    are kept unchanged, while values that exceed provider length limits or
+    contain disallowed characters are sanitized and suffixed with
+    `-<8-hex-sha256>` of the raw value (encoded with `utf-8` / `surrogatepass`)
+    so distinct inputs sharing a prefix never collide.
+  - Updated `DaytonaClient.list_sandboxes` and `ModalClient.list_sandboxes` to
+    apply the same label-value normalization to query filters so callers can
+    look up sandboxes by their original raw values (`SandboxListing.labels`
+    returns the provider-stored normalized values, as neither provider exposes
+    a separate unbounded annotation map). `SandboxClient.list_sandboxes` and
+    `AsyncSandboxClient.list_sandboxes` now accept empty string label values
+    (`""`) while still rejecting empty selectors, empty keys, and `None` values.
+  - Added `BackendCapabilities.max_labels` and
+    `BackendCapabilities.label_value_pattern` (defaulting to `None`), populated
+    for Modal (`max_labels=10`, `^[A-Za-z0-9._-]{0,63}$`), Daytona
+    (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`), and Kubernetes
+    (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`).
 - Added single-use signed create approvals with limit enforcement and per-org
   modes (`"ignored"`, `"accepted"`, `"required"`) in
   `bespokelabs.sandbox.authority.approvals` (`CreateApproval`,
