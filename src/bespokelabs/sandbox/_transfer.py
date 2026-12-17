@@ -280,7 +280,7 @@ def _upload_per_file(
     if exec_paths:
         quoted = " ".join(shlex.quote(p) for p in exec_paths)
         res = sb.execute_command("sh", ["-c", f"chmod +x {quoted}"])
-        if res.exit_code != 0:
+        if res.exit_code is not None and res.exit_code != 0:
             raise WorkspaceError(
                 f"failed to restore executable bits after per-file upload (exit {res.exit_code})",
                 backend=getattr(sb, "backend_name", None),
@@ -362,7 +362,7 @@ def _upload_tar(
         f"mkdir -p {qd} && tar -xzf {qa} -C {qd}; rc=$?; rm -f {qa}; exit $rc"
     )
     res = sb.execute_command("sh", ["-c", script])
-    if res.exit_code != 0:
+    if res.exit_code is not None and res.exit_code != 0:
         raise WorkspaceError(
             f"tar extract failed (exit {res.exit_code}): {res.stderr.strip()}",
             backend=getattr(sb, "backend_name", None),
@@ -385,7 +385,7 @@ def _download_tar(
     archive = f".sbx_download_{uuid.uuid4().hex}.tar.gz"
     qd, qa = shlex.quote(base), shlex.quote(archive)
     res = sb.execute_command("sh", ["-c", f"tar -czf {qa} -C {qd} ."])
-    if res.exit_code != 0:
+    if res.exit_code is not None and res.exit_code != 0:
         raise WorkspaceError(
             f"tar pack of '{base}' failed (exit {res.exit_code}): {res.stderr.strip()}",
             backend=getattr(sb, "backend_name", None),
@@ -420,7 +420,7 @@ def _download_per_file(
 ) -> int:
     """Fallback: enumerate remote files with ``find`` and download each one."""
     res = sb.execute_command("sh", ["-c", f"find {shlex.quote(base)} -type f"])
-    if res.exit_code != 0:
+    if res.exit_code is not None and res.exit_code != 0:
         raise WorkspaceError(
             f"listing '{base}' failed (exit {res.exit_code}): {res.stderr.strip()}",
             backend=getattr(sb, "backend_name", None),

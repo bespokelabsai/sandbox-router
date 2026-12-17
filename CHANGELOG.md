@@ -21,6 +21,35 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   default `5.0`s, using `stop_event` on `HostedJobService.stream_logs`),
   emitting `event: token_expired` before closing without cancelling the
   underlying job.
+- Added bounded Daytona control, Modal filesystem support, and provider end
+  reasons:
+  - Updated `SandboxResult.exit_code` to `int | None` (default `0`) and stopped
+    coalescing `None` exit codes to `0` in `DaytonaSession.execute_command`,
+    `DaytonaSession.execute_code`, `DaytonaControl.execute_command`, and
+    `ModalControl.execute_command`.
+  - Updated `SandboxTimeoutError` to inherit from both `SandboxError` and
+    builtin `TimeoutError` (preserving the existing constructor signature).
+  - Updated `AsyncModalControl.read_file` / `write_file` to prefer
+    `sandbox.filesystem` (`read_bytes` / `write_bytes`) when available and fall
+    back to chunked `sandbox.open` transfers on older SDKs, bounded end-to-end
+    by `timeout`.
+  - Added `DaytonaControl` and `AsyncDaytonaControl` via
+    `SandboxClient("daytona").control()` and
+    `AsyncSandboxClient("daytona").control()`, bounding each call with a daemon
+    thread timeout (never blocking in `ThreadPoolExecutor.__exit__(wait=True)`)
+    and supporting context-manager `close()` / `aclose()`.
+  - Added frozen dataclass `SandboxEnd(status, exit_code, message, oom_suspected)`
+    (exported from `bespokelabs.sandbox`) and `end(sandbox_id, *, timeout=5.0)`
+    to `SandboxControl` / `AsyncSandboxControl` (implemented on Modal and
+    Daytona), attaching `context["end"]` to `SandboxNotFoundError` when end
+    details are available on an attached sandbox.
+- Added additive `if_exists` (`"raise"` or `"return"`, default `"raise"`),
+  `wait` (default `False`), `timeout_secs` (defaults to `1800.0` when
+  `wait=True` and omitted or `None`), and `poll_interval_secs` (default `2.0`)
+  options to `SandboxClient.create_snapshot()` and
+  `AsyncSandboxClient.create_snapshot()` for get-or-create and wait-until-ready
+  semantics across any backend implementing `create_snapshot` and
+  `get_snapshot`.
 - Added indexed, cursor-based monotonic usage change listings
   (`GET /v1/usage/sandboxes` and `GET /v1/usage/jobs`, scope `usage:read`,
   `limit` 1–500, opaque base64url JSON `{"seq", "id"}` cursor, rejecting
