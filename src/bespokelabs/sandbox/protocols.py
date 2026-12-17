@@ -195,9 +195,10 @@ class SandboxSuspendBackend(Protocol):
 
 @runtime_checkable
 class SandboxJobBackend(Protocol):
-    """A backend client that runs detached jobs natively (e.g. ``gcp_batch``).
+    """A backend client that runs detached jobs (e.g. ``gcp_batch``).
 
-    ``kubernetes`` implements it too, beside its interactive sandboxes.
+    ``kubernetes``, ``daytona``, and ``modal`` implement it too, beside
+    their interactive sandboxes.
 
     ``SandboxClient``'s job methods raise ``FeatureNotSupportedError`` on a
     backend client without these methods.

@@ -1952,14 +1952,14 @@ class SandboxClient:
     def submit_job(self, spec: JobSpec) -> str:
         """Start *spec*'s command detached and return its job id at once.
 
-        ``gcp_batch`` runs jobs as Google Cloud Batch jobs and
-        ``kubernetes`` as ``batch/v1`` Jobs; every other backend raises
-        :class:`FeatureNotSupportedError`.  The job keeps running when this
-        process exits.  The id names the provider's job (the Batch job's
-        resource name, or ``<namespace>/<Job name>``): store it, and any
+        ``gcp_batch`` runs jobs as Google Cloud Batch jobs, ``kubernetes``
+        as ``batch/v1`` Jobs, and ``daytona`` / ``modal`` as detached
+        processes inside a sandbox (returning the sandbox id); every other
+        backend raises :class:`FeatureNotSupportedError`.  The job keeps
+        running when this process exits.  Store the returned id and any
         process can later pass it to :meth:`job_status`, :meth:`wait_job`,
-        :meth:`job_logs` or :meth:`cancel_job` on a ``SandboxClient`` of the
-        same backend.
+        :meth:`job_logs`, :meth:`job_read_file`, or :meth:`cancel_job` on a
+        ``SandboxClient`` of the same backend.
         """
         return self._jobs("submit_job").submit_job(spec)
 
@@ -1979,16 +1979,25 @@ class SandboxClient:
         poll_secs: float = 10.0,
         *,
         on_poll: Callable[[JobStatus], Any] | None = None,
+        poll_max_secs: float | None = None,
+        poll_fast_secs: float | None = None,
+        stop: threading.Event | None = None,
     ) -> JobStatus:
         """Poll until the job reaches a terminal state and return that status.
 
         ``timeout_secs=None`` waits indefinitely; otherwise
         :class:`SandboxTimeoutError` is raised when it elapses with the job
-        still running.  ``on_poll`` is called with every status read (e.g. to
-        report progress to an orchestrator).  Before the job has been seen,
-        four consecutive provider read failures are retried and the fifth
-        raises; once it has, read failures are retried with backoff until the
-        deadline.
+        still running.  When *stop* is set before the job reaches a terminal
+        state, :class:`SandboxTimeoutError` is raised with
+        ``context["stopped"] = True``.  ``poll_fast_secs`` and
+        ``poll_max_secs`` enable an adaptive poll interval starting at
+        ``poll_fast_secs`` and doubling up to ``poll_max_secs``.  ``on_poll``
+        is called with every status read (e.g. to report progress to an
+        orchestrator).  Before the job has been seen, four consecutive
+        provider read failures are retried and the fifth raises; once it has,
+        read failures are retried with backoff until the deadline.  Retryable
+        rate-limit and capacity errors (HTTP 429/503) back off with jitter
+        and do not count toward the consecutive failure budget.
         """
         runner = self._jobs("wait_job")
         return _jobs.wait_sync(
@@ -1997,6 +2006,9 @@ class SandboxClient:
             timeout_secs=timeout_secs,
             poll_secs=poll_secs,
             on_poll=on_poll,
+            poll_max_secs=poll_max_secs,
+            poll_fast_secs=poll_fast_secs,
+            stop=stop,
         )
 
     def job_logs(self, job_id: str, tail: int | None = None) -> str:
@@ -2006,14 +2018,47 @@ class SandboxClient:
             raise SandboxConfigurationError("tail must be >= 0")
         return runner.job_logs(job_id, tail)
 
+    def job_read_file(self, job_id: str, path: str) -> bytes:
+        """Read a file from a detached job's sandbox.
+
+        Supported on sandbox-backed job backends (``daytona`` and ``modal``),
+        typically used with ``JobSpec(keep_after_exit=True)`` to retrieve
+        output artifacts after the job finishes.
+        """
+        reader = self._get_backend_method(
+            "job_read_file",
+            "job_read_file",
+            f"The '{self._backend_name}' backend does not support reading "
+            "files from jobs",
+        )
+        return reader(job_id, path)
+
+    def list_jobs(
+        self, labels: Mapping[str, str] | None = None
+    ) -> list[SandboxListing]:
+        """List detached jobs matching the optional *labels* filter.
+
+        Supported on ``daytona`` and ``modal``; returns sandboxes carrying
+        the detached-job marker label (``bespokelabs.job=true``) together
+        with every entry in *labels*.
+        """
+        lister = self._get_backend_method(
+            "list_jobs",
+            "list_jobs",
+            f"The '{self._backend_name}' backend does not support listing jobs",
+        )
+        return lister(labels=labels)
+
     def cancel_job(self, job_id: str) -> JobStatus:
         """Stop the job and release its resources; return its status after.
 
         ``gcp_batch`` and ``kubernetes`` cancel asynchronously: the result
         is ``running`` with ``reason="cancelling"`` until the provider settles
-        the job as ``cancelled`` (``wait_job`` to see it).  A finished job keeps its state, and
-        cancelling a job that is already gone returns its ``unknown`` status
-        rather than raising.
+        the job as ``cancelled`` (``wait_job`` to see it).  ``daytona`` and
+        ``modal`` terminate the sandbox synchronously and return
+        ``cancelled``.  A finished job keeps its state on native job
+        backends, and cancelling a job that is already gone returns its
+        ``unknown`` status rather than raising.
         """
         return self._jobs("cancel_job").cancel_job(job_id)
 
