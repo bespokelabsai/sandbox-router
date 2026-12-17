@@ -156,6 +156,7 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
         ("POST", "/v1/organizations"): _DENIED,
         ("GET", "/v1/api-keys"): _DENIED,
         ("POST", "/v1/api-keys"): _DENIED,
+        ("POST", "/v1/api-keys/{key_id}/rotate"): _DENIED,
         ("DELETE", "/v1/api-keys/{key_id}"): _DENIED,
         # Org-wide policies, providers, alerts, webhooks, audit, retention, exports
         ("GET", "/v1/policies/current"): _DENIED,
@@ -186,10 +187,14 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             "/v1/reconciliation/quarantine/{quarantine_id}/resolve",
         ): _DENIED,
         ("POST", "/v1/reconciliation/{backend}"): _DENIED,
+        # Images
+        ("POST", "/v1/images/build"): _DENIED,
         # Sandbox collection / create / bulk routes (refused for per-resource tokens)
         ("POST", "/v1/sandboxes"): _DENIED,
         ("GET", "/v1/sandboxes"): _DENIED,
         ("POST", "/v1/sandboxes/terminate"): _DENIED,
+        ("POST", "/v1/sandboxes/bulk-terminate"): _DENIED,
+        ("POST", "/v1/sandboxes/{sandbox_id}/copy"): _DENIED,
         ("GET", "/v1/snapshots"): _DENIED,
         # Registry credentials and managed images (refused for per-resource tokens)
         ("POST", "/v1/registry-credentials"): _DENIED,
@@ -234,6 +239,22 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             resource_param="sandbox_id",
         ),
         ("POST", "/v1/sandboxes/{sandbox_id}/execute"): RouteAction(
+            action="exec",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
+        (
+            "GET",
+            "/v1/sandboxes/{sandbox_id}/executions/{exec_id}",
+        ): RouteAction(
+            action="exec",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
+        (
+            "POST",
+            "/v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel",
+        ): RouteAction(
             action="exec",
             resource_kind="sandbox",
             resource_param="sandbox_id",

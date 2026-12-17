@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import posixpath
+import re
 import secrets
 import threading
 import time
@@ -17,6 +18,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
+from urllib.parse import urlparse
 from weakref import WeakValueDictionary
 
 from bespokelabs.sandbox import pricing
@@ -53,6 +55,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     AuthorizationError,
     ConflictError,
     FileTooLargeError,
+    ImageBuildError,
     NotFoundError,
     normalize_provider_error,
     provider_error_payload,
@@ -64,6 +67,7 @@ from bespokelabs.sandbox.control_plane.images_store import (
 )
 from bespokelabs.sandbox.control_plane.interfaces import SandboxStore
 from bespokelabs.sandbox.control_plane.labels import validate_labels
+from bespokelabs.sandbox.control_plane.metrics import MetricsRegistry
 from bespokelabs.sandbox.control_plane.models import (
     AlertConfiguration,
     IssuedAPIKey,
@@ -105,11 +109,17 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
 )
 from bespokelabs.sandbox.control_plane.router import (
     BackendRouter,
+    NoEligibleBackendError,
     PlacementDecision,
     PlacementRequest,
     is_retryable_placement_error,
 )
-from bespokelabs.sandbox.control_plane.security import redact_payload
+from bespokelabs.sandbox.control_plane.security import (
+    decode_cursor,
+    encode_cursor,
+    redact_payload,
+    sanitize_stream_text,
+)
 from bespokelabs.sandbox.control_plane.webhooks import (
     WEBHOOK_EVENT_TYPES,
     WebhookResolver,
@@ -128,6 +138,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
     SandboxTimeoutError,
 )
+from bespokelabs.sandbox.protocols import get_backend_capabilities
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
@@ -172,7 +183,41 @@ _SANDBOX_CONFIG_FIELDS = {
     "docker",
     "git_repo",
     "git_ref",
+    "build_context_url",
+    "dockerfile_path",
+    "context_sha256",
+    "nested_containers",
+    "allowed_hosts",
+    "volumes",
 }
+
+MAX_KEY_ROTATION_OVERLAP_SECS = 30 * 24 * 60 * 60
+_BUILD_CONTEXT_SCHEMES = frozenset({"https", "http", "s3", "gs"})
+_SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_COPY_EXCLUDED_CONFIG_KEYS = frozenset(
+    {
+        "snapshot_id",
+        "image",
+        "dockerfile",
+        "context_dir",
+        "build_context_url",
+        "dockerfile_path",
+        "context_sha256",
+        "template",
+        "git_repo",
+        "git_ref",
+    }
+)
+_CONTROL_PLANE_ONLY_CONFIG_KEYS = frozenset(
+    {
+        "build_context_url",
+        "dockerfile_path",
+        "context_sha256",
+        "nested_containers",
+        "allowed_hosts",
+        "volumes",
+    }
+)
 
 # Backends whose exposed-port request header is the service's own provider API
 # key. Returning it would hand the caller the whole provider account.
@@ -393,6 +438,10 @@ class ControlPlane:
         webhook_url_resolver: WebhookResolver | None = None,
         webhook_sender: WebhookSender | None = None,
         image_service: ImageService | None = None,
+        image_builders: (
+            dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None
+        ) = None,
+        metrics: MetricsRegistry | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
@@ -409,6 +458,15 @@ class ControlPlane:
         else:
             raise TypeError("provenance_key must be str, bytes, or None")
         self._router = router if router is not None else BackendRouter()
+        self._image_builders = {
+            name.lower().strip(): builder
+            for name, builder in (image_builders or {}).items()
+        }
+        self._image_build_cache: dict[
+            tuple[str, str, str, str], dict[str, Any]
+        ] = {}
+        self._image_build_lock = threading.Lock()
+        self.metrics = metrics if metrics is not None else MetricsRegistry()
         # Off: a create may only name a snapshot this service recorded for
         # the caller's organization.
         self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
@@ -591,6 +649,209 @@ class ControlPlane:
             expires_at=expires_at,
         )
 
+    def rotate_api_key(
+        self,
+        principal: Principal,
+        key_id: str,
+        *,
+        overlap_secs: int = 3600,
+        name: str | None = None,
+    ) -> tuple[IssuedAPIKey, str]:
+        """Issue a replacement key and schedule expiration of ``key_id``."""
+        self.require(principal, "keys:write")
+        if (
+            isinstance(overlap_secs, bool)
+            or not isinstance(overlap_secs, int)
+            or not (0 <= overlap_secs <= MAX_KEY_ROTATION_OVERLAP_SECS)
+        ):
+            raise ValueError(
+                "overlap_secs must be an integer between 0 and "
+                f"{MAX_KEY_ROTATION_OVERLAP_SECS}"
+            )
+        if "*" not in principal.scopes:
+            keys = {
+                item["id"]: item
+                for item in self.store.list_api_keys(principal.organization_id)
+            }
+            target = keys.get(key_id)
+            if target is None or target.get("revoked_at") is not None:
+                raise NotFoundError("API key not found")
+            disallowed = sorted(
+                scope
+                for scope in target.get("scopes", ())
+                if not principal.allows(scope)
+            )
+            if disallowed:
+                raise AuthorizationError(
+                    "API key cannot rotate a key with scopes it does not "
+                    f"possess: {', '.join(disallowed)}"
+                )
+        issued, old_expires_at = self.store.rotate_api_key(
+            principal.organization_id,
+            key_id,
+            overlap_secs=overlap_secs,
+            name=name,
+            timestamp=self._now().isoformat(),
+        )
+        self.record_audit(
+            principal,
+            action="api_key.rotate",
+            outcome="success",
+            resource_type="api_key",
+            resource_id=key_id,
+            details={
+                "new_key_id": issued.id,
+                "overlap_secs": overlap_secs,
+                "previous_key_expires_at": old_expires_at,
+            },
+        )
+        return issued, old_expires_at
+
+    def _backend_capabilities_dict(self, backend: str) -> dict[str, Any]:
+        """Return normalized capability flags for a backend from router or registry."""
+        normalized = backend.lower().strip()
+        profile = self._router.profiles.get(normalized)
+        if profile is not None:
+            return dict(profile.capabilities)
+        client_cls = BACKENDS.get(normalized)
+        if client_cls is None:
+            return {}
+        caps = get_backend_capabilities(client_cls, backend=normalized)
+        return {
+            "sandbox_copy": bool(caps.sandbox_copy),
+            "build_from_context": bool(caps.build_from_context),
+            "nested_containers": bool(caps.nested_containers)
+            or bool(caps.docker),
+            "docker": bool(caps.docker),
+            "network_modes": set(caps.network_modes),
+            "network_egress_rules": bool(caps.network_egress_rules),
+            "persistent_volumes": bool(caps.persistent_volumes),
+            "exec_stream_reconnect": bool(caps.exec_stream_reconnect),
+        }
+
+    def build_image_from_context(
+        self,
+        principal: Principal,
+        *,
+        backend: str,
+        build_context_url: str,
+        dockerfile_path: str = "Dockerfile",
+        context_sha256: str | None = None,
+    ) -> dict[str, Any]:
+        """Build an image from a remote build context URL, cached by SHA-256."""
+        self.require(principal, "sandboxes:create")
+        normalized_backend = backend.lower().strip()
+        if normalized_backend not in self._allowed_backends:
+            raise ValueError(f"backend is not enabled: {normalized_backend}")
+        parsed = urlparse(build_context_url.strip())
+        if parsed.scheme.lower() not in _BUILD_CONTEXT_SCHEMES or not (
+            parsed.netloc
+        ):
+            raise ValueError(
+                "build_context_url must be a remote reference using "
+                "https, http, s3, or gs"
+            )
+        clean_df = dockerfile_path.strip() or "Dockerfile"
+        while clean_df.startswith("./"):
+            clean_df = clean_df[2:]
+        if (
+            not clean_df
+            or clean_df.startswith("/")
+            or ".." in clean_df.split("/")
+        ):
+            raise ValueError("dockerfile_path must be a safe relative path")
+        normalized_sha: str | None = None
+        if context_sha256 is not None:
+            cleaned_sha = context_sha256.strip()
+            if not _SHA256_RE.fullmatch(cleaned_sha):
+                raise ValueError(
+                    "context_sha256 must be a 64-character hex digest"
+                )
+            normalized_sha = cleaned_sha.lower()
+
+        caps = self._backend_capabilities_dict(normalized_backend)
+        if not caps.get("build_from_context", False):
+            raise FeatureNotSupportedError(
+                "Backend does not support building from a build context.",
+                backend=normalized_backend,
+                op="build_from_context",
+            )
+
+        cache_key: tuple[str, str, str, str] | None = None
+        if normalized_sha is not None:
+            cache_key = (
+                principal.organization_id,
+                normalized_backend,
+                normalized_sha,
+                clean_df,
+            )
+            with self._image_build_lock:
+                cached = self._image_build_cache.get(cache_key)
+                if cached is not None:
+                    return {**cached, "cached": True}
+
+        builder = self._image_builders.get(normalized_backend)
+        if builder is None:
+            raise FeatureNotSupportedError(
+                "No build-context image builder is configured for this backend.",
+                backend=normalized_backend,
+                op="build_from_context",
+            )
+
+        try:
+            raw_result = builder(
+                {
+                    "backend": normalized_backend,
+                    "build_context_url": build_context_url.strip(),
+                    "dockerfile_path": clean_df,
+                    "context_sha256": normalized_sha,
+                }
+            )
+        except ImageBuildError:
+            raise
+        except Exception as exc:
+            raw_logs = str(getattr(exc, "logs", "") or "")
+            clean_logs, _ = sanitize_stream_text(raw_logs)
+            raise ImageBuildError(
+                f"Image build failed: {exc}",
+                backend=normalized_backend,
+                logs=clean_logs,
+            ) from None
+
+        if not isinstance(raw_result, dict):
+            raise ImageBuildError(
+                "Image builder returned an invalid response.",
+                backend=normalized_backend,
+            )
+        raw_logs = str(raw_result.get("logs") or "")
+        clean_logs, _ = sanitize_stream_text(raw_logs)
+        if raw_result.get("error"):
+            raise ImageBuildError(
+                str(raw_result["error"]),
+                backend=normalized_backend,
+                logs=clean_logs,
+            )
+        image = raw_result.get("image")
+        if not isinstance(image, str) or not image.strip():
+            raise ImageBuildError(
+                "Image builder did not return an image identifier.",
+                backend=normalized_backend,
+                logs=clean_logs,
+            )
+        result = {
+            "image": image.strip(),
+            "logs": clean_logs,
+            "backend": normalized_backend,
+            "dockerfile_path": clean_df,
+            "context_sha256": normalized_sha,
+            "cached": False,
+            "built_at": self._now().isoformat(),
+        }
+        if cache_key is not None:
+            with self._image_build_lock:
+                self._image_build_cache[cache_key] = dict(result)
+        return result
+
     @staticmethod
     def _coerce_placement_gpu_count(raw: Any) -> int | None:
         """Convert placement.gpu_count to a non-negative int or reject invalid values."""
@@ -638,6 +899,9 @@ class ControlPlane:
             network_mode = network.mode
             network_domains = tuple(network.domains)
             network_cidrs = tuple(network.cidrs)
+        elif config.get("allowed_hosts"):
+            network_mode = "allowlist"
+            network_domains = tuple(config["allowed_hosts"])
         elif config.get("allow_internet") is False:
             network_mode = "none"
         else:
@@ -680,6 +944,26 @@ class ControlPlane:
             requires_docker=bool(
                 opts.get("requires_docker") or config.get("docker")
             ),
+            requires_nested_containers=bool(
+                opts.get("requires_nested_containers")
+                or config.get("nested_containers")
+            ),
+            requires_network_egress_rules=bool(
+                opts.get("requires_network_egress_rules")
+                or network_mode == "allowlist"
+                or bool(config.get("allowed_hosts"))
+            ),
+            requires_persistent_volumes=bool(
+                opts.get("requires_persistent_volumes")
+                or bool(config.get("volumes"))
+            ),
+            requires_build_from_context=bool(
+                opts.get("requires_build_from_context")
+                or config.get("build_context_url") is not None
+            ),
+            requires_exec_stream_reconnect=bool(
+                opts.get("requires_exec_stream_reconnect", False)
+            ),
             preferred_backends=tuple(opts.get("preferred_backends") or ()),
             excluded_backends=tuple(opts.get("excluded_backends") or ()),
             strategy=opts.get("strategy", "balanced"),
@@ -704,12 +988,20 @@ class ControlPlane:
             and isinstance(row, dict)
             and isinstance(row.get("status"), str)
         }
-        return self._router.select(
-            request,
-            allowed_backends=self._allowed_backends,
-            org_allowed_backends=org_allowed,
-            health_by_backend=health_by_backend or None,
-        )
+        try:
+            return self._router.select(
+                request,
+                allowed_backends=self._allowed_backends,
+                org_allowed_backends=org_allowed,
+                health_by_backend=health_by_backend or None,
+            )
+        except NoEligibleBackendError as exc:
+            if exc.rejected:
+                for reason in exc.rejected.values():
+                    self.metrics.record_placement_failure(reason)
+            else:
+                self.metrics.record_placement_failure("no_eligible_backend")
+            raise
 
     @staticmethod
     def _estimate_hourly_rate(backend: str, config: dict[str, Any]) -> Decimal:
@@ -797,6 +1089,39 @@ class ControlPlane:
             self._require_snapshot_access(
                 principal, normalized_backend, config["snapshot_id"]
             )
+        if config.get("build_context_url") is not None:
+            if config.get("image") is not None or (
+                config.get("snapshot_id") is not None
+            ):
+                raise SandboxConfigurationError(
+                    "build_context_url cannot be combined with image or "
+                    "snapshot_id",
+                    backend=normalized_backend,
+                    op="create",
+                )
+        if config.get("allowed_hosts") is not None:
+            if config.get("network") is not None:
+                raise SandboxConfigurationError(
+                    "Pass either network or allowed_hosts, not both",
+                    backend=normalized_backend,
+                    op="create",
+                )
+            hosts = [
+                str(h).strip()
+                for h in config["allowed_hosts"]
+                if str(h).strip()
+            ]
+            if not hosts:
+                raise SandboxConfigurationError(
+                    "allowed_hosts must contain at least one host",
+                    backend=normalized_backend,
+                    op="create",
+                )
+            config["network"] = NetworkPolicy(
+                mode="allowlist", domains=tuple(hosts)
+            )
+            config.pop("allowed_hosts", None)
+            config.pop("allow_internet", None)
         network = config.get("network")
         if network is not None:
             if not isinstance(network, NetworkPolicy):
@@ -842,6 +1167,10 @@ class ControlPlane:
         env_vars = persisted_config.pop("env_vars", None)
         if env_vars:
             persisted_config["env_var_names"] = sorted(env_vars)
+        # Signed build URLs may embed temporary credentials; keep them out of
+        # persisted config and GET responses while retaining request_payload
+        # for idempotency fingerprinting.
+        persisted_config.pop("build_context_url", None)
         if isinstance(placement, dict):
             p_gpu_count = placement.get("gpu_count")
             if (
@@ -918,6 +1247,53 @@ class ControlPlane:
                 rejected={},
                 strategy="preference",
             )
+            caps = self._backend_capabilities_dict(normalized_backend)
+            if config.get("nested_containers") and not (
+                caps.get("nested_containers", False)
+                or caps.get("docker", False)
+            ):
+                raise FeatureNotSupportedError(
+                    "Backend does not support nested containers.",
+                    backend=normalized_backend,
+                    op="create",
+                )
+            if (
+                network is not None and network.mode == "allowlist"
+            ) or config.get("allowed_hosts"):
+                supported_modes = caps.get("network_modes") or set()
+                if not caps.get(
+                    "network_egress_rules", "allowlist" in supported_modes
+                ):
+                    raise FeatureNotSupportedError(
+                        "Backend does not support network egress allowlist rules.",
+                        backend=normalized_backend,
+                        op="create",
+                    )
+            if config.get("volumes") and not caps.get(
+                "persistent_volumes", False
+            ):
+                raise FeatureNotSupportedError(
+                    "Backend does not support persistent volumes.",
+                    backend=normalized_backend,
+                    op="create",
+                )
+
+        if config.get("build_context_url") is not None:
+            built = self.build_image_from_context(
+                principal,
+                backend=decision.selected_backend,
+                build_context_url=str(config["build_context_url"]),
+                dockerfile_path=str(
+                    config.get("dockerfile_path") or "Dockerfile"
+                ),
+                context_sha256=(
+                    str(config["context_sha256"])
+                    if config.get("context_sha256") is not None
+                    else None
+                ),
+            )
+            config["image"] = built["image"]
+            persisted_config["image"] = built["image"]
 
         resolved_image_variant = False
         if image_id is not None:
@@ -1059,6 +1435,12 @@ class ControlPlane:
                 runtime_config = apply_provider_labels(
                     chosen, attempt_config, labels
                 )
+                if runtime_config.get("nested_containers") and not (
+                    runtime_config.get("docker")
+                ):
+                    runtime_config["docker"] = True
+                for cp_key in _CONTROL_PLANE_ONLY_CONFIG_KEYS:
+                    runtime_config.pop(cp_key, None)
                 if (
                     reconciler is not None
                     or terminator is not None
@@ -1627,6 +2009,7 @@ class ControlPlane:
                     elapsed,
                 )
                 response = {
+                    "execution_id": execution_id,
                     "request_id": request_id,
                     "stdout": result.stdout,
                     "stderr": result.stderr,
@@ -1657,6 +2040,95 @@ class ControlPlane:
                 if provider_error is exc:
                     raise
                 raise provider_error from exc
+
+    def get_execution_output(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        execution_id: str,
+        *,
+        offset: int = 0,
+        cursor: str | None = None,
+        stderr_offset: int = 0,
+    ) -> dict[str, Any]:
+        """Return buffered execution output starting at ``offset`` or ``cursor``."""
+        self.require(principal, "sandboxes:execute")
+        if offset < 0 or stderr_offset < 0:
+            raise ValueError("offset must be non-negative")
+        eff_offset = decode_cursor(cursor) if cursor is not None else offset
+        row = self.store.get_execution(
+            principal.organization_id, sandbox_id, execution_id
+        )
+        stdout = ""
+        stderr = ""
+        exit_code = None
+        response = row.get("response")
+        if isinstance(response, dict):
+            stdout = str(response.get("stdout") or "")
+            stderr = str(response.get("stderr") or "")
+            exit_code = response.get("exit_code")
+        elif row["status"] == "running":
+            with self._runtime_lock:
+                runtime = self._runtimes.get(sandbox_id)
+            reader = getattr(runtime, "get_execution_output", None)
+            if callable(reader):
+                live = reader(execution_id)
+                if isinstance(live, dict):
+                    stdout = str(live.get("stdout") or "")
+                    stderr = str(live.get("stderr") or "")
+                    exit_code = live.get("exit_code")
+        next_offset = len(stdout)
+        next_stderr_offset = len(stderr)
+        status = row["status"]
+        return {
+            "execution_id": row["id"],
+            "sandbox_id": row["sandbox_id"],
+            "request_id": row["request_id"],
+            "status": status,
+            "done": status in {"completed", "failed", "cancelled"},
+            "stdout": stdout[eff_offset:],
+            "stderr": stderr[stderr_offset:],
+            "exit_code": exit_code,
+            "offset": eff_offset,
+            "next_offset": next_offset,
+            "next_cursor": encode_cursor(next_offset),
+            "stderr_offset": stderr_offset,
+            "next_stderr_offset": next_stderr_offset,
+        }
+
+    def cancel_execution(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        execution_id: str,
+    ) -> dict[str, Any]:
+        """Cancel a running execution (idempotent if already terminal)."""
+        self.require(principal, "sandboxes:execute")
+        row = self.store.get_execution(
+            principal.organization_id, sandbox_id, execution_id
+        )
+        if row["status"] == "running":
+            with self._runtime_lock:
+                runtime = self._runtimes.get(sandbox_id)
+            canceller = getattr(runtime, "cancel_execution", None)
+            if callable(canceller):
+                try:
+                    canceller(execution_id)
+                except Exception:
+                    logger.warning(
+                        "Runtime execution cancel failed for %s",
+                        execution_id,
+                        exc_info=True,
+                    )
+        updated = self.store.cancel_execution(
+            principal.organization_id, sandbox_id, execution_id
+        )
+        return {
+            "execution_id": updated["id"],
+            "sandbox_id": updated["sandbox_id"],
+            "status": updated["status"],
+            "cancelled": updated["status"] == "cancelled",
+        }
 
     def run_agent(
         self,
@@ -1987,6 +2459,99 @@ class ControlPlane:
         result = asdict(snapshot)
         result["details"] = redact_payload(result.get("details") or {})
         return result
+
+    def copy_sandbox(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        labels: dict[str, str] | None = None,
+        timeout_secs: int | None = None,
+        idle_timeout_secs: int | None = None,
+        kind: str | None = None,
+        idempotency_key: str | None = None,
+        approval: CreateApproval | None = None,
+        raw_body: bytes | None = None,
+    ) -> SandboxRecord:
+        """Copy a running sandbox via snapshot + restore under org limits."""
+        self.require(principal, "sandboxes:create")
+        self.require(principal, "sandboxes:snapshot")
+        source = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if source.status != "running":
+            raise ConflictError(f"sandbox is {source.status}")
+        caps = self._backend_capabilities_dict(source.backend)
+        if not caps.get("sandbox_copy", False):
+            raise FeatureNotSupportedError(
+                "Backend does not support copying sandboxes.",
+                backend=source.backend,
+                op="copy",
+            )
+        effective_kind = kind
+        if kind is not None:
+            raw_kinds = caps.get("snapshot_kinds")
+            if raw_kinds is None:
+                client_cls = BACKENDS.get(source.backend)
+                raw_kinds = (
+                    get_backend_capabilities(
+                        client_cls, backend=source.backend
+                    ).snapshot_kinds
+                    if client_cls is not None
+                    else frozenset()
+                )
+            supported_kinds = set(raw_kinds)
+            if supported_kinds:
+                if kind not in supported_kinds:
+                    raise FeatureNotSupportedError(
+                        f"Backend does not support {kind!r} snapshots.",
+                        backend=source.backend,
+                        op="copy",
+                    )
+            elif kind == "filesystem":
+                # Filesystem-only adapters (such as Modal, boxd, and Maritime)
+                # expose a no-argument snapshot() method.
+                effective_kind = None
+            else:
+                raise FeatureNotSupportedError(
+                    f"Backend does not support {kind!r} snapshots.",
+                    backend=source.backend,
+                    op="copy",
+                )
+        snap = self.snapshot_sandbox(principal, sandbox_id, kind=effective_kind)
+        snapshot_id = str(snap["snapshot_id"])
+        copy_config: dict[str, Any] = {}
+        for key, value in (source.config or {}).items():
+            if key in _COPY_EXCLUDED_CONFIG_KEYS or (
+                key not in _SANDBOX_CONFIG_FIELDS
+            ):
+                continue
+            if key == "network" and isinstance(value, dict):
+                copy_config["network"] = NetworkPolicy(**value)
+            else:
+                copy_config[key] = value
+        if "network" in copy_config:
+            copy_config.pop("allow_internet", None)
+            copy_config.pop("allowed_hosts", None)
+        copy_config["snapshot_id"] = snapshot_id
+        if timeout_secs is not None:
+            copy_config["timeout_secs"] = timeout_secs
+        if idle_timeout_secs is not None:
+            copy_config["idle_timeout_secs"] = idle_timeout_secs
+        merged_labels = dict(source.labels)
+        if labels is not None:
+            merged_labels.update(labels)
+        try:
+            return self.create_sandbox(
+                principal,
+                source.backend,
+                copy_config,
+                idempotency_key=idempotency_key,
+                labels=merged_labels or None,
+                approval=approval,
+                raw_body=raw_body,
+            )
+        except Exception:
+            self._delete_unrecorded_snapshot(sandbox_id, snapshot_id)
+            raise
 
     def _delete_unrecorded_snapshot(
         self, sandbox_id: str, snapshot_id: str
@@ -4067,6 +4632,7 @@ class ControlPlane:
             lease = self._acquire_watchdog_lease()
             if lease is None:
                 result["skipped_not_leader"] = 1
+                self.metrics.record_watchdog_run(outcome="skipped_not_leader")
                 return result
         when = self._now()
         timestamp = when.isoformat()
@@ -4386,6 +4952,15 @@ class ControlPlane:
             result["webhooks_dead_lettered"] = webhook_stats["dead_lettered"]
         except Exception:
             logger.exception("Failed to dispatch pending webhooks in watchdog")
+        self.metrics.record_watchdog_run(
+            outcome="success",
+            errors={
+                "expired_failed": result["expired_failed"],
+                "idle_failed": result["idle_failed"],
+                "reconciliation_errors": result["reconciliation_errors"],
+                "orphan_failures": result["orphan_failures"],
+            },
+        )
         return result
 
     def _supervised_destroy(
@@ -4671,6 +5246,9 @@ class ControlPlane:
             try:
                 self.run_watchdog_once()
             except Exception:
+                self.metrics.record_watchdog_run(
+                    outcome="error", errors={"exception": 1}
+                )
                 logger.exception("Lifecycle supervision pass failed")
                 continue
 
