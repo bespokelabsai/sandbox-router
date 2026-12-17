@@ -17,7 +17,7 @@ import json
 import secrets
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -275,9 +275,12 @@ class PostgresAuthorityStore:
             for row in rows
         ]
 
-    def authenticate(self, secret: str) -> Principal:
+    def authenticate(
+        self, secret: str, *, timestamp: str | None = None
+    ) -> Principal:
         if not secret.startswith("bsk_live_"):
             raise AuthenticationError("invalid API key")
+        now_iso = _normalize_expiration(timestamp) if timestamp else _now()
         with transaction(self._connections) as cursor:
             cursor.execute(
                 "SELECT id, organization_id, scopes_json, expires_at, "
@@ -287,11 +290,11 @@ class PostgresAuthorityStore:
             row = cursor.fetchone()
             if row is None or row["revoked_at"] is not None:
                 raise AuthenticationError("invalid API key")
-            if row["expires_at"] and row["expires_at"] <= _now():
+            if row["expires_at"] and row["expires_at"] <= now_iso:
                 raise AuthenticationError("API key has expired")
             cursor.execute(
                 "UPDATE api_keys SET last_used_at = %s WHERE id = %s",
-                (_now(), row["id"]),
+                (now_iso, row["id"]),
             )
         return Principal(
             organization_id=row["organization_id"],
@@ -2891,6 +2894,70 @@ class PostgresStore(
             if agent_usage is not None:
                 self._insert_agent_usage(cursor, execution_id, agent_usage)
 
+    def get_execution(
+        self, organization_id: str, sandbox_id: str, execution_id: str
+    ) -> dict:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT id, sandbox_id, request_id, status, response_json,
+                          error, created_at, completed_at
+                   FROM executions
+                   WHERE id=%s AND organization_id=%s AND sandbox_id=%s""",
+                (execution_id, organization_id, sandbox_id),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            raise NotFoundError("execution not found")
+        return {
+            "id": row["id"],
+            "sandbox_id": row["sandbox_id"],
+            "request_id": row["request_id"],
+            "status": row["status"],
+            "response": (
+                json.loads(row["response_json"])
+                if row["response_json"]
+                else None
+            ),
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "completed_at": row["completed_at"],
+        }
+
+    def cancel_execution(
+        self, organization_id: str, sandbox_id: str, execution_id: str
+    ) -> dict:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT id, status FROM executions
+                   WHERE id=%s AND organization_id=%s AND sandbox_id=%s
+                   FOR UPDATE""",
+                (execution_id, organization_id, sandbox_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("execution not found")
+            if row["status"] == "running":
+                cursor.execute(
+                    """UPDATE executions
+                       SET status='cancelled', completed_at=%s
+                       WHERE id=%s AND status='running'""",
+                    (_now(), execution_id),
+                )
+        return self.get_execution(organization_id, sandbox_id, execution_id)
+
+    def count_sandboxes_by_backend_and_status(
+        self,
+    ) -> list[tuple[str, str, int]]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT backend, status, COUNT(*) AS cnt "
+                "FROM sandboxes GROUP BY backend, status"
+            )
+            rows = cursor.fetchall()
+        return [
+            (row["backend"], row["status"], int(row["cnt"])) for row in rows
+        ]
+
     def _stored_execution(
         self, organization_id: str, sandbox_id: str, request_id: str
     ) -> dict | None:
@@ -3525,6 +3592,77 @@ class PostgresStore(
             )
             if cursor.rowcount == 0:
                 raise NotFoundError("API key not found")
+
+    def rotate_api_key(
+        self,
+        organization_id: str,
+        key_id: str,
+        *,
+        overlap_secs: int = 3600,
+        name: str | None = None,
+        timestamp: str | None = None,
+    ) -> tuple[IssuedAPIKey, str]:
+        if overlap_secs < 0:
+            raise ValueError("overlap_secs must be non-negative")
+        now_iso = _normalize_expiration(timestamp) if timestamp else _now()
+        assert now_iso is not None
+        now_dt = datetime.fromisoformat(now_iso).astimezone(timezone.utc)
+        target_expiry = (now_dt + timedelta(seconds=overlap_secs)).isoformat()
+        secret = "bsk_live_" + secrets.token_urlsafe(32)
+        prefix = secret[:17]
+        new_key_id = _id("key")
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT id, name, scopes_json, expires_at, revoked_at
+                   FROM api_keys
+                   WHERE id=%s AND organization_id=%s AND revoked_at IS NULL
+                   FOR UPDATE""",
+                (key_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("API key not found")
+            if row["expires_at"] and row["expires_at"] <= now_iso:
+                raise ConflictError("API key has expired")
+            old_expires_at = target_expiry
+            if row["expires_at"] and row["expires_at"] < old_expires_at:
+                old_expires_at = row["expires_at"]
+            new_name = (
+                name.strip() if isinstance(name, str) and name.strip() else None
+            ) or row["name"]
+            scopes = tuple(sorted(set(json.loads(row["scopes_json"]))))
+            cursor.execute(
+                """INSERT INTO api_keys(
+                       id, organization_id, name, key_prefix, key_digest,
+                       scopes_json, created_at, expires_at
+                   ) VALUES (%s, %s, %s, %s, %s, %s, %s, NULL)""",
+                (
+                    new_key_id,
+                    organization_id,
+                    new_name,
+                    prefix,
+                    api_key_digest(self._pepper, secret),
+                    json.dumps(scopes),
+                    now_iso,
+                ),
+            )
+            cursor.execute(
+                """UPDATE api_keys SET expires_at=%s
+                   WHERE id=%s AND organization_id=%s""",
+                (old_expires_at, key_id, organization_id),
+            )
+        return (
+            IssuedAPIKey(
+                id=new_key_id,
+                organization_id=organization_id,
+                name=new_name,
+                prefix=prefix,
+                scopes=scopes,
+                secret=secret,
+                created_at=now_iso,
+            ),
+            old_expires_at,
+        )
 
     def create_web_session(
         self,

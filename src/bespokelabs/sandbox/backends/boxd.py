@@ -231,6 +231,7 @@ class BoxdClient:
         network_modes=frozenset({"public", "none", "allowlist"}),
         expose_port=True,
         resource_usage=True,
+        sandbox_copy=True,
     )
 
     def __init__(self) -> None:

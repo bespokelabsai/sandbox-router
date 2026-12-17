@@ -968,9 +968,12 @@ class SQLiteStore(LifecycleAccounting):
             created_at=created_at,
         )
 
-    def authenticate(self, secret: str) -> Principal:
+    def authenticate(
+        self, secret: str, *, timestamp: str | None = None
+    ) -> Principal:
         if not secret.startswith("bsk_live_"):
             raise AuthenticationError("invalid API key")
+        now_iso = _normalize_expiration(timestamp) if timestamp else _now()
         with self._connect() as connection:
             row = connection.execute(
                 """
@@ -981,11 +984,11 @@ class SQLiteStore(LifecycleAccounting):
             ).fetchone()
             if row is None or row["revoked_at"] is not None:
                 raise AuthenticationError("invalid API key")
-            if row["expires_at"] and row["expires_at"] <= _now():
+            if row["expires_at"] and row["expires_at"] <= now_iso:
                 raise AuthenticationError("API key has expired")
             connection.execute(
                 "UPDATE api_keys SET last_used_at = ? WHERE id = ?",
-                (_now(), row["id"]),
+                (now_iso, row["id"]),
             )
         return Principal(
             organization_id=row["organization_id"],
@@ -1112,6 +1115,81 @@ class SQLiteStore(LifecycleAccounting):
             )
             if cursor.rowcount == 0:
                 raise NotFoundError("API key not found")
+
+    def rotate_api_key(
+        self,
+        organization_id: str,
+        key_id: str,
+        *,
+        overlap_secs: int = 3600,
+        name: str | None = None,
+        timestamp: str | None = None,
+    ) -> tuple[IssuedAPIKey, str]:
+        if overlap_secs < 0:
+            raise ValueError("overlap_secs must be non-negative")
+        now_iso = _normalize_expiration(timestamp) if timestamp else _now()
+        assert now_iso is not None
+        now_dt = datetime.fromisoformat(now_iso).astimezone(timezone.utc)
+        target_expiry = (now_dt + timedelta(seconds=overlap_secs)).isoformat()
+        secret = "bsk_live_" + secrets.token_urlsafe(32)
+        prefix = secret[:17]
+        new_key_id = _id("key")
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, name, scopes_json, expires_at, revoked_at
+                FROM api_keys
+                WHERE id = ? AND organization_id = ? AND revoked_at IS NULL
+                """,
+                (key_id, organization_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("API key not found")
+            if row["expires_at"] and row["expires_at"] <= now_iso:
+                raise ConflictError("API key has expired")
+            old_expires_at = target_expiry
+            if row["expires_at"] and row["expires_at"] < old_expires_at:
+                old_expires_at = row["expires_at"]
+            new_name = (
+                name.strip() if isinstance(name, str) and name.strip() else None
+            ) or row["name"]
+            scopes = tuple(sorted(set(json.loads(row["scopes_json"]))))
+            connection.execute(
+                """
+                INSERT INTO api_keys(
+                    id, organization_id, name, key_prefix, key_digest,
+                    scopes_json, created_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    new_key_id,
+                    organization_id,
+                    new_name,
+                    prefix,
+                    self._digest(secret),
+                    json.dumps(scopes),
+                    now_iso,
+                ),
+            )
+            connection.execute(
+                """
+                UPDATE api_keys SET expires_at = ?
+                WHERE id = ? AND organization_id = ?
+                """,
+                (old_expires_at, key_id, organization_id),
+            )
+        return (
+            IssuedAPIKey(
+                id=new_key_id,
+                organization_id=organization_id,
+                name=new_name,
+                prefix=prefix,
+                scopes=scopes,
+                secret=secret,
+                created_at=now_iso,
+            ),
+            old_expires_at,
+        )
 
     def list_api_keys(self, organization_id: str) -> list[dict]:
         with self._connect() as connection:
@@ -3720,6 +3798,75 @@ class SQLiteStore(LifecycleAccounting):
             )
             if agent_usage is not None:
                 self._insert_agent_usage(connection, execution_id, agent_usage)
+
+    def get_execution(
+        self, organization_id: str, sandbox_id: str, execution_id: str
+    ) -> dict:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, sandbox_id, request_id, status, response_json, error,
+                       created_at, completed_at
+                FROM executions
+                WHERE id = ? AND organization_id = ? AND sandbox_id = ?
+                """,
+                (execution_id, organization_id, sandbox_id),
+            ).fetchone()
+        if row is None:
+            raise NotFoundError("execution not found")
+        return {
+            "id": row["id"],
+            "sandbox_id": row["sandbox_id"],
+            "request_id": row["request_id"],
+            "status": row["status"],
+            "response": (
+                json.loads(row["response_json"])
+                if row["response_json"]
+                else None
+            ),
+            "error": row["error"],
+            "created_at": row["created_at"],
+            "completed_at": row["completed_at"],
+        }
+
+    def cancel_execution(
+        self, organization_id: str, sandbox_id: str, execution_id: str
+    ) -> dict:
+        with self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT id, sandbox_id, request_id, status, response_json, error,
+                       created_at, completed_at
+                FROM executions
+                WHERE id = ? AND organization_id = ? AND sandbox_id = ?
+                """,
+                (execution_id, organization_id, sandbox_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("execution not found")
+            if row["status"] == "running":
+                now_iso = _now()
+                connection.execute(
+                    """
+                    UPDATE executions
+                    SET status = 'cancelled', completed_at = ?
+                    WHERE id = ? AND status = 'running'
+                    """,
+                    (now_iso, execution_id),
+                )
+        return self.get_execution(organization_id, sandbox_id, execution_id)
+
+    def count_sandboxes_by_backend_and_status(
+        self,
+    ) -> list[tuple[str, str, int]]:
+        with self._connect() as connection:
+            rows = connection.execute(
+                "SELECT backend, status, COUNT(*) AS cnt "
+                "FROM sandboxes GROUP BY backend, status"
+            ).fetchall()
+        return [
+            (row["backend"], row["status"], int(row["cnt"])) for row in rows
+        ]
 
     def cached_execution(
         self,
