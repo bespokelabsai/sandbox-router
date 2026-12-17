@@ -41,9 +41,15 @@ sb = Sandbox(
     preset=None,          # Preset name or SandboxPreset object
     cpu=1.0,              # vCPUs (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
     memory_mb=1024,       # RAM in MB (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
-    disk_mb=None,         # Disk in MB (Daytona, RunPod, Tensorlake)
+    disk_mb=None,         # Disk in MB (Daytona, RunPod, Tensorlake, Kubernetes, Maritime)
     gpu=None,             # GPU type/count (Modal, RunPod, Tensorlake)
     timeout_secs=None,    # Omitted: preset default, otherwise 600 seconds
+    cpu_limit=None,       # Optional CPU burst/upper limit (>= cpu; Modal)
+    memory_limit_mb=None, # Optional memory upper limit in MiB (>= memory_mb; Modal)
+    gpu_exact=True,       # Pin ambiguous GPU specs on Modal (e.g. "H100" -> "H100!")
+    idle_timeout_secs=None, # Portable idle-stop timeout in seconds (Daytona, Modal)
+    delete_on_stop=None,  # Delete sandbox automatically when stopped (Daytona)
+    ready_timeout_secs=None, # Optional wait-until-ready deadline in seconds
     image=None,           # OCI image, or Tensorlake project image name
     dockerfile=None,      # Local Dockerfile to build instead of image (Docker, Daytona, Modal, Kubernetes)
     context_dir=None,     # Build context for dockerfile (default: its directory)
@@ -90,6 +96,43 @@ isolation on RunPod or `docker=True` on backends without
   unchanged; names that are too long or contain disallowed characters are
   deterministically normalized with the same `-<8-hex-sha256>` suffix. Explicit
   `backend_options["name"]` overrides `name`.
+- **`idle_timeout_secs` and `delete_on_stop`:** Portable lifecycle options
+  (validated as positive finite seconds and `bool | None`). On **Daytona**,
+  `idle_timeout_secs` sets `auto_stop_interval` rounded up to whole minutes
+  (minimum `1`, overriding both the `240` min default and the `0` set by an
+  explicit `timeout_secs`), and `delete_on_stop` sets `ephemeral` (skipping the
+  `auto_delete_interval=60` default). Explicit entries in `backend_options`
+  still take precedence. On **Modal**, `idle_timeout_secs` sets `idle_timeout`.
+- **`cpu_limit` and `memory_limit_mb`:** Optional upper resource limits (must
+  be `>= cpu` and `>= memory_mb`, respectively). On **Modal**, they are passed
+  as `(cpu, cpu_limit)` and `(memory_mb, memory_limit_mb)`. When
+  `cpu_limit > cpu`, Modal sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+  `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `VECLIB_MAXIMUM_THREADS` to
+  `str(int(cpu_limit))` via `setdefault` so caller-supplied `env_vars` win.
+- **`gpu_exact`:** Defaults to `True`. On **Modal**, pins ambiguous GPU specs
+  to exact cards (`"H100"` → `"H100!"`, `"H100:2"` → `"H100!:2"`, `"A100"` →
+  `"A100-40GB"`, `"A100:2"` → `"A100-40GB:2"`) while leaving explicit specs
+  (`"H100!"`, `"A100-80GB"`, `"L40S"`, `"any"`) untouched. Set
+  `gpu_exact=False` to pass the validated GPU string without pinning. Invalid
+  Modal GPU syntax raises `SandboxConfigurationError`.
+- **`workdir`:** Forwarded to `modal.Sandbox.create(workdir=...)` on Modal in
+  addition to the other backends listed in `SandboxConfig`.
+- **`ready_timeout_secs`:** When set on `Sandbox(...)`,
+  `SandboxClient.create(...)`, `AsyncSandbox.create(...)`, or
+  `AsyncSandboxClient.create(...)`, waits up to that many seconds for the newly
+  created sandbox to accept commands before running preset setup or workspace
+  materialization. On **Modal**, delegates to `ModalControl.wait_ready(...)`
+  (raising `SandboxCapacityError` with `context["requested_gpu"]` when never
+  scheduled, or `SandboxCreationError(outcome=ErrorOutcome.UNKNOWN,
+  retryable=True)` when scheduled/unknown and unresponsive). On other backends
+  that support commands, retries a no-op `true` command with backoff. If
+  readiness fails or times out, the newly created sandbox is destroyed before
+  re-raising.
+- **`BackendCapabilities.max_timeout_secs` and `BackendCapabilities.disk`:**
+  Modal sets `max_timeout_secs=86400` and `disk=False`, raising
+  `SandboxConfigurationError` if `timeout_secs > 86400` or if `disk_mb` is
+  explicitly provided. Daytona, Tensorlake, RunPod, Kubernetes, and Maritime
+  set `disk=True`.
 - **Daytona `timeout_secs` and lifecycle defaults:** Passing `timeout_secs`
   explicitly on Daytona sets `ttl_minutes` (rounded up, minimum 1) and
   `auto_stop_interval=0` so long-running lifetimes (such as `86400` / 24 hours)
@@ -978,6 +1021,14 @@ bounded control client (supported on `modal` and `daytona`; other backends raise
 - `poll(sandbox_id, *, timeout=30.0) -> int | None`
 - `end(sandbox_id, *, timeout=5.0) -> SandboxEnd | None`
 - `is_scheduled(sandbox_id, *, timeout=40.0, probe_timeout=10.0) -> bool | None`
+- On **Modal** (`ModalControl` / `AsyncModalControl`):
+  `wait_ready(sandbox_id, *, timeout=300.0, probe_timeout=10.0, poll_interval=1.0, max_poll_interval=5.0, is_scheduled_timeout=10.0, requested_gpu=None) -> None`
+  — repeatedly runs a bounded no-op `true` probe with exponential backoff until
+  it succeeds or `timeout` elapses. On timeout, calls `is_scheduled(...)` to
+  distinguish an unscheduled sandbox (`SandboxCapacityError`, `retryable=True`,
+  with `context["requested_gpu"]` when provided) from a scheduled or unknown
+  sandbox that never answered (`SandboxCreationError` with
+  `outcome=ErrorOutcome.UNKNOWN`, `retryable=True`).
 
 ```python
 async with AsyncSandboxClient(

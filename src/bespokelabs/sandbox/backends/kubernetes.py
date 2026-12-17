@@ -232,6 +232,7 @@ class KubernetesClient:
         expose_port=True,
         image_based=True,
         docker=True,
+        disk=True,
         label_value_pattern=ALNUM_EDGE_LABEL_VALUE_PATTERN,
     )
 

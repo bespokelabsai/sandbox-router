@@ -363,6 +363,7 @@ class DaytonaClient:
         resource_usage=True,
         image_based=True,
         docker=True,
+        disk=True,
         label_value_pattern=ALNUM_EDGE_LABEL_VALUE_PATTERN,
     )
 
@@ -1350,8 +1351,28 @@ def _build_params(config: SandboxConfig, *, create_token: str) -> object:
         # Disable Daytona's 15-minute default idle auto-stop so an explicit
         # lifetime (such as 24h / 86400s) is governed by ttl_minutes rather
         # than toolbox inactivity, unless the caller explicitly overrides
-        # auto_stop_interval via backend_options.
+        # auto_stop_interval via idle_timeout_secs or backend_options.
         common["auto_stop_interval"] = 0
+
+    if config.idle_timeout_secs is not None and not options.get(
+        "auto_pause_interval"
+    ):
+        # Rounded up and floored at Daytona's 1-minute granularity, matching
+        # ttl_minutes above (0 disables auto-stop in Daytona, so a positive
+        # idle_timeout_secs must not round down to 0).  Skipped when
+        # backend_options specifies a nonzero auto_pause_interval, since
+        # Daytona permits at most one nonzero interval and backend_options wins.
+        common["auto_stop_interval"] = max(
+            1, math.ceil(config.idle_timeout_secs / 60)
+        )
+    if (
+        config.delete_on_stop is not None
+        and options.get("auto_delete_interval") is None
+    ):
+        # Skipped when backend_options explicitly sets auto_delete_interval,
+        # because Daytona forces auto_delete_interval=0 whenever ephemeral=True
+        # (and backend_options["ephemeral"] still applies below if given).
+        common["ephemeral"] = config.delete_on_stop
 
     if config.name is not None:
         common["name"] = _normalize_name(config.name)
