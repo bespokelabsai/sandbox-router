@@ -652,7 +652,10 @@ and TTL, or "delete on stop" for auto-delete) — are always preserved. Portable
 `idle_timeout_secs` (mapped to `auto_stop_interval`, rounded up to whole
 minutes, minimum `1`) and `delete_on_stop` (mapped to `ephemeral`) override
 both the defaults above and the `auto_stop_interval=0` set by an explicit
-`timeout_secs`, while still yielding to explicit keys in `backend_options`.
+`timeout_secs`, while still yielding to explicit keys in `backend_options`
+(including a nonzero `auto_pause_interval`, which skips the derived
+`auto_stop_interval`, and an explicit `auto_delete_interval`, which skips the
+derived `ephemeral`).
 
 ### In-flight keepalive (heartbeat)
 
@@ -720,8 +723,10 @@ Points go to the first configured sink (with no extra dependency), in order:
   `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`, `MKL_NUM_THREADS`,
   `NUMEXPR_NUM_THREADS`, and `VECLIB_MAXIMUM_THREADS` to `str(int(cpu_limit))`
   unless already supplied in `env_vars`. `idle_timeout_secs` maps to
-  `idle_timeout`, and `workdir` maps to `workdir`. Explicit keys in
-  `backend_options` still win.
+  `idle_timeout`, and `workdir` maps to `workdir`. Older Modal SDKs whose
+  `Sandbox.create` signature does not accept `idle_timeout` or `(request,
+  limit)` tuples for `cpu`/`memory` raise `FeatureNotSupportedError` with an
+  upgrade hint. Explicit keys in `backend_options` still win.
 - **GPU syntax and `gpu_exact`:** By default (`gpu_exact=True`), `"H100"` is
   pinned to `"H100!"`, `"H100:2"` to `"H100!:2"`, and `"A100"` to
   `"A100-40GB"` (preserving count suffixes). Already-pinned or explicit specs

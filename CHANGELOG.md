@@ -16,10 +16,13 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   - Mapped `idle_timeout_secs` → `auto_stop_interval` (rounded up to whole
     minutes, minimum `1`, overriding both the `240` min default and the `0` set
     by explicit `timeout_secs`) and `delete_on_stop` → `ephemeral` on Daytona,
-    preserving `backend_options` precedence.
+    preserving `backend_options` precedence (including nonzero
+    `auto_pause_interval` and explicit `auto_delete_interval`).
   - Mapped `idle_timeout_secs` → `idle_timeout`, `cpu`/`cpu_limit` →
     `(cpu, cpu_limit)`, `memory_mb`/`memory_limit_mb` →
-    `(memory_mb, memory_limit_mb)`, and `workdir` on Modal. When
+    `(memory_mb, memory_limit_mb)`, and `workdir` on Modal (gating
+    `idle_timeout` and `(request, limit)` tuples on the installed Modal SDK's
+    `Sandbox.create` signature with `FeatureNotSupportedError`). When
     `cpu_limit > cpu`, defaulted `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
     `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `VECLIB_MAXIMUM_THREADS` to
     `str(int(cpu_limit))` without overriding caller-supplied `env_vars`. Added

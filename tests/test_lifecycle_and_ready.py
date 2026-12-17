@@ -4,15 +4,18 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
+import time
 import types
 import unittest
-from typing import Any
+from typing import Any, Optional, Tuple, Union
 from unittest import mock
 
 from bespokelabs.sandbox import (
     AsyncSandbox,
     AsyncSandboxClient,
     ErrorOutcome,
+    FeatureNotSupportedError,
     Sandbox,
     SandboxCapacityError,
     SandboxClient,
@@ -186,6 +189,28 @@ class DaytonaLifecycleMappingTests(unittest.TestCase):
         self.assertEqual(kwargs["auto_stop_interval"], 15)
         self.assertIs(kwargs["ephemeral"], False)
 
+    def test_auto_pause_interval_suppresses_derived_auto_stop(self) -> None:
+        kwargs = self._build(
+            SandboxConfig(
+                backend="daytona",
+                idle_timeout_secs=3600,
+                backend_options={"auto_pause_interval": 30},
+            )
+        )
+        self.assertEqual(kwargs["auto_pause_interval"], 30)
+        self.assertNotIn("auto_stop_interval", kwargs)
+
+    def test_auto_delete_interval_suppresses_derived_ephemeral(self) -> None:
+        kwargs = self._build(
+            SandboxConfig(
+                backend="daytona",
+                delete_on_stop=True,
+                backend_options={"auto_delete_interval": 60},
+            )
+        )
+        self.assertEqual(kwargs["auto_delete_interval"], 60)
+        self.assertNotIn("ephemeral", kwargs)
+
 
 class ModalLifecycleAndResourceMappingTests(unittest.TestCase):
 
@@ -303,6 +328,65 @@ class ModalLifecycleAndResourceMappingTests(unittest.TestCase):
         client, modal = _make_modal_client()
         with self.assertRaises(SandboxConfigurationError):
             client.create(SandboxConfig(backend="modal", disk_mb=10240))
+        modal.App.lookup.assert_not_called()
+
+    def test_cpu_limit_and_memory_limit_gated_on_sdk_signature(self) -> None:
+        client, modal = _make_modal_client()
+
+        def legacy_create(
+            app: Any = None,
+            timeout: int = 600,
+            cpu: Optional[float] = None,
+            memory: Optional[int] = None,
+        ) -> Any:
+            return mock.MagicMock(object_id="sb-legacy")
+
+        modal.Sandbox.create = legacy_create
+
+        with self.assertRaises(FeatureNotSupportedError):
+            client.create(SandboxConfig(backend="modal", cpu=2, cpu_limit=4))
+        with self.assertRaises(FeatureNotSupportedError):
+            client.create(
+                SandboxConfig(
+                    backend="modal", memory_mb=1024, memory_limit_mb=4096
+                )
+            )
+        modal.App.lookup.assert_not_called()
+
+        def modern_create(
+            app: Any = None,
+            timeout: int = 600,
+            cpu: Optional[Union[float, Tuple[float, float]]] = None,
+            memory: Optional[Union[int, Tuple[int, int]]] = None,
+            secrets: Any = None,
+        ) -> Any:
+            return mock.MagicMock(object_id="sb-modern")
+
+        modal.Sandbox.create = modern_create
+        client.create(
+            SandboxConfig(
+                backend="modal",
+                cpu=2,
+                cpu_limit=4,
+                memory_mb=1024,
+                memory_limit_mb=4096,
+            )
+        )
+
+    def test_idle_timeout_gated_on_sdk_signature(self) -> None:
+        client, modal = _make_modal_client()
+
+        def legacy_create(
+            app: Any = None,
+            timeout: int = 600,
+            cpu: Optional[float] = None,
+            memory: Optional[int] = None,
+        ) -> Any:
+            return mock.MagicMock(object_id="sb-legacy")
+
+        modal.Sandbox.create = legacy_create
+        with self.assertRaises(FeatureNotSupportedError):
+            client.create(SandboxConfig(backend="modal", idle_timeout_secs=300))
         modal.App.lookup.assert_not_called()
 
 
@@ -485,6 +569,35 @@ class CreateReadyTimeoutTests(unittest.TestCase):
 
         self.assertEqual(session.execute_command.call_count, 2)
 
+    def test_generic_backend_ready_bounds_hanging_probe(self) -> None:
+        release = threading.Event()
+        session = mock.MagicMock(provider_resource_id=None)
+
+        def hang(*args: Any, **kwargs: Any) -> SandboxResult:
+            release.wait(timeout=5.0)
+            return SandboxResult(exit_code=0)
+
+        session.execute_command.side_effect = hang
+        backend = mock.MagicMock(spec=["create", "resume"])
+        backend.create.return_value = session
+
+        start = time.monotonic()
+        try:
+            with mock.patch.dict(
+                "bespokelabs.sandbox.backends.BACKENDS",
+                {"local": mock.Mock(return_value=backend)},
+            ):
+                with self.assertRaises(SandboxCreationError) as ctx:
+                    Sandbox("local", ready_timeout_secs=0.05)
+        finally:
+            release.set()
+
+        elapsed = time.monotonic() - start
+        self.assertLess(elapsed, 1.0)
+        self.assertEqual(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
+        self.assertTrue(ctx.exception.retryable)
+        session.destroy.assert_called_once_with()
+
     def test_async_create_threads_options_and_ready_timeout(self) -> None:
         session = mock.MagicMock(provider_resource_id="sb-async")
         control = mock.MagicMock()
@@ -515,6 +628,14 @@ class CreateReadyTimeoutTests(unittest.TestCase):
                 await sb2.destroy()
 
         asyncio.run(_run())
+        cfg = backend.create.call_args_list[0].args[0]
+        self.assertEqual(cfg.cpu, 3)
+        self.assertEqual(cfg.cpu_limit, 8)
+        self.assertEqual(cfg.memory_mb, 1024)
+        self.assertEqual(cfg.memory_limit_mb, 4096)
+        self.assertEqual(cfg.idle_timeout_secs, 600)
+        self.assertIs(cfg.delete_on_stop, True)
+        self.assertEqual(cfg.gpu, "H100")
         self.assertEqual(control.wait_ready.call_count, 2)
         self.assertEqual(
             control.wait_ready.call_args_list[0].kwargs,

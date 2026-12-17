@@ -536,6 +536,18 @@ class ModalClient:
                 backend="modal",
                 op="create",
             )
+        if config.idle_timeout_secs is not None:
+            _require_create_kwargs(
+                modal,
+                {"idle_timeout": config.idle_timeout_secs},
+                reason="configure idle_timeout_secs",
+            )
+        if config.cpu_limit is not None or config.memory_limit_mb is not None:
+            _require_resource_tuple_support(
+                modal,
+                cpu_tuple=config.cpu_limit is not None,
+                memory_tuple=config.memory_limit_mb is not None,
+            )
         formatted_gpu = (
             _format_modal_gpu(config.gpu, exact=config.gpu_exact)
             if config.gpu is not None
@@ -1554,12 +1566,14 @@ def _image_from_dockerfile(modal: object, config: SandboxConfig) -> object:
     return from_dockerfile(config.dockerfile, context_dir=config.context_dir)
 
 
-def _require_create_kwargs(modal: object, kwargs: dict) -> None:
-    """Refuse a network policy this Modal SDK's ``Sandbox.create`` can't take.
+def _require_create_kwargs(
+    modal: object, kwargs: dict, *, reason: str = "enforce this network policy"
+) -> None:
+    """Refuse options this Modal SDK's ``Sandbox.create`` cannot accept.
 
-    The outbound allowlist arguments are newer than the ``modal>=0.60``
-    floor; an older SDK would reject them with a TypeError, so fail as
-    unsupported instead.
+    Newer arguments (such as outbound allowlists and ``idle_timeout``) are
+    absent on older releases above the ``modal>=0.60`` floor; an older SDK
+    would reject them with ``TypeError``, so fail as unsupported instead.
     """
     try:
         params = inspect.signature(
@@ -1573,11 +1587,39 @@ def _require_create_kwargs(modal: object, kwargs: dict) -> None:
     if missing:
         raise FeatureNotSupportedError(
             "This Modal SDK's Sandbox.create does not accept "
-            f"{', '.join(missing)}, so it cannot enforce this network "
-            "policy; upgrade modal",
+            f"{', '.join(missing)}, so it cannot {reason}; upgrade modal",
             backend="modal",
             op="create",
         )
+
+
+def _require_resource_tuple_support(
+    modal: object, *, cpu_tuple: bool, memory_tuple: bool
+) -> None:
+    """Refuse ``(request, limit)`` tuples when the Modal SDK's signature rejects them."""
+    try:
+        params = inspect.signature(
+            modal.Sandbox.create  # type: ignore[attr-defined]
+        ).parameters
+    except (TypeError, ValueError):
+        return
+    for enabled, param_name, option_name in (
+        (cpu_tuple, "cpu", "cpu_limit"),
+        (memory_tuple, "memory", "memory_limit_mb"),
+    ):
+        if not enabled:
+            continue
+        param = params.get(param_name)
+        if param is None or param.annotation is inspect.Parameter.empty:
+            continue
+        ann_text = str(param.annotation).lower()
+        if "tuple" not in ann_text and "any" not in ann_text:
+            raise FeatureNotSupportedError(
+                "This Modal SDK's Sandbox.create does not support "
+                f"{option_name} ({param_name} tuple); upgrade modal",
+                backend="modal",
+                op="create",
+            )
 
 
 def _network_kwargs(policy: NetworkPolicy | None) -> dict:

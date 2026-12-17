@@ -409,17 +409,9 @@ class Sandbox:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            try:
-                result = self._session.execute_command("true", None)
-            except (
-                SandboxTimeoutError,
-                SandboxConnectionError,
-                SandboxExecutionError,
-            ):
-                result = None
-            else:
-                if result.exit_code == 0:
-                    return
+            result = self._run_ready_probe(remaining)
+            if result is not None and result.exit_code == 0:
+                return
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -434,6 +426,48 @@ class Sandbox:
             outcome=ErrorOutcome.UNKNOWN,
             retryable=True,
         )
+
+    def _run_ready_probe(self, timeout: float) -> SandboxResult | None:
+        """Run one no-op readiness probe in a daemon thread bounded by *timeout*."""
+        done = threading.Event()
+        outcome: list[SandboxResult] = []
+        caught: list[BaseException] = []
+
+        def _probe() -> None:
+            try:
+                outcome.append(self._session.execute_command("true", None))
+            except BaseException as exc:
+                caught.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_probe, daemon=True)
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            raise SandboxCreationError(
+                "Failed to start readiness probe thread for "
+                f"'{self._config.backend}': {exc}",
+                backend=self._config.backend,
+                op="create",
+                outcome=ErrorOutcome.UNKNOWN,
+                retryable=True,
+            ) from exc
+        if not done.wait(timeout=timeout):
+            return None
+        if caught:
+            exc = caught[0]
+            if isinstance(
+                exc,
+                (
+                    SandboxTimeoutError,
+                    SandboxConnectionError,
+                    SandboxExecutionError,
+                ),
+            ):
+                return None
+            raise exc
+        return outcome[0] if outcome else None
 
     def resource_usage(self) -> dict:
         """Read sandbox-scoped counters without adding a billable execution.
