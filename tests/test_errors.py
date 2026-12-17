@@ -16,11 +16,13 @@ from bespokelabs.sandbox import (
     SandboxAuthenticationError,
     SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxConflictError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
@@ -110,6 +112,7 @@ class SubclassDefaultsTests(unittest.TestCase):
                 False,
             ),
             (SandboxNotFoundError, ErrorCode.NOT_FOUND, False),
+            (SandboxPathNotFoundError, ErrorCode.PATH_NOT_FOUND, False),
             (FeatureNotSupportedError, ErrorCode.FEATURE_NOT_SUPPORTED, False),
             (WorkspaceError, ErrorCode.WORKSPACE, False),
             (SandboxQuotaError, ErrorCode.QUOTA_EXCEEDED, False),
@@ -131,6 +134,20 @@ class SubclassDefaultsTests(unittest.TestCase):
         self.assertEqual(err.stdout, "out")
         self.assertEqual(err.stderr, "err")
         self.assertEqual(err.context["exit_code"], 42)
+
+    def test_not_found_resource_defaults_and_provider_message(self) -> None:
+        sb_err = SandboxNotFoundError("sandbox missing")
+        self.assertEqual(sb_err.code, ErrorCode.NOT_FOUND)
+        self.assertEqual(sb_err.context.get("resource"), "sandbox")
+        self.assertIsNone(sb_err.provider_message)
+
+        path_err = SandboxPathNotFoundError(
+            "file missing", provider_message="ENOENT"
+        )
+        self.assertEqual(path_err.code, ErrorCode.PATH_NOT_FOUND)
+        self.assertEqual(path_err.context.get("resource"), "path")
+        self.assertEqual(path_err.provider_message, "ENOENT")
+        self.assertNotIsInstance(path_err, SandboxNotFoundError)
 
 
 class IntegrationTests(unittest.TestCase):
@@ -368,6 +385,288 @@ class BackendErrorClassificationTests(unittest.TestCase):
             with self.assertRaises(SandboxConnectionError) as ctx_down:
                 session.download_file("/a.txt", tmp.name)
             self.assertEqual(ctx_down.exception.op, "download_file")
+
+    def test_daytona_path_vs_sandbox_not_found_and_provider_message(
+        self,
+    ) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        from bespokelabs.sandbox.backends.daytona import (
+            DaytonaSession,
+            _classify_daytona_error,
+        )
+
+        class _DaytonaNotFoundError(Exception):
+            status_code = 404
+
+        class _DaytonaAuthError(Exception):
+            status_code = 401
+
+        errors_mod = types.ModuleType("daytona.common.errors")
+        errors_mod.DaytonaAuthenticationError = _DaytonaAuthError  # type: ignore[attr-defined]
+        errors_mod.DaytonaConnectionError = type("DC", (Exception,), {})  # type: ignore[attr-defined]
+        errors_mod.DaytonaForbiddenError = type("DF", (Exception,), {})  # type: ignore[attr-defined]
+        errors_mod.DaytonaNotFoundError = _DaytonaNotFoundError  # type: ignore[attr-defined]
+        errors_mod.DaytonaTimeoutError = type("DT", (Exception,), {})  # type: ignore[attr-defined]
+        errors_mod.DaytonaRateLimitError = type("DR", (Exception,), {})  # type: ignore[attr-defined]
+        modules = {
+            "daytona": types.ModuleType("daytona"),
+            "daytona.common": types.ModuleType("daytona.common"),
+            "daytona.common.errors": errors_mod,
+        }
+
+        with mock.patch.dict(sys.modules, modules):
+            sandbox = mock.MagicMock()
+            session = DaytonaSession(client=mock.MagicMock(), sandbox=sandbox)
+
+            # Missing file inside live sandbox -> SandboxPathNotFoundError.
+            for raw in (
+                _DaytonaNotFoundError("file /workspace/missing.txt not found"),
+                _DaytonaNotFoundError("path /sandbox/missing.txt not found"),
+                FileNotFoundError("no such file or directory: /tmp/nope"),
+            ):
+                sandbox.fs.download_file.side_effect = raw
+                with self.assertRaises(SandboxPathNotFoundError) as ctx:
+                    session.read_file("/workspace/missing.txt")
+                self.assertEqual(ctx.exception.code, ErrorCode.PATH_NOT_FOUND)
+                self.assertEqual(ctx.exception.context["resource"], "path")
+                self.assertEqual(ctx.exception.provider_message, str(raw))
+                self.assertIn(str(raw), str(ctx.exception))
+
+            # Missing or terminated sandbox -> SandboxNotFoundError.
+            for raw in (
+                _DaytonaNotFoundError("Sandbox sbx-123 not found"),
+                _DaytonaNotFoundError("sandbox has been deleted"),
+            ):
+                sandbox.fs.download_file.side_effect = raw
+                with self.assertRaises(SandboxNotFoundError) as ctx:
+                    session.read_file("/workspace/a.txt")
+                self.assertEqual(ctx.exception.code, ErrorCode.NOT_FOUND)
+                self.assertEqual(ctx.exception.context["resource"], "sandbox")
+                self.assertEqual(ctx.exception.provider_message, str(raw))
+                self.assertIn(str(raw), str(ctx.exception))
+
+            # Non-file op 404 stays SandboxNotFoundError.
+            non_file = _classify_daytona_error(
+                _DaytonaNotFoundError("missing"), op="connect"
+            )
+            self.assertIsInstance(non_file, SandboxNotFoundError)
+            self.assertEqual(non_file.context["resource"], "sandbox")
+            self.assertEqual(non_file.provider_message, "missing")
+            self.assertIn("missing", str(non_file))
+
+            # Auth error preserves provider message.
+            auth_err = _classify_daytona_error(
+                _DaytonaAuthError("invalid api key prefix"), op="create"
+            )
+            self.assertIsInstance(auth_err, SandboxAuthenticationError)
+            self.assertEqual(
+                auth_err.provider_message, "invalid api key prefix"
+            )
+            self.assertIn("invalid api key prefix", str(auth_err))
+
+            # Very long provider messages are bounded.
+            long_msg = "x" * 5000
+            bounded = _classify_daytona_error(
+                RuntimeError(long_msg), op="execute"
+            )
+            assert bounded.provider_message is not None
+            self.assertLessEqual(len(bounded.provider_message), 2048)
+            self.assertTrue(bounded.provider_message.endswith("..."))
+
+    def test_modal_path_vs_sandbox_status_message_and_type_first(self) -> None:
+        import sys
+        import types
+        from unittest import mock
+
+        from bespokelabs.sandbox.backends.modal import (
+            ModalSession,
+            _classify_modal_error,
+        )
+
+        class Error(Exception):
+            pass
+
+        class AuthError(Error):
+            pass
+
+        class NotFoundError(Error):
+
+            def __init__(self, msg: str, *, status_code: int | None = None):
+                super().__init__(msg)
+                if status_code is not None:
+                    self.status_code = status_code
+
+        class AlreadyExistsError(Error):
+            pass
+
+        class InvalidError(Error):
+            pass
+
+        class RemoteError(Error):
+            pass
+
+        class _GrpcStatus:
+
+            def __init__(self, name: str) -> None:
+                self.name = name
+
+        class _GrpcError(Exception):
+
+            def __init__(self, msg: str, code_name: str) -> None:
+                super().__init__(msg)
+                self._code_name = code_name
+
+            def code(self) -> _GrpcStatus:
+                return _GrpcStatus(self._code_name)
+
+        modal_exc_mod = types.ModuleType("modal.exception")
+        modal_exc_mod.Error = Error  # type: ignore[attr-defined]
+        modal_exc_mod.AuthError = AuthError  # type: ignore[attr-defined]
+        modal_exc_mod.NotFoundError = NotFoundError  # type: ignore[attr-defined]
+        modal_exc_mod.AlreadyExistsError = AlreadyExistsError  # type: ignore[attr-defined]
+        modal_exc_mod.InvalidError = InvalidError  # type: ignore[attr-defined]
+        modal_exc_mod.RemoteError = RemoteError  # type: ignore[attr-defined]
+        modal_mod = types.ModuleType("modal")
+        modal_mod.exception = modal_exc_mod  # type: ignore[attr-defined]
+        modules = {"modal": modal_mod, "modal.exception": modal_exc_mod}
+
+        with mock.patch.dict(sys.modules, modules):
+            # Missing file in live Modal session -> SandboxPathNotFoundError.
+            sandbox = mock.MagicMock()
+            session = ModalSession(sandbox=sandbox)
+            for raw in (
+                FileNotFoundError("No such file or directory: '/tmp/missing'"),
+                NotFoundError("file /tmp/missing not found", status_code=404),
+                _GrpcError("open /sandbox/missing: ENOENT", "NOT_FOUND"),
+            ):
+                sandbox.open.side_effect = raw
+                with self.assertRaises(SandboxPathNotFoundError) as ctx:
+                    session.read_file("/tmp/missing")
+                self.assertEqual(ctx.exception.code, ErrorCode.PATH_NOT_FOUND)
+                self.assertEqual(ctx.exception.context["resource"], "path")
+                self.assertEqual(ctx.exception.provider_message, str(raw))
+                self.assertIn(str(raw), str(ctx.exception))
+
+            # Missing/terminated sandbox during read_file -> SandboxNotFoundError.
+            for raw in (
+                NotFoundError("Sandbox sb-abc123 not found", status_code=404),
+                NotFoundError("Sandbox has already terminated"),
+                NotFoundError("object_id sb-abc123 not found"),
+            ):
+                sandbox.open.side_effect = raw
+                with self.assertRaises(SandboxNotFoundError) as ctx:
+                    session.read_file("/tmp/a.txt")
+                self.assertEqual(ctx.exception.code, ErrorCode.NOT_FOUND)
+                self.assertEqual(ctx.exception.context["resource"], "sandbox")
+                self.assertEqual(ctx.exception.provider_message, str(raw))
+
+            # provider_status populated from status_code and gRPC code().
+            http_err = _classify_modal_error(
+                NotFoundError("missing", status_code=404),
+                op="resume",
+                default_msg="Modal resume failed",
+            )
+            self.assertEqual(http_err.context["provider_status"], 404)
+            self.assertIn("missing", str(http_err))
+
+            grpc_err = _classify_modal_error(
+                _GrpcError("no such file", "NOT_FOUND"),
+                op="read_file",
+                default_msg="Modal read_file failed",
+            )
+            self.assertIsInstance(grpc_err, SandboxPathNotFoundError)
+            self.assertEqual(grpc_err.context["provider_status"], "NOT_FOUND")
+
+            # Type-first classification: AlreadyExistsError, InvalidError, and
+            # subclasses of modal.exception.Error ignore message fallback.
+            self.assertIsInstance(
+                _classify_modal_error(
+                    AlreadyExistsError("dup"), op="create", default_msg="fail"
+                ),
+                SandboxConflictError,
+            )
+            self.assertIsInstance(
+                _classify_modal_error(
+                    InvalidError("bad arg"), op="create", default_msg="fail"
+                ),
+                SandboxConfigurationError,
+            )
+            sub_auth = _classify_modal_error(
+                RemoteError("unauthenticated"),
+                op="execute_command",
+                default_msg="fail",
+            )
+            self.assertNotIsInstance(sub_auth, SandboxAuthenticationError)
+            self.assertIsInstance(sub_auth, SandboxExecutionError)
+
+            # Conservative fallback on base Error does NOT over-classify.
+            vol_err = _classify_modal_error(
+                Error("Permission denied for volume x"),
+                op="execute_command",
+                default_msg="Modal exec failed: Permission denied for volume x",
+            )
+            self.assertNotIsInstance(vol_err, SandboxAuthenticationError)
+            self.assertIsInstance(vol_err, SandboxExecutionError)
+            self.assertEqual(
+                vol_err.provider_message, "Permission denied for volume x"
+            )
+            # Provider message is not duplicated in str(err).
+            self.assertEqual(
+                str(vol_err).count("Permission denied for volume x"), 1
+            )
+
+            cfg_err = _classify_modal_error(
+                Error("Config key foo not found"),
+                op="execute_command",
+                default_msg="Modal exec failed: Config key foo not found",
+            )
+            self.assertNotIsInstance(cfg_err, SandboxNotFoundError)
+            self.assertIsInstance(cfg_err, SandboxExecutionError)
+
+    def test_e2b_and_docker_distinguish_path_from_sandbox_not_found(
+        self,
+    ) -> None:
+        from bespokelabs.sandbox.backends.docker import _classify_docker_error
+        from bespokelabs.sandbox.backends.e2b import _classify_e2b_error
+
+        NotFoundException = type("NotFoundException", (Exception,), {})
+        NotFound = type("NotFound", (Exception,), {})
+
+        self.assertIsInstance(
+            _classify_e2b_error(
+                NotFoundException("file /app/missing.txt not found"),
+                op="read_file",
+                default_msg="fail",
+            ),
+            SandboxPathNotFoundError,
+        )
+        self.assertIsInstance(
+            _classify_e2b_error(
+                NotFoundException("sandbox sbx-1 not found"),
+                op="read_file",
+                default_msg="fail",
+            ),
+            SandboxNotFoundError,
+        )
+        self.assertIsInstance(
+            _classify_docker_error(
+                NotFound("Could not find the file /app/missing.txt"),
+                op="read_file",
+                default_msg="fail",
+            ),
+            SandboxPathNotFoundError,
+        )
+        self.assertIsInstance(
+            _classify_docker_error(
+                NotFound("No such container: abc123"),
+                op="read_file",
+                default_msg="fail",
+            ),
+            SandboxNotFoundError,
+        )
 
 
 if __name__ == "__main__":

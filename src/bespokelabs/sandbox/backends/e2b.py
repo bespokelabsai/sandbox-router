@@ -8,6 +8,7 @@ import shlex
 from typing import Any
 
 from bespokelabs.sandbox.exceptions import (
+    _FILE_OPS,
     BackendNotInstalledError,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
@@ -17,9 +18,11 @@ from bespokelabs.sandbox.exceptions import (
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
+    _is_missing_sandbox_message,
 )
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
@@ -79,11 +82,19 @@ def _classify_e2b_error(
         or "insufficient" in lower
     ):
         return SandboxCapacityError(default_msg, **common)
+    if op in _FILE_OPS and isinstance(exc, FileNotFoundError):
+        return SandboxPathNotFoundError(default_msg, **common)
     if (
         status_code == 404
         or name in {"NotFoundException", "SandboxNotFoundError"}
         or "not found" in lower
     ):
+        if (
+            op in _FILE_OPS
+            and name != "SandboxNotFoundError"
+            and not _is_missing_sandbox_message(lower)
+        ):
+            return SandboxPathNotFoundError(default_msg, **common)
         return SandboxNotFoundError(default_msg, **common)
     if (
         isinstance(exc, TimeoutError)

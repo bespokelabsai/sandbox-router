@@ -19,20 +19,26 @@ from datetime import datetime
 from typing import Any, TypeVar
 
 from bespokelabs.sandbox.exceptions import (
+    _FILE_OPS,
     BackendNotInstalledError,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
     SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxConflictError,
     SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
+    _append_provider_message,
+    _extract_provider_message,
+    _is_missing_sandbox_message,
 )
 from bespokelabs.sandbox.types import (
     AppListing,
@@ -61,72 +67,274 @@ DEFAULT_APP_TIMEOUT_SECS = 30.0
 _APP_ID_RE = re.compile(r"ap-[a-zA-Z0-9]{22}")
 
 
-def _classify_modal_error(
-    exc: Exception, *, op: str, default_msg: str
+def _extract_modal_status(exc: BaseException) -> int | str | None:
+    """Extract an HTTP or gRPC status code from a Modal exception if present."""
+    for attr in ("status_code", "status"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, bool):
+            continue
+        if isinstance(val, int):
+            return val
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+        name = getattr(val, "name", None)
+        if isinstance(name, str) and name.strip():
+            return name.strip()
+    code_attr = getattr(exc, "code", None)
+    if callable(code_attr):
+        try:
+            code_val = code_attr()
+        except Exception:
+            code_val = None
+    else:
+        code_val = code_attr
+    if isinstance(code_val, int) and not isinstance(code_val, bool):
+        return code_val
+    if isinstance(code_val, str) and code_val.strip():
+        return code_val.strip()
+    name = getattr(code_val, "name", None)
+    if isinstance(name, str) and name.strip():
+        return name.strip()
+    return None
+
+
+def _modal_exception_module() -> Any:
+    try:
+        import modal.exception as modal_exc  # type: ignore[import-untyped]
+    except ImportError:
+        return None
+    return modal_exc
+
+
+def _matches_modal_type(
+    exc: BaseException,
+    modal_exc: Any,
+    names: frozenset[str],
+) -> bool:
+    """Return True if ``exc`` matches any Modal exception class by type or name."""
+    if modal_exc is not None:
+        sdk_types = tuple(
+            cls
+            for cls_name in names
+            if isinstance(cls := getattr(modal_exc, cls_name, None), type)
+            and issubclass(cls, BaseException)
+        )
+        if sdk_types and isinstance(exc, sdk_types):
+            return True
+    for cls in type(exc).__mro__:
+        clean = cls.__name__.lstrip("_")
+        if clean in names:
+            return True
+    return False
+
+
+def _allow_modal_message_fallback(exc: BaseException, modal_exc: Any) -> bool:
+    """Only allow message-text fallback on base Modal Error / RuntimeError / Exception."""
+    exc_type = type(exc)
+    modal_base = (
+        getattr(modal_exc, "Error", None) if modal_exc is not None else None
+    )
+    if isinstance(modal_base, type) and issubclass(modal_base, BaseException):
+        if isinstance(exc, modal_base):
+            return exc_type is modal_base
+    if exc_type is RuntimeError or exc_type is Exception:
+        return True
+    if exc_type.__name__ == "Error" and not any(
+        base.__name__ == "Error" for base in exc_type.__mro__[1:]
+    ):
+        return True
+    return False
+
+
+_MODAL_AUTH_TYPES = frozenset({"AuthError", "PermissionDeniedError"})
+_MODAL_NOT_FOUND_TYPES = frozenset({"NotFoundError"})
+_MODAL_CONFLICT_TYPES = frozenset({"AlreadyExistsError"})
+_MODAL_INVALID_TYPES = frozenset({"InvalidError"})
+_MODAL_RATE_LIMIT_TYPES = frozenset({"RateLimitError", "TooManyRequestsError"})
+_MODAL_QUOTA_TYPES = frozenset({"QuotaExceededError", "BillingError"})
+_MODAL_CAPACITY_TYPES = frozenset({"ResourceExhaustedError", "CapacityError"})
+_MODAL_TIMEOUT_TYPES = frozenset(
+    {"TimeoutError", "DeadlineExceededError", "SandboxTimeoutError"}
+)
+_MODAL_CONNECTION_TYPES = frozenset(
+    {"ConnectionError", "ServiceError", "InternalError", "ClientClosed"}
+)
+
+
+def _modal_not_found_error(
+    message: str,
+    *,
+    op: str,
+    lower: str,
+    common: dict[str, Any],
+    sandbox_attached: bool,
 ) -> SandboxError:
-    """Translate Modal SDK exceptions into the public error taxonomy."""
+    if (
+        sandbox_attached
+        and op in _FILE_OPS
+        and not _is_missing_sandbox_message(lower)
+    ):
+        return SandboxPathNotFoundError(message, **common)
+    return SandboxNotFoundError(message, **common)
+
+
+def _classify_modal_error(
+    exc: Exception,
+    *,
+    op: str,
+    default_msg: str,
+    sandbox_attached: bool = True,
+) -> SandboxError:
+    """Translate Modal SDK exceptions into the public error taxonomy.
+
+    Classifies by exception type and structured status code first, falling back
+    to conservative message inspection only for the base ``modal.exception.Error``
+    (never its subclasses) or plain ``RuntimeError`` / ``Exception`` wrappers.
+    """
     if isinstance(exc, SandboxError):
         return exc
-    name = type(exc).__name__
+    provider_message = _extract_provider_message(exc)
+    provider_status = _extract_modal_status(exc)
+    context: dict[str, Any] = {}
+    if provider_status is not None:
+        context["provider_status"] = provider_status
+    common: dict[str, Any] = {
+        "backend": "modal",
+        "op": op,
+        "context": context or None,
+        "provider_message": provider_message,
+    }
+    msg = _append_provider_message(default_msg, provider_message)
     lower = str(exc).lower()
-    common: dict[str, Any] = {"backend": "modal", "op": op}
+    modal_exc = _modal_exception_module()
+
+    # 1. Exact exception type classification.
+    if _matches_modal_type(exc, modal_exc, _MODAL_AUTH_TYPES):
+        return SandboxAuthenticationError(msg, **common)
     if (
-        name in {"AuthError", "PermissionDeniedError"}
-        or "unauthenticated" in lower
-        or "unauthorized" in lower
-        or "forbidden" in lower
-        or "permission denied" in lower
-        or "insufficient permission" in lower
-        or "insufficient privilege" in lower
-        or "token missing" in lower
-        or "invalid token" in lower
+        sandbox_attached
+        and op in _FILE_OPS
+        and isinstance(exc, FileNotFoundError)
     ):
-        return SandboxAuthenticationError(default_msg, **common)
-    if name == "NotFoundError" or "not found" in lower:
-        return SandboxNotFoundError(default_msg, **common)
+        return SandboxPathNotFoundError(msg, **common)
+    if _matches_modal_type(exc, modal_exc, _MODAL_NOT_FOUND_TYPES):
+        return _modal_not_found_error(
+            msg,
+            op=op,
+            lower=lower,
+            common=common,
+            sandbox_attached=sandbox_attached,
+        )
+    if _matches_modal_type(exc, modal_exc, _MODAL_CONFLICT_TYPES):
+        return SandboxConflictError(msg, **common)
+    if _matches_modal_type(exc, modal_exc, _MODAL_INVALID_TYPES):
+        return SandboxConfigurationError(msg, **common)
+    if _matches_modal_type(exc, modal_exc, _MODAL_RATE_LIMIT_TYPES):
+        return SandboxRateLimitError(msg, **common)
+    if _matches_modal_type(exc, modal_exc, _MODAL_QUOTA_TYPES):
+        return SandboxQuotaError(msg, **common)
+    if _matches_modal_type(exc, modal_exc, _MODAL_CAPACITY_TYPES):
+        return SandboxCapacityError(msg, **common)
+    if isinstance(
+        exc, (TimeoutError, asyncio.TimeoutError)
+    ) or _matches_modal_type(exc, modal_exc, _MODAL_TIMEOUT_TYPES):
+        return SandboxTimeoutError(msg, **common)
+    if isinstance(exc, ConnectionError) or _matches_modal_type(
+        exc, modal_exc, _MODAL_CONNECTION_TYPES
+    ):
+        return SandboxConnectionError(msg, **common)
+
+    # 2. Structured HTTP / gRPC status code classification.
+    status_upper = (
+        provider_status.upper() if isinstance(provider_status, str) else None
+    )
+    if provider_status in (401, 403) or status_upper in {
+        "UNAUTHENTICATED",
+        "PERMISSION_DENIED",
+    }:
+        return SandboxAuthenticationError(msg, **common)
+    if provider_status == 404 or status_upper == "NOT_FOUND":
+        return _modal_not_found_error(
+            msg,
+            op=op,
+            lower=lower,
+            common=common,
+            sandbox_attached=sandbox_attached,
+        )
+    if provider_status == 409 or status_upper == "ALREADY_EXISTS":
+        return SandboxConflictError(msg, **common)
+    if provider_status == 429 or status_upper == "TOO_MANY_REQUESTS":
+        return SandboxRateLimitError(msg, **common)
+    if status_upper == "RESOURCE_EXHAUSTED":
+        return SandboxCapacityError(msg, **common)
+    if provider_status in (408, 504) or status_upper == "DEADLINE_EXCEEDED":
+        return SandboxTimeoutError(msg, **common)
     if (
-        name in {"RateLimitError", "TooManyRequestsError"}
-        or "rate limit" in lower
-        or "too many requests" in lower
-        or "429" in lower
-    ):
-        return SandboxRateLimitError(default_msg, **common)
-    if (
-        name in {"QuotaExceededError", "BillingError"}
-        or "quota" in lower
-        or "billing" in lower
-        or "spending limit" in lower
-        or "account limit" in lower
-    ):
-        return SandboxQuotaError(default_msg, **common)
-    if (
-        name in {"ResourceExhaustedError", "CapacityError"}
-        or "capacity" in lower
-        or "no gpu" in lower
-        or "insufficient capacity" in lower
-        or "insufficient gpu" in lower
-        or "insufficient resources" in lower
-        or "resource exhausted" in lower
-    ):
-        return SandboxCapacityError(default_msg, **common)
-    if (
-        isinstance(exc, TimeoutError)
-        or name in {"TimeoutError", "DeadlineExceededError"}
-        or "timed out" in lower
-        or "deadline exceeded" in lower
-    ):
-        return SandboxTimeoutError(default_msg, **common)
-    if (
-        isinstance(exc, ConnectionError)
-        or name in {"ConnectionError", "ServiceError", "InternalError"}
-        or "connection" in lower
-        or "503" in lower
-        or "502" in lower
-    ):
-        return SandboxConnectionError(default_msg, **common)
+        isinstance(provider_status, int) and 500 <= provider_status < 600
+    ) or status_upper in {"UNAVAILABLE", "INTERNAL"}:
+        return SandboxConnectionError(msg, **common)
+
+    # 3. Conservative message fallback for base Error / generic wrappers only.
+    if _allow_modal_message_fallback(exc, modal_exc):
+        if (
+            "unauthenticated" in lower
+            or "unauthorized" in lower
+            or "authentication failed" in lower
+            or "token missing" in lower
+            or "missing token" in lower
+            or "invalid token" in lower
+            or "insufficient permission" in lower
+            or "insufficient privilege" in lower
+        ):
+            return SandboxAuthenticationError(msg, **common)
+        if _is_missing_sandbox_message(lower):
+            return SandboxNotFoundError(msg, **common)
+        if (
+            sandbox_attached
+            and op in _FILE_OPS
+            and (
+                "no such file or directory" in lower
+                or "file not found" in lower
+                or "enoent" in lower
+            )
+        ):
+            return SandboxPathNotFoundError(msg, **common)
+        if (
+            "rate limit" in lower
+            or "too many requests" in lower
+            or "429" in lower
+        ):
+            return SandboxRateLimitError(msg, **common)
+        if (
+            "quota" in lower
+            or "billing" in lower
+            or "spending limit" in lower
+            or "account limit" in lower
+        ):
+            return SandboxQuotaError(msg, **common)
+        if (
+            "insufficient capacity" in lower
+            or "no gpu" in lower
+            or "insufficient gpu" in lower
+            or "insufficient resources" in lower
+            or "resource exhausted" in lower
+        ):
+            return SandboxCapacityError(msg, **common)
+        if "timed out" in lower or "deadline exceeded" in lower:
+            return SandboxTimeoutError(msg, **common)
+        if (
+            "connection reset" in lower
+            or "connection refused" in lower
+            or "connection aborted" in lower
+            or "connection closed" in lower
+            or "503" in lower
+            or "502" in lower
+        ):
+            return SandboxConnectionError(msg, **common)
+
     if op in ("create", "resume"):
-        return SandboxCreationError(default_msg, **common)
-    return SandboxExecutionError(default_msg, **common)
+        return SandboxCreationError(msg, **common)
+    return SandboxExecutionError(msg, **common)
 
 
 class ModalClient:
@@ -1750,43 +1958,102 @@ def _checked_control_timeout(timeout: object, *, op: str) -> float:
     return float(timeout)
 
 
-def _has_not_found_in_chain(exc: BaseException) -> bool:
-    """Walk ``__cause__`` / ``__context__`` looking for a ``*NotFound*`` error."""
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Walk ``__cause__`` / ``__context__`` without revisiting nodes."""
+    chain: list[BaseException] = []
     seen: set[int] = set()
     cur: BaseException | None = exc
     while cur is not None and id(cur) not in seen:
         seen.add(id(cur))
-        if "NotFound" in type(cur).__name__:
-            return True
-        next_exc = (
-            cur.__cause__ if cur.__cause__ is not None else cur.__context__
-        )
-        cur = next_exc
-    return False
+        chain.append(cur)
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return chain
 
 
-def _classify_control_error(exc: Exception, *, op: str) -> SandboxError:
+def _has_not_found_in_chain(exc: BaseException) -> bool:
+    """Walk ``__cause__`` / ``__context__`` looking for a ``*NotFound*`` error."""
+    return any(
+        "NotFound" in type(cur).__name__ for cur in _iter_exception_chain(exc)
+    )
+
+
+def _has_file_not_found_in_chain(exc: BaseException) -> bool:
+    """Walk ``__cause__`` / ``__context__`` looking for ``FileNotFoundError``."""
+    return any(
+        isinstance(cur, FileNotFoundError) for cur in _iter_exception_chain(exc)
+    )
+
+
+def _classify_control_error(
+    exc: Exception, *, op: str, sandbox_attached: bool = True
+) -> SandboxError:
     """Normalize exceptions raised by fresh-client Modal control operations."""
     if isinstance(exc, SandboxError):
         return exc
+    provider_message = _extract_provider_message(exc)
+    provider_status = _extract_modal_status(exc)
+    if provider_status is None:
+        for cur in _iter_exception_chain(exc)[1:]:
+            provider_status = _extract_modal_status(cur)
+            if provider_status is not None:
+                break
+    context: dict[str, Any] = {}
+    if provider_status is not None:
+        context["provider_status"] = provider_status
+    common: dict[str, Any] = {
+        "backend": "modal",
+        "op": op,
+        "context": context or None,
+        "provider_message": provider_message,
+    }
     if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
         return SandboxTimeoutError(
-            f"Modal control {op} timed out: {exc}",
-            backend="modal",
-            op=op,
+            _append_provider_message(
+                f"Modal control {op} timed out", provider_message
+            ),
             retryable=True,
             outcome=ErrorOutcome.UNKNOWN,
+            **common,
+        )
+    if (
+        sandbox_attached
+        and op in _FILE_OPS
+        and _has_file_not_found_in_chain(exc)
+    ):
+        return SandboxPathNotFoundError(
+            _append_provider_message(
+                f"Modal path not found during {op}", provider_message
+            ),
+            **common,
         )
     if _has_not_found_in_chain(exc):
+        chain_lower = " ".join(
+            str(cur).lower() for cur in _iter_exception_chain(exc)
+        )
+        if (
+            sandbox_attached
+            and op in _FILE_OPS
+            and not _is_missing_sandbox_message(chain_lower)
+        ):
+            return SandboxPathNotFoundError(
+                _append_provider_message(
+                    f"Modal path not found during {op}", provider_message
+                ),
+                **common,
+            )
         return SandboxNotFoundError(
-            f"Modal sandbox not found during {op}: {exc}",
-            backend="modal",
-            op=op,
+            _append_provider_message(
+                f"Modal sandbox not found during {op}", provider_message
+            ),
+            **common,
         )
     return _classify_modal_error(
         exc,
         op=op,
-        default_msg=f"Modal control {op} failed: {exc}",
+        default_msg=_append_provider_message(
+            f"Modal control {op} failed", provider_message
+        ),
+        sandbox_attached=sandbox_attached,
     )
 
 
@@ -1983,11 +2250,14 @@ class AsyncModalControl:
                 op=op,
             )
         holder: list[Any] = []
+        attached = False
         try:
 
             async def _run() -> T:
+                nonlocal attached
                 client = await self._open_fresh_client(op=op, holder=holder)
                 sandbox = await self._attach_sandbox(sandbox_id, client=client)
+                attached = True
                 return await action(sandbox)
 
             return await asyncio.wait_for(_run(), timeout=timeout_val)
@@ -2002,7 +2272,9 @@ class AsyncModalControl:
         except SandboxError:
             raise
         except Exception as exc:
-            raise _classify_control_error(exc, op=op) from exc
+            raise _classify_control_error(
+                exc, op=op, sandbox_attached=attached
+            ) from exc
         finally:
             if holder:
                 client = holder[0]

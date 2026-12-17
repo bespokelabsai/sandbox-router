@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from bespokelabs.sandbox.exceptions import (
+    _FILE_OPS,
     BackendNotInstalledError,
     SandboxAuthenticationError,
     SandboxCapacityError,
@@ -19,9 +20,11 @@ from bespokelabs.sandbox.exceptions import (
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
+    _is_missing_sandbox_message,
 )
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
@@ -58,7 +61,15 @@ def _classify_docker_error(
         or "authentication required" in lower
     ):
         return SandboxAuthenticationError(default_msg, **common)
+    if op in _FILE_OPS and isinstance(exc, FileNotFoundError):
+        return SandboxPathNotFoundError(default_msg, **common)
     if name in {"NotFound", "ImageNotFound"} or status_code == 404:
+        if (
+            op in _FILE_OPS
+            and name != "ImageNotFound"
+            and not _is_missing_sandbox_message(lower)
+        ):
+            return SandboxPathNotFoundError(default_msg, **common)
         return SandboxNotFoundError(default_msg, **common)
     if (
         status_code == 429
