@@ -5,6 +5,38 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added portable lifecycle/resource options, capability limits, and readiness
+  waiting:
+  - Added optional, validated `idle_timeout_secs`, `delete_on_stop`,
+    `cpu_limit`, `memory_limit_mb`, and `gpu_exact` (default `True`) fields to
+    `SandboxConfig` and creation methods (`Sandbox`, `SandboxClient.create`,
+    `AsyncSandbox.create`, `AsyncSandboxClient.create`), plus
+    `ready_timeout_secs` on creation (destroying the sandbox on readiness
+    failure/timeout).
+  - Mapped `idle_timeout_secs` → `auto_stop_interval` (rounded up to whole
+    minutes, minimum `1`, overriding both the `240` min default and the `0` set
+    by explicit `timeout_secs`) and `delete_on_stop` → `ephemeral` on Daytona,
+    preserving `backend_options` precedence.
+  - Mapped `idle_timeout_secs` → `idle_timeout`, `cpu`/`cpu_limit` →
+    `(cpu, cpu_limit)`, `memory_mb`/`memory_limit_mb` →
+    `(memory_mb, memory_limit_mb)`, and `workdir` on Modal. When
+    `cpu_limit > cpu`, defaulted `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
+    `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `VECLIB_MAXIMUM_THREADS` to
+    `str(int(cpu_limit))` without overriding caller-supplied `env_vars`. Added
+    Modal GPU syntax validation and `gpu_exact=True` pinning (`H100` → `H100!`,
+    `H100:2` → `H100!:2`, `A100` → `A100-40GB`).
+  - Added `BackendCapabilities.max_timeout_secs` (`86400` on Modal) and
+    `BackendCapabilities.disk` (`False` on Modal; `True` on Daytona,
+    Tensorlake, RunPod, Kubernetes, and Maritime). Modal now raises
+    `SandboxConfigurationError` when `timeout_secs > 86400` or when `disk_mb`
+    is explicitly set.
+  - Added `ModalControl.wait_ready` and `AsyncModalControl.wait_ready` next to
+    `is_scheduled`, probing `true` with bounded timeouts and backoff, and on
+    timeout probing `is_scheduled` to raise `SandboxCapacityError` (retryable,
+    with `context["requested_gpu"]` when supplied) if unscheduled or
+    `SandboxCreationError(outcome=ErrorOutcome.UNKNOWN, retryable=True)`
+    otherwise.
+
 - Added bounded Daytona control, Modal filesystem support, and provider end
   reasons:
   - Updated `SandboxResult.exit_code` to `int | None` (default `0`) and stopped

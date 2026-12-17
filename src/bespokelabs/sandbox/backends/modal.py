@@ -13,6 +13,7 @@ import pathlib
 import re
 import subprocess
 import threading
+import time
 import types
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
@@ -66,6 +67,52 @@ DEFAULT_APP_TIMEOUT_SECS = 30.0
 
 # ``App.lookup`` also resolves an app *id* on newer SDKs; stop_app takes names only.
 _APP_ID_RE = re.compile(r"ap-[a-zA-Z0-9]{22}")
+
+_MODAL_MAX_TIMEOUT_SECS = 86400
+_MODAL_GPU_RE = re.compile(
+    r"^([A-Za-z0-9][A-Za-z0-9._-]*)(!?)(?::([1-9][0-9]*))?$"
+)
+_THREAD_ENV_VARS = (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+)
+
+
+def _format_modal_gpu(gpu: str, *, exact: bool) -> str:
+    """Validate and optionally pin a Modal GPU specification."""
+    if not isinstance(gpu, str) or not gpu:
+        raise SandboxConfigurationError(
+            f"Invalid Modal GPU specification {gpu!r}; expected a non-empty "
+            "string such as 'H100', 'H100:2', 'H100!', or 'A100-80GB'",
+            backend="modal",
+            op="create",
+        )
+    match = _MODAL_GPU_RE.fullmatch(gpu)
+    if match is None:
+        raise SandboxConfigurationError(
+            f"Invalid Modal GPU specification {gpu!r}; expected e.g. 'H100', "
+            "'H100:2', 'H100!', or 'A100-80GB'",
+            backend="modal",
+            op="create",
+        )
+    model, bang, count = match.groups()
+    if model.lower() == "any" and (bang or count):
+        raise SandboxConfigurationError(
+            f"Invalid Modal GPU specification {gpu!r}; 'any' cannot carry "
+            "a pin or count suffix",
+            backend="modal",
+            op="create",
+        )
+    if not exact or model.lower() == "any":
+        return gpu
+    if model.upper() == "H100" and not bang:
+        bang = "!"
+    elif model.upper() == "A100" and not bang:
+        model = "A100-40GB"
+    return f"{model}{bang}:{count}" if count else f"{model}{bang}"
 
 
 def _extract_modal_status(exc: BaseException) -> int | str | None:
@@ -356,6 +403,8 @@ class ModalClient:
         expose_port=True,
         resource_usage=True,
         image_based=True,
+        max_timeout_secs=_MODAL_MAX_TIMEOUT_SECS,
+        disk=False,
     )
 
     _token_id: str | None = None
@@ -472,6 +521,26 @@ class ModalClient:
 
     def create(self, config: SandboxConfig) -> ModalSession:
         modal = self._modal
+        max_timeout = self.capabilities.max_timeout_secs
+        if max_timeout is not None and config.timeout_secs > max_timeout:
+            raise SandboxConfigurationError(
+                f"Modal timeout_secs={config.timeout_secs} exceeds maximum "
+                f"{max_timeout}s",
+                backend="modal",
+                op="create",
+            )
+        if config.disk_mb is not None:
+            raise SandboxConfigurationError(
+                "Modal does not support disk_mb (disk size is fixed by the "
+                "provider)",
+                backend="modal",
+                op="create",
+            )
+        formatted_gpu = (
+            _format_modal_gpu(config.gpu, exact=config.gpu_exact)
+            if config.gpu is not None
+            else None
+        )
         client = self._ensure_client("create")
         try:
             remaining_options = (
@@ -506,12 +575,26 @@ class ModalClient:
                 app_name, create_if_missing=True, **lookup_extra
             )
 
+            cpu_arg: float | tuple[float, float] = (
+                (config.cpu, config.cpu_limit)
+                if config.cpu_limit is not None
+                else config.cpu
+            )
+            memory_arg: int | tuple[int, int] = (
+                (config.memory_mb, config.memory_limit_mb)
+                if config.memory_limit_mb is not None
+                else config.memory_mb
+            )
             create_kwargs: dict = {
                 "app": app,
                 "timeout": config.timeout_secs,
-                "cpu": config.cpu,
-                "memory": config.memory_mb,
+                "cpu": cpu_arg,
+                "memory": memory_arg,
             }
+            if config.idle_timeout_secs is not None:
+                create_kwargs["idle_timeout"] = config.idle_timeout_secs
+            if config.workdir is not None:
+                create_kwargs["workdir"] = config.workdir
             create_kwargs.update(
                 _optional_kwargs(
                     modal.Sandbox.create,
@@ -520,16 +603,19 @@ class ModalClient:
                 )
             )
 
-            if config.gpu is not None:
-                create_kwargs["gpu"] = config.gpu
+            if formatted_gpu is not None:
+                create_kwargs["gpu"] = formatted_gpu
 
             if resolved_image is not None:
                 create_kwargs["image"] = resolved_image
 
-            if config.env_vars:
-                create_kwargs["secrets"] = [
-                    modal.Secret.from_dict(config.env_vars)
-                ]
+            env_vars = dict(config.env_vars) if config.env_vars else {}
+            if config.cpu_limit is not None and config.cpu_limit > config.cpu:
+                threads = str(max(1, int(config.cpu_limit)))
+                for var in _THREAD_ENV_VARS:
+                    env_vars.setdefault(var, threads)
+            if env_vars:
+                create_kwargs["secrets"] = [modal.Secret.from_dict(env_vars)]
 
             network_kwargs = _network_kwargs(config.network)
             if network_kwargs:
@@ -2689,6 +2775,106 @@ class AsyncModalControl:
             sandbox_id, op="is_scheduled", timeout=timeout, action=_action
         )
 
+    async def wait_ready(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 300.0,
+        probe_timeout: float = 10.0,
+        poll_interval: float = 1.0,
+        max_poll_interval: float = 5.0,
+        is_scheduled_timeout: float = 10.0,
+        requested_gpu: str | None = None,
+    ) -> None:
+        """Wait until *sandbox_id* accepts and succeeds on a no-op command.
+
+        On timeout, probes :meth:`is_scheduled` to distinguish an unscheduled
+        sandbox (:class:`SandboxCapacityError`, retryable) from a scheduled or
+        unknown sandbox that never answered (:class:`SandboxCreationError` with
+        ``outcome=ErrorOutcome.UNKNOWN``, retryable).
+        """
+        timeout_val = _checked_control_timeout(timeout, op="wait_ready")
+        probe_timeout_val = _checked_control_timeout(
+            probe_timeout, op="wait_ready"
+        )
+        poll_interval_val = _checked_control_timeout(
+            poll_interval, op="wait_ready"
+        )
+        max_poll_interval_val = _checked_control_timeout(
+            max_poll_interval, op="wait_ready"
+        )
+        is_scheduled_timeout_val = _checked_control_timeout(
+            is_scheduled_timeout, op="wait_ready"
+        )
+        if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+            raise SandboxConfigurationError(
+                "wait_ready requires a non-empty sandbox_id",
+                backend="modal",
+                op="wait_ready",
+            )
+
+        deadline = time.monotonic() + timeout_val
+        delay = poll_interval_val
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            step_timeout = min(probe_timeout_val, remaining)
+            try:
+                result = await self.execute_command(
+                    sandbox_id,
+                    "true",
+                    timeout=step_timeout,
+                    capture_output=False,
+                    wait=True,
+                )
+            except (
+                SandboxTimeoutError,
+                SandboxConnectionError,
+                SandboxExecutionError,
+            ):
+                result = None
+            else:
+                if result.exit_code == 0:
+                    return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            await asyncio.sleep(min(delay, remaining))
+            delay = min(delay * 2.0, max_poll_interval_val)
+
+        scheduled: bool | None = None
+        try:
+            scheduled = await self.is_scheduled(
+                sandbox_id,
+                timeout=is_scheduled_timeout_val,
+                probe_timeout=is_scheduled_timeout_val,
+            )
+        except SandboxError:
+            scheduled = None
+
+        if scheduled is False:
+            ctx: dict[str, Any] = {"sandbox_id": sandbox_id}
+            if requested_gpu is not None:
+                ctx["requested_gpu"] = requested_gpu
+            raise SandboxCapacityError(
+                f"Modal sandbox {sandbox_id!r} was not scheduled within "
+                f"{timeout_val:g}s",
+                backend="modal",
+                op="wait_ready",
+                retryable=True,
+                context=ctx,
+            )
+        raise SandboxCreationError(
+            f"Modal sandbox {sandbox_id!r} did not become ready within "
+            f"{timeout_val:g}s",
+            backend="modal",
+            op="wait_ready",
+            outcome=ErrorOutcome.UNKNOWN,
+            retryable=True,
+            context={"sandbox_id": sandbox_id, "scheduled": scheduled},
+        )
+
 
 class ModalControl:
     """Synchronous wrapper around :class:`AsyncModalControl`."""
@@ -2763,5 +2949,29 @@ class ModalControl:
         return _run_sync_coro(
             self._async.is_scheduled(
                 sandbox_id, timeout=timeout, probe_timeout=probe_timeout
+            )
+        )
+
+    def wait_ready(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 300.0,
+        probe_timeout: float = 10.0,
+        poll_interval: float = 1.0,
+        max_poll_interval: float = 5.0,
+        is_scheduled_timeout: float = 10.0,
+        requested_gpu: str | None = None,
+    ) -> None:
+        """Wait synchronously until *sandbox_id* accepts commands."""
+        _run_sync_coro(
+            self._async.wait_ready(
+                sandbox_id,
+                timeout=timeout,
+                probe_timeout=probe_timeout,
+                poll_interval=poll_interval,
+                max_poll_interval=max_poll_interval,
+                is_scheduled_timeout=is_scheduled_timeout,
+                requested_gpu=requested_gpu,
             )
         )

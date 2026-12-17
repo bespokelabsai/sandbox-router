@@ -334,6 +334,7 @@ class DaytonaClient:
         resource_usage=True,
         image_based=True,
         docker=True,
+        disk=True,
     )
 
     _api_key: str | None = None
@@ -1313,8 +1314,18 @@ def _build_params(config: SandboxConfig, *, create_token: str) -> object:
         # Disable Daytona's 15-minute default idle auto-stop so an explicit
         # lifetime (such as 24h / 86400s) is governed by ttl_minutes rather
         # than toolbox inactivity, unless the caller explicitly overrides
-        # auto_stop_interval via backend_options.
+        # auto_stop_interval via idle_timeout_secs or backend_options.
         common["auto_stop_interval"] = 0
+
+    if config.idle_timeout_secs is not None:
+        # Rounded up and floored at Daytona's 1-minute granularity, matching
+        # ttl_minutes above (0 disables auto-stop in Daytona, so a positive
+        # idle_timeout_secs must not round down to 0).
+        common["auto_stop_interval"] = max(
+            1, math.ceil(config.idle_timeout_secs / 60)
+        )
+    if config.delete_on_stop is not None:
+        common["ephemeral"] = config.delete_on_stop
 
     if config.labels:
         common["labels"] = dict(config.labels)
