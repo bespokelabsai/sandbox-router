@@ -12,7 +12,12 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   `AsyncSandboxClient.create_snapshot()` for get-or-create and wait-until-ready
   semantics across any backend implementing `create_snapshot` and
   `get_snapshot`.
-
+- Added directory transfer safety options to `upload_dir` (`exclude` glob
+  filtering with directory pruning, `deterministic=True` byte-identical tar.gz
+  output, and graceful skipping of files vanishing mid-walk) and `download_dir`
+  (`allow_links=False` default rejecting symlinks/hardlinks, plus `max_entries`
+  and `max_bytes` extraction limits with streaming byte checks), forwarded on
+  both `Sandbox` and `AsyncSandbox`.
 - Omitted `env_vars` from Tensorlake `session_state()` so serialized session
   handles do not persist secret values; `resume()` remains backward-compatible
   whether `env_vars` is absent or present in legacy payloads.

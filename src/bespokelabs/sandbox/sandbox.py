@@ -11,7 +11,7 @@ import shlex
 import threading
 import time
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, Literal, TypeVar, overload
 
@@ -90,6 +90,7 @@ _SNAPSHOT_READY_STATES = frozenset({"active", "ready", "available"})
 _SNAPSHOT_FAILED_STATES = frozenset(
     {"build_failed", "failed", "error", "errored"}
 )
+_snapshot_monotonic = time.monotonic
 
 
 class Sandbox:
@@ -553,7 +554,13 @@ class Sandbox:
         self._session.download_file(remote_path, local_path)
 
     def upload_dir(
-        self, local_dir: str | Path, remote_dir: str, *, method: str = "auto"
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        *,
+        method: str = "auto",
+        exclude: Iterable[str] = (),
+        deterministic: bool = False,
     ) -> int:
         """Upload a local directory tree into the sandbox; return the file count.
 
@@ -569,6 +576,17 @@ class Sandbox:
         file-by-file :meth:`upload_file` loop (re-applying executable bits
         afterward) when ``tar`` is unavailable in the sandbox.  Pass
         ``method="tar"`` or ``method="per_file"`` to force one strategy.
+
+        Pass *exclude* as an iterable of glob patterns (trailing slashes
+        stripped) matched case-sensitively with :func:`fnmatch.fnmatchcase`
+        against both the full POSIX relative path (e.g. ``"sub/secret.txt"``)
+        and each path segment / basename (e.g. ``".env"``, ``"*.pyc"``,
+        ``"__pycache__"``, ``".git"``, ``"node_modules"``).  Excluded
+        directories are pruned during traversal.  Pass ``deterministic=True``
+        to emit byte-identical tar archives across runs with identical file
+        contents (sorted entries, normalized POSIX modes ``0o644``/``0o755``,
+        zeroed uid/gid/uname/gname/mtime, cleared PAX headers, and gzip
+        ``mtime=0``).  Files or directories that vanish mid-walk are skipped.
 
         A relative *remote_dir* resolves under the working directory on
         the local backend and under the home directory on cloud backends.
@@ -588,10 +606,24 @@ class Sandbox:
                 backend=self.backend_name,
                 op="upload_dir",
             )
-        return _transfer.upload_dir(self, local_dir, remote_dir, method=method)
+        return _transfer.upload_dir(
+            self,
+            local_dir,
+            remote_dir,
+            method=method,
+            exclude=exclude,
+            deterministic=deterministic,
+        )
 
     def download_dir(
-        self, remote_dir: str, local_dir: str | Path, *, method: str = "auto"
+        self,
+        remote_dir: str,
+        local_dir: str | Path,
+        *,
+        method: str = "auto",
+        allow_links: bool = False,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
     ) -> int:
         """Download a directory tree from the sandbox to a local path; return the file count.
 
@@ -600,6 +632,16 @@ class Sandbox:
         Like :meth:`upload_dir` it defaults to a single ``.tar.gz``
         transfer (preserving layout and executable bits) and falls back
         to a per-file loop when ``tar`` is unavailable.
+
+        By default (``allow_links=False``), symlink and hardlink members in
+        downloaded archives are refused with :class:`WorkspaceError`.  Set
+        ``allow_links=True`` to permit in-tree links (validated via PEP 706
+        ``tarfile.data_filter`` so links cannot escape *local_dir*; on older
+        interpreters without the filter, links remain rejected).  Optional
+        *max_entries* (positive ``int``) caps the total archive entry count
+        (including directories, or file count in per-file mode), and
+        *max_bytes* (non-negative ``int``) caps total extracted bytes
+        (checked against both archive headers and streamed file data).
         """
         self._check_alive()
         if (
@@ -613,7 +655,13 @@ class Sandbox:
                 op="download_dir",
             )
         return _transfer.download_dir(
-            self, remote_dir, local_dir, method=method
+            self,
+            remote_dir,
+            local_dir,
+            method=method,
+            allow_links=allow_links,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
         )
 
     # -- Ports -------------------------------------------------------------
@@ -1336,6 +1384,13 @@ class SandboxClient:
                 "create_snapshot",
                 f"The '{self._backend_name}' backend cannot get snapshots",
             )
+            preflight = getattr(
+                type(self._backend_client),
+                "check_get_snapshot_supported",
+                None,
+            )
+            if callable(preflight):
+                self._backend_client.check_get_snapshot_supported()
         try:
             snapshot = creator(
                 name,
@@ -1358,7 +1413,7 @@ class SandboxClient:
         assert getter is not None
         assert effective_timeout is not None
         target_id = snapshot.snapshot_id or name
-        deadline = time.monotonic() + effective_timeout
+        deadline = _snapshot_clock() + effective_timeout
         while True:
             delay = _snapshot_wait_delay(
                 snapshot,
@@ -1371,6 +1426,13 @@ class SandboxClient:
             if delay is None:
                 return snapshot
             time.sleep(delay)
+            if deadline - _snapshot_clock() <= 0:
+                raise _snapshot_timeout_error(
+                    backend=self._backend_name,
+                    target_id=target_id,
+                    timeout_secs=effective_timeout,
+                    state=snapshot.state,
+                )
             snapshot = getter(target_id)
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
@@ -1649,6 +1711,32 @@ class SandboxClient:
         return _jobs.job_runner(self._backend_name, self._backend_client, op)
 
 
+def _snapshot_clock() -> float:
+    """Return the monotonic clock reading used by snapshot wait loops."""
+    return _snapshot_monotonic()
+
+
+def _validate_positive_finite_float(
+    value: Any, field_name: str, *, allow_none: bool = False
+) -> float:
+    suffix = " or None" if allow_none else ""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{field_name} must be a positive finite number{suffix}, got {value!r}"
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{field_name} must be a positive finite number{suffix}, got {value!r}"
+        ) from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(
+            f"{field_name} must be a positive finite number{suffix}, got {value!r}"
+        )
+    return numeric
+
+
 def _validate_create_snapshot_options(
     *,
     if_exists: Any,
@@ -1663,35 +1751,39 @@ def _validate_create_snapshot_options(
         )
     if not isinstance(wait, bool):
         raise ValueError(f"wait must be a bool, got {wait!r}")
+    parsed_timeout: float | None = None
     if timeout_secs is not None:
-        if (
-            isinstance(timeout_secs, bool)
-            or not isinstance(timeout_secs, (int, float))
-            or not math.isfinite(timeout_secs)
-            or timeout_secs <= 0
-        ):
-            raise ValueError(
-                f"timeout_secs must be a positive finite number or None, got {timeout_secs!r}"
-            )
-    if (
-        isinstance(poll_interval_secs, bool)
-        or not isinstance(poll_interval_secs, (int, float))
-        or not math.isfinite(poll_interval_secs)
-        or poll_interval_secs <= 0
-    ):
-        raise ValueError(
-            f"poll_interval_secs must be a positive finite number, got {poll_interval_secs!r}"
+        parsed_timeout = _validate_positive_finite_float(
+            timeout_secs, "timeout_secs", allow_none=True
         )
-    effective_timeout: float | None = None
-    if wait:
-        effective_timeout = (
-            _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS
-            if timeout_secs is None
-            else float(timeout_secs)
-        )
-    elif timeout_secs is not None:
-        effective_timeout = float(timeout_secs)
-    return effective_timeout, float(poll_interval_secs)
+    parsed_poll_interval = _validate_positive_finite_float(
+        poll_interval_secs, "poll_interval_secs"
+    )
+    effective_timeout: float | None = parsed_timeout
+    if wait and effective_timeout is None:
+        effective_timeout = _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS
+    return effective_timeout, parsed_poll_interval
+
+
+def _snapshot_timeout_error(
+    *,
+    backend: str,
+    target_id: str,
+    timeout_secs: float,
+    state: str | None,
+) -> SandboxTimeoutError:
+    reported_state = (state or "").strip().lower() or "unknown"
+    return SandboxTimeoutError(
+        f"Timed out after {timeout_secs:g}s waiting for snapshot "
+        f"'{target_id}' to become ready (last state: {reported_state})",
+        backend=backend,
+        op="create_snapshot",
+        context={
+            "snapshot_id": target_id,
+            "state": reported_state,
+            "timeout_secs": timeout_secs,
+        },
+    )
 
 
 def _snapshot_wait_delay(
@@ -1705,8 +1797,6 @@ def _snapshot_wait_delay(
 ) -> float | None:
     """Return sleep delay before the next poll, ``None`` if ready, or raise."""
     state = (snapshot.state or "").strip().lower()
-    if state in _SNAPSHOT_READY_STATES:
-        return None
     if state in _SNAPSHOT_FAILED_STATES:
         error_reason = snapshot.details.get("error_reason")
         context: dict[str, Any] = {"snapshot_id": target_id, "state": state}
@@ -1724,20 +1814,16 @@ def _snapshot_wait_delay(
             op="create_snapshot",
             context=context,
         )
-    remaining = deadline - time.monotonic()
+    remaining = deadline - _snapshot_clock()
     if remaining <= 0:
-        reported_state = state or "unknown"
-        raise SandboxTimeoutError(
-            f"Timed out after {timeout_secs:g}s waiting for snapshot "
-            f"'{target_id}' to become ready (last state: {reported_state})",
+        raise _snapshot_timeout_error(
             backend=backend,
-            op="create_snapshot",
-            context={
-                "snapshot_id": target_id,
-                "state": reported_state,
-                "timeout_secs": timeout_secs,
-            },
+            target_id=target_id,
+            timeout_secs=timeout_secs,
+            state=state,
         )
+    if state in _SNAPSHOT_READY_STATES:
+        return None
     return min(poll_interval_secs, remaining)
 
 

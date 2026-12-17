@@ -557,7 +557,9 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
                 return item
 
             api.get = advancing_get  # type: ignore[method-assign]
-            with mock.patch("bespokelabs.sandbox.sandbox.time.sleep"):
+            with mock.patch(
+                "bespokelabs.sandbox.sandbox.time.sleep"
+            ) as sleep_mock:
                 result = client.create_snapshot(
                     "py312-existing",
                     image="python:3.12-slim",
@@ -572,6 +574,27 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
             self.assertEqual(
                 api.get_calls, ["py312-existing", "py312-existing"]
             )
+            sleep_mock.assert_called_once_with(0.5)
+
+    def test_create_snapshot_preflights_daytona_snapshot_get(self) -> None:
+        modules, instances = _install_fake_daytona()
+        with mock.patch.dict(sys.modules, modules):
+            client, api = self._make_client()
+            create_only_api = types.SimpleNamespace(create=api.create)
+            instances[-1].snapshot = create_only_api
+            with self.assertRaises(FeatureNotSupportedError):
+                client.create_snapshot(
+                    "py312-noget",
+                    image="python:3.12-slim",
+                    if_exists="return",
+                )
+            with self.assertRaises(FeatureNotSupportedError):
+                client.create_snapshot(
+                    "py312-noget",
+                    image="python:3.12-slim",
+                    wait=True,
+                )
+            self.assertEqual(api.create_calls, [])
 
     def test_delete_snapshot_success_idempotent_not_found_and_auth_error(
         self,

@@ -26,8 +26,7 @@ import asyncio
 import copy
 import logging
 import threading
-import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
@@ -53,6 +52,8 @@ from bespokelabs.sandbox.protocols import (
 from bespokelabs.sandbox.sandbox import (
     Sandbox,
     _instantiate_backend_client,
+    _snapshot_clock,
+    _snapshot_timeout_error,
     _snapshot_wait_delay,
     _validate_backend_config,
     _validate_create_snapshot_options,
@@ -346,19 +347,49 @@ class AsyncSandbox:
         )
 
     async def upload_dir(
-        self, local_dir: str | Path, remote_dir: str, *, method: str = "auto"
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        *,
+        method: str = "auto",
+        exclude: Iterable[str] = (),
+        deterministic: bool = False,
     ) -> int:
         """Async version of :meth:`Sandbox.upload_dir`."""
+        if isinstance(exclude, (str, bytes)):
+            raise TypeError(
+                "exclude must be an iterable of glob pattern strings, "
+                f"got {type(exclude).__name__}"
+            )
+        exclude_snapshot = tuple(exclude)
         return await asyncio.to_thread(
-            self._sandbox.upload_dir, local_dir, remote_dir, method=method
+            self._sandbox.upload_dir,
+            local_dir,
+            remote_dir,
+            method=method,
+            exclude=exclude_snapshot,
+            deterministic=deterministic,
         )
 
     async def download_dir(
-        self, remote_dir: str, local_dir: str | Path, *, method: str = "auto"
+        self,
+        remote_dir: str,
+        local_dir: str | Path,
+        *,
+        method: str = "auto",
+        allow_links: bool = False,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
     ) -> int:
         """Async version of :meth:`Sandbox.download_dir`."""
         return await asyncio.to_thread(
-            self._sandbox.download_dir, remote_dir, local_dir, method=method
+            self._sandbox.download_dir,
+            remote_dir,
+            local_dir,
+            method=method,
+            allow_links=allow_links,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
         )
 
     # -- Lifecycle ---------------------------------------------------------
@@ -678,6 +709,16 @@ class AsyncSandboxClient:
                 "create_snapshot",
                 f"The '{self._backend_name}' backend cannot get snapshots",
             )
+            backend_client = await self._get_backend_client()
+            preflight = getattr(
+                type(backend_client),
+                "check_get_snapshot_supported",
+                None,
+            )
+            if callable(preflight):
+                await asyncio.to_thread(
+                    backend_client.check_get_snapshot_supported
+                )
         try:
             snapshot = await asyncio.to_thread(
                 creator,
@@ -701,7 +742,7 @@ class AsyncSandboxClient:
         assert getter is not None
         assert effective_timeout is not None
         target_id = snapshot.snapshot_id or name
-        deadline = time.monotonic() + effective_timeout
+        deadline = _snapshot_clock() + effective_timeout
         while True:
             delay = _snapshot_wait_delay(
                 snapshot,
@@ -714,7 +755,26 @@ class AsyncSandboxClient:
             if delay is None:
                 return snapshot
             await asyncio.sleep(delay)
-            snapshot = await asyncio.to_thread(getter, target_id)
+            remaining = deadline - _snapshot_clock()
+            if remaining <= 0:
+                raise _snapshot_timeout_error(
+                    backend=self._backend_name,
+                    target_id=target_id,
+                    timeout_secs=effective_timeout,
+                    state=snapshot.state,
+                )
+            try:
+                snapshot = await asyncio.wait_for(
+                    asyncio.to_thread(getter, target_id),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError as exc:
+                raise _snapshot_timeout_error(
+                    backend=self._backend_name,
+                    target_id=target_id,
+                    timeout_secs=effective_timeout,
+                    state=snapshot.state,
+                ) from exc
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.get_snapshot`."""

@@ -492,6 +492,23 @@ class DaytonaClient:
             page += 1
         return snapshots
 
+    def check_get_snapshot_supported(self) -> None:
+        """Raise :class:`FeatureNotSupportedError` unless ``snapshot.get`` exists."""
+        self._require_snapshot_get_api(op="get_snapshot")
+
+    def _require_snapshot_get_api(self, *, op: str) -> Any:
+        client = self._ensure_client(op=op)
+        snapshot_api = getattr(client, "snapshot", None)
+        if snapshot_api is None or not callable(
+            getattr(snapshot_api, "get", None)
+        ):
+            raise FeatureNotSupportedError(
+                "This Daytona SDK version cannot get snapshots",
+                backend="daytona",
+                op=op,
+            )
+        return snapshot_api
+
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Fetch one Daytona snapshot by name or id."""
         if not isinstance(snapshot_id, str) or not snapshot_id.strip():
@@ -500,16 +517,7 @@ class DaytonaClient:
                 backend="daytona",
                 op="get_snapshot",
             )
-        client = self._ensure_client(op="get_snapshot")
-        snapshot_api = getattr(client, "snapshot", None)
-        if snapshot_api is None or not callable(
-            getattr(snapshot_api, "get", None)
-        ):
-            raise FeatureNotSupportedError(
-                "This Daytona SDK version cannot get snapshots",
-                backend="daytona",
-                op="get_snapshot",
-            )
+        snapshot_api = self._require_snapshot_get_api(op="get_snapshot")
         try:
             item = snapshot_api.get(snapshot_id)
         except Exception as exc:

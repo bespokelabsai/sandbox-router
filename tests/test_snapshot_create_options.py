@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import itertools
 import math
+import threading
 import unittest
+from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
@@ -15,6 +18,12 @@ from bespokelabs.sandbox import (
     SnapshotInfo,
 )
 from bespokelabs.sandbox.sandbox import _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS
+
+
+def _make_clock(*values: float) -> Callable[[], float]:
+    """Return a monotonic clock callable that holds its final value."""
+    it = itertools.chain(values, itertools.repeat(values[-1]))
+    return lambda: next(it)
 
 
 class _FakeSnapshotBackend:
@@ -86,6 +95,20 @@ class _CreateOnlySnapshotBackend:
         self.create_called = True
         return SnapshotInfo(
             snapshot_id=name, backend="fake_create_only", state="active"
+        )
+
+
+class _PreflightFailSnapshotBackend(_CreateOnlySnapshotBackend):
+
+    def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+        del snapshot_id
+        raise AssertionError("get_snapshot should not be called")
+
+    def check_get_snapshot_supported(self) -> None:
+        raise FeatureNotSupportedError(
+            "get_snapshot unsupported at runtime",
+            backend="fake_preflight_fail",
+            op="get_snapshot",
         )
 
 
@@ -178,11 +201,10 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
                 _snap("snap-id-1", "active"),
             ]
         )
-        clock = iter([100.0, 100.5, 102.5])
         with (
             mock.patch(
-                "bespokelabs.sandbox.sandbox.time.monotonic",
-                side_effect=lambda: next(clock),
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(100.0, 100.5, 102.5, 102.6, 104.6),
             ),
             mock.patch("bespokelabs.sandbox.sandbox.time.sleep") as sleep_mock,
         ):
@@ -209,8 +231,8 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
                 )
                 with (
                     mock.patch(
-                        "bespokelabs.sandbox.sandbox.time.monotonic",
-                        side_effect=[0.0, 0.1],
+                        "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                        side_effect=_make_clock(0.0, 0.1, 2.1),
                     ),
                     mock.patch("bespokelabs.sandbox.sandbox.time.sleep"),
                     self.assertRaises(SandboxCreationError) as ctx,
@@ -228,12 +250,10 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
     def test_wait_raises_timeout_error_and_clamps_sleep(self) -> None:
         client, backend = self._make_client()
         backend.create_responses.append(_snap("snap-slow", "building"))
-        backend.get_responses.append(_snap("snap-slow", "building"))
-        clock = iter([10.0, 14.2, 15.0])
         with (
             mock.patch(
-                "bespokelabs.sandbox.sandbox.time.monotonic",
-                side_effect=lambda: next(clock),
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(10.0, 14.2, 15.0),
             ),
             mock.patch("bespokelabs.sandbox.sandbox.time.sleep") as sleep_mock,
             self.assertRaises(SandboxTimeoutError) as ctx,
@@ -247,18 +267,42 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
             )
         sleep_mock.assert_called_once()
         self.assertAlmostEqual(sleep_mock.call_args.args[0], 0.8)
+        self.assertEqual(backend.get_calls, [])
         self.assertEqual(ctx.exception.context["state"], "building")
         self.assertEqual(ctx.exception.context["timeout_secs"], 5.0)
         self.assertEqual(ctx.exception.op, "create_snapshot")
 
+    def test_wait_rejects_ready_result_after_deadline(self) -> None:
+        client, backend = self._make_client()
+        backend.create_responses.append(_snap("snap-late", "building"))
+        backend.get_responses.append(_snap("snap-late", "active"))
+        with (
+            mock.patch(
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(0.0, 1.0, 2.0, 6.0),
+            ),
+            mock.patch("bespokelabs.sandbox.sandbox.time.sleep"),
+            self.assertRaises(SandboxTimeoutError) as ctx,
+        ):
+            client.create_snapshot(
+                "snap-late",
+                image="python:3.12-slim",
+                wait=True,
+                timeout_secs=5.0,
+                poll_interval_secs=1.0,
+            )
+        self.assertEqual(backend.get_calls, ["snap-late"])
+        self.assertEqual(ctx.exception.context["timeout_secs"], 5.0)
+
     def test_wait_defaults_timeout_to_1800_when_omitted(self) -> None:
         client, backend = self._make_client()
         backend.create_responses.append(_snap("snap-default-to", "building"))
-        clock = iter([0.0, _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS])
         with (
             mock.patch(
-                "bespokelabs.sandbox.sandbox.time.monotonic",
-                side_effect=lambda: next(clock),
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(
+                    0.0, _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS
+                ),
             ),
             mock.patch("bespokelabs.sandbox.sandbox.time.sleep") as sleep_mock,
             self.assertRaises(SandboxTimeoutError) as ctx,
@@ -285,11 +329,10 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
                 _snap("existing-snap", "active"),
             ]
         )
-        clock = iter([0.0, 0.1])
         with (
             mock.patch(
-                "bespokelabs.sandbox.sandbox.time.monotonic",
-                side_effect=lambda: next(clock),
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(0.0, 0.1, 0.6, 0.7),
             ),
             mock.patch("bespokelabs.sandbox.sandbox.time.sleep") as sleep_mock,
         ):
@@ -333,12 +376,16 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
             {"timeout_secs": -1},
             {"timeout_secs": math.inf},
             {"timeout_secs": math.nan},
+            {"timeout_secs": 10**1000},
+            {"timeout_secs": -(10**1000)},
             {"timeout_secs": True},
             {"timeout_secs": "10"},
             {"poll_interval_secs": 0},
             {"poll_interval_secs": -0.5},
             {"poll_interval_secs": math.inf},
             {"poll_interval_secs": math.nan},
+            {"poll_interval_secs": 10**1000},
+            {"poll_interval_secs": -(10**1000)},
             {"poll_interval_secs": False},
             {"poll_interval_secs": None},
         ]
@@ -370,6 +417,26 @@ class CreateSnapshotOptionsSyncTests(unittest.TestCase):
         self.assertEqual(result.snapshot_id, "snap-1")
         self.assertTrue(backend.create_called)
 
+    def test_preflight_check_get_snapshot_supported_blocks_create(self) -> None:
+        backend = _PreflightFailSnapshotBackend()
+        with mock.patch.dict(
+            "bespokelabs.sandbox.backends.BACKENDS",
+            {"fake_preflight_fail": lambda: backend},
+            clear=False,
+        ):
+            client = SandboxClient("fake_preflight_fail")
+
+        with self.assertRaises(FeatureNotSupportedError):
+            client.create_snapshot("snap-1", if_exists="return")
+        with self.assertRaises(FeatureNotSupportedError):
+            client.create_snapshot("snap-1", wait=True)
+        self.assertFalse(backend.create_called)
+
+        # Default options skip preflight.
+        result = client.create_snapshot("snap-1")
+        self.assertEqual(result.snapshot_id, "snap-1")
+        self.assertTrue(backend.create_called)
+
 
 class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
 
@@ -384,7 +451,6 @@ class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
                 _snap("async-snap", "ready"),
             ]
         )
-        clock = iter([0.0, 0.2])
         with (
             mock.patch.dict(
                 "bespokelabs.sandbox.backends.BACKENDS",
@@ -392,12 +458,8 @@ class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
                 clear=False,
             ),
             mock.patch(
-                "bespokelabs.sandbox.aio.time.monotonic",
-                side_effect=lambda: next(clock),
-            ),
-            mock.patch(
-                "bespokelabs.sandbox.sandbox.time.monotonic",
-                side_effect=lambda: next(clock),
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(0.0, 0.2, 1.7, 1.8),
             ),
             mock.patch(
                 "bespokelabs.sandbox.aio.asyncio.sleep",
@@ -425,7 +487,6 @@ class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
                 _snap("async-slow", "pending"),
             ]
         )
-        clock = iter([0.0, 0.0, 1.0])
         with (
             mock.patch.dict(
                 "bespokelabs.sandbox.backends.BACKENDS",
@@ -433,12 +494,8 @@ class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
                 clear=False,
             ),
             mock.patch(
-                "bespokelabs.sandbox.aio.time.monotonic",
-                side_effect=lambda: next(clock),
-            ),
-            mock.patch(
-                "bespokelabs.sandbox.sandbox.time.monotonic",
-                side_effect=lambda: next(clock),
+                "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                side_effect=_make_clock(0.0, 1.0, 2.0),
             ),
         ):
             client = AsyncSandboxClient("fake_snap_crud")
@@ -451,17 +508,68 @@ class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
                     "async-slow", wait=True, timeout_secs=0.5
                 )
 
-    async def test_async_requires_get_snapshot_when_needed(self) -> None:
-        backend = _CreateOnlySnapshotBackend()
+    async def test_async_wait_bounds_hanging_get_snapshot(self) -> None:
+        release = threading.Event()
+
+        class _HangingGetBackend:
+
+            def create_snapshot(self, name: str, **_: Any) -> SnapshotInfo:
+                return _snap(name, "building")
+
+            def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+                release.wait(timeout=5.0)
+                return _snap(snapshot_id, "active")
+
+        try:
+            with (
+                mock.patch.dict(
+                    "bespokelabs.sandbox.backends.BACKENDS",
+                    {"fake_hanging_get": _HangingGetBackend},
+                    clear=False,
+                ),
+                mock.patch(
+                    "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                    side_effect=_make_clock(0.0, 0.01, 0.02),
+                ),
+                mock.patch(
+                    "bespokelabs.sandbox.aio.asyncio.sleep",
+                    new_callable=mock.AsyncMock,
+                ),
+            ):
+                client = AsyncSandboxClient("fake_hanging_get")
+                with self.assertRaises(SandboxTimeoutError) as ctx:
+                    await client.create_snapshot(
+                        "hang-snap",
+                        wait=True,
+                        timeout_secs=0.05,
+                        poll_interval_secs=0.01,
+                    )
+            self.assertEqual(ctx.exception.context["snapshot_id"], "hang-snap")
+            self.assertEqual(ctx.exception.context["state"], "building")
+        finally:
+            release.set()
+
+    async def test_async_requires_get_snapshot_and_preflight(self) -> None:
+        create_only = _CreateOnlySnapshotBackend()
+        preflight_fail = _PreflightFailSnapshotBackend()
         with mock.patch.dict(
             "bespokelabs.sandbox.backends.BACKENDS",
-            {"fake_create_only": lambda: backend},
+            {
+                "fake_create_only": lambda: create_only,
+                "fake_preflight_fail": lambda: preflight_fail,
+            },
             clear=False,
         ):
-            client = AsyncSandboxClient("fake_create_only")
             with self.assertRaises(FeatureNotSupportedError):
-                await client.create_snapshot("snap-1", wait=True)
-        self.assertFalse(backend.create_called)
+                await AsyncSandboxClient("fake_create_only").create_snapshot(
+                    "snap-1", wait=True
+                )
+            with self.assertRaises(FeatureNotSupportedError):
+                await AsyncSandboxClient("fake_preflight_fail").create_snapshot(
+                    "snap-1", if_exists="return"
+                )
+        self.assertFalse(create_only.create_called)
+        self.assertFalse(preflight_fail.create_called)
 
 
 if __name__ == "__main__":
