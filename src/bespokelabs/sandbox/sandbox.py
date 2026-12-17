@@ -901,9 +901,13 @@ class Sandbox:
                 backend=self._config.backend,
                 op="snapshot",
             )
-        allowed_kinds = self._capabilities.snapshot_kinds or frozenset(
+        allowed_kinds = set(self._capabilities.snapshot_kinds) | set(
             getattr(self._session, "snapshot_kinds", ())
         )
+        if self._capabilities.filesystem_snapshot:
+            allowed_kinds.add("filesystem")
+        if self._capabilities.memory_snapshot:
+            allowed_kinds.add("memory")
         if kind not in allowed_kinds:
             raise FeatureNotSupportedError(
                 f"Backend '{self._config.backend}' cannot take a {kind} "
@@ -911,7 +915,24 @@ class Sandbox:
                 backend=self._config.backend,
                 op="snapshot",
             )
-        return self._session.snapshot(kind)
+        snap_fn = self._session.snapshot
+        accepts_kind = False
+        try:
+            params = list(inspect.signature(snap_fn).parameters.values())
+            accepts_kind = any(
+                p.kind
+                in (
+                    inspect.Parameter.POSITIONAL_ONLY,
+                    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                    inspect.Parameter.VAR_POSITIONAL,
+                )
+                for p in params
+            )
+        except (TypeError, ValueError):
+            accepts_kind = True
+        if accepts_kind:
+            return snap_fn(kind)
+        return snap_fn()
 
     def delete_snapshot(self, snapshot_id: str) -> None:
         """Delete a snapshot through this sandbox's own provider session.

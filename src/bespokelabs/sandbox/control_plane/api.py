@@ -1134,8 +1134,12 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "retention:write")
+        kwargs = body.model_dump()
+        kwargs["update_snapshot_retention"] = (
+            "snapshot_retention_days" in body.model_fields_set
+        )
         result = dataclasses.asdict(
-            control_plane.set_retention_policy(principal, **body.model_dump())
+            control_plane.set_retention_policy(principal, **kwargs)
         )
         result.pop("organization_id")
         return result

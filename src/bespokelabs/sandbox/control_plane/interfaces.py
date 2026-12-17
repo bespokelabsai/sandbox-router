@@ -390,8 +390,8 @@ class SandboxRecordStore(Protocol):
         """List all recorded snapshots across organizations (for storage reaping)."""
         ...
 
-    def referenced_snapshot_ids(self) -> set[str]:
-        """Return snapshot IDs referenced by any non-terminal sandbox."""
+    def referenced_snapshot_ids(self) -> set[tuple[str, str]]:
+        """Return ``(backend, snapshot_id)`` pairs referenced by non-terminal sandboxes."""
         ...
 
     def find_creation_attempt_by_incarnation(

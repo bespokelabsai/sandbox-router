@@ -145,7 +145,7 @@ def test_backend_capability_flags() -> None:
         boxd.filesystem_snapshot,
         boxd.memory_snapshot,
         boxd.suspend_resume,
-    ) == (True, True, False)
+    ) == (False, False, False)
     for name in ("e2b", "kubernetes", "local", "runpod"):
         caps = BACKENDS[name].capabilities
         assert (
@@ -315,10 +315,21 @@ def test_modal_memory_snapshot_experimental_api_mocked() -> None:
         _experimental_snapshot=mock.Mock(return_value=fake_snap),
     )
 
+    created_kwargs: list[dict] = []
+
     class _ExpSandbox:
         _experimental_snapshot = staticmethod(lambda: fake_snap)
         _experimental_from_snapshot = mock.Mock(return_value=fake_restored_sb)
-        create = mock.Mock()
+
+        @staticmethod
+        def create(*, _experimental_enable_snapshot: bool = False, **kwargs):
+            created_kwargs.append(
+                {
+                    "_experimental_enable_snapshot": _experimental_enable_snapshot,
+                    **kwargs,
+                }
+            )
+            return fake_live_sb
 
     fake_modal = types.ModuleType("modal")
     fake_modal.Sandbox = _ExpSandbox  # type: ignore[attr-defined]
@@ -333,6 +344,9 @@ def test_modal_memory_snapshot_experimental_api_mocked() -> None:
         mc = ModalClient()
         assert mc.capabilities.memory_snapshot is True
         assert "memory" in mc.capabilities.snapshot_kinds
+
+        mc.create(SandboxConfig(backend="modal"))
+        assert created_kwargs[0]["_experimental_enable_snapshot"] is True
 
         session = ModalSession(sandbox=fake_live_sb)
         info = session.snapshot("memory")
@@ -445,13 +459,12 @@ def test_suspend_resume_transitions_and_usage(tmp_path) -> None:
         assert res.json()["suspended_secs"] == pytest.approx(120.0, abs=0.5)
         assert runtimes[0].calls == [("suspend",), ("wake",)]
 
-        # Resume while running rejected with 409.
-        assert (
-            client.post(
-                f"/v1/sandboxes/{sb_id}/resume", headers=_auth(key.secret)
-            ).status_code
-            == 409
+        # Resume/wake while already running is idempotent (200, stays running).
+        again = client.post(
+            f"/v1/sandboxes/{sb_id}/resume", headers=_auth(key.secret)
         )
+        assert again.status_code == 200
+        assert again.json()["status"] == "running"
     finally:
         client.close()
         service.close()
@@ -809,3 +822,163 @@ def test_sqlite_migration_v19_to_v20(tmp_path) -> None:
     assert max_ver == 20
     assert {"suspended_at", "suspended_secs"}.issubset(sb_cols)
     assert "snapshot_retention_days" in ret_cols
+
+
+def test_review_regressions_reaper_retention_lifecycle_and_sandbox(
+    tmp_path,
+) -> None:
+    from bespokelabs.sandbox.control_plane.service import _sandbox_usage_item
+    from bespokelabs.sandbox.sandbox import Sandbox
+
+    # 1. Default run_storage_reap_once wires provider_snapshot_deleters and
+    #    scopes references by (backend, snapshot_id) + active snapshot pins.
+    clock = _Clock()
+    reaped: list[tuple[str, str]] = []
+    service, client, org_row, key, _, _ = _make_hosted(
+        tmp_path,
+        clock=clock,
+        provider_snapshot_deleters={
+            "tensorlake": lambda sid: reaped.append(("tensorlake", sid)),
+            "modal": lambda sid: reaped.append(("modal", sid)),
+        },
+    )
+    org = org_row["id"]
+    principal = service.store.authenticate(key.secret)
+    assert principal is not None
+    try:
+        sb_tl = service.create_sandbox(principal, "tensorlake", {})
+        t0 = clock.now.isoformat()
+        service.store.record_snapshot(
+            org,
+            backend="tensorlake",
+            snapshot_id="shared-id",
+            sandbox_id=sb_tl.id,
+            kind="filesystem",
+            created_at=t0,
+        )
+        service.store.record_snapshot(
+            org,
+            backend="modal",
+            snapshot_id="shared-id",
+            sandbox_id=sb_tl.id,
+            kind="filesystem",
+            created_at=t0,
+        )
+        # Only tensorlake references "shared-id"; modal's is unreferenced.
+        service.create_sandbox(
+            principal, "tensorlake", {"snapshot_id": "shared-id"}
+        )
+        clock.advance(hours=2)
+
+        # Pinning modal's "shared-id" prevents default reaper from deleting it.
+        with service._pin_snapshot("modal", "shared-id"):
+            pinned_report = service.run_storage_reap_once(dry_run=False)
+            assert pinned_report.deleted == ()
+
+        # Once unpinned, modal's "shared-id" is deleted while tensorlake's stays.
+        report = service.run_storage_reap_once(dry_run=False)
+        assert report.deleted == ("shared-id",)
+        assert reaped == [("modal", "shared-id")]
+        assert (
+            service.store.get_snapshot(org, "shared-id", backend="tensorlake")
+            is not None
+        )
+        assert (
+            service.store.get_snapshot(org, "shared-id", backend="modal")
+            is None
+        )
+
+        # 2. PUT /v1/retention/current preserves snapshot_retention_days when omitted.
+        r1 = client.put(
+            "/v1/retention/current",
+            json={
+                "operational_days": 60,
+                "audit_days": 180,
+                "snapshot_retention_days": 14,
+            },
+            headers=_auth(key.secret),
+        )
+        assert r1.status_code == 200
+        assert r1.json()["snapshot_retention_days"] == 14
+        r2 = client.put(
+            "/v1/retention/current",
+            json={"operational_days": 90, "audit_days": 365},
+            headers=_auth(key.secret),
+        )
+        assert r2.status_code == 200
+        assert r2.json()["snapshot_retention_days"] == 14
+        r3 = client.put(
+            "/v1/retention/current",
+            json={
+                "operational_days": 90,
+                "audit_days": 365,
+                "snapshot_retention_days": None,
+            },
+            headers=_auth(key.secret),
+        )
+        assert r3.status_code == 200
+        assert r3.json()["snapshot_retention_days"] is None
+
+        # 3. delete_snapshot keeps ownership record when no deleter is configured.
+        service.store.record_snapshot(
+            org,
+            backend="docker",
+            snapshot_id="snap-docker-no-del",
+            sandbox_id=sb_tl.id,
+            kind="filesystem",
+            created_at=t0,
+        )
+        del_fail = client.delete(
+            "/v1/snapshots/snap-docker-no-del", headers=_auth(key.secret)
+        )
+        assert del_fail.status_code == 502
+        assert (
+            service.store.get_snapshot(
+                org, "snap-docker-no-del", backend="docker"
+            )
+            is not None
+        )
+
+        # 4. mark_lifecycle accumulates suspended_secs on exit from suspended.
+        sb_s = service.create_sandbox(principal, "tensorlake", {})
+        service.store.mark_sandbox_suspended(
+            org, sb_s.id, timestamp=clock.now.isoformat()
+        )
+        clock.advance(seconds=90)
+        service.store.mark_lifecycle(
+            sb_s.id, "destroyed", clock.now.isoformat(), reason="close"
+        )
+        ended = service.store.get_sandbox(org, sb_s.id)
+        assert ended.suspended_secs == pytest.approx(90.0, abs=0.5)
+        assert ended.suspended_at is None
+
+        # 5. _sandbox_usage_item subtracts suspended_secs from billable_seconds.
+        item = _sandbox_usage_item(
+            ended, {"billable_seconds": "150.0"}, now=clock.now
+        )
+        assert item.running_secs == pytest.approx(60.0, abs=0.5)
+        assert item.suspended_secs == pytest.approx(90.0, abs=0.5)
+    finally:
+        client.close()
+        service.close()
+
+    # 6. Sandbox.snapshot(kind="filesystem") and snapshot(memory=False) call a
+    #    no-arg provider snapshot() when filesystem_snapshot=True and snapshot_kinds is empty.
+    calls: list[str] = []
+
+    class _NoArgSession:
+
+        def snapshot(self) -> SnapshotInfo:
+            calls.append("no-arg")
+            return SnapshotInfo(
+                snapshot_id="s-1", backend="docker", kind="filesystem"
+            )
+
+    sb = Sandbox.__new__(Sandbox)
+    sb._destroyed = False
+    sb._session = _NoArgSession()  # type: ignore[assignment]
+    sb._config = SandboxConfig(backend="docker")
+    sb._capabilities = BackendCapabilities(filesystem_snapshot=True)
+    assert sb.snapshot(kind="filesystem").snapshot_id == "s-1"
+    assert sb.snapshot(memory=False).snapshot_id == "s-1"
+    assert calls == ["no-arg", "no-arg"]

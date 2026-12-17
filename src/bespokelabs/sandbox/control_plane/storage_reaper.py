@@ -112,7 +112,9 @@ class StorageReaper:
         listers: (
             Mapping[str, Callable[[], Iterable[StorageReapCandidate]]] | None
         ) = None,
-        referenced_ids: Callable[[], Iterable[str]] | None = None,
+        referenced_ids: (
+            Callable[[], Iterable[str | tuple[str, str]]] | None
+        ) = None,
         ownership_labels: Mapping[str, str] | None = None,
         grace_period: timedelta = DEFAULT_STORAGE_GRACE_PERIOD,
         default_retention_days: int | None = None,
@@ -237,16 +239,41 @@ class StorageReaper:
                 except Exception:
                     pass
 
+    def _collect_references(
+        self,
+    ) -> tuple[set[tuple[str, str]], set[str]]:
+        pairs: set[tuple[str, str]] = set()
+        bare: set[str] = set()
+        for entry in self._store.referenced_snapshot_ids():
+            if isinstance(entry, tuple) and len(entry) == 2:
+                pairs.add((str(entry[0]), str(entry[1])))
+            elif isinstance(entry, str) and entry:
+                bare.add(entry)
+        if self._referenced_ids is not None:
+            for item in self._referenced_ids():
+                if isinstance(item, tuple) and len(item) == 2:
+                    pairs.add((str(item[0]), str(item[1])))
+                elif isinstance(item, str) and item:
+                    bare.add(item)
+        return pairs, bare
+
+    @staticmethod
+    def _is_referenced(
+        candidate: StorageReapCandidate,
+        pairs: set[tuple[str, str]],
+        bare: set[str],
+    ) -> bool:
+        return (
+            candidate.backend,
+            candidate.resource_id,
+        ) in pairs or candidate.resource_id in bare
+
     def _run_locked(
         self, *, dry_run: bool, lease: Lease | None
     ) -> StorageReapReport:
         now = _parse_utc(self._now()) or datetime.now(timezone.utc)
         now_iso = now.isoformat()
-        referenced = set(self._store.referenced_snapshot_ids())
-        if self._referenced_ids is not None:
-            for item in self._referenced_ids():
-                if isinstance(item, str) and item:
-                    referenced.add(item)
+        ref_pairs, ref_bare = self._collect_references()
 
         candidates = self._gather_candidates()
         retention_cache: dict[str, int | None] = {}
@@ -269,7 +296,7 @@ class StorageReaper:
                 unowned.append({**entry, "reason": "unowned"})
                 kept.append({**entry, "reason": "unowned"})
                 continue
-            if candidate.resource_id in referenced:
+            if self._is_referenced(candidate, ref_pairs, ref_bare):
                 kept.append({**entry, "reason": "referenced"})
                 continue
             created = _parse_utc(candidate.created_at)
@@ -329,6 +356,20 @@ class StorageReaper:
                     lease_lost = True
                     break
                 current_lease = renewed
+
+            # Re-check references right before deletion to fence against
+            # concurrent sandbox creates or newly attached pins.
+            live_pairs, live_bare = self._collect_references()
+            if self._is_referenced(candidate, live_pairs, live_bare):
+                kept.append(
+                    {
+                        "resource_id": candidate.resource_id,
+                        "backend": candidate.backend,
+                        "kind": candidate.kind,
+                        "reason": "referenced",
+                    }
+                )
+                continue
 
             deleter = self._deleters.get(candidate.backend) or (
                 self._deleters.get("*")

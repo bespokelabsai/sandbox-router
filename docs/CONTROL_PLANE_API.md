@@ -381,7 +381,7 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/webhooks` | `alerts:read` | List active tenant webhook subscriptions |
 | `DELETE /v1/webhooks/{webhook_id}` | `alerts:write` | Delete a tenant webhook subscription |
 | `GET /v1/audit` | `audit:read` | Cursor-paginated append-only history |
-| `GET/PUT /v1/retention/current` | retention scope | Operational, audit, and optional `snapshot_retention_days` (1–3650, or `null`) |
+| `GET/PUT /v1/retention/current` | retention scope | Operational, audit, and optional `snapshot_retention_days` (1–3650; omitted preserves existing value, explicit `null` clears) |
 | `POST /v1/retention/apply` | `retention:write` | Apply tenant purge and return counts |
 | `GET /v1/exports/{kind}.csv` | `exports:read` | `usage`, `costs`, or `ledger` page |
 

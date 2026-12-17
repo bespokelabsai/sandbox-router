@@ -230,8 +230,6 @@ class BoxdClient:
         dockerfile=False,
         network_modes=frozenset({"public", "none", "allowlist"}),
         expose_port=True,
-        filesystem_snapshot=True,
-        memory_snapshot=True,
         resource_usage=True,
         sandbox_copy=True,
     )

@@ -428,6 +428,19 @@ def _modal_memory_snapshot_method(target: Any) -> Callable[[], Any] | None:
     return None
 
 
+def _modal_create_accepts_kwarg(modal_mod: Any, name: str) -> bool:
+    """Return True when ``modal.Sandbox.create`` declares keyword *name*."""
+    sandbox_cls = getattr(modal_mod, "Sandbox", None)
+    create_fn = getattr(sandbox_cls, "create", None)
+    if not callable(create_fn):
+        return False
+    try:
+        params = inspect.signature(create_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params
+
+
 def _modal_supports_memory_snapshot(modal_mod: Any = None) -> bool:
     """Return True when the installed or supplied Modal SDK supports memory snapshots."""
     if modal_mod is None:
@@ -438,7 +451,15 @@ def _modal_supports_memory_snapshot(modal_mod: Any = None) -> bool:
     sandbox_cls = getattr(modal_mod, "Sandbox", None)
     if sandbox_cls is None:
         return False
-    return _modal_memory_snapshot_method(sandbox_cls) is not None
+    if callable(getattr(sandbox_cls, "snapshot_memory", None)):
+        return True
+    if callable(getattr(sandbox_cls, "experimental_snapshot", None)) or (
+        callable(getattr(sandbox_cls, "_experimental_snapshot", None))
+    ):
+        return _modal_create_accepts_kwarg(
+            modal_mod, "_experimental_enable_snapshot"
+        )
+    return False
 
 
 def _restore_modal_memory_snapshot(
@@ -783,6 +804,14 @@ class ModalClient:
 
             if remaining_options:
                 create_kwargs.update(remaining_options)
+            if (
+                self.capabilities.memory_snapshot
+                and "_experimental_enable_snapshot" not in create_kwargs
+                and _modal_create_accepts_kwarg(
+                    modal, "_experimental_enable_snapshot"
+                )
+            ):
+                create_kwargs["_experimental_enable_snapshot"] = True
             if merged_tags is not None:
                 create_kwargs["tags"] = merged_tags
 

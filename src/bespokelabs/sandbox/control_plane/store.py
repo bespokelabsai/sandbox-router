@@ -2561,16 +2561,23 @@ class SQLiteStore(LifecycleAccounting):
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = connection.execute(
-                "SELECT status, resource_hold FROM sandboxes WHERE id=?",
+                "SELECT status, resource_hold, suspended_at, suspended_secs "
+                "FROM sandboxes WHERE id=?",
                 (sandbox_id,),
             ).fetchone()
             if current is None or (
                 current[0] in {"destroyed", "failed"} and not current[1]
             ):
                 return
+            total_suspended = (
+                _elapsed_suspended_secs(current[2], timestamp, current[3])
+                if current[0] == "suspended"
+                else float(current[3] or 0.0)
+            )
             change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 f"""UPDATE sandboxes SET status = ?, {column} = ?,
+                   suspended_at = NULL, suspended_secs = ?,
                    desired_state=CASE WHEN ? IN ('stopping', 'destroyed') THEN 'terminated' ELSE desired_state END,
                    resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
                    terminated_by_api_key_id=CASE WHEN ? = 'destroyed'
@@ -2582,6 +2589,7 @@ class SQLiteStore(LifecycleAccounting):
                 (
                     status,
                     timestamp,
+                    total_suspended,
                     status,
                     status,
                     status,
@@ -2985,14 +2993,14 @@ class SQLiteStore(LifecycleAccounting):
             ).fetchall()
         return [dict(row) for row in rows]
 
-    def referenced_snapshot_ids(self) -> set[str]:
-        """Return snapshot IDs referenced by any non-terminal sandbox."""
+    def referenced_snapshot_ids(self) -> set[tuple[str, str]]:
+        """Return ``(backend, snapshot_id)`` pairs referenced by non-terminal sandboxes."""
         with self._connect() as connection:
             rows = connection.execute(
-                """SELECT config_json FROM sandboxes
+                """SELECT backend, config_json FROM sandboxes
                    WHERE status IN ('creating', 'running', 'suspended', 'stopping')"""
             ).fetchall()
-        referenced: set[str] = set()
+        referenced: set[tuple[str, str]] = set()
         for row in rows:
             try:
                 cfg = json.loads(row["config_json"])
@@ -3000,7 +3008,7 @@ class SQLiteStore(LifecycleAccounting):
                 continue
             snap_id = cfg.get("snapshot_id") if isinstance(cfg, dict) else None
             if isinstance(snap_id, str) and snap_id:
-                referenced.add(snap_id)
+                referenced.add((str(row["backend"]), snap_id))
         return referenced
 
     def list_organization_ids(self) -> list[str]:

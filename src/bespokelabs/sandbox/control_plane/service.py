@@ -12,6 +12,7 @@ import secrets
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -368,7 +369,9 @@ def _sandbox_usage_item(
     running_secs: float = 0.0
     if cost is not None and cost.get("billable_seconds") is not None:
         try:
-            running_secs = max(0.0, float(cost["billable_seconds"]))  # type: ignore[arg-type]
+            running_secs = max(
+                0.0, float(cost["billable_seconds"]) - suspended_secs  # type: ignore[arg-type]
+            )
         except ValueError:
             running_secs = 0.0
     elif started_at is not None:
@@ -495,6 +498,8 @@ class ControlPlane:
             provider_snapshot_deleters or {}
         )
         self._storage_reaper = storage_reaper
+        self._snapshot_pins_lock = threading.Lock()
+        self._snapshot_pins: Counter[tuple[str, str]] = Counter()
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
             raise ValueError("customer_markup must be non-negative")
@@ -1036,7 +1041,71 @@ class ControlPlane:
             Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
         )
 
+    @contextmanager
+    def _pin_snapshot(
+        self, backend: str | None, snapshot_id: object
+    ) -> Iterator[None]:
+        if (
+            backend is None
+            or not isinstance(snapshot_id, str)
+            or not snapshot_id
+        ):
+            yield
+            return
+        normalized = backend.lower().strip()
+        if normalized == "auto":
+            yield
+            return
+        key = (normalized, snapshot_id)
+        with self._snapshot_pins_lock:
+            self._snapshot_pins[key] += 1
+        try:
+            yield
+        finally:
+            with self._snapshot_pins_lock:
+                remaining = self._snapshot_pins.get(key, 0) - 1
+                if remaining <= 0:
+                    self._snapshot_pins.pop(key, None)
+                else:
+                    self._snapshot_pins[key] = remaining
+
+    def _active_snapshot_pins(self) -> set[tuple[str, str]]:
+        with self._snapshot_pins_lock:
+            return set(self._snapshot_pins.keys())
+
     def create_sandbox(
+        self,
+        principal: Principal,
+        backend: str | None,
+        config: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        placement: dict[str, Any] | None = None,
+        approval: CreateApproval | None = None,
+        raw_body: bytes | None = None,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+    ) -> SandboxRecord:
+        self.require(principal, "sandboxes:create")
+        snap_id = (
+            config.get("snapshot_id") if isinstance(config, dict) else None
+        )
+        with self._pin_snapshot(backend, snap_id):
+            return self._create_sandbox_impl(
+                principal,
+                backend,
+                config,
+                idempotency_key=idempotency_key,
+                labels=labels,
+                placement=placement,
+                approval=approval,
+                raw_body=raw_body,
+                owner_ref=owner_ref,
+                approval_id=approval_id,
+            )
+
+    def _create_sandbox_impl(
         self,
         principal: Principal,
         backend: str | None,
@@ -2737,7 +2806,15 @@ class ControlPlane:
                 if exc.outcome is not ErrorOutcome.FAILED:
                     raise
         else:
-            self._delete_unrecorded_snapshot(record["sandbox_id"], snapshot_id)
+            if not self._delete_unrecorded_snapshot(
+                record["sandbox_id"], snapshot_id
+            ):
+                raise SandboxExecutionError(
+                    "Failed to delete snapshot from provider; ownership record retained.",
+                    backend=record["backend"],
+                    op="delete_snapshot",
+                    outcome=ErrorOutcome.UNKNOWN,
+                )
         deleted = self.store.delete_snapshot(
             principal.organization_id,
             snapshot_id,
@@ -2751,8 +2828,14 @@ class ControlPlane:
         self, *, dry_run: bool = True
     ) -> StorageReapReport:
         """Run one pass of the configured storage reaper (or an empty one)."""
+        deleters = {
+            backend: (lambda candidate, fn=fn: fn(candidate.resource_id))
+            for backend, fn in self._provider_snapshot_deleters.items()
+        }
         reaper = self._storage_reaper or StorageReaper(
             self.store,
+            deleters=deleters,
+            referenced_ids=self._active_snapshot_pins,
             lease_coordinator=self._lease_coordinator,
             owner_id=self._supervisor_owner,
             now=self._now,
@@ -2818,8 +2901,10 @@ class ControlPlane:
             scope="sandboxes:execute",
             op="wake",
             method="wake",
-            allowed_statuses=("suspended",),
+            allowed_statuses=("running", "suspended"),
         )
+        if record.status == "running":
+            return self.store.get_sandbox(principal.organization_id, sandbox_id)
         return self.store.mark_sandbox_resumed(
             principal.organization_id,
             sandbox_id,
@@ -3735,22 +3820,29 @@ class ControlPlane:
         operational_days: int,
         audit_days: int,
         snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
     ) -> RetentionPolicy:
         self.require(principal, "retention:write")
         if not 1 <= operational_days <= 3650:
             raise ValueError("operational retention must be 1 to 3650 days")
         if not 1 <= audit_days <= 3650:
             raise ValueError("audit retention must be 1 to 3650 days")
-        if snapshot_retention_days is not None and not (
-            1 <= snapshot_retention_days <= 3650
-        ):
-            raise ValueError("snapshot retention must be 1 to 3650 days")
+        if not update_snapshot_retention:
+            effective_snapshot_days = self.store.get_retention_policy(
+                principal.organization_id
+            ).snapshot_retention_days
+        else:
+            if snapshot_retention_days is not None and not (
+                1 <= snapshot_retention_days <= 3650
+            ):
+                raise ValueError("snapshot retention must be 1 to 3650 days")
+            effective_snapshot_days = snapshot_retention_days
         return self.store.set_retention_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
             operational_days=operational_days,
             audit_days=audit_days,
-            snapshot_retention_days=snapshot_retention_days,
+            snapshot_retention_days=effective_snapshot_days,
             timestamp=self._now().isoformat(),
         )
 
