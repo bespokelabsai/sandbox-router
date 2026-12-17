@@ -27,6 +27,7 @@ _FORBIDDEN_SDK_IMPORT_PREFIXES = (
     "starlette",
     "psycopg",
     "psycopg_pool",
+    "jwt",
     "bespokelabs.sandbox.control_plane",
     "bespokelabs.sandbox.sandboxes",
     "bespokelabs.sandbox.jobs",
@@ -38,6 +39,7 @@ _SERVER_ONLY_DEP_NAMES = {
     "starlette",
     "psycopg",
     "psycopg-pool",
+    "pyjwt",
 }
 
 
@@ -140,6 +142,8 @@ class PackageSplitTest(unittest.TestCase):
         self.assertIn("psycopg", parsed_server_deps)
         self.assertIn("binary", parsed_server_deps["psycopg"])
         self.assertIn("psycopg-pool", parsed_server_deps)
+        self.assertIn("pyjwt", parsed_server_deps)
+        self.assertIn("crypto", parsed_server_deps["pyjwt"])
 
         sdk_reqs = [
             req

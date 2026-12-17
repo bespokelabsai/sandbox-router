@@ -5,6 +5,19 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added optional offline signed-token (JWT) verification from configured trusted
+  issuers in `bespokelabs.sandbox.authority.tokens` (`TrustedIssuerConfig`,
+  `VerifiedTokenClaims`, `TokenVerificationError`, `TokenVerifier`,
+  `looks_like_jwt`, `ALLOWED_TOKEN_ALGORITHMS`), supporting asymmetric
+  algorithms only (`RS*`, `PS*`, `ES*`, `EdDSA`), static keys and cached JWKS
+  with rate-limited unknown-`kid` refetch and stale-while-error fail-closed
+  bounds, and lazy `PyJWT[crypto]>=2.8.0` loading (added to the `[server]`
+  extra and `bespokelabs-sandbox-server` so the core SDK remains
+  Pydantic-only). Wired `token_verifier` into `create_app(...)`,
+  `create_postgres_app(...)`, and `create_job_app(...)` with empty default
+  scopes (`frozenset()`), `request.state.token_claims` attachment, and
+  structured `401` responses with stable error codes.
+
 - Added Daytona lifecycle defaults (`auto_stop_interval=240`,
   `auto_delete_interval=60`, `ttl_minutes=1440` when omitted or `None`),
   in-flight `refresh_activity()` keepalive heartbeat during blocking

@@ -29,6 +29,7 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from bespokelabs.sandbox.authority.tokens import looks_like_jwt
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
     audit_outcome,
@@ -57,6 +58,7 @@ from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import NetworkPolicy
 
 if TYPE_CHECKING:
+    from bespokelabs.sandbox.authority.tokens import TokenVerifier
     from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
     from bespokelabs.sandbox.jobs.interfaces import JobRepository
 
@@ -288,6 +290,7 @@ def create_app(
     max_file_bytes: int = MAX_FILE_BYTES,
     readiness_check: Callable[[], None] | None = None,
     readiness_timeout_secs: float = 5.0,
+    token_verifier: TokenVerifier | None = None,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -372,7 +375,7 @@ def create_app(
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
-        state: dict = {}
+        state: dict = {"request": request}
         context_token = request_auth.set(state)
         try:
             cookie = request.cookies.get("bespoke_dashboard_session")
@@ -442,19 +445,40 @@ def create_app(
                 or audit_action(request) in _AUDITED_READS
             )
             if principal is not None and should_audit and not is_login:
-                control_plane.record_audit(
-                    principal,
-                    action=audit_action(request),
-                    outcome=audit_outcome(response.status_code),
-                    session_id=state.get("session_id"),
-                    resource_type="http_route",
-                    resource_id=(
-                        audit_action(request)
-                        if request.url.path.startswith("/v1/jobs")
-                        else request.url.path[:255]
-                    ),
-                    details={"status_code": response.status_code},
+                token_claims = state.get("token_claims")
+                action_name = audit_action(request)
+                resource_id = (
+                    action_name
+                    if request.url.path.startswith("/v1/jobs")
+                    else request.url.path[:255]
                 )
+                if token_claims is not None:
+                    control_plane.store.record_audit(
+                        principal.organization_id,
+                        api_key_id=None,
+                        session_id=state.get("session_id"),
+                        action=action_name,
+                        outcome=audit_outcome(response.status_code),
+                        resource_type="http_route",
+                        resource_id=resource_id,
+                        details={
+                            "status_code": response.status_code,
+                            "token_id": token_claims.token_id,
+                            "key_id": token_claims.key_id,
+                            "issuer": token_claims.issuer,
+                        },
+                        created_at=control_plane._now().isoformat(),
+                    )
+                else:
+                    control_plane.record_audit(
+                        principal,
+                        action=action_name,
+                        outcome=audit_outcome(response.status_code),
+                        session_id=state.get("session_id"),
+                        resource_type="http_route",
+                        resource_id=resource_id,
+                        details={"status_code": response.status_code},
+                    )
             return add_security_headers(response)
         finally:
             request_auth.reset(context_token)
@@ -470,7 +494,21 @@ def create_app(
     def current_principal(authorization: str | None) -> Principal:
         state = request_auth.get({})
         if authorization:
-            principal = control_plane.store.authenticate(bearer(authorization))
+            credential = bearer(authorization)
+            if token_verifier is not None and looks_like_jwt(credential):
+                claims = token_verifier.verify(credential)
+                principal = Principal(
+                    organization_id=claims.organization_id,
+                    api_key_id=f"tok:{claims.token_id}",
+                    scopes=frozenset(),
+                )
+                state["principal"] = principal
+                state["token_claims"] = claims
+                request_obj = state.get("request")
+                if request_obj is not None:
+                    request_obj.state.token_claims = claims
+                return principal
+            principal = control_plane.store.authenticate(credential)
             state["principal"] = principal
             return principal
         principal = state.get("principal")
@@ -640,7 +678,15 @@ def create_app(
             "can_view_alerts": principal.allows("alerts:read"),
             "can_view_audit": principal.allows("audit:read"),
             "can_export": principal.allows("exports:read"),
-            "auth_mode": "session" if session_id else "api_key",
+            "auth_mode": (
+                "session"
+                if session_id
+                else (
+                    "signed_token"
+                    if state.get("token_claims") is not None
+                    else "api_key"
+                )
+            ),
         }
         if session_id:
             result["csrf_token"] = control_plane.store.session_csrf_token(
