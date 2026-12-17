@@ -485,19 +485,106 @@ class TokenVerifierTest(unittest.TestCase):
 
         bad_token = jwt.encode(
             _make_claims(),
-            self.rsa_priv,
-            algorithm="RS256",
+            self.ec_priv_2,
+            algorithm="ES256",
             headers={"kid": "ec-1"},
         )
-        with self.assertLogs(
-            "bespokelabs.sandbox.authority.tokens", level=logging.DEBUG
-        ) as err_logs:
+        captured_records: list[str] = []
+
+        class _ListHandler(logging.Handler):
+
+            def emit(self, record: logging.LogRecord) -> None:
+                captured_records.append(self.format(record))
+
+        logger = logging.getLogger("bespokelabs.sandbox.authority.tokens")
+        handler = _ListHandler(level=logging.DEBUG)
+        prev_level = logger.level
+        logger.setLevel(logging.DEBUG)
+        logger.addHandler(handler)
+        try:
             with self.assertRaises(TokenVerificationError) as ctx:
                 verifier.verify(bad_token)
+        finally:
+            logger.removeHandler(handler)
+            logger.setLevel(prev_level)
+        self.assertEqual(ctx.exception.code, "token_invalid_signature")
         self.assertNotIn(bad_token, str(ctx.exception))
         self.assertNotIn(bad_token, repr(ctx.exception))
-        for record in err_logs.output:
+        for record in captured_records:
             self.assertNotIn(bad_token, record)
+
+    def test_initial_jwks_failure_is_rate_limited(self) -> None:
+        clock_now = [1000.0]
+        calls = [0]
+        state = {"fail": True}
+        jwk_1 = _jwk_from_ec_pub(self.ec_pub, "ec-1")
+
+        def fetcher(_url: str) -> dict[str, Any]:
+            calls[0] += 1
+            if state["fail"]:
+                raise OSError("connection refused")
+            return {"keys": [jwk_1]}
+
+        verifier = TokenVerifier(
+            [
+                TrustedIssuerConfig(
+                    issuer=ISSUER,
+                    audience=AUDIENCE,
+                    algorithms=("ES256",),
+                    jwks_url=f"{ISSUER}/.well-known/jwks.json",
+                    jwks_min_refetch_interval_secs=10.0,
+                    jwks_fetcher=fetcher,
+                    organization_id="org_1",
+                )
+            ],
+            clock=lambda: clock_now[0],
+        )
+        token = jwt.encode(
+            _make_claims(),
+            self.ec_priv,
+            algorithm="ES256",
+            headers={"kid": "ec-1"},
+        )
+        with self.assertRaises(TokenVerificationError) as ctx:
+            verifier.verify(token)
+        self.assertEqual(ctx.exception.code, "token_jwks_unavailable")
+        self.assertEqual(calls[0], 1)
+
+        # Repeated attempts within min_refetch_interval do not hammer JWKS.
+        clock_now[0] = 1005.0
+        with self.assertRaises(TokenVerificationError) as ctx:
+            verifier.verify(token)
+        self.assertEqual(ctx.exception.code, "token_jwks_unavailable")
+        self.assertEqual(calls[0], 1)
+
+        # Once interval elapses, retry runs and recovers.
+        state["fail"] = False
+        clock_now[0] = 1011.0
+        self.assertEqual(verifier.verify(token).key_id, "ec-1")
+        self.assertEqual(calls[0], 2)
+
+    def test_deeply_nested_json_returns_token_malformed(self) -> None:
+        verifier = self._verifier()
+        nested = "[" * 5000 + "]" * 5000
+        seg = (
+            base64.urlsafe_b64encode(nested.encode("ascii"))
+            .decode("ascii")
+            .rstrip("=")
+        )
+        with self.assertRaises(TokenVerificationError) as ctx:
+            verifier.verify(f"{seg}.{seg}.sig")
+        self.assertEqual(ctx.exception.code, "token_malformed")
+
+    def test_malformed_jwk_returns_token_verification_error(self) -> None:
+        verifier = self._verifier(public_keys={"ec-1": {"kty": "EC", "x": "!"}})
+        token = jwt.encode(
+            _make_claims(),
+            self.ec_priv,
+            algorithm="ES256",
+            headers={"kid": "ec-1"},
+        )
+        with self.assertRaises(TokenVerificationError):
+            verifier.verify(token)
 
 
 class ControlPlaneTokenAuthHttpTest(unittest.TestCase):
@@ -617,3 +704,37 @@ class ControlPlaneTokenAuthHttpTest(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 401)
         self.assertIsInstance(resp.json()["detail"], str)
+
+    def test_bearer_jwt_with_dashboard_cookie_precedence_and_logout(
+        self,
+    ) -> None:
+        login_resp = self.client.post(
+            "/v1/dashboard/session",
+            json={"api_key": self.api_key.secret},
+        )
+        self.assertEqual(login_resp.status_code, 200)
+        cookie = login_resp.cookies.get("bespoke_dashboard_session")
+        self.assertIsNotNone(cookie)
+
+        token = jwt.encode(
+            _make_claims(jti="jti-combo-1"),
+            self.ec_priv,
+            algorithm="ES256",
+            headers={"kid": "ec-1"},
+        )
+        # /v1/session reports signed_token when authenticated by Bearer JWT.
+        session_resp = self.client.get(
+            "/v1/session",
+            headers={"Authorization": f"Bearer {token}"},
+            cookies={"bespoke_dashboard_session": str(cookie)},
+        )
+        self.assertEqual(session_resp.status_code, 200)
+        self.assertEqual(session_resp.json()["auth_mode"], "signed_token")
+
+        # DELETE /v1/dashboard/session audits with api_key_id=None (no FK error).
+        logout_resp = self.client.delete(
+            "/v1/dashboard/session",
+            headers={"Authorization": f"Bearer {token}"},
+            cookies={"bespoke_dashboard_session": str(cookie)},
+        )
+        self.assertEqual(logout_resp.status_code, 204)

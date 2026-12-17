@@ -317,6 +317,48 @@ def create_app(
     )
     request_auth: ContextVar[dict] = ContextVar("request_auth")
 
+    def record_request_audit(
+        principal: Principal,
+        *,
+        action: str,
+        outcome: str = "success",
+        session_id: str | None = None,
+        resource_type: str | None = None,
+        resource_id: str | None = None,
+        details: dict[str, Any] | None = None,
+    ) -> None:
+        token_claims = request_auth.get({}).get("token_claims")
+        if token_claims is not None:
+            merged_details = dict(details or {})
+            merged_details.update(
+                {
+                    "token_id": token_claims.token_id,
+                    "key_id": token_claims.key_id,
+                    "issuer": token_claims.issuer,
+                }
+            )
+            control_plane.store.record_audit(
+                principal.organization_id,
+                api_key_id=None,
+                session_id=session_id,
+                action=action,
+                outcome=outcome,
+                resource_type=resource_type,
+                resource_id=resource_id,
+                details=merged_details,
+                created_at=control_plane._now().isoformat(),
+            )
+            return
+        control_plane.record_audit(
+            principal,
+            action=action,
+            outcome=outcome,
+            session_id=session_id,
+            resource_type=resource_type,
+            resource_id=resource_id,
+            details=details,
+        )
+
     def job_mutation_action(request: Request) -> str | None:
         # CSRF is checked before routing, so route metadata is not available yet.
         if hosted_job_configuration is None:
@@ -445,40 +487,21 @@ def create_app(
                 or audit_action(request) in _AUDITED_READS
             )
             if principal is not None and should_audit and not is_login:
-                token_claims = state.get("token_claims")
                 action_name = audit_action(request)
                 resource_id = (
                     action_name
                     if request.url.path.startswith("/v1/jobs")
                     else request.url.path[:255]
                 )
-                if token_claims is not None:
-                    control_plane.store.record_audit(
-                        principal.organization_id,
-                        api_key_id=None,
-                        session_id=state.get("session_id"),
-                        action=action_name,
-                        outcome=audit_outcome(response.status_code),
-                        resource_type="http_route",
-                        resource_id=resource_id,
-                        details={
-                            "status_code": response.status_code,
-                            "token_id": token_claims.token_id,
-                            "key_id": token_claims.key_id,
-                            "issuer": token_claims.issuer,
-                        },
-                        created_at=control_plane._now().isoformat(),
-                    )
-                else:
-                    control_plane.record_audit(
-                        principal,
-                        action=action_name,
-                        outcome=audit_outcome(response.status_code),
-                        session_id=state.get("session_id"),
-                        resource_type="http_route",
-                        resource_id=resource_id,
-                        details={"status_code": response.status_code},
-                    )
+                record_request_audit(
+                    principal,
+                    action=action_name,
+                    outcome=audit_outcome(response.status_code),
+                    session_id=state.get("session_id"),
+                    resource_type="http_route",
+                    resource_id=resource_id,
+                    details={"status_code": response.status_code},
+                )
             return add_security_headers(response)
         finally:
             request_auth.reset(context_token)
@@ -632,7 +655,7 @@ def create_app(
         control_plane.store.revoke_web_session(
             session_id, timestamp=control_plane._now().isoformat()
         )
-        control_plane.record_audit(
+        record_request_audit(
             principal,
             action="dashboard.logout",
             session_id=session_id,
@@ -679,13 +702,9 @@ def create_app(
             "can_view_audit": principal.allows("audit:read"),
             "can_export": principal.allows("exports:read"),
             "auth_mode": (
-                "session"
-                if session_id
-                else (
-                    "signed_token"
-                    if state.get("token_claims") is not None
-                    else "api_key"
-                )
+                "signed_token"
+                if state.get("token_claims") is not None
+                else ("session" if session_id else "api_key")
             ),
         }
         if session_id:

@@ -128,6 +128,11 @@ class PackageSplitTest(unittest.TestCase):
         # Preserve backward-compatible extras in root pyproject.toml.
         root_extras = root_project.get("optional-dependencies", {})
         self.assertIn("server", root_extras)
+        parsed_server_extra = dict(
+            _parse_dep_with_extras(req) for req in root_extras["server"]
+        )
+        self.assertIn("pyjwt", parsed_server_extra)
+        self.assertIn("crypto", parsed_server_extra["pyjwt"])
         self.assertIn("postgres", root_extras)
         self.assertIn("dev", root_extras)
 

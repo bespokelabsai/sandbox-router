@@ -87,7 +87,12 @@ def _decode_jwt_segment(segment: str) -> dict[str, Any]:
     try:
         raw = base64.urlsafe_b64decode(segment + padding)
         parsed = json.loads(raw.decode("utf-8"))
-    except (binascii.Error, UnicodeDecodeError, ValueError) as exc:
+    except (
+        binascii.Error,
+        UnicodeDecodeError,
+        ValueError,
+        RecursionError,
+    ) as exc:
         raise ValueError("invalid JWT segment") from exc
     if not isinstance(parsed, dict):
         raise ValueError("JWT segment must be a JSON object")
@@ -361,23 +366,20 @@ class TokenVerifier:
 
         with state.lock:
             now = self._clock()
+            can_refetch = (
+                state.last_attempt_at is None
+                or now - state.last_attempt_at
+                >= cfg.jwks_min_refetch_interval_secs
+            )
             needs_refresh = state.last_success_at is None or (
                 now - state.last_success_at >= cfg.jwks_refresh_secs
             )
             attempted = False
             succeeded = False
-            if needs_refresh:
+            if needs_refresh and can_refetch:
                 attempted, succeeded = self._refresh_jwks_locked(state, now)
 
-            if (
-                kid not in state.jwks_keys
-                and not attempted
-                and (
-                    state.last_attempt_at is None
-                    or now - state.last_attempt_at
-                    >= cfg.jwks_min_refetch_interval_secs
-                )
-            ):
+            if kid not in state.jwks_keys and not attempted and can_refetch:
                 attempted, succeeded = self._refresh_jwks_locked(state, now)
 
             if state.last_success_at is None:
@@ -427,7 +429,12 @@ class TokenVerifier:
                 )
             try:
                 return jwt_mod.PyJWK.from_dict(dict(raw_key), algorithm=alg).key
-            except jwt_mod.PyJWTError as exc:
+            except (
+                jwt_mod.PyJWTError,
+                ValueError,
+                TypeError,
+                KeyError,
+            ) as exc:
                 raise TokenVerificationError(
                     "token_invalid_signature",
                     "Token signing key could not verify the declared algorithm.",
