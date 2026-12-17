@@ -284,6 +284,8 @@ class TensorlakeClient:
         suspend_wake=True,
         resource_usage=True,
         image_based=True,
+        image_import=True,
+        image_prepare=True,
         disk=True,
     )
 

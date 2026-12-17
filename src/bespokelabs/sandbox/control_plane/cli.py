@@ -7,6 +7,11 @@ from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Any
 
+from bespokelabs.sandbox.control_plane.images import ImageService
+from bespokelabs.sandbox.control_plane.images_store import (
+    SQLiteImageStore,
+    derive_credential_key,
+)
 from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
 from bespokelabs.sandbox.control_plane.provider_ops import (
     DEFAULT_KUBERNETES_NAMESPACE,
@@ -150,6 +155,22 @@ def main() -> None:
         store = PostgresStore(pool, key_pepper=pepper)
     else:
         store = SQLiteStore(database_path, key_pepper=pepper)
+    provenance_key = derive_provenance_key(pepper)
+    image_service: ImageService | None = None
+    if isinstance(store, SQLiteStore):
+        raw_img_regs = os.environ.get("BESPOKE_IMAGE_ALLOWED_REGISTRIES")
+        allowed_registries = (
+            [r.strip() for r in raw_img_regs.split(",") if r.strip()]
+            if raw_img_regs is not None
+            else None
+        )
+        cred_key: str | bytes = os.environ.get(
+            "BESPOKE_IMAGE_CREDENTIAL_KEY"
+        ) or derive_credential_key(provenance_key)
+        image_service = ImageService(
+            SQLiteImageStore(store.connect, encryption_key=cred_key),
+            allowed_registries=allowed_registries,
+        )
     control_plane = ControlPlane(
         store,
         customer_markup=Decimal(os.environ.get("BESPOKE_CUSTOMER_MARKUP", "1")),
@@ -169,7 +190,8 @@ def main() -> None:
         )
         == "1",
         destroy_on_close=destroy_on_close,
-        provenance_key=derive_provenance_key(pepper),
+        provenance_key=provenance_key,
+        image_service=image_service,
         **_provider_ops_for_backends(allowed_backends, os.environ),
     )
     app = create_app(

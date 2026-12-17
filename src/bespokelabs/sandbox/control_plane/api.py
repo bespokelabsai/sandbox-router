@@ -61,6 +61,8 @@ from bespokelabs.sandbox.control_plane.errors import (
     AuthenticationError,
     FileTooLargeError,
 )
+from bespokelabs.sandbox.control_plane.images import ImageService
+from bespokelabs.sandbox.control_plane.images_api import install_image_routes
 from bespokelabs.sandbox.control_plane.labels import (
     MAX_LABELS,
     parse_label_selector,
@@ -156,6 +158,7 @@ class SandboxCreate(BaseModel):
     timeout_secs: int | None = Field(default=None, gt=0)
     idle_timeout_secs: int | None = Field(default=None, ge=60)
     image: str | None = None
+    image_id: str | None = None
     env_vars: dict[str, str] | None = None
     allow_internet: bool | None = None
     network: NetworkPolicyRequest | None = None
@@ -328,6 +331,7 @@ def create_app(
     readiness_timeout_secs: float = 5.0,
     token_verifier: TokenVerifier | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
+    image_service: ImageService | None = None,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -629,6 +633,16 @@ def create_app(
                     return principal
         control_plane.require(principal, scope)
         return principal
+
+    install_image_routes(
+        app,
+        lambda: (
+            image_service
+            if image_service is not None
+            else control_plane.image_service
+        ),
+        authenticate,
+    )
 
     if hosted_job_configuration is not None:
         from bespokelabs.sandbox.jobs.api import install_job_routes

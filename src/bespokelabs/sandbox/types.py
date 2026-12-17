@@ -52,6 +52,8 @@ class BackendCapabilities:
     suspend_wake: bool = False
     resource_usage: bool = False
     image_based: bool = False
+    image_import: bool = False
+    image_prepare: bool = False
     docker: bool = False
     max_timeout_secs: int | None = None
     disk: bool | None = None
