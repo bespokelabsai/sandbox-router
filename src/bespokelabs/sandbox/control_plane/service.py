@@ -895,7 +895,10 @@ class ControlPlane:
         self.store.touch_sandbox_activity(
             (sandbox_id,), self._now().isoformat()
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        updated = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if updated.status != "running":
+            raise ConflictError(f"sandbox is {updated.status}")
+        return updated
 
     def _lifecycle_lock(self, sandbox_id: str) -> threading.Lock:
         """Share a per-sandbox lock across policy updates and termination."""

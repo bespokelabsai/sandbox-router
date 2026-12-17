@@ -12,7 +12,9 @@ import copy
 import json
 import math
 import re
+import threading
 import time
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Collection, Iterator, Protocol
@@ -50,7 +52,7 @@ from .models import (
     JobPhase,
     bounded_task_summary,
 )
-from .service import HostedJobService
+from .service import HostedJobService, _accepts_stop_event
 from .store import HostedJobRepository, hosted_job_hmac
 
 if TYPE_CHECKING:
@@ -587,12 +589,6 @@ def install_job_routes(
             follow = False
         else:
             raise HTTPException(422, "Log follow must be a boolean")
-        chunks = await run_in_threadpool(
-            invoke,
-            lambda: service.stream_logs(
-                principal, job_id, tail=int(raw_tail), follow=follow
-            ),
-        )
         token_claims = getattr(request.state, "token_claims", None)
         deadline: float | None = None
         if token_claims is not None and token_claims.expires_at is not None:
@@ -603,27 +599,64 @@ def install_job_routes(
             "event: token_expired\n"
             f"data: {json.dumps({'code': 'token_expired', 'message': 'Token has expired; reconnect with a fresh token.'})}\n\n"
         )
+        stop_event = threading.Event()
+
+        def _open_stream():
+            streamer = service.stream_logs
+            if _accepts_stop_event(streamer):
+                return streamer(
+                    principal,
+                    job_id,
+                    tail=int(raw_tail),
+                    follow=follow,
+                    stop_event=stop_event,
+                )
+            return streamer(
+                principal, job_id, tail=int(raw_tail), follow=follow
+            )
+
+        chunks = await run_in_threadpool(invoke, _open_stream)
+
+        def _close_chunks_safely() -> None:
+            close = getattr(chunks, "close", None)
+            if callable(close):
+                with suppress(Exception):
+                    close()
 
         async def event_stream():
+            pending_task: asyncio.Task[object] | None = None
+            iterator_busy = False
             try:
                 while True:
+                    if deadline is not None and deadline - time.time() <= 0:
+                        stop_event.set()
+                        yield expiry_frame
+                        return
+                    pending_task = asyncio.create_task(
+                        run_in_threadpool(_next_stream_chunk, chunks)
+                    )
+                    iterator_busy = True
                     if deadline is not None:
-                        remaining = deadline - time.time()
-                        if remaining <= 0:
-                            yield expiry_frame
-                            return
-                        try:
-                            chunk = await asyncio.wait_for(
-                                run_in_threadpool(_next_stream_chunk, chunks),
-                                timeout=remaining,
-                            )
-                        except asyncio.TimeoutError:
-                            yield expiry_frame
-                            return
-                    else:
-                        chunk = await run_in_threadpool(
-                            _next_stream_chunk, chunks
+                        remaining = max(0.0, deadline - time.time())
+                        done, _ = await asyncio.wait(
+                            {pending_task}, timeout=remaining
                         )
+                        if pending_task not in done:
+                            stop_event.set()
+                            done, _ = await asyncio.wait(
+                                {pending_task}, timeout=0.5
+                            )
+                            if pending_task in done:
+                                iterator_busy = False
+                                with suppress(Exception):
+                                    pending_task.result()
+                            yield expiry_frame
+                            return
+                        chunk = pending_task.result()
+                        iterator_busy = False
+                    else:
+                        chunk = await pending_task
+                        iterator_busy = False
                     if chunk is _STREAM_END:
                         yield f"event: done\ndata: {json.dumps({'done': True})}\n\n"
                         return
@@ -631,12 +664,25 @@ def install_job_routes(
             except Exception:
                 yield f"event: error\ndata: {json.dumps({'error': 'logs_unavailable'})}\n\n"
             finally:
-                close = getattr(chunks, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
+                stop_event.set()
+                if iterator_busy and pending_task is not None:
+                    if not pending_task.done():
+                        with suppress(asyncio.CancelledError):
+                            await asyncio.wait({pending_task}, timeout=0.5)
+                    if pending_task.done():
+                        iterator_busy = False
+                        with suppress(Exception):
+                            pending_task.result()
+                    else:
+
+                        def _deferred_close(task: asyncio.Task[object]) -> None:
+                            with suppress(Exception):
+                                task.result()
+                            _close_chunks_safely()
+
+                        pending_task.add_done_callback(_deferred_close)
+                if not iterator_busy:
+                    _close_chunks_safely()
 
         return StreamingResponse(
             event_stream(),

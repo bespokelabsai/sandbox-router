@@ -93,8 +93,10 @@ both `create_app(...)` and `create_job_app(...)`. Any route absent from
 descriptor sets `action=None` (including create, list, bulk, session, and
 organization-wide admin/usage routes) is refused for per-resource tokens.
 When a per-resource token passes validation, route, action, resource-kind, and
-resource-ID checks, it is granted only the **single** mapped API-key scope for
-that request so downstream service and organization checks remain authoritative.
+resource-ID checks, it is granted only the mapped API-key scope(s) for that
+request (a single scope for every action except `read_resources`, which maps to
+both `sandboxes:read` and `usage:read` to match `ControlPlane.resource_usage`)
+so downstream service and organization checks remain authoritative.
 API-key and dashboard-session authentication are unchanged.
 
 Stable per-resource scope rejection codes (HTTP `403`,
@@ -113,7 +115,7 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | Resource kind | Action | API-key scope |
 |---|---|---|
 | `sandbox` | `read_status` | `sandboxes:read` |
-| `sandbox` | `read_resources` | `usage:read` |
+| `sandbox` | `read_resources` | `sandboxes:read`, `usage:read` |
 | `sandbox` | `heartbeat` | `sandboxes:execute` |
 | `sandbox` | `exec` | `sandboxes:execute` |
 | `sandbox` | `read_files` | `sandboxes:execute` |
@@ -170,7 +172,7 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `GET` | `/v1/snapshots` | denied | — | — | — |
 | `GET` | `/v1/sandboxes/{sandbox_id}` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/detail` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
-| `GET` | `/v1/sandboxes/{sandbox_id}/resources` | `read_resources` | `sandbox` | `sandbox_id` | `usage:read` |
+| `GET` | `/v1/sandboxes/{sandbox_id}/resources` | `read_resources` | `sandbox` | `sandbox_id` | `sandboxes:read`, `usage:read` |
 | `PUT` | `/v1/sandboxes/{sandbox_id}/network` | `network` | `sandbox` | `sandbox_id` | `sandboxes:network` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/attach` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/heartbeat` | `heartbeat` | `sandbox` | `sandbox_id` | `sandboxes:execute` |

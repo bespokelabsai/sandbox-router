@@ -64,13 +64,14 @@ def token_scopes_for_request(
     template = matched_route_template(request)
     method = request.method.upper() if request is not None else ""
     if is_per_resource_token(claims):
-        mapped = authorize_per_resource_token(
+        authorize_per_resource_token(
             claims,
             method=method,
             route_template=template,
             path_params=request.path_params if request is not None else {},
         )
-        return frozenset({mapped})
+        assert template is not None
+        return ROUTE_ACTION_MAP[(method, template)].api_key_scopes
     if require_mapped_route and (
         template is None or (method, template) not in ROUTE_ACTION_MAP
     ):

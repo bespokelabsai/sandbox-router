@@ -58,14 +58,31 @@ ACTION_TO_API_KEY_SCOPE: Mapping[tuple[ResourceKind, str], str] = (
     )
 )
 
+_EXTRA_API_KEY_SCOPES: Mapping[tuple[ResourceKind, str], frozenset[str]] = (
+    MappingProxyType(
+        {
+            ("sandbox", "read_resources"): frozenset({"sandboxes:read"}),
+        }
+    )
+)
+
 TOKEN_ACTIONS: frozenset[str] = frozenset(
     action for _, action in ACTION_TO_API_KEY_SCOPE
 )
 
 
 def api_key_scope_for(resource_kind: ResourceKind, action: str) -> str:
-    """Return the existing API-key scope mapped to ``(resource_kind, action)``."""
+    """Return the primary API-key scope mapped to ``(resource_kind, action)``."""
     return ACTION_TO_API_KEY_SCOPE[(resource_kind, action)]
+
+
+def api_key_scopes_for(
+    resource_kind: ResourceKind, action: str
+) -> frozenset[str]:
+    """Return all API-key scopes required by ``(resource_kind, action)``."""
+    primary = ACTION_TO_API_KEY_SCOPE[(resource_kind, action)]
+    extra = _EXTRA_API_KEY_SCOPES.get((resource_kind, action), frozenset())
+    return frozenset({primary, *extra})
 
 
 @dataclass(frozen=True)
@@ -110,10 +127,17 @@ class RouteAction:
 
     @property
     def api_key_scope(self) -> str | None:
-        """Return the single mapped API-key scope, or ``None`` if refused."""
+        """Return the primary mapped API-key scope, or ``None`` if refused."""
         if self.action is None or self.resource_kind is None:
             return None
         return ACTION_TO_API_KEY_SCOPE[(self.resource_kind, self.action)]
+
+    @property
+    def api_key_scopes(self) -> frozenset[str]:
+        """Return all mapped API-key scopes, or empty when refused."""
+        if self.action is None or self.resource_kind is None:
+            return frozenset()
+        return api_key_scopes_for(self.resource_kind, self.action)
 
 
 _DENIED = RouteAction(action=None)

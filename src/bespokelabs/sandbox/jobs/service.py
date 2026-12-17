@@ -488,6 +488,7 @@ class HostedJobService:
         follow: bool = False,
         max_bytes: int = MAX_LOG_BYTES,
         max_duration_secs: float = DEFAULT_STREAM_MAX_DURATION_SECS,
+        stop_event: threading.Event | None = None,
     ) -> Iterator[str]:
         """Stream log chunks for a verified job, bounded by bytes and duration.
 
@@ -534,7 +535,7 @@ class HostedJobService:
             emitted_bytes = 0
             q: queue.Queue[tuple[object, object]] = queue.Queue(maxsize=1)
             request_next = threading.Event()
-            stop = threading.Event()
+            stop = stop_event if stop_event is not None else threading.Event()
 
             def _produce() -> None:
                 source: Iterator[str] | None = None
@@ -610,15 +611,15 @@ class HostedJobService:
             try:
                 producer.start()
                 slot_owned_by_producer = True
-                while True:
+                while not stop.is_set():
                     remaining = deadline - self._clock()
                     if remaining <= 0:
                         break
                     request_next.set()
                     try:
-                        kind, payload = q.get(timeout=remaining)
+                        kind, payload = q.get(timeout=min(remaining, 0.05))
                     except queue.Empty:
-                        break
+                        continue
                     if kind is _STREAM_DONE:
                         break
                     if kind is _STREAM_ERROR:

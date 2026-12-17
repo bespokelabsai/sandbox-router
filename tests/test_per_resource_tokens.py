@@ -103,7 +103,12 @@ def _parse_doc_route_table() -> (
             or "| Method |" in line
         ):
             continue
-        cells = [cell.strip().strip("`") for cell in line.strip("|").split("|")]
+        cells = [
+            ", ".join(
+                part.strip().strip("`") for part in cell.strip().split(",")
+            )
+            for cell in line.strip("|").split("|")
+        ]
         assert len(cells) == 6, f"Unexpected table row: {line}"
         method, route, action, kind, param, scope = cells
         key = (method, route)
@@ -172,7 +177,9 @@ class RouteMapContractTest(unittest.TestCase):
                 )
                 self.assertEqual(kind, descriptor.resource_kind)
                 self.assertEqual(param, descriptor.resource_param)
-                self.assertEqual(scope, descriptor.api_key_scope)
+                self.assertEqual(
+                    scope, ", ".join(sorted(descriptor.api_key_scopes))
+                )
 
     def test_all_token_actions_have_api_key_scope_mapping(self) -> None:
         mapped_actions = {action for _, action in ACTION_TO_API_KEY_SCOPE}
@@ -301,6 +308,20 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         resp = self.client.get(f"/v1/sandboxes/{sbx_id}", headers=headers)
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertEqual(resp.json()["id"], sbx_id)
+
+        # Read resources allowed with read_resources action (requires both
+        # sandboxes:read and usage:read downstream).
+        res_headers = self._token(
+            self.org_a,
+            token_type="resource",
+            resource_kind="sandbox",
+            resource=sbx_id,
+            actions=["read_resources"],
+        )
+        res_resp = self.client.get(
+            f"/v1/sandboxes/{sbx_id}/resources", headers=res_headers
+        )
+        self.assertEqual(res_resp.status_code, 200, res_resp.text)
 
         # Heartbeat allowed with heartbeat action, keeps version unchanged.
         hb_headers = self._token(
@@ -508,6 +529,22 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         sbx_b = self._create_sandbox(self.key_b.secret)["id"]
         job_b = self._create_job(self.key_b.secret, "idem-org-b")["id"]
 
+        # Confirm both resources are reachable by org B's own API key first.
+        self.assertEqual(
+            self.client.get(
+                f"/v1/sandboxes/{sbx_b}",
+                headers={"Authorization": f"Bearer {self.key_b.secret}"},
+            ).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.job_client.get(
+                f"/v1/jobs/{job_b}",
+                headers={"Authorization": f"Bearer {self.key_b.secret}"},
+            ).status_code,
+            200,
+        )
+
         # Token issued for org A naming org B's sandbox.
         sbx_resp = self.client.get(
             f"/v1/sandboxes/{sbx_b}",
@@ -580,12 +617,24 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         self,
     ) -> None:
         job_id = self._create_job(self.key_a.secret, "idem-stream-1")["id"]
-        release = threading.Event()
+        observed_stop: list[threading.Event] = []
+        closed_cleanly = threading.Event()
 
-        def fake_stream(principal: Any, jid: str, *, tail: int, follow: bool):
-            yield "line-1\n"
-            # Wait briefly in a loop so the worker thread can exit once released.
-            release.wait(timeout=3.0)
+        def fake_stream(
+            principal: Any,
+            jid: str,
+            *,
+            tail: int,
+            follow: bool,
+            stop_event: threading.Event | None = None,
+        ):
+            assert stop_event is not None
+            observed_stop.append(stop_event)
+            try:
+                yield "line-1\n"
+                stop_event.wait(timeout=3.0)
+            finally:
+                closed_cleanly.set()
 
         # Token expires in 1 second; grace is 0.05s.
         short_exp = int(time.time()) + 1
@@ -597,24 +646,25 @@ class PerResourceTokenHttpTest(unittest.TestCase):
             actions=["stream_logs"],
             exp=short_exp,
         )
-        try:
-            with patch.object(
-                self.job_app.state.hosted_jobs,
-                "stream_logs",
-                side_effect=fake_stream,
-            ):
-                resp = self.job_client.get(
-                    f"/v1/jobs/{job_id}/logs/stream?follow=true",
-                    headers=headers,
-                )
-        finally:
-            release.set()
+        with patch.object(
+            self.job_app.state.hosted_jobs,
+            "stream_logs",
+            side_effect=fake_stream,
+        ):
+            resp = self.job_client.get(
+                f"/v1/jobs/{job_id}/logs/stream?follow=true",
+                headers=headers,
+            )
 
         self.assertEqual(resp.status_code, 200, resp.text)
         body = resp.text
         self.assertIn("event: token_expired\n", body)
         self.assertIn('"code": "token_expired"', body)
         self.assertIn('"chunk": "line-1\\n"', body)
+
+        self.assertEqual(len(observed_stop), 1)
+        self.assertTrue(observed_stop[0].is_set())
+        self.assertTrue(closed_cleanly.is_set())
 
         # Job must NOT be cancelled when the token expires.
         self.assertEqual(self.harness.backend.cancels, 0)
