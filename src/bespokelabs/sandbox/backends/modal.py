@@ -18,6 +18,14 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, TypeVar
 
+from bespokelabs.sandbox._labels import (
+    MODAL_LABEL_VALUE_PATTERN,
+    MODAL_MAX_LABEL_VALUE_LENGTH,
+    MODAL_MAX_LABELS,
+    MODAL_MAX_NAME_LENGTH,
+    normalize_label_values,
+    normalize_provider_value,
+)
 from bespokelabs.sandbox.exceptions import (
     _FILE_OPS,
     BackendNotInstalledError,
@@ -66,6 +74,24 @@ DEFAULT_APP_TIMEOUT_SECS = 30.0
 
 # ``App.lookup`` also resolves an app *id* on newer SDKs; stop_app takes names only.
 _APP_ID_RE = re.compile(r"ap-[a-zA-Z0-9]{22}")
+
+
+def _normalize_labels(labels: Mapping[str, str]) -> dict[str, str]:
+    """Normalize Modal tag values to <= 63 chars of ``[A-Za-z0-9._-]``."""
+    return normalize_label_values(
+        labels,
+        max_length=MODAL_MAX_LABEL_VALUE_LENGTH,
+    )
+
+
+def _normalize_name(name: str) -> str:
+    """Normalize a Modal sandbox name to <= 63 chars of ``[A-Za-z0-9._-]``."""
+    return normalize_provider_value(
+        name,
+        max_length=MODAL_MAX_NAME_LENGTH,
+        allowed_chars="A-Za-z0-9._-",
+        allow_empty=False,
+    )
 
 
 def _extract_modal_status(exc: BaseException) -> int | str | None:
@@ -356,6 +382,8 @@ class ModalClient:
         expose_port=True,
         resource_usage=True,
         image_based=True,
+        max_labels=MODAL_MAX_LABELS,
+        label_value_pattern=MODAL_LABEL_VALUE_PATTERN,
     )
 
     _token_id: str | None = None
@@ -485,13 +513,15 @@ class ModalClient:
                 merged_tags = dict(config.labels)
             elif isinstance(option_tags, dict):
                 merged_tags = dict(option_tags)
-            if merged_tags is not None and len(merged_tags) > 10:
+            if merged_tags is not None and len(merged_tags) > MODAL_MAX_LABELS:
                 raise SandboxConfigurationError(
-                    "Modal supports at most 10 tags per sandbox "
+                    f"Modal supports at most {MODAL_MAX_LABELS} tags per sandbox "
                     f"(got {len(merged_tags)}).",
                     backend="modal",
                     op="create",
                 )
+            if merged_tags is not None:
+                merged_tags = _normalize_labels(merged_tags)
             resolved_image = self._resolve_create_image(
                 config, remaining_options
             )
@@ -519,6 +549,9 @@ class ModalClient:
                     environment_name=self._environment,
                 )
             )
+
+            if config.name is not None:
+                create_kwargs["name"] = _normalize_name(config.name)
 
             if config.gpu is not None:
                 create_kwargs["gpu"] = config.gpu
@@ -1032,11 +1065,16 @@ class ModalClient:
 
         Modal filters on tags server-side and lists running sandboxes only;
         its listing carries no creation time, so ``created_at`` is ``None``.
-        Where the SDK can read a sandbox's tags back (``get_tags``), one whose
-        own tags do not match is dropped rather than trusted; an older SDK's
-        server-side match is reported with ``labels_complete=False``.  Any failure raises instead of
-        returning part of the list.
+        Filter values are normalized with the same rules used on creation so
+        callers can query with original raw values.  Where the SDK can read a
+        sandbox's tags back (``get_tags``), one whose own tags do not match is
+        dropped rather than trusted; an older SDK's server-side match is
+        reported with ``labels_complete=False``.  Because Modal caps tags at 10
+        per sandbox with no separate annotation map, ``SandboxListing.labels``
+        carries the normalized tag values stored by Modal.  Any failure raises
+        instead of returning part of the list.
         """
+        normalized = _normalize_labels(labels)
         client = self._ensure_client("list")
         try:
             list_extra = _optional_kwargs(
@@ -1045,7 +1083,7 @@ class ModalClient:
                 environment_name=self._environment,
             )
             found = list(
-                self._modal.Sandbox.list(tags=dict(labels), **list_extra)
+                self._modal.Sandbox.list(tags=dict(normalized), **list_extra)
             )
             listings: list[SandboxListing] = []
             for sandbox in found:
@@ -1061,11 +1099,13 @@ class ModalClient:
                 # server-side filter, which matched every requested tag; the listing says
                 # its labels are that filter, not the sandbox's whole tag set.
                 complete = callable(get_tags)
-                tags = get_tags() if complete else labels
+                tags = get_tags() if complete else normalized
                 own = {
                     str(key): str(value) for key, value in (tags or {}).items()
                 }
-                if any(own.get(key) != value for key, value in labels.items()):
+                if any(
+                    own.get(key) != value for key, value in normalized.items()
+                ):
                     continue
                 listings.append(
                     SandboxListing(

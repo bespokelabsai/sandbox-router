@@ -53,6 +53,8 @@ class BackendCapabilities:
     resource_usage: bool = False
     image_based: bool = False
     docker: bool = False
+    max_labels: int | None = None
+    label_value_pattern: str | None = None
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):
@@ -155,8 +157,16 @@ class SandboxConfig:
         ``BackendCapabilities.docker``.
       - labels: portable caller key/value labels forwarded to provider-native
         metadata on Daytona (``labels``), Modal (``tags``), Kubernetes
-        (``labels``), and E2B (``metadata``). Explicit ``backend_options``
-        entries merge on top of ``labels``.
+        (``labels``), and E2B (``metadata``). Daytona and Modal deterministically
+        normalize values that violate their character or length rules (appending
+        a short SHA-256 suffix so colliding prefixes stay distinct) while
+        leaving already-valid short values unchanged. Explicit
+        ``backend_options`` entries merge on top of ``labels``.
+      - name: optional portable sandbox name mapped onto Daytona (``name``) and
+        Modal (``name``). Deterministically normalized to each provider's name
+        rules (with a short SHA-256 suffix when shortened or sanitized) while
+        leaving already-valid short names unchanged. Explicit
+        ``backend_options["name"]`` overrides ``name``.
       - backend_options: provider-specific escape hatch, merged last into the
         backend's underlying create call (Docker containers.run, Modal
         Sandbox.create, E2B Sandbox.create, Novita code_interpreter.create,
@@ -193,6 +203,7 @@ class SandboxConfig:
     network: NetworkPolicy | None = None
     docker: bool = False
     labels: dict[str, str] = field(default_factory=dict)
+    name: str | None = None
 
 
 @dataclass
@@ -588,7 +599,12 @@ class SandboxListing:
 
     Returned by ``SandboxClient.list_sandboxes``.  ``labels`` are the
     sandbox's own labels (Daytona) or tags (Modal); Tensorlake has neither,
-    so its listings carry the sandbox name as ``{"name": ...}``.  ``state`` is the
+    so its listings carry the sandbox name as ``{"name": ...}``.  Daytona and
+    Modal normalize label values on creation and apply the same normalization
+    to ``list_sandboxes`` filters so callers can query with original raw
+    values; because neither provider exposes a separate unbounded annotation
+    map, ``labels`` contains the provider-stored (normalized) values when
+    normalization was required.  ``state`` is the
     provider's raw state string when it reports one.  ``created_at`` is a
     timezone-aware time when the provider reports it, else ``None`` (Modal's
     listing carries none).  ``labels_complete`` is ``False`` when the SDK

@@ -144,6 +144,7 @@ class Sandbox:
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
+        name: str | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -223,6 +224,12 @@ class Sandbox:
                     op="create",
                 )
             normalized_labels = dict(labels)
+        if name is not None and (not isinstance(name, str) or not name.strip()):
+            raise SandboxConfigurationError(
+                "name must be a non-empty string",
+                backend=backend,
+                op="create",
+            )
 
         # Pick the preset image for this backend: tensorlake uses a
         # project-scoped name (tensorlake_image), while RunPod uses its
@@ -275,6 +282,7 @@ class Sandbox:
             backend_options=backend_options or {},
             docker=docker,
             labels=normalized_labels,
+            name=name,
         )
         self._preset = resolved_preset
         # Capabilities are class attributes, so check them before the
@@ -1418,6 +1426,7 @@ class SandboxClient:
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
+        name: str | None = None,
         backend_options: dict | None = None,
         files: dict[str, bytes | str] | None = None,
         git_repo: str | None = None,
@@ -1448,6 +1457,7 @@ class SandboxClient:
             workdir=workdir,
             docker=docker,
             labels=labels,
+            name=name,
             backend_options=backend_options,
             files=files,
             git_repo=git_repo,

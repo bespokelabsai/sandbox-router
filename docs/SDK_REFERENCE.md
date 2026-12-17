@@ -56,6 +56,7 @@ sb = Sandbox(
     workdir=None,         # Sandbox root or command working directory
     docker=False,         # Request Docker-in-sandbox (Daytona, Kubernetes)
     labels=None,          # dict[str, str] forwarded to provider-native metadata
+    name=None,            # Optional portable sandbox name (Daytona, Modal)
     backend_options=None, # dict merged into the backend's native create call
     files=None,           # {path: bytes|str} written into the sandbox on create
     git_repo=None,        # repo URL cloned into the sandbox on create
@@ -75,7 +76,20 @@ isolation on RunPod or `docker=True` on backends without
 - **`labels`:** Portable `dict[str, str]` forwarded to provider-native metadata
   on **Daytona** (`labels`), **Kubernetes** (`labels`), **Modal** (`tags`, at
   most 10 tags per sandbox — validated before creating), and **E2B**
-  (`metadata`). Entries inside `backend_options` merge on top of `labels`.
+  (`metadata`). On **Daytona** and **Modal**, values that exceed 63 characters
+  or contain disallowed characters are deterministically normalized (sanitized
+  to `-`, truncated, and suffixed with `-<8-hex-sha256>` of the raw UTF-8
+  value so colliding prefixes remain distinct), while already-valid short
+  values are sent unchanged. Entries inside `backend_options` merge on top of
+  `labels`. Inspect `BackendCapabilities.max_labels` and
+  `BackendCapabilities.label_value_pattern` for backend limits (`None` when
+  unspecified).
+- **`name`:** Optional non-empty portable sandbox name forwarded to **Daytona**
+  (`name`, lowercase `[a-z0-9-]` up to 63 characters) and **Modal** (`name`,
+  `[A-Za-z0-9._-]` up to 63 characters). Already-valid short names are sent
+  unchanged; names that are too long or contain disallowed characters are
+  deterministically normalized with the same `-<8-hex-sha256>` suffix. Explicit
+  `backend_options["name"]` overrides `name`.
 - **Daytona `timeout_secs` and lifecycle defaults:** Passing `timeout_secs`
   explicitly on Daytona sets `ttl_minutes` (rounded up, minimum 1) and
   `auto_stop_interval=0` so long-running lifetimes (such as `86400` / 24 hours)
@@ -773,7 +787,12 @@ lists sandboxes in any state (a stopped one's session can be destroyed, not run
 in, until it is started); Kubernetes lists sandbox pods in any phase; Modal
 lists running ones only. On a Modal SDK that
 cannot read tags back, `labels` is only the matched filter and
-`labels_complete` is `False`. Other backends raise `FeatureNotSupportedError`.
+`labels_complete` is `False`. On Daytona and Modal, `list_sandboxes` applies
+the same label-value normalization used on creation so you can filter with the
+original raw value; because neither provider exposes a separate unbounded
+annotation map, `SandboxListing.labels` returns the normalized values stored by
+the provider when normalization was required. Other backends raise
+`FeatureNotSupportedError`.
 
 Maritime lists live sandboxes, including paused ones, matching labels set via
 `backend_options={"metadata": {...}}`. Its reserved `bespokelabs_session`
