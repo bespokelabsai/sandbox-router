@@ -16,8 +16,9 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     on `SandboxConfig`, `Sandbox`, `AsyncSandbox`, `SandboxClient.create`, and
     `POST /v1/sandboxes`.
   - Added SDK-gated Modal memory snapshot and restore in `ModalClient` /
-    `ModalSession` (`snapshot_memory` / `experimental_snapshot`, and
-    `from_memory_snapshot` / `from_snapshot` / `create(..., snapshot=...)`),
+    `ModalSession` (`snapshot_memory` / `experimental_snapshot` /
+    `_experimental_snapshot`, and `from_memory_snapshot` / `from_snapshot` /
+    `_experimental_from_snapshot` / `create(..., snapshot=...)`),
     raising `FeatureNotSupportedError` when the installed Modal SDK lacks them.
   - Added `DELETE /v1/snapshots/{snapshot_id}` (org-scoped, `404` for
     cross-org/unknown) and `RemoteSandboxClient.delete_snapshot`.

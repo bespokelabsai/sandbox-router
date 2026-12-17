@@ -300,8 +300,57 @@ def test_modal_memory_snapshot_and_restore_mocked() -> None:
         )
         assert restored.provider_resource_id == "sb-restored"
         _FakeSandbox.from_memory_snapshot.assert_called_once()
+        assert _FakeSandbox.from_memory_snapshot.call_args.args == (
+            "im-mem-123",
+        )
         fake_modal.Image.from_id.assert_not_called()
         _FakeSandbox.create.assert_not_called()
+
+
+def test_modal_memory_snapshot_experimental_api_mocked() -> None:
+    fake_snap = types.SimpleNamespace(object_id="im-exp-99")
+    fake_restored_sb = types.SimpleNamespace(object_id="sb-exp-restored")
+    fake_live_sb = types.SimpleNamespace(
+        object_id="sb-live-exp",
+        _experimental_snapshot=mock.Mock(return_value=fake_snap),
+    )
+
+    class _ExpSandbox:
+        _experimental_snapshot = staticmethod(lambda: fake_snap)
+        _experimental_from_snapshot = mock.Mock(return_value=fake_restored_sb)
+        create = mock.Mock()
+
+    fake_modal = types.ModuleType("modal")
+    fake_modal.Sandbox = _ExpSandbox  # type: ignore[attr-defined]
+    fake_modal.App = types.SimpleNamespace(  # type: ignore[attr-defined]
+        lookup=mock.Mock(return_value=object())
+    )
+    fake_modal.Image = types.SimpleNamespace(  # type: ignore[attr-defined]
+        from_id=mock.Mock()
+    )
+
+    with mock.patch.dict(sys.modules, {"modal": fake_modal}):
+        mc = ModalClient()
+        assert mc.capabilities.memory_snapshot is True
+        assert "memory" in mc.capabilities.snapshot_kinds
+
+        session = ModalSession(sandbox=fake_live_sb)
+        info = session.snapshot("memory")
+        assert info.snapshot_id == "im-exp-99"
+        assert info.kind == "memory"
+        fake_live_sb._experimental_snapshot.assert_called_once()
+
+        restored = mc.create(
+            SandboxConfig(
+                backend="modal",
+                snapshot_id="im-exp-99",
+                memory_snapshot=True,
+            )
+        )
+        assert restored.provider_resource_id == "sb-exp-restored"
+        assert _ExpSandbox._experimental_from_snapshot.call_args.args == (
+            "im-exp-99",
+        )
 
 
 def test_modal_memory_snapshot_unsupported_sdk_raises() -> None:
@@ -636,11 +685,14 @@ def test_storage_reaper_policies_audit_and_ha_fencing(tmp_path) -> None:
         )
 
         # Dry run lists what would be deleted without deleting or auditing.
+        audit_before_dry, _ = store.list_audit(org, limit=50, offset=0)
         dry = reaper.run_once(dry_run=True)
         assert dry.dry_run is True
         assert set(dry.would_delete) == {"snap-old-unref", "tpl-owned-by-label"}
         assert [u["resource_id"] for u in dry.unowned] == ["obj-unowned"]
         assert deleted_ids == []
+        audit_after_dry, _ = store.list_audit(org, limit=50, offset=0)
+        assert audit_after_dry == audit_before_dry
         reasons = {k["resource_id"]: k["reason"] for k in dry.kept}
         assert reasons["snap-old-ref"] == "referenced"
         assert reasons["snap-young"] == "within_grace_period"
@@ -694,6 +746,24 @@ def test_storage_reaper_policies_audit_and_ha_fencing(tmp_path) -> None:
             "snap-old-unref",
             "tpl-owned-by-label",
         }
+
+        # Recorded snapshot without a configured deleter is kept in the DB.
+        store.record_snapshot(
+            org,
+            backend="boxd",
+            snapshot_id="snap-no-deleter",
+            sandbox_id=src.id,
+            kind="memory",
+            created_at=t0,
+        )
+        no_del_report = reaper.run_once(dry_run=False)
+        assert "snap-no-deleter" not in no_del_report.deleted
+        assert any(
+            f["resource_id"] == "snap-no-deleter"
+            and f["error"] == "no deleter configured"
+            for f in no_del_report.failed
+        )
+        assert store.get_snapshot(org, "snap-no-deleter") is not None
     finally:
         service.close()
 

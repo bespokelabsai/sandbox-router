@@ -333,7 +333,7 @@ class StorageReaper:
             deleter = self._deleters.get(candidate.backend) or (
                 self._deleters.get("*")
             )
-            if deleter is None and not candidate.has_ownership_record:
+            if deleter is None:
                 failed.append(
                     {
                         "resource_id": candidate.resource_id,

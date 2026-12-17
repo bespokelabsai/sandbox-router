@@ -110,10 +110,11 @@ class RetentionPolicy:
     organization_id: str
     operational_days: int = 90
     audit_days: int = 365
-    snapshot_retention_days: int | None = None
     version: int = 1
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None
+    # New fields go last so positional construction keeps working.
+    snapshot_retention_days: int | None = None
 
 
 @dataclass(frozen=True)

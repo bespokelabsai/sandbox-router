@@ -417,7 +417,11 @@ def _classify_modal_error(
 
 def _modal_memory_snapshot_method(target: Any) -> Callable[[], Any] | None:
     """Return Modal's memory-snapshot callable when supported by the SDK."""
-    for name in ("snapshot_memory", "experimental_snapshot"):
+    for name in (
+        "snapshot_memory",
+        "experimental_snapshot",
+        "_experimental_snapshot",
+    ):
         method = getattr(target, name, None)
         if callable(method):
             return method
@@ -457,7 +461,11 @@ def _restore_modal_memory_snapshot(
         )
         snap_ref = from_id(snapshot_id, **extra)
 
-    for method_name in ("from_memory_snapshot", "from_snapshot"):
+    for method_name in (
+        "from_memory_snapshot",
+        "from_snapshot",
+        "_experimental_from_snapshot",
+    ):
         restore = getattr(sandbox_cls, method_name, None)
         if callable(restore):
             extra = _optional_kwargs(
@@ -481,7 +489,8 @@ def _restore_modal_memory_snapshot(
 
     raise FeatureNotSupportedError(
         "Restoring a Modal memory snapshot requires a Modal SDK supporting "
-        "Sandbox.from_memory_snapshot, Sandbox.from_snapshot, or a "
+        "Sandbox.from_memory_snapshot, Sandbox.from_snapshot, "
+        "Sandbox._experimental_from_snapshot, or a "
         "snapshot/memory_snapshot parameter on Sandbox.create",
         backend="modal",
         op="create",
@@ -2045,7 +2054,8 @@ class ModalSession:
             if method is None:
                 raise FeatureNotSupportedError(
                     "Modal memory snapshots require a Modal SDK supporting "
-                    "Sandbox.snapshot_memory or Sandbox.experimental_snapshot",
+                    "Sandbox.snapshot_memory, Sandbox.experimental_snapshot, "
+                    "or Sandbox._experimental_snapshot",
                     backend="modal",
                     op="snapshot",
                 )
