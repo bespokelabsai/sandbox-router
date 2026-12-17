@@ -42,6 +42,7 @@ from ..models import (
     bounded_log_text,
     bounded_tail,
 )
+from ..secrets import EPHEMERAL_SECRET_ENV_VAR
 
 OWNERSHIP_LABEL = "hosted-job-owner"
 _RESERVED_OPTIONS = frozenset({"project", "region", "job_id", "job_id_prefix"})
@@ -291,12 +292,14 @@ class GcpBatchHostedAdapter:
         )
         if isinstance(ephemeral_secret_ref, str) and ephemeral_secret_ref:
             merged_secrets = dict(options.get("secret_env_vars") or {})
-            env_name = "BESPOKE_EPHEMERAL_SECRET_JSON"
-            if env_name in spec.env_vars or env_name in merged_secrets:
+            if (
+                EPHEMERAL_SECRET_ENV_VAR in spec.env_vars
+                or EPHEMERAL_SECRET_ENV_VAR in merged_secrets
+            ):
                 raise ValueError(
-                    f"{env_name} is reserved for ephemeral job secrets"
+                    f"{EPHEMERAL_SECRET_ENV_VAR} is reserved for ephemeral job secrets"
                 )
-            merged_secrets[env_name] = ephemeral_secret_ref
+            merged_secrets[EPHEMERAL_SECRET_ENV_VAR] = ephemeral_secret_ref
             options["secret_env_vars"] = merged_secrets
         runtime_spec = replace(
             spec,

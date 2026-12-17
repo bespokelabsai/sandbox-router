@@ -21,6 +21,8 @@ MAX_EPHEMERAL_SECRET_BYTES = 16 * 1024
 MAX_EPHEMERAL_SECRET_KEYS = 64
 #: Default secret name prefix used for hosted-job ephemeral secrets.
 DEFAULT_EPHEMERAL_SECRET_PREFIX = "hosted-job-secret-"
+#: Reserved environment variable name used by adapters to expose the secret JSON.
+EPHEMERAL_SECRET_ENV_VAR = "BESPOKE_EPHEMERAL_SECRET_JSON"
 
 _ENV_VAR_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]")
@@ -149,21 +151,30 @@ class GCPSecretManagerStore:
                 "secret": {"replication": {"automatic": {}}},
             }
         )
-        version = client.add_secret_version(
-            request={
-                "parent": secret.name,
-                "payload": {"data": value.encode("utf-8")},
-            }
-        )
-        if reader_identity:
-            policy = client.get_iam_policy(request={"resource": secret.name})
-            policy.bindings.add(
-                role="roles/secretmanager.secretAccessor",
-                members=[reader_identity],
+        try:
+            version = client.add_secret_version(
+                request={
+                    "parent": secret.name,
+                    "payload": {"data": value.encode("utf-8")},
+                }
             )
-            client.set_iam_policy(
-                request={"resource": secret.name, "policy": policy}
-            )
+            if reader_identity:
+                policy = client.get_iam_policy(
+                    request={"resource": secret.name}
+                )
+                policy.bindings.add(
+                    role="roles/secretmanager.secretAccessor",
+                    members=[reader_identity],
+                )
+                client.set_iam_policy(
+                    request={"resource": secret.name, "policy": policy}
+                )
+        except Exception:
+            try:
+                client.delete_secret(request={"name": secret.name})
+            except Exception:
+                pass
+            raise
         return str(version.name)
 
     def delete_secret(self, ref: str) -> None:

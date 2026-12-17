@@ -58,6 +58,7 @@ from .models import (
 )
 from .secrets import (
     DEFAULT_EPHEMERAL_SECRET_PREFIX,
+    EPHEMERAL_SECRET_ENV_VAR,
     SecretStore,
     adapter_supports_ephemeral_secret,
     normalize_secret_ref,
@@ -485,6 +486,15 @@ class HostedJobService:
                 )
             if self._secret_store is None:
                 raise ValueError("Ephemeral job secrets are not configured")
+            secret_env_opt = runtime_spec.backend_options.get("secret_env_vars")
+            if EPHEMERAL_SECRET_ENV_VAR in runtime_spec.env_vars or (
+                isinstance(secret_env_opt, dict)
+                and EPHEMERAL_SECRET_ENV_VAR in secret_env_opt
+            ):
+                raise ValueError(
+                    f"{EPHEMERAL_SECRET_ENV_VAR} is reserved for ephemeral "
+                    "job secrets"
+                )
         caps: JobCapLimits | None = None
         if self._get_policy is not None:
             policy = self._get_policy(principal.organization_id)

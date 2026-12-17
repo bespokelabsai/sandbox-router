@@ -974,3 +974,106 @@ def test_gcp_batch_adapter_delivers_ephemeral_secret_ref() -> None:
         "BESPOKE_EPHEMERAL_SECRET_JSON": ref
     }
     assert "ephemeral_secret_ref" not in submitted[0].backend_options
+
+
+def test_reserved_ephemeral_secret_env_var_rejected_before_create(
+    tmp_path: Path,
+) -> None:
+    secret_store = InMemorySecretStore()
+    client, headers, adapter, _, _ = _make_jobs_app(
+        tmp_path, secret_store=secret_store
+    )
+    r_env = client.post(
+        "/v1/jobs",
+        headers={**headers, "Idempotency-Key": "k-res-env"},
+        json={
+            "binding_id": "b1",
+            "spec": {
+                "command": ["echo", "hi"],
+                "env_vars": {"BESPOKE_EPHEMERAL_SECRET_JSON": "collision"},
+            },
+            "ephemeral_secret": {"API_TOKEN": "val"},
+        },
+    )
+    assert r_env.status_code == 422
+    assert secret_store.list_secrets("test-job-sec-") == []
+    assert adapter.submitted_specs == []
+
+    r_sec_env = client.post(
+        "/v1/jobs",
+        headers={**headers, "Idempotency-Key": "k-res-sec-env"},
+        json={
+            "binding_id": "b1",
+            "spec": {
+                "command": ["echo", "hi"],
+                "backend_options": {
+                    "secret_env_vars": {
+                        "BESPOKE_EPHEMERAL_SECRET_JSON": (
+                            "projects/p/secrets/s/versions/1"
+                        )
+                    }
+                },
+            },
+            "ephemeral_secret": {"API_TOKEN": "val"},
+        },
+    )
+    assert r_sec_env.status_code == 422
+    assert secret_store.list_secrets("test-job-sec-") == []
+    assert adapter.submitted_specs == []
+
+
+def test_gcp_secret_manager_store_cleans_up_on_iam_failure() -> None:
+    class _Bindings(list):
+
+        def add(self, *, role: str, members: list[str]) -> None:
+            self.append((role, list(members)))
+
+    class _FailingIAMClient:
+
+        def __init__(self, *, fail_delete: bool = False) -> None:
+            self.deleted: list[str] = []
+            self.fail_delete = fail_delete
+
+        def create_secret(self, *, request: dict[str, Any]) -> Any:
+            return SimpleNamespace(
+                name=f"{request['parent']}/secrets/{request['secret_id']}"
+            )
+
+        def add_secret_version(self, *, request: dict[str, Any]) -> Any:
+            return SimpleNamespace(name=f"{request['parent']}/versions/1")
+
+        def get_iam_policy(self, *, request: dict[str, Any]) -> Any:
+            del request
+            return SimpleNamespace(bindings=_Bindings())
+
+        def set_iam_policy(self, *, request: dict[str, Any]) -> None:
+            del request
+            raise PermissionError("iam denied")
+
+        def delete_secret(self, *, request: dict[str, Any]) -> None:
+            self.deleted.append(request["name"])
+            if self.fail_delete:
+                raise RuntimeError("cleanup failed")
+
+    fake = _FailingIAMClient()
+    store = GCPSecretManagerStore("my-proj", client=fake)
+    with pytest.raises(PermissionError, match="iam denied"):
+        store.create_secret(
+            "hosted-job-secret-iam",
+            "val",
+            reader_identity="serviceAccount:job@my-proj.iam.gserviceaccount.com",
+        )
+    assert fake.deleted == ["projects/my-proj/secrets/hosted-job-secret-iam"]
+
+    # Even if cleanup fails, the original IAM error propagates.
+    fake_del_fail = _FailingIAMClient(fail_delete=True)
+    store2 = GCPSecretManagerStore("my-proj", client=fake_del_fail)
+    with pytest.raises(PermissionError, match="iam denied"):
+        store2.create_secret(
+            "hosted-job-secret-iam2",
+            "val",
+            reader_identity="serviceAccount:job@my-proj.iam.gserviceaccount.com",
+        )
+    assert fake_del_fail.deleted == [
+        "projects/my-proj/secrets/hosted-job-secret-iam2"
+    ]
