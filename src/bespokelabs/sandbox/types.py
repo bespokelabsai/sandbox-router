@@ -45,6 +45,7 @@ class BackendCapabilities:
     dockerfile: bool = False
     sessions: bool = True
     directory_transfer: bool = True
+    signed_url_transfer: bool = False
     network_modes: frozenset[str] = frozenset()
     network_option_keys: frozenset[str] = frozenset()
     snapshot_kinds: frozenset[str] = frozenset()

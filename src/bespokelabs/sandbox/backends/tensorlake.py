@@ -277,6 +277,7 @@ class TensorlakeClient:
 
     # "none" is enforced through the derived allow_internet flag.
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         network_modes=frozenset({"public", "none"}),
         network_option_keys=frozenset({"allow_internet_access"}),
         snapshot_kinds=frozenset({"filesystem", "memory"}),

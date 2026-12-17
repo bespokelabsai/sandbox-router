@@ -890,6 +890,44 @@ from provider capacity errors) with `detail` containing `code`, `policy`,
 | `job_daily_spend_limit_exceeded` | `max_job_spend_daily_usd` | `429` |
 | `job_shape_unpriced` | `max_job_spend_hourly_usd` / `max_job_spend_daily_usd` | `422` |
 
+## File sets (staging by reference)
+
+Both `create_job_app` and `create_app` expose `/v1/file-sets` routes backed by
+`bespokelabs.sandbox.common.object_store.ObjectStore` and
+`bespokelabs.sandbox.common.filesets.FileSetService` (stored in its own SQLite
+migration table `filesets_schema_migrations`, with all object keys strictly
+isolated under `orgs/{organization_id}/`).
+
+- `POST /v1/file-sets` (`files:write`) — create an `open` file set with
+  `ttl_secs` (default `86400`, bounded by `FileSetLimits`).
+- `POST /v1/file-sets/{file_set_id}/files` (`files:write`) — register
+  `{path, size_bytes, sha256, content_type?}` and receive a create-only signed
+  upload URL and required headers. Enforces per-set and per-organization file
+  count and total byte quotas; rejects sealed sets, duplicate paths, and path
+  traversal.
+- `POST /v1/file-sets/{file_set_id}/seal` (`files:write`) — verify every
+  registered object exists in `ObjectStore` with matching `size_bytes` and
+  `sha256`, compute a deterministic `content_digest` over sorted
+  `(path, size_bytes, sha256)` entries, and mark the file set `sealed`
+  (immutable).
+- `GET /v1/file-sets/{file_set_id}` (`files:read`) — inspect org-owned metadata
+  and registered files.
+- `DELETE /v1/file-sets/{file_set_id}` (`files:write`) — delete metadata and
+  underlying objects for an org-owned file set.
+
+All `/v1/file-sets` routes are denied for per-resource signed tokens. Call
+`app.state.file_sets.sweep_expired(now)` to remove expired file sets, expired
+sandbox import transfers, and their objects.
+
+Pass `file_set_ids: [...]` (optional) on `POST /v1/jobs`. Submission refuses
+missing, cross-organization, unsealed, expired, or tampered file sets before
+consuming an idempotency key. Resolved `(file_set_id, content_digest)` pairs
+are included in the job's canonical idempotency fingerprint, so reusing an
+`Idempotency-Key` with different file sets or modified contents returns HTTP
+`409`. When a terminal job has objects under
+`orgs/{organization_id}/jobs/{job_id}/outputs/`, `GET /v1/jobs/{job_id}/result`
+(and terminal job responses) include `output_files` with signed download URLs.
+
 ## Offline verification
 
 `tests/test_hosted_jobs.py` uses deterministic native fakes, separate repository

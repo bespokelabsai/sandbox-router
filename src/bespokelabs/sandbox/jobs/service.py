@@ -310,6 +310,7 @@ class HostedJobService:
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
         max_lifetime_secs: int | None = None,
+        file_set_digests: Iterable[tuple[str, str]] | None = None,
     ) -> HostedJob:
         self._authorize(principal, "submit")
         if (
@@ -327,12 +328,18 @@ class HostedJobService:
         # after its canonical HMAC was reserved. Only the HMAC reaches storage.
         try:
             runtime_spec = JobSpec(**copy.deepcopy(asdict(spec)))
+            fingerprint_payload: dict[str, Any] = {
+                "binding": configured.binding.to_dict(),
+                "spec": asdict(runtime_spec),
+            }
+            if file_set_digests:
+                fingerprint_payload["file_sets"] = [
+                    [fs_id, digest]
+                    for fs_id, digest in sorted(file_set_digests)
+                ]
             fingerprint = self.repository.digest(
                 "submit-payload",
-                {
-                    "binding": configured.binding.to_dict(),
-                    "spec": asdict(runtime_spec),
-                },
+                fingerprint_payload,
             )
         except Exception:
             raise ValueError("Invalid hosted-job request") from None

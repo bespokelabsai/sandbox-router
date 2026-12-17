@@ -31,6 +31,10 @@ from bespokelabs.sandbox.authority.scopes import (
     DEFAULT_TOKEN_STREAM_GRACE_SECS,
 )
 from bespokelabs.sandbox.authority.tokens import TokenVerifier, looks_like_jwt
+from bespokelabs.sandbox.common.filesets import (
+    FileSetRepository,
+    FileSetService,
+)
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
     audit_outcome,
@@ -40,6 +44,7 @@ from bespokelabs.sandbox.common.http import (
     path_job_mutation_action,
     token_scopes_for_request,
 )
+from bespokelabs.sandbox.common.object_store import ObjectStore
 
 from .api import HostedJobConfiguration, install_job_routes
 from .interfaces import JobRepository
@@ -61,6 +66,8 @@ def create_job_app(
     token_verifier: TokenVerifier | None = None,
     get_approval_mode: Callable[[str], str] | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
+    object_store: ObjectStore | None = None,
+    file_set_service: FileSetService | None = None,
 ) -> FastAPI:
     """Create the hosted-jobs API over caller-owned stores.
 
@@ -124,7 +131,7 @@ def create_job_app(
         context_token = request_auth.set(state)
         try:
             response = await call_next(request)
-            if request.url.path.startswith("/v1/jobs"):
+            if request.url.path.startswith(("/v1/jobs", "/v1/file-sets")):
                 response.headers["Cache-Control"] = "no-store"
                 principal = state.get("principal")
                 if principal is not None:
@@ -219,6 +226,12 @@ def create_job_app(
             raise AuthorizationError(f"API key requires scope: {scope}")
         return principal
 
+    if file_set_service is None and object_store is not None:
+        connect = getattr(authority, "connect", None)
+        if callable(connect):
+            file_set_service = FileSetService(
+                FileSetRepository(connect), object_store
+            )
     policy_reader = getattr(authority, "get_policy", None)
     install_job_routes(
         app,
@@ -231,6 +244,8 @@ def create_job_app(
         get_approval_mode=resolve_approval_mode,
         get_policy=policy_reader if callable(policy_reader) else None,
         token_stream_grace_secs=token_stream_grace_secs,
+        object_store=object_store,
+        file_set_service=file_set_service,
     )
 
     @app.get("/healthz")

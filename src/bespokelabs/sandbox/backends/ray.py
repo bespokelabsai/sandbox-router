@@ -39,7 +39,7 @@ class RayClient:
     shared by every session created through this client.
     """
 
-    capabilities = BackendCapabilities()
+    capabilities = BackendCapabilities(signed_url_transfer=True)
 
     def __init__(self) -> None:
         try:

@@ -215,6 +215,7 @@ class RunpodClient:
     """Factory for SSH-backed RunPod GPU Pods."""
 
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         resource_usage=True,
         disk=True,
     )

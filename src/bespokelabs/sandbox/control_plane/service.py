@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import inspect
 import json
@@ -29,6 +30,20 @@ from bespokelabs.sandbox.authority.approvals import (
 )
 from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.common.coordination import Lease, LeaseCoordinator
+from bespokelabs.sandbox.common.filesets import (
+    DEFAULT_MAX_FILE_BYTES,
+    EXPORT_PREPARE_SCRIPT,
+    EXPORT_UPLOAD_SCRIPT,
+    IMPORT_APPLY_SCRIPT,
+    FileSetRepository,
+    FileSetService,
+    ImportTransferRecord,
+)
+from bespokelabs.sandbox.common.object_store import (
+    ObjectStore,
+    org_key,
+    validate_sha256_hex,
+)
 from bespokelabs.sandbox.common.usage import (
     DEFAULT_USAGE_LIMIT,
     MachineShape,
@@ -387,6 +402,9 @@ class ControlPlane:
         webhook_url_resolver: WebhookResolver | None = None,
         webhook_sender: WebhookSender | None = None,
         now: Callable[[], datetime] | None = None,
+        object_store: ObjectStore | None = None,
+        file_set_service: FileSetService | None = None,
+        max_transfer_bytes: int = DEFAULT_MAX_FILE_BYTES,
     ) -> None:
         self.store = store
         if provenance_key is None:
@@ -512,6 +530,19 @@ class ControlPlane:
         self._webhook_url_resolver = webhook_url_resolver
         self._webhook_sender = webhook_sender
         self._now = now or (lambda: datetime.now(timezone.utc))
+        self.object_store = object_store
+        self.max_transfer_bytes = max_transfer_bytes
+        if file_set_service is None and object_store is not None:
+            connect = getattr(store, "connect", None)
+            if callable(connect):
+                file_set_service = FileSetService(
+                    FileSetRepository(connect),
+                    object_store,
+                    clock=lambda: self._now().timestamp(),
+                )
+        self.file_set_service = file_set_service
+        self._transfers_lock = threading.RLock()
+        self._memory_transfers: dict[str, ImportTransferRecord] = {}
         self._lock = threading.RLock()
         if (
             resource_sampling_interval_secs != 0
@@ -1852,6 +1883,447 @@ class ControlPlane:
             method="write_file",
             args=(path, content),
         )
+
+    def _save_import_transfer(self, record: ImportTransferRecord) -> None:
+        if self.file_set_service is not None:
+            self.file_set_service.repository.create_transfer(record)
+            return
+        with self._transfers_lock:
+            self._memory_transfers[record.id] = record
+
+    def _load_import_transfer(
+        self, organization_id: str, sandbox_id: str, transfer_id: str
+    ) -> ImportTransferRecord:
+        if self.file_set_service is not None:
+            return self.file_set_service.repository.get_transfer(
+                organization_id, sandbox_id, transfer_id
+            )
+        with self._transfers_lock:
+            rec = self._memory_transfers.get(transfer_id)
+            if (
+                rec is None
+                or rec.organization_id != organization_id
+                or rec.sandbox_id != sandbox_id
+            ):
+                raise NotFoundError("Import transfer not found.")
+            return rec
+
+    def _set_import_transfer_state(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        transfer_id: str,
+        state: str,
+    ) -> None:
+        if self.file_set_service is not None:
+            self.file_set_service.repository.update_transfer_state(
+                organization_id, sandbox_id, transfer_id, state
+            )
+            return
+        with self._transfers_lock:
+            rec = self._memory_transfers.get(transfer_id)
+            if (
+                rec is not None
+                and rec.organization_id == organization_id
+                and rec.sandbox_id == sandbox_id
+            ):
+                self._memory_transfers[transfer_id] = replace(rec, state=state)
+
+    def can_signed_url_transfer(
+        self, record: SandboxRecord, runtime: Any | None = None
+    ) -> tuple[bool, str | None]:
+        """Return ``(allowed, reason)`` for signed-URL transfer on *record*."""
+        if self.object_store is None:
+            return (False, "Object storage is not configured.")
+        caps = getattr(runtime, "capabilities", None)
+        if caps is None:
+            backend_cls = BACKENDS.get(record.backend)
+            caps = getattr(backend_cls, "capabilities", None)
+        if caps is None or not caps.commands or not caps.signed_url_transfer:
+            return (
+                False,
+                f"Backend '{record.backend}' does not support signed-URL "
+                "file transfer.",
+            )
+        if record.config.get("allow_internet") is False:
+            return (False, "Sandbox does not allow outbound network access.")
+        network = record.config.get("network")
+        if isinstance(network, dict) and network.get("mode") == "none":
+            return (False, "Sandbox does not allow outbound network access.")
+        return (True, None)
+
+    def effective_capabilities(
+        self, backend: str, *, allow_internet: bool = True
+    ) -> Any:
+        """Return ``BackendCapabilities`` adjusted for object store & network."""
+        backend_cls = BACKENDS.get(backend)
+        if backend_cls is None:
+            raise ValueError(f"Unknown backend: {backend}")
+        caps = backend_cls.capabilities
+        supported = bool(
+            self.object_store is not None
+            and caps.commands
+            and caps.signed_url_transfer
+            and allow_internet
+        )
+        return replace(caps, signed_url_transfer=supported)
+
+    def _require_transfer_allowed(
+        self, principal: Principal, sandbox_id: str, *, op: str
+    ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        if self.object_store is None:
+            raise FeatureNotSupportedError(
+                "Object storage is not configured.", op=op
+            )
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        with self._lifecycle_lock(sandbox_id):
+            runtime = self._runtimes.get(sandbox_id)
+        allowed, reason = self.can_signed_url_transfer(record, runtime)
+        if not allowed:
+            raise FeatureNotSupportedError(
+                reason or "Signed-URL file transfer is not supported.",
+                backend=record.backend,
+                op=op,
+            )
+        return record
+
+    def _ensure_sandbox_still_running(
+        self, organization_id: str, sandbox_id: str
+    ) -> SandboxRecord:
+        record = self.store.get_sandbox(organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(
+                f"Sandbox was terminated mid-transfer (status={record.status})."
+            )
+        return record
+
+    @staticmethod
+    def _parse_transfer_output(result: Any, *, op: str, backend: str) -> dict:
+        exit_code = getattr(result, "exit_code", 1)
+        stdout = (getattr(result, "stdout", "") or "").strip()
+        if exit_code != 0 or not stdout:
+            raise SandboxExecutionError(
+                f"Sandbox {op} command failed.",
+                backend=backend,
+                op=op,
+            )
+        last_line = stdout.splitlines()[-1]
+        try:
+            parsed = json.loads(last_line)
+        except ValueError as exc:
+            raise SandboxExecutionError(
+                f"Sandbox {op} returned invalid output.",
+                backend=backend,
+                op=op,
+            ) from exc
+        if not isinstance(parsed, dict):
+            raise SandboxExecutionError(
+                f"Sandbox {op} returned invalid output.",
+                backend=backend,
+                op=op,
+            )
+        return parsed
+
+    def export_sandbox_file(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        path: str,
+        *,
+        archive: bool = False,
+        max_bytes: int | None = None,
+        expires_in_secs: int = 900,
+    ) -> dict[str, Any]:
+        """Export a file or directory from a sandbox to managed object storage."""
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise ValueError("Invalid sandbox path.")
+        record = self._require_transfer_allowed(
+            principal, sandbox_id, op="export_file"
+        )
+        assert self.object_store is not None
+        effective_max = self.max_transfer_bytes
+        if max_bytes is not None:
+            effective_max = min(effective_max, max_bytes)
+        prep_cfg = base64.b64encode(
+            json.dumps(
+                {"archive": archive, "max_bytes": effective_max},
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).decode("ascii")
+        prep_res = self._call_runtime(
+            principal,
+            sandbox_id,
+            scope="sandboxes:execute",
+            op="export_file",
+            method="execute_command",
+            args=("python3", ["-c", EXPORT_PREPARE_SCRIPT, path, prep_cfg]),
+        )
+        prep = self._parse_transfer_output(
+            prep_res, op="export_file", backend=record.backend
+        )
+        err = prep.get("error")
+        if err == "not_found":
+            raise NotFoundError(f"Path not found in sandbox: {path}")
+        if err == "too_large":
+            raise FileTooLargeError(path)
+        if err is not None:
+            raise SandboxExecutionError(
+                f"Failed to prepare export: {prep.get('detail') or err}",
+                backend=record.backend,
+                op="export_file",
+            )
+        size_bytes = int(prep["size_bytes"])
+        if size_bytes > effective_max:
+            raise FileTooLargeError(path)
+        sha256_hex = validate_sha256_hex(str(prep["sha256"]))
+        is_archive = bool(prep["is_archive"])
+        upload_path = str(prep["upload_path"])
+        cleanup = bool(prep.get("cleanup"))
+
+        self._ensure_sandbox_still_running(
+            principal.organization_id, sandbox_id
+        )
+        transfer_id = f"exp_{uuid.uuid4().hex}"
+        suffix = ".tar.gz" if is_archive else ""
+        object_key = org_key(
+            principal.organization_id,
+            "sandboxes",
+            sandbox_id,
+            "exports",
+            f"{transfer_id}{suffix}",
+        )
+        content_type = (
+            "application/gzip" if is_archive else "application/octet-stream"
+        )
+        signed_upload = self.object_store.sign_upload_url(
+            object_key,
+            content_length=size_bytes,
+            sha256_hex=sha256_hex,
+            expires_in_secs=min(expires_in_secs, 900),
+            content_type=content_type,
+        )
+        upload_cfg = base64.b64encode(
+            json.dumps(
+                {
+                    "upload_path": upload_path,
+                    "url": signed_upload.url,
+                    "headers": dict(signed_upload.headers),
+                    "cleanup": cleanup,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).decode("ascii")
+        try:
+            up_res = self._call_runtime(
+                principal,
+                sandbox_id,
+                scope="sandboxes:execute",
+                op="export_file",
+                method="execute_command",
+                args=("python3", ["-c", EXPORT_UPLOAD_SCRIPT, upload_cfg]),
+            )
+        except Exception:
+            self.object_store.delete(object_key)
+            self._ensure_sandbox_still_running(
+                principal.organization_id, sandbox_id
+            )
+            raise
+        try:
+            self._ensure_sandbox_still_running(
+                principal.organization_id, sandbox_id
+            )
+        except Exception:
+            self.object_store.delete(object_key)
+            raise
+        up = self._parse_transfer_output(
+            up_res, op="export_file", backend=record.backend
+        )
+        if not up.get("ok"):
+            self.object_store.delete(object_key)
+            raise SandboxExecutionError(
+                f"Sandbox export upload failed: "
+                f"{up.get('detail') or up.get('error')}",
+                backend=record.backend,
+                op="export_file",
+            )
+        stat = self.object_store.stat(object_key)
+        if (
+            stat is None
+            or stat.size_bytes != size_bytes
+            or (stat.sha256 is not None and stat.sha256.lower() != sha256_hex)
+        ):
+            self.object_store.delete(object_key)
+            raise ConflictError("Exported object failed integrity check.")
+        download_url = self.object_store.sign_download_url(
+            object_key, expires_in_secs=expires_in_secs
+        )
+        return {
+            "transfer_id": transfer_id,
+            "path": path,
+            "is_archive": is_archive,
+            "size_bytes": size_bytes,
+            "sha256": sha256_hex,
+            "download_url": download_url,
+            "expires_in_secs": expires_in_secs,
+        }
+
+    def initiate_sandbox_file_import(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        path: str,
+        size_bytes: int,
+        sha256: str,
+        is_archive: bool = False,
+        content_type: str = "application/octet-stream",
+        expires_in_secs: int = 900,
+    ) -> dict[str, Any]:
+        """Issue a signed upload URL and transfer ID for importing into a sandbox."""
+        if not isinstance(path, str) or not path or "\x00" in path:
+            raise ValueError("Invalid sandbox path.")
+        if size_bytes > self.max_transfer_bytes:
+            raise FileTooLargeError(path)
+        digest = validate_sha256_hex(sha256)
+        self._require_transfer_allowed(principal, sandbox_id, op="import_file")
+        assert self.object_store is not None
+        now = self._now().timestamp()
+        transfer_id = f"imp_{uuid.uuid4().hex}"
+        object_key = org_key(
+            principal.organization_id,
+            "sandboxes",
+            sandbox_id,
+            "imports",
+            transfer_id,
+        )
+        signed = self.object_store.sign_upload_url(
+            object_key,
+            content_length=size_bytes,
+            sha256_hex=digest,
+            expires_in_secs=expires_in_secs,
+            content_type=content_type,
+        )
+        self._save_import_transfer(
+            ImportTransferRecord(
+                id=transfer_id,
+                organization_id=principal.organization_id,
+                sandbox_id=sandbox_id,
+                object_key=object_key,
+                target_path=path,
+                size_bytes=size_bytes,
+                sha256=digest,
+                is_archive=is_archive,
+                content_type=content_type,
+                state="pending",
+                created_at=now,
+                expires_at=now + expires_in_secs,
+            )
+        )
+        return {
+            "transfer_id": transfer_id,
+            "path": path,
+            "is_archive": is_archive,
+            "size_bytes": size_bytes,
+            "sha256": digest,
+            "upload_url": signed.url,
+            "upload_method": signed.method,
+            "upload_headers": dict(signed.headers),
+            "expires_at": signed.expires_at,
+        }
+
+    def apply_sandbox_file_import(
+        self, principal: Principal, sandbox_id: str, transfer_id: str
+    ) -> dict[str, Any]:
+        """Download a previously uploaded object into the sandbox and verify it."""
+        record = self._require_transfer_allowed(
+            principal, sandbox_id, op="import_file"
+        )
+        assert self.object_store is not None
+        transfer = self._load_import_transfer(
+            principal.organization_id, sandbox_id, transfer_id
+        )
+        if transfer.state == "applied":
+            raise ConflictError("Import transfer has already been applied.")
+        now = self._now().timestamp()
+        if transfer.state == "expired" or transfer.expires_at <= now:
+            self._set_import_transfer_state(
+                principal.organization_id, sandbox_id, transfer_id, "expired"
+            )
+            raise ConflictError("Import transfer has expired.")
+        stat = self.object_store.stat(transfer.object_key)
+        if stat is None:
+            raise ConflictError("Import object has not been uploaded yet.")
+        if stat.size_bytes != transfer.size_bytes:
+            raise ConflictError("Import object size does not match transfer.")
+        if stat.sha256 is not None and stat.sha256.lower() != transfer.sha256:
+            raise ConflictError(
+                "Import object SHA-256 does not match transfer."
+            )
+        download_url = self.object_store.sign_download_url(
+            transfer.object_key, expires_in_secs=300
+        )
+        cfg = base64.b64encode(
+            json.dumps(
+                {
+                    "url": download_url,
+                    "size_bytes": transfer.size_bytes,
+                    "sha256": transfer.sha256,
+                    "is_archive": transfer.is_archive,
+                },
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).decode("ascii")
+        try:
+            res = self._call_runtime(
+                principal,
+                sandbox_id,
+                scope="sandboxes:execute",
+                op="import_file",
+                method="execute_command",
+                args=(
+                    "python3",
+                    ["-c", IMPORT_APPLY_SCRIPT, transfer.target_path, cfg],
+                ),
+            )
+        except Exception:
+            self._ensure_sandbox_still_running(
+                principal.organization_id, sandbox_id
+            )
+            raise
+        self._ensure_sandbox_still_running(
+            principal.organization_id, sandbox_id
+        )
+        parsed = self._parse_transfer_output(
+            res, op="import_file", backend=record.backend
+        )
+        err = parsed.get("error")
+        if err in {
+            "size_mismatch",
+            "sha256_mismatch",
+            "unsafe_archive_path",
+            "unsafe_archive_link",
+        }:
+            raise ConflictError(f"Sandbox import rejected: {err}")
+        if not parsed.get("ok"):
+            raise SandboxExecutionError(
+                f"Sandbox import failed: {parsed.get('detail') or err}",
+                backend=record.backend,
+                op="import_file",
+            )
+        self._set_import_transfer_state(
+            principal.organization_id, sandbox_id, transfer_id, "applied"
+        )
+        return {
+            "transfer_id": transfer_id,
+            "path": transfer.target_path,
+            "is_archive": transfer.is_archive,
+            "size_bytes": transfer.size_bytes,
+            "sha256": transfer.sha256,
+            "state": "applied",
+        }
 
     def snapshot_sandbox(
         self, principal: Principal, sandbox_id: str, kind: str | None = None

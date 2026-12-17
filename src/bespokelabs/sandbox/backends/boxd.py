@@ -227,6 +227,7 @@ class BoxdClient:
     """
 
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         dockerfile=False,
         network_modes=frozenset({"public", "none", "allowlist"}),
         expose_port=True,
