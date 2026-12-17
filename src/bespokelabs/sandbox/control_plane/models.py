@@ -57,6 +57,8 @@ class SandboxRecord:
     observed_state: str | None = None
     incarnation_id: str | None = None
     resource_hold: bool = False
+    owner_ref: str | None = None
+    approval_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +72,7 @@ class OrganizationPolicy:
     allowed_backends: tuple[str, ...] | None = None
     allowed_gpu_types: tuple[str, ...] | None = None
     max_sandbox_lifetime_secs: int | None = None
+    create_approval_mode: str = "ignored"
     version: int = 1
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None

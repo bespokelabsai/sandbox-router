@@ -67,6 +67,9 @@ _SCHEMA = (
         deadline REAL,
         checked_at REAL,
         created_at REAL NOT NULL DEFAULT 0,
+        owner_ref TEXT,
+        approval_id TEXT,
+        labels_json TEXT,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
     )""",
@@ -192,6 +195,8 @@ class HostedJobRepositoryBase:
 
     @staticmethod
     def _decode(row: Mapping[str, Any]) -> HostedJob:
+        keys = set(row.keys())
+        raw_labels = row["labels_json"] if "labels_json" in keys else None
         return HostedJob(
             id=row["id"],
             organization_id=row["organization_id"],
@@ -216,6 +221,9 @@ class HostedJobRepositoryBase:
             deadline=row["deadline"],
             checked_at=row["checked_at"],
             created_at=row["created_at"],
+            owner_ref=row["owner_ref"] if "owner_ref" in keys else None,
+            approval_id=row["approval_id"] if "approval_id" in keys else None,
+            labels=json.loads(raw_labels) if raw_labels else {},
         )
 
     def start_dispatch(
@@ -418,6 +426,14 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (5, CURRENT_TIMESTAMP)"
             )
+            for column in ("owner_ref", "approval_id", "labels_json"):
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE hosted_jobs ADD COLUMN {column} TEXT"
+                    )
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (6, CURRENT_TIMESTAMP)"
+            )
 
     @contextmanager
     def _transaction(
@@ -513,6 +529,10 @@ class HostedJobRepository(HostedJobRepositoryBase):
         binding: JobBinding,
         resource_name: str,
         marker: str,
+        *,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+        labels: dict[str, str] | None = None,
     ) -> HostedJob:
         key_digest = self.digest("submit-key", key)
         with self._transaction() as connection:
@@ -537,8 +557,8 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name, ownership_marker,
-                 phase, created_at)
-                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)""",
+                 phase, created_at, owner_ref, approval_id, labels_json)
+                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?)""",
                 (
                     job_id,
                     organization_id,
@@ -550,6 +570,9 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     resource_name,
                     marker,
                     time.time(),
+                    owner_ref,
+                    approval_id,
+                    canonical(dict(labels)) if labels else None,
                 ),
             )
             row = connection.execute(

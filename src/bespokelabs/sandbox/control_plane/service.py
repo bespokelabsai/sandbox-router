@@ -20,6 +20,13 @@ from typing import Any, Protocol
 from weakref import WeakValueDictionary
 
 from bespokelabs.sandbox import pricing
+from bespokelabs.sandbox.authority.approvals import (
+    CREATE_APPROVAL_MODES,
+    ApprovalLimitError,
+    CreateApproval,
+    enforce_approval_limits,
+    merge_approval_labels,
+)
 from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.common.coordination import Lease, LeaseCoordinator
 from bespokelabs.sandbox.control_plane.agent_usage import (
@@ -450,6 +457,7 @@ class ControlPlane:
         *,
         config: dict[str, Any],
         placement: dict[str, Any] | None = None,
+        extra_allowed_backends: Iterable[str] | None = None,
     ) -> PlacementDecision:
         """Select a backend and ordered fallbacks from workload requirements."""
         if config.get("snapshot_id") is not None:
@@ -509,7 +517,17 @@ class ControlPlane:
             strategy=opts.get("strategy", "balanced"),
         )
         policy = self.store.get_policy(principal.organization_id)
-        org_allowed = policy.allowed_backends if policy is not None else None
+        org_allowed: Iterable[str] | None = (
+            policy.allowed_backends if policy is not None else None
+        )
+        if extra_allowed_backends is not None:
+            extra_set = {
+                item.lower().strip() for item in extra_allowed_backends
+            }
+            if org_allowed is None:
+                org_allowed = tuple(sorted(extra_set))
+            else:
+                org_allowed = tuple(sorted(set(org_allowed) & extra_set))
         stored_health = self.store.list_provider_health()
         health_by_backend = {
             name: row["status"]
@@ -543,6 +561,10 @@ class ControlPlane:
         idempotency_key: str | None = None,
         labels: dict[str, str] | None = None,
         placement: dict[str, Any] | None = None,
+        approval: CreateApproval | None = None,
+        raw_body: bytes | None = None,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
         # Validated caller labels are persisted on the sandbox record and
@@ -559,12 +581,61 @@ class ControlPlane:
         if unknown_fields:
             names = ", ".join(sorted(unknown_fields))
             raise ValueError(f"unsupported sandbox configuration: {names}")
+
+        config = dict(config)
+        if approval is not None:
+            effective_key = approval.idempotency_key
+            if idempotency_key is not None and idempotency_key not in {
+                effective_key,
+                approval.approval_id,
+            }:
+                raise ConflictError(
+                    "idempotency key conflicts with create approval identifier"
+                )
+            idempotency_key = effective_key
+            opts = placement if isinstance(placement, dict) else {}
+            raw_machine_type = opts.get("machine_type")
+            raw_gpu_type = opts.get("gpu_class")
+            raw_gpu_count = opts.get("gpu_count")
+            effective_timeout = enforce_approval_limits(
+                approval,
+                resource_kind="sandbox",
+                organization_id=principal.organization_id,
+                raw_body=raw_body,
+                backend=normalized_backend,
+                cpu=config.get("cpu"),
+                memory_mb=config.get("memory_mb"),
+                gpu=config.get("gpu"),
+                gpu_count=(
+                    int(raw_gpu_count)
+                    if isinstance(raw_gpu_count, int)
+                    and not isinstance(raw_gpu_count, bool)
+                    else None
+                ),
+                gpu_type=(
+                    raw_gpu_type if isinstance(raw_gpu_type, str) else None
+                ),
+                machine_type=(
+                    raw_machine_type
+                    if isinstance(raw_machine_type, str)
+                    else None
+                ),
+                image=config.get("image"),
+                timeout_secs=config.get("timeout_secs"),
+            )
+            if (
+                effective_timeout is not None
+                and config.get("timeout_secs") is None
+            ):
+                config["timeout_secs"] = effective_timeout
+            labels = merge_approval_labels(labels, approval.labels)
+            owner_ref = approval.owner_ref
+            approval_id = approval.approval_id
+
         if idempotency_key is not None and not (
             1 <= len(idempotency_key) <= 255
         ):
             raise ValueError("idempotency key must contain 1 to 255 characters")
-
-        config = dict(config)
         if config.get("snapshot_id") is not None:
             if auto_route:
                 raise ValueError("snapshot_id requires an explicit backend")
@@ -619,8 +690,24 @@ class ControlPlane:
                 return existing
 
         if auto_route:
+            extra_backends = (
+                approval.limits.allowed_backends
+                if approval is not None
+                else None
+            )
+            if extra_backends is not None and not (
+                self._allowed_backends & extra_backends
+            ):
+                raise ApprovalLimitError(
+                    "approval_backend_not_allowed",
+                    "No enabled backend is allowed by create approval.",
+                    limit="allowed_backends",
+                )
             decision = self.resolve_placement(
-                principal, config=config, placement=placement
+                principal,
+                config=config,
+                placement=placement,
+                extra_allowed_backends=extra_backends,
             )
         else:
             decision = PlacementDecision(
@@ -635,6 +722,11 @@ class ControlPlane:
         hourly_rate = self._estimate_hourly_rate(
             decision.selected_backend, config
         )
+        creator_api_key_id = (
+            None
+            if principal.api_key_id.startswith("tok:")
+            else principal.api_key_id
+        )
         record, claimed = self.store.claim_sandbox_creation(
             principal.organization_id,
             decision.selected_backend,
@@ -644,9 +736,11 @@ class ControlPlane:
             timestamp=timestamp,
             hourly_rate_usd=hourly_rate,
             pricing_source=pricing.get_pricing()["last_updated"],
-            creator_api_key_id=principal.api_key_id,
+            creator_api_key_id=creator_api_key_id,
             enforce_policy=True,
             labels=labels,
+            owner_ref=owner_ref,
+            approval_id=approval_id,
         )
         if not claimed:
             return record
@@ -1928,8 +2022,19 @@ class ControlPlane:
         allowed_backends: Iterable[str] | None,
         allowed_gpu_types: Iterable[str] | None,
         max_sandbox_lifetime_secs: int | None,
+        create_approval_mode: str = "ignored",
+        preserve_omitted_fields: frozenset[str] = frozenset(),
     ) -> OrganizationPolicy:
         self.require(principal, "policies:write")
+        update_approval_mode = (
+            "create_approval_mode" not in preserve_omitted_fields
+        )
+        if update_approval_mode and (
+            create_approval_mode not in CREATE_APPROVAL_MODES
+        ):
+            raise ValueError(
+                "create_approval_mode must be one of: ignored, accepted, required"
+            )
         if (
             max_concurrent_sandboxes is not None
             and max_concurrent_sandboxes < 0
@@ -1975,6 +2080,8 @@ class ControlPlane:
             allowed_backends=normalized_backends,
             allowed_gpu_types=normalized_gpus,
             max_sandbox_lifetime_secs=max_sandbox_lifetime_secs,
+            create_approval_mode=create_approval_mode,
+            update_create_approval_mode=update_approval_mode,
             timestamp=self._now().isoformat(),
         )
 

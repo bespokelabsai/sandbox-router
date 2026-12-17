@@ -29,6 +29,13 @@ from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from bespokelabs.sandbox.authority.approvals import (
+    APPROVAL_BYPASS_SCOPE,
+    ApprovalLimitError,
+    CreateApproval,
+    is_create_approval_claims,
+    parse_create_approval,
+)
 from bespokelabs.sandbox.authority.tokens import looks_like_jwt
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
@@ -165,6 +172,7 @@ class OrganizationPolicyUpdate(BaseModel):
     allowed_backends: list[str] | None = None
     allowed_gpu_types: list[str] | None = None
     max_sandbox_lifetime_secs: int | None = Field(default=None, gt=0)
+    create_approval_mode: Literal["ignored", "accepted", "required"] = "ignored"
 
 
 class DashboardLogin(BaseModel):
@@ -543,6 +551,27 @@ def create_app(
 
     def authenticate(authorization: str | None, scope: str) -> Principal:
         principal = current_principal(authorization)
+        if scope in {"sandboxes:create", "jobs:submit"}:
+            state = request_auth.get({})
+            token_claims = state.get("token_claims")
+            if token_claims is not None and is_create_approval_claims(
+                token_claims
+            ):
+                mode = control_plane.store.get_policy(
+                    principal.organization_id
+                ).create_approval_mode
+                if mode in {"accepted", "required"}:
+                    principal = Principal(
+                        organization_id=principal.organization_id,
+                        api_key_id=principal.api_key_id,
+                        scopes=frozenset({scope}),
+                    )
+                    state["principal"] = principal
+                    state["bearer_approval_claims"] = token_claims
+                    request_obj = state.get("request")
+                    if request_obj is not None:
+                        request_obj.state.bearer_approval_claims = token_claims
+                    return principal
         control_plane.require(principal, scope)
         return principal
 
@@ -559,6 +588,10 @@ def create_app(
             # Events that are not a request, such as a placement, go to the
             # same audit trail whichever repository holds the jobs.
             audit=control_plane.store.record_audit,
+            token_verifier=token_verifier,
+            get_approval_mode=lambda org_id: control_plane.store.get_policy(
+                org_id
+            ).create_approval_mode,
         )
 
     @app.get("/", include_in_schema=False)
@@ -728,8 +761,17 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "policies:write")
+        omitted = frozenset(
+            field
+            for field in ("create_approval_mode",)
+            if field not in body.model_fields_set
+        )
         policy = dataclasses.asdict(
-            control_plane.set_policy(principal, **body.model_dump())
+            control_plane.set_policy(
+                principal,
+                preserve_omitted_fields=omitted,
+                **body.model_dump(),
+            )
         )
         policy.pop("organization_id")
         return policy
@@ -986,27 +1028,81 @@ def create_app(
         return Response(status_code=204)
 
     @app.post("/v1/sandboxes", status_code=status.HTTP_201_CREATED)
-    def create_sandbox(
+    async def create_sandbox(
         body: SandboxCreate,
+        request: Request,
         authorization: Annotated[str | None, Header()] = None,
         idempotency_key: Annotated[str | None, Header()] = None,
+        x_create_approval: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
+        raw_body = await request.body()
+        mode = control_plane.store.get_policy(
+            principal.organization_id
+        ).create_approval_mode
+        approval: CreateApproval | None = None
+        if mode in {"accepted", "required"}:
+            bearer_claims = request_auth.get({}).get("bearer_approval_claims")
+            if bearer_claims is not None:
+                if x_create_approval is not None:
+                    raise ApprovalLimitError(
+                        "approval_invalid",
+                        "Provide a create approval in either Authorization or "
+                        "X-Create-Approval, not both.",
+                        limit="create_approval",
+                    )
+                approval = parse_create_approval(bearer_claims)
+            elif x_create_approval is not None:
+                raw_token = x_create_approval.strip()
+                if not raw_token:
+                    raise ApprovalLimitError(
+                        "approval_invalid",
+                        "X-Create-Approval header must not be empty.",
+                        limit="create_approval",
+                    )
+                if token_verifier is None:
+                    raise ApprovalLimitError(
+                        "approval_invalid",
+                        "Signed create approval verification is not configured.",
+                        limit="create_approval",
+                    )
+                approval = parse_create_approval(
+                    token_verifier.verify(raw_token)
+                )
+            elif mode == "required":
+                if APPROVAL_BYPASS_SCOPE in principal.scopes:
+                    record_request_audit(
+                        principal,
+                        action="approval.bypass",
+                        outcome="success",
+                        session_id=request_auth.get({}).get("session_id"),
+                        resource_type="sandbox",
+                        resource_id=body.backend or "auto",
+                        details={"resource_kind": "sandbox", "mode": mode},
+                    )
+                else:
+                    raise ApprovalLimitError(
+                        "approval_required",
+                        "A signed create approval is required for this organization.",
+                        limit="create_approval",
+                    )
         values = body.model_dump(
             exclude={"backend", "labels", "placement"}, exclude_none=True
         )
         if body.network is not None:
             values["network"] = body.network.to_policy()
-        return _sandbox_response(
-            control_plane.create_sandbox(
-                principal,
-                body.backend,
-                values,
-                idempotency_key=idempotency_key,
-                labels=body.labels,
-                placement=body.placement,
-            )
+        record = await run_in_threadpool(
+            control_plane.create_sandbox,
+            principal,
+            body.backend,
+            values,
+            idempotency_key=idempotency_key,
+            labels=body.labels,
+            placement=body.placement,
+            approval=approval,
+            raw_body=raw_body,
         )
+        return _sandbox_response(record)
 
     @app.get("/v1/sandboxes")
     def list_sandboxes(

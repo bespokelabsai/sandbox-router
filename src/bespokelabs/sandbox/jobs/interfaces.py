@@ -74,6 +74,10 @@ class JobRepository(Protocol):
         binding: JobBinding,
         resource_name: str,
         marker: str,
+        *,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+        labels: dict[str, str] | None = None,
     ) -> HostedJob:
         """Return the one job for this key, or conflict on another request."""
         ...

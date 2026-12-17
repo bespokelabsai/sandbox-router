@@ -240,6 +240,10 @@ class HostedJobService:
         idempotency_key: str,
         binding_id: str,
         binding_version: int,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+        labels: dict[str, str] | None = None,
+        max_lifetime_secs: int | None = None,
     ) -> HostedJob:
         self._authorize(principal, "submit")
         if (
@@ -289,6 +293,9 @@ class HostedJobService:
             configured.binding,
             resource_name,
             uuid.uuid4().hex,
+            owner_ref=owner_ref,
+            approval_id=approval_id,
+            labels=labels,
         )
         placement = None
         if record.phase is JobPhase.RESERVED and not record.cancel_requested:
@@ -312,6 +319,19 @@ class HostedJobService:
                 raise ControlPlaneError(
                     "Hosted-job lifetime policy is unavailable"
                 ) from None
+        if record.phase is JobPhase.RESERVED and max_lifetime_secs is not None:
+            if (
+                isinstance(max_lifetime_secs, bool)
+                or not isinstance(max_lifetime_secs, int)
+                or max_lifetime_secs < 1
+            ):
+                raise ValueError("max_lifetime_secs must be a positive integer")
+            approval_deadline = self._clock() + max_lifetime_secs
+            deadline = (
+                approval_deadline
+                if deadline is None
+                else min(deadline, approval_deadline)
+            )
         if (
             record.phase is JobPhase.RESERVED
             and self.repository.start_dispatch(

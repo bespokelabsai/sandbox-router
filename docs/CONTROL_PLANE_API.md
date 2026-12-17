@@ -46,8 +46,9 @@ keys and `bss_` sessions):
 - On success, `VerifiedTokenClaims` is attached to `request.state.token_claims`
   and the caller receives a `Principal` with `api_key_id="tok:<jti>"` and
   `scopes=frozenset()` (no wildcard `*` scope is granted; explicit
-  create-approval and per-resource scope enforcement will layer on top of
-  `request.state.token_claims`). `GET /v1/session` reports
+  per-resource scope enforcement layers on top of `request.state.token_claims`,
+  while single-use create approvals authorize `POST /v1/sandboxes` and
+  `POST /v1/jobs` as documented below). `GET /v1/session` reports
   `"auth_mode": "signed_token"`. Audit entries record `api_key_id=null` along
   with `token_id`, `key_id`, and `issuer` in `details`.
 - On failure, the server returns HTTP `401` with
@@ -73,6 +74,82 @@ Stable signed-token error codes:
 | `token_invalid_organization` | Configured organization claim is missing or not allowlisted |
 | `token_jwks_unavailable` | JWKS fetch failed and no valid cached keyset remains within `jwks_max_age_secs` |
 
+### Single-use signed create approvals
+
+When `token_verifier` is configured, each organization controls create-approval
+enforcement through `create_approval_mode` on `GET/PUT /v1/policies/current`
+(default `"ignored"`; omitting `create_approval_mode` on `PUT` preserves the
+stored value):
+
+- `"ignored"` — default behavior; `X-Create-Approval` is ignored and Bearer
+  approval tokens do not authorize creates.
+- `"accepted"` — API keys continue to work normally; callers may also attach a
+  signed create approval in `X-Create-Approval: <jwt>` (alongside an API key in
+  `Authorization`) or directly in `Authorization: Bearer <jwt>` (without an API
+  key; `creator_api_key_id` is stored as `null`).
+- `"required"` — every `POST /v1/sandboxes` (including `snapshot_id` restores)
+  and `POST /v1/jobs` must carry a valid create approval, except a credential
+  with the explicit break-glass scope `approvals:bypass` (not matched by `*`),
+  whose use is appended to the audit log with `action="approval.bypass"`.
+
+Providing a create approval in both `Authorization` and `X-Create-Approval` is
+rejected with `403` (`approval_invalid`).
+
+A create approval token has `token_use: "create_approval"` (or `kind:
+"create_approval"`, or an `approval` object claim with no conflicting
+`token_use`/`kind`). Claims may be nested under `"approval"` or placed at the
+top level:
+
+- `jti` (required) — stored as `approval_id`; derives the effective idempotency
+  key `approval:<jti>` (max 246 characters).
+- `resource_kind` (required) — `"sandbox"` or `"job"`.
+- `owner_ref` (optional) — opaque owner string (1–255 chars), persisted and
+  returned on create and get responses.
+- `labels` (optional) — string map validated with standard label rules
+  (reserved keys forbidden), stamped onto the resource and provider metadata so
+  caller labels cannot override them.
+- `request_sha256` (optional) — lowercase 64-char hex SHA-256 of the raw HTTP
+  request body, binding the approval to one exact payload.
+- `limits` (optional) — unknown keys fail closed:
+  - `allowed_backends` (`list[str]`)
+  - `max_cpu` (`float > 0`)
+  - `max_memory_mb` (`int >= 1`)
+  - `max_gpu_count` (`int >= 0`)
+  - `allowed_gpu_types` (`list[str]`)
+  - `allowed_machine_types` (`list[str]`)
+  - `allowed_image_prefixes` (`list[str]`)
+  - `max_lifetime_secs` (`int >= 1`) — rejects explicitly larger `timeout_secs`;
+    if `timeout_secs` is omitted, applies `max_lifetime_secs` so sandbox
+    `expires_at` (and job `deadline`) persist across restarts.
+  - `max_task_count` (`int >= 1`, for jobs)
+
+Approval limits are evaluated in addition to organization policy (stricter
+wins). Reusing the same `approval_id` with an identical request returns the
+existing resource; reusing it with a different body or a conflicting
+`Idempotency-Key` header returns `409`. Expired or unverified approval tokens
+return `401`. Sandbox create and get responses include `owner_ref`,
+`approval_id`, and the stamped `labels`.
+
+Violations return HTTP `403` with
+`{"detail": {"code": "<error_code>", "limit": "<limit_name>", "message": "..."}}`:
+
+| Code | `limit` |
+|---|---|
+| `approval_required` | `create_approval` |
+| `approval_invalid` | field or `limits` / `create_approval` |
+| `approval_organization_mismatch` | `organization_id` |
+| `approval_kind_mismatch` | `resource_kind` |
+| `approval_body_hash_mismatch` | `request_sha256` |
+| `approval_backend_not_allowed` | `allowed_backends` |
+| `approval_cpu_exceeded` | `max_cpu` |
+| `approval_memory_exceeded` | `max_memory_mb` |
+| `approval_gpu_exceeded` | `max_gpu_count` |
+| `approval_gpu_type_not_allowed` | `allowed_gpu_types` |
+| `approval_machine_type_not_allowed` | `allowed_machine_types` |
+| `approval_image_not_allowed` | `allowed_image_prefixes` |
+| `approval_lifetime_exceeded` | `max_lifetime_secs` |
+| `approval_task_count_exceeded` | `max_task_count` |
+
 ## Scopes
 
 | Area | Read | Mutate |
@@ -86,6 +163,7 @@ Stable signed-token error codes:
 | CSV exports | `exports:read` | — |
 | Retention | `retention:read` | `retention:write` |
 | API keys | — | `keys:write` |
+| Create approvals | — | `approvals:bypass` (explicit break-glass; not matched by `*`) |
 
 `*` grants all scopes. Legacy `sandboxes:write` maps to create, execute,
 terminate, and provider reconciliation only.

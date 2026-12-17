@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Callable, Collection, Protocol
 
@@ -290,6 +290,9 @@ class HostedJob:
     checked_at: float | None = None
     #: Epoch seconds when the job row was reserved (0 for pre-migration rows).
     created_at: float | None = None
+    owner_ref: str | None = None
+    approval_id: str | None = None
+    labels: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

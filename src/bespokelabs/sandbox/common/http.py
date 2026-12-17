@@ -9,6 +9,7 @@ from __future__ import annotations
 from fastapi import FastAPI, Request, Response
 from fastapi.responses import JSONResponse
 
+from bespokelabs.sandbox.authority.approvals import ApprovalLimitError
 from bespokelabs.sandbox.authority.errors import (
     AuthenticationError,
     AuthorizationError,
@@ -90,6 +91,21 @@ def audit_outcome(status_code: int) -> str:
 
 def install_exception_handlers(app: FastAPI) -> None:
     """Map control-plane errors to fixed JSON responses."""
+
+    @app.exception_handler(ApprovalLimitError)
+    async def approval_limit_error(
+        _: Request, exc: ApprovalLimitError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=403,
+            content={
+                "detail": {
+                    "code": exc.code,
+                    "limit": exc.limit,
+                    "message": exc.message,
+                }
+            },
+        )
 
     @app.exception_handler(TokenVerificationError)
     async def token_verification_error(

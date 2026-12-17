@@ -20,6 +20,7 @@ from fastapi import FastAPI, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse
 
+from bespokelabs.sandbox.authority.approvals import is_create_approval_claims
 from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     NotFoundError,
@@ -54,6 +55,7 @@ def create_job_app(
     sweep_stale_after_secs: float = 60,
     sweep_limit: int = 100,
     token_verifier: TokenVerifier | None = None,
+    get_approval_mode: Callable[[str], str] | None = None,
 ) -> FastAPI:
     """Create the hosted-jobs API over caller-owned stores.
 
@@ -153,15 +155,35 @@ def create_job_app(
 
     install_exception_handlers(app)
 
+    def resolve_approval_mode(organization_id: str) -> str:
+        if get_approval_mode is not None:
+            return get_approval_mode(organization_id)
+        get_policy = getattr(authority, "get_policy", None)
+        if callable(get_policy):
+            return get_policy(organization_id).create_approval_mode
+        return "ignored"
+
     def authenticate(authorization: str | None, scope: str) -> Principal:
         state = request_auth.get({})
         credential = bearer(authorization)
         if token_verifier is not None and looks_like_jwt(credential):
             claims = token_verifier.verify(credential)
+            scopes: frozenset[str] = frozenset()
+            if (
+                scope == "jobs:submit"
+                and is_create_approval_claims(claims)
+                and resolve_approval_mode(claims.organization_id)
+                in {"accepted", "required"}
+            ):
+                scopes = frozenset({"jobs:submit"})
+                state["bearer_approval_claims"] = claims
+                request_obj = state.get("request")
+                if request_obj is not None:
+                    request_obj.state.bearer_approval_claims = claims
             principal = Principal(
                 organization_id=claims.organization_id,
                 api_key_id=f"tok:{claims.token_id}",
-                scopes=frozenset(),
+                scopes=scopes,
             )
             state["token_claims"] = claims
             request_obj = state.get("request")
@@ -181,6 +203,8 @@ def create_job_app(
         authenticate,
         repository=repository,
         audit=authority.record_audit,
+        token_verifier=token_verifier,
+        get_approval_mode=resolve_approval_mode,
     )
 
     @app.get("/healthz")
