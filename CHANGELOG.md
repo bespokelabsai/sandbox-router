@@ -33,10 +33,11 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     `RemoteJobClient.job(job_id)` zero-RPC handle builders bound to the
     client's `token_source` and cache, explicit `approval=` replay and
     `RemoteJobError.context` `approval_id`/`idempotency_key` metadata on
-    ambiguous submit failures, sequential SSE `id:` + `Last-Event-ID` resume
-    and client-side overlap deduplication on `stream_logs()` reconnect, and
-    secret-free `__repr__` implementations (including `base_url` userinfo
-    redaction) on clients and handles.
+    ambiguous submit failures, verbatim `Last-Event-ID` forwarding when the
+    server emits explicit SSE `id:` values plus bounded 64 KiB rolling-suffix
+    overlap deduplication (for `tail > 0`) on `stream_logs()` reconnect, and
+    secret-free `__repr__` implementations (including `base_url` userinfo,
+    query, and fragment redaction) on clients and handles.
 - Added portable label-value normalization and `name=` support for Daytona and
   Modal, plus label capability metadata:
   - Added `SandboxConfig.name` and keyword-only `name: str | None = None` on

@@ -256,16 +256,27 @@ def test_plain_api_key_unchanged(urlopen: mock.MagicMock) -> None:
     assert "bsk_live_plain" not in repr(client)
 
 
-def test_repr_redacts_base_url_userinfo() -> None:
+def test_repr_redacts_base_url_userinfo_query_and_fragment() -> None:
     client = RemoteSandboxClient(
-        "https://alice:top-secret-pass@sandbox.example:8443/gw",
+        "https://alice:top-secret-pass@sandbox.example:8443/gw?token=qsecret#fsecret",
         "bsk_live_plain",
     )
     rendered = repr(client)
     assert "alice" not in rendered
     assert "top-secret-pass" not in rendered
+    assert "qsecret" not in rendered
+    assert "fsecret" not in rendered
     assert "bsk_live_plain" not in rendered
     assert "[REDACTED]@sandbox.example:8443/gw" in rendered
+
+    query_only = RemoteSandboxClient(
+        "https://host/gateway?token=secret#frag",
+        "bsk_live_plain",
+    )
+    rendered_q = repr(query_only)
+    assert "secret" not in rendered_q
+    assert "frag" not in rendered_q
+    assert "https://host/gateway" in rendered_q
 
 
 # ---------------------------------------------------------------------------
@@ -644,94 +655,119 @@ def test_job_stream_401_on_open_retries_once(monkeypatch) -> None:
     assert calls[1][0].get_header("Authorization") == "Bearer stok_new"
 
 
-def test_job_stream_reconnect_deduplicates_replayed_ids_and_prefix(
+def test_job_stream_tail_zero_reconnect_never_drops_chunks(monkeypatch) -> None:
+    tokens = iter(["stok_1", "stok_2"])
+    src = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens))
+    first_50 = "".join(
+        f'id: {i}\ndata: {{"chunk": "c{i}\\n"}}\n\n' for i in range(1, 51)
+    )
+    s1 = (
+        first_50
+        + "event: token_expired\n"
+        + 'data: {"code": "token_expired"}\n\n'
+    )
+    next_5 = "".join(
+        f'id: {i}\ndata: {{"chunk": "c{50 + i}\\n"}}\n\n' for i in range(1, 6)
+    )
+    s2 = next_5 + 'event: done\ndata: {"done": true}\n\n'
+    calls = _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2)])
+    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    chunks = list(client.stream_logs("hjob_11", tail=0, follow=True))
+    assert chunks == [f"c{i}\n" for i in range(1, 56)]
+    assert calls[1][0].get_header("Last-event-id") is None
+
+
+def test_job_stream_shifted_tail_deduplicates_without_data_loss(
     monkeypatch,
 ) -> None:
-    # 1. Numeric SSE IDs: replayed id: 1 is skipped; id: 2 with same text kept.
+    # 1. Multi-chunk shifted tail: ["a\n", "b\n", "c\n"] -> ["b\n", "c\n", "d\n"].
     tokens = iter(["stok_1", "stok_2"])
     src = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens))
     s1 = (
-        "id: 1\n"
-        'data: {"chunk": "tick\\n"}\n\n'
+        'data: {"chunk": "a\\n"}\n\n'
+        'data: {"chunk": "b\\n"}\n\n'
+        'data: {"chunk": "c\\n"}\n\n'
         "event: token_expired\n"
         'data: {"code": "token_expired"}\n\n'
     )
     s2 = (
-        "id: 1\n"
-        'data: {"chunk": "tick\\n"}\n\n'
-        "id: 2\n"
-        'data: {"chunk": "tick\\n"}\n\n'
-        "event: done\n"
-        'data: {"done": true}\n\n'
+        'data: {"chunk": "b\\n"}\n\n'
+        'data: {"chunk": "c\\n"}\n\n'
+        'data: {"chunk": "d\\n"}\n\n'
+        'event: done\ndata: {"done": true}\n\n'
     )
-    calls = _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2)])
+    _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2)])
     client = RemoteJobClient("https://jobs.example.test", token_source=src)
-    assert list(client.stream_logs("hjob_11", follow=True)) == [
-        "tick\n",
-        "tick\n",
+    assert list(client.stream_logs("hjob_12", tail=10, follow=True)) == [
+        "a\n",
+        "b\n",
+        "c\n",
+        "d\n",
     ]
-    assert calls[1][0].get_header("Last-event-id") == "1"
 
-    # 2. Legacy server without SSE IDs: overlapping tail prefix is stripped.
+    # 2. Coalesced shifted tail: "b\nc\nd\n".
     tokens2 = iter(["stok_3", "stok_4"])
     src2 = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens2))
-    l1 = (
-        'data: {"chunk": "line1\\n"}\n\n'
-        'data: {"chunk": "line2\\n"}\n\n'
+    s2_coalesced = (
+        'data: {"chunk": "b\\nc\\nd\\n"}\n\n'
+        'event: done\ndata: {"done": true}\n\n'
+    )
+    _patch_job_opener(
+        monkeypatch, [_SseResponse(s1), _SseResponse(s2_coalesced)]
+    )
+    client2 = RemoteJobClient("https://jobs.example.test", token_source=src2)
+    assert "".join(client2.stream_logs("hjob_13", tail=10, follow=True)) == (
+        "a\nb\nc\nd\n"
+    )
+
+    # 3. Non-overlapping "b\n" followed by "x\n" is NOT dropped.
+    tokens3 = iter(["stok_5", "stok_6"])
+    src3 = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens3))
+    s2_new = (
+        'data: {"chunk": "b\\n"}\n\n'
+        'data: {"chunk": "x\\n"}\n\n'
+        'event: done\ndata: {"done": true}\n\n'
+    )
+    _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2_new)])
+    client3 = RemoteJobClient("https://jobs.example.test", token_source=src3)
+    assert "".join(client3.stream_logs("hjob_14", tail=10, follow=True)) == (
+        "a\nb\nc\nb\nx\n"
+    )
+
+
+def test_job_stream_explicit_event_id_forwarded_without_numeric_suppression(
+    monkeypatch,
+) -> None:
+    tokens = iter(["stok_1", "stok_2", "stok_3"])
+    src = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens))
+    s1 = (
+        "id: cursor-9\n"
+        'data: {"chunk": "one\\n"}\n\n'
         "event: token_expired\n"
         'data: {"code": "token_expired"}\n\n'
     )
-    l2 = (
-        'data: {"chunk": "line1\\nline2\\nline3\\n"}\n\n'
-        "event: done\n"
-        'data: {"done": true}\n\n'
+    s2 = (
+        "id: 50\n"
+        'data: {"chunk": "two\\n"}\n\n'
+        "event: token_expired\n"
+        'data: {"code": "token_expired"}\n\n'
     )
-    _patch_job_opener(monkeypatch, [_SseResponse(l1), _SseResponse(l2)])
-    client2 = RemoteJobClient("https://jobs.example.test", token_source=src2)
-    assert "".join(client2.stream_logs("hjob_12", follow=True)) == (
-        "line1\nline2\nline3\n"
+    s3 = (
+        "id: 1\n"
+        'data: {"chunk": "three\\n"}\n\n'
+        'event: done\ndata: {"done": true}\n\n'
     )
-
-
-def test_server_stream_logs_honors_last_event_id(tmp_path) -> None:
-    pytest.importorskip("fastapi")
-    pytest.importorskip("httpx")
-    from tests.test_hosted_job_api import HTTPHarness
-
-    h = HTTPHarness(tmp_path / "authority.sqlite")
-    try:
-        created = h.client.post(
-            "/v1/jobs",
-            headers={**h.headers, "Idempotency-Key": "sse-resume-1"},
-            json={"binding_id": "batch", "spec": {"command": ["true"]}},
-        )
-        assert created.status_code == 202
-        job_id = created.json()["id"]
-
-        def fake_stream(
-            principal, jid, *, tail=1000, follow=False, stop_event=None
-        ):
-            yield "first\n"
-            yield "second\n"
-            yield "third\n"
-
-        with mock.patch.object(
-            h.client.app.state.hosted_jobs,
-            "stream_logs",
-            side_effect=fake_stream,
-        ):
-            resp = h.client.get(
-                f"/v1/jobs/{job_id}/logs/stream?tail=10&follow=false",
-                headers={**h.headers, "Last-Event-ID": "1"},
-            )
-        assert resp.status_code == 200
-        assert "first" not in resp.text
-        assert "id: 2\n" in resp.text
-        assert "second" in resp.text
-        assert "id: 3\n" in resp.text
-        assert "third" in resp.text
-    finally:
-        h.client.close()
+    calls = _patch_job_opener(
+        monkeypatch, [_SseResponse(s1), _SseResponse(s2), _SseResponse(s3)]
+    )
+    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    assert list(client.stream_logs("hjob_15", tail=10, follow=True)) == [
+        "one\n",
+        "two\n",
+        "three\n",
+    ]
+    assert calls[1][0].get_header("Last-event-id") == "cursor-9"
+    assert calls[2][0].get_header("Last-event-id") == "50"
 
 
 def test_job_stream_repeated_empty_token_expired_stops_looping(

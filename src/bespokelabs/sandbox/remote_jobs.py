@@ -49,8 +49,7 @@ _MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # JSON escaping of a 1 MiB log tail.
 _MAX_SSE_LINE_BYTES = 128 * 1024
 _MAX_SSE_FRAME_BYTES = 256 * 1024
 _MAX_ERROR_BYTES = 4096
-_MAX_DEDUP_CHARS = 1024 * 1024
-_MAX_SUFFIX_SCAN_CHARS = 64 * 1024
+_MAX_DEDUP_CHARS = 64 * 1024
 _VALID_PHASES = frozenset(
     {"reserved", "submitting", "uncertain", "active", "terminal"}
 )
@@ -222,7 +221,7 @@ def _header(value: str, name: str, maximum: int) -> str:
 
 def _strip_suffix_prefix_overlap(emitted: str, chunk: str) -> str:
     """Strip the longest suffix of ``emitted`` that matches a prefix of ``chunk``."""
-    tail = emitted[-_MAX_SUFFIX_SCAN_CHARS:]
+    tail = emitted[-_MAX_DEDUP_CHARS:]
     limit = min(len(tail), len(chunk))
     for size in range(limit, 0, -1):
         if tail.endswith(chunk[:size]):
@@ -642,11 +641,10 @@ class RemoteJobClient:
             frame_bytes = 0
             frame_event_id: str | None = None
             last_event_id: str | None = None
-            last_event_seq: int | None = None
             emitted_tail = ""
             dedup_pending = False
             dedup_snapshot = ""
-            dedup_pos = 0
+            dedup_buf = ""
             saw_chunk_this_conn = False
             consecutive_empty_expiries = 0
 
@@ -702,39 +700,45 @@ class RemoteJobClient:
                     op="stream_logs",
                 )
 
-            def _dedup_chunk(chunk: str, current_id: str | None) -> str | None:
-                nonlocal last_event_id, last_event_seq, emitted_tail
-                nonlocal dedup_pending, dedup_pos
-                if current_id is not None:
-                    if re.fullmatch(r"[0-9]{1,18}", current_id):
-                        seq = int(current_id)
-                        if last_event_seq is not None and seq <= last_event_seq:
-                            return None
-                        last_event_seq = seq
-                        last_event_id = current_id
-                    else:
-                        if dedup_pending and current_id == last_event_id:
-                            return None
-                        last_event_id = current_id
+            def _flush_dedup() -> str | None:
+                nonlocal dedup_pending, dedup_buf, emitted_tail
+                if not dedup_pending or not dedup_buf:
                     dedup_pending = False
-                elif dedup_pending:
-                    remaining = dedup_snapshot[dedup_pos:]
-                    if remaining.startswith(chunk):
-                        dedup_pos += len(chunk)
-                        if dedup_pos == len(dedup_snapshot):
-                            dedup_pending = False
-                        return None
-                    if chunk.startswith(remaining):
-                        chunk = chunk[len(remaining) :]
+                    dedup_buf = ""
+                    return None
+                remaining = _strip_suffix_prefix_overlap(
+                    dedup_snapshot, dedup_buf
+                )
+                dedup_pending = False
+                dedup_buf = ""
+                if not remaining:
+                    return None
+                emitted_tail = (emitted_tail + remaining)[-_MAX_DEDUP_CHARS:]
+                return remaining
+
+            def _dedup_chunk(chunk: str, current_id: str | None) -> str | None:
+                nonlocal last_event_id, emitted_tail
+                nonlocal dedup_pending, dedup_buf
+                if current_id is not None:
+                    # Trust explicit server-issued event IDs; never suppress locally.
+                    last_event_id = current_id
+                    flushed = _flush_dedup() or ""
+                    out = flushed + chunk
+                    if out:
+                        emitted_tail = (emitted_tail + out)[-_MAX_DEDUP_CHARS:]
+                    return out
+                if dedup_pending:
+                    dedup_buf += chunk
+                    if dedup_snapshot.endswith(dedup_buf):
+                        dedup_buf = ""
                         dedup_pending = False
-                    else:
-                        if dedup_pos == 0:
-                            chunk = _strip_suffix_prefix_overlap(
-                                dedup_snapshot, chunk
-                            )
-                        dedup_pending = False
-                    if not chunk:
                         return None
+                    if (
+                        len(dedup_buf) < len(dedup_snapshot)
+                        and dedup_buf in dedup_snapshot
+                    ):
+                        return None
+                    return _flush_dedup()
                 if chunk:
                     emitted_tail = (emitted_tail + chunk)[-_MAX_DEDUP_CHARS:]
                 return chunk
@@ -743,7 +747,7 @@ class RemoteJobClient:
                 nonlocal response, current_token, saw_chunk_this_conn
                 nonlocal consecutive_empty_expiries, event_name, data_lines
                 nonlocal frame_bytes, frame_event_id
-                nonlocal dedup_pending, dedup_snapshot, dedup_pos
+                nonlocal dedup_pending, dedup_snapshot, dedup_buf
                 if self._token_manager is None:
                     raise RemoteJobError(
                         "Hosted-job log stream token expired",
@@ -769,13 +773,18 @@ class RemoteJobClient:
                     ("stream_logs",),
                     failed_token=current_token,
                 )
+                resume_id = last_event_id if tail != 0 else None
                 response, current_token = _open_stream(
-                    last_event_id, force_initial_refresh=True
+                    resume_id, force_initial_refresh=True
                 )
-                if emitted_tail:
+                if tail > 0 and emitted_tail:
                     dedup_pending = True
                     dedup_snapshot = emitted_tail
-                    dedup_pos = 0
+                    dedup_buf = ""
+                else:
+                    dedup_pending = False
+                    dedup_snapshot = ""
+                    dedup_buf = ""
                 saw_chunk_this_conn = False
                 event_name = "message"
                 data_lines = []
@@ -800,12 +809,19 @@ class RemoteJobClient:
                     if not raw_line:
                         kind, chunk, current_id = dispatch_frame()
                         if kind == "token_expired":
+                            flushed = _flush_dedup()
+                            if flushed is not None:
+                                saw_chunk_this_conn = True
+                                yield flushed
                             _reconnect()
                             continue
                         if chunk is not None:
                             out = _dedup_chunk(chunk, current_id)
                             if out is not None:
                                 yield out
+                        flushed = _flush_dedup()
+                        if flushed is not None:
+                            yield flushed
                         return
                     if len(raw_line) > _MAX_SSE_LINE_BYTES:
                         raise RemoteJobError(
@@ -832,6 +848,10 @@ class RemoteJobClient:
                     if stripped == "":
                         kind, chunk, current_id = dispatch_frame()
                         if kind == "token_expired":
+                            flushed = _flush_dedup()
+                            if flushed is not None:
+                                saw_chunk_this_conn = True
+                                yield flushed
                             _reconnect()
                             continue
                         if chunk is not None:
@@ -840,6 +860,9 @@ class RemoteJobClient:
                                 saw_chunk_this_conn = True
                                 yield out
                         if kind == "done":
+                            flushed = _flush_dedup()
+                            if flushed is not None:
+                                yield flushed
                             return
                         continue
                     if stripped.startswith(":"):

@@ -102,27 +102,31 @@ class RemoteAgentRunResult(RemoteSandboxResult):
 
 
 def _sanitize_url_for_repr(url: str) -> str:
-    """Redact any embedded userinfo (``user:pass@``) from a URL for ``repr``."""
+    """Redact userinfo and strip query/fragment from a URL for ``repr``."""
     try:
         parsed = urllib.parse.urlsplit(url)
     except ValueError:
         return "[REDACTED_URL]"
-    if (
-        parsed.username is None
-        and parsed.password is None
-        and "@" not in parsed.netloc
-    ):
+    has_userinfo = (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    )
+    if not has_userinfo and not parsed.query and not parsed.fragment:
         return url
-    host = parsed.hostname or ""
-    if ":" in host:
-        host = f"[{host}]"
-    try:
-        port = parsed.port
-    except ValueError:
-        port = None
-    netloc = f"[REDACTED]@{host}" if host else "[REDACTED]"
-    if port is not None:
-        netloc = f"{netloc}:{port}"
+    if has_userinfo:
+        host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"[REDACTED]@{host}" if host else "[REDACTED]"
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+    else:
+        netloc = parsed.netloc
     return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 

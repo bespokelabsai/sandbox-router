@@ -196,12 +196,15 @@ Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
 - On HTTP `401` with `detail.code == "token_expired"`, the client invalidates
   the cached token, fetches one fresh token, and retries once (still never
   reflecting the error body in `RemoteJobError`).
-- In `stream_logs()`, the server emits sequential 1-based SSE `id:` values and
-  honors `Last-Event-ID` on reconnect. When the service emits
-  `event: token_expired`, the client invalidates the expired token, fetches a
-  fresh `stream_logs` token, reconnects with `Last-Event-ID`, and skips any
-  replayed event IDs or overlapping prefix text so already-yielded output is
-  not duplicated.
+- In `stream_logs()`, when the service emits `event: token_expired`, the client
+  invalidates the expired token, fetches a fresh `stream_logs` token, and
+  reconnects automatically. If the server explicitly emitted SSE `id:` fields
+  (and `tail != 0`), `Last-Event-ID` is forwarded verbatim without local
+  numeric suppression. Otherwise, when `tail > 0`, the client deduplicates any
+  overlapping prefix of the reconnected stream against a bounded 64 KiB rolling
+  suffix of already-yielded text (so shifted tails do not replay overlapping
+  lines or drop unseen chunks); when `tail == 0`, the client reconnects live
+  without sending `Last-Event-ID` or skipping new chunks.
 - Use `client.job(job_id)` to rebuild a `RemoteJob` handle in any process with
   only a `job_id` and `token_source`. Issuer failures raise `TokenSourceError`
   without exposing raw tokens or exception messages.
