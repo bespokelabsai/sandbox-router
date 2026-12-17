@@ -306,7 +306,7 @@ class E2BSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SandboxExecutionError(
                 f"E2B upload_file failed reading local path: {exc}",
                 backend="e2b",
@@ -333,7 +333,7 @@ class E2BSession:
             ) from exc
         try:
             pathlib.Path(local_path).write_bytes(data)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SandboxExecutionError(
                 f"E2B download_file failed writing local path: {exc}",
                 backend="e2b",

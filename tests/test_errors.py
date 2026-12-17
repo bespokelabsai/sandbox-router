@@ -682,6 +682,11 @@ class BackendErrorClassificationTests(unittest.TestCase):
             "sandbox.txt not found",
             "'pod' not found",
             "file /task/data.txt not found",
+            "Sandbox file /x not found",
+            "sandbox: file /x not found",
+            "no such sandbox file",
+            "container path /a not found",
+            "sandbox /x not found",
         ):
             with self.subTest(msg=msg):
                 err = _classify_modal_error(
@@ -755,6 +760,13 @@ class BackendErrorClassificationTests(unittest.TestCase):
                     self.assertIsInstance(
                         ctx.exception.__cause__, FileNotFoundError
                     )
+                with self.subTest(session=name, op="upload_file_nul"):
+                    with self.assertRaises(SandboxExecutionError) as ctx:
+                        session.upload_file("bad\x00path", "/remote.txt")
+                    self.assertNotIsInstance(
+                        ctx.exception, SandboxPathNotFoundError
+                    )
+                    self.assertIsInstance(ctx.exception.__cause__, ValueError)
                 with self.subTest(session=name, op="download_file"):
                     with self.assertRaises(SandboxExecutionError) as ctx:
                         session.download_file("/remote.txt", missing_parent)
@@ -764,6 +776,13 @@ class BackendErrorClassificationTests(unittest.TestCase):
                     self.assertIsInstance(
                         ctx.exception.__cause__, FileNotFoundError
                     )
+                with self.subTest(session=name, op="download_file_nul"):
+                    with self.assertRaises(SandboxExecutionError) as ctx:
+                        session.download_file("/remote.txt", "bad\x00path")
+                    self.assertNotIsInstance(
+                        ctx.exception, SandboxPathNotFoundError
+                    )
+                    self.assertIsInstance(ctx.exception.__cause__, ValueError)
 
 
 if __name__ == "__main__":

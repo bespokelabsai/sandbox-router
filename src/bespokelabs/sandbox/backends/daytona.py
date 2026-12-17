@@ -1541,7 +1541,7 @@ class DaytonaSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SandboxExecutionError(
                 f"Daytona upload_file failed reading local path: {exc}",
                 backend="daytona",
@@ -1566,7 +1566,7 @@ class DaytonaSession:
             raise _classify_daytona_error(exc, op="download_file") from exc
         try:
             pathlib.Path(local_path).write_bytes(content)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SandboxExecutionError(
                 f"Daytona download_file failed writing local path: {exc}",
                 backend="daytona",

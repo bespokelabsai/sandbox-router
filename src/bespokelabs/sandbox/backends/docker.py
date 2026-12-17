@@ -400,7 +400,7 @@ class DockerSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SandboxExecutionError(
                 f"Docker upload_file failed reading local path: {exc}",
                 backend="docker",
@@ -428,7 +428,7 @@ class DockerSession:
             ) from exc
         try:
             pathlib.Path(local_path).write_bytes(content)
-        except OSError as exc:
+        except (OSError, ValueError) as exc:
             raise SandboxExecutionError(
                 f"Docker download_file failed writing local path: {exc}",
                 backend="docker",
