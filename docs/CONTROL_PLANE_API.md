@@ -220,6 +220,7 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/organizations` | denied | — | — | — |
 | `GET` | `/v1/api-keys` | denied | — | — | — |
 | `POST` | `/v1/api-keys` | denied | — | — | — |
+| `POST` | `/v1/api-keys/{key_id}/rotate` | denied | — | — | — |
 | `DELETE` | `/v1/api-keys/{key_id}` | denied | — | — | — |
 | `GET` | `/v1/policies/current` | denied | — | — | — |
 | `PUT` | `/v1/policies/current` | denied | — | — | — |
@@ -245,9 +246,12 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `GET` | `/v1/reconciliation/quarantine` | denied | — | — | — |
 | `POST` | `/v1/reconciliation/quarantine/{quarantine_id}/resolve` | denied | — | — | — |
 | `POST` | `/v1/reconciliation/{backend}` | denied | — | — | — |
+| `POST` | `/v1/images/build` | denied | — | — | — |
 | `POST` | `/v1/sandboxes` | denied | — | — | — |
 | `GET` | `/v1/sandboxes` | denied | — | — | — |
 | `POST` | `/v1/sandboxes/terminate` | denied | — | — | — |
+| `POST` | `/v1/sandboxes/bulk-terminate` | denied | — | — | — |
+| `POST` | `/v1/sandboxes/{sandbox_id}/copy` | denied | — | — | — |
 | `GET` | `/v1/snapshots` | denied | — | — | — |
 | `DELETE` | `/v1/snapshots/{snapshot_id}` | denied | — | — | — |
 | `GET` | `/v1/sandboxes/{sandbox_id}` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
@@ -257,6 +261,8 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/sandboxes/{sandbox_id}/attach` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/heartbeat` | `heartbeat` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/execute` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `GET` | `/v1/sandboxes/{sandbox_id}/executions/{exec_id}` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/files` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/files/content` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `PUT` | `/v1/sandboxes/{sandbox_id}/files/content` | `write_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
@@ -888,3 +894,94 @@ Retention accepts `operational_days` and `audit_days`, each from 1 to 3650.
 Applying it deletes only aged alerts, policy denials, provider observations,
 and audit events in the authenticated tenant. The response reports one deletion
 count per dataset.
+
+## Sandbox copy, bulk terminate, and build contexts
+
+### Copy a sandbox (`POST /v1/sandboxes/{sandbox_id}/copy`)
+
+Requires scopes `sandboxes:create` and `sandboxes:snapshot` (denied for
+per-resource tokens; participates in `create_approval_mode` via `Authorization`
+or `X-Create-Approval` just like `POST /v1/sandboxes`). Takes a snapshot of the
+running source sandbox and restores a new sandbox on the same backend, counted
+against the organization's concurrency and spend limits. Returns HTTP `422` when
+the backend does not declare `BackendCapabilities.sandbox_copy`.
+
+Optional JSON body: `labels`, `timeout_secs`, `idle_timeout_secs` (`>= 60`),
+`kind` (`"filesystem"` or `"memory"`). If creation fails after snapshotting, the
+temporary snapshot is deleted on a best-effort basis.
+
+### Bulk terminate by label (`POST /v1/sandboxes/bulk-terminate`)
+
+Requires scope `sandboxes:terminate` (denied for per-resource tokens). Accepts
+`{"labels": {"k": "v"}}` (must be non-empty; empty selectors return HTTP `422`).
+Terminates all non-terminal sandboxes in the authenticated organization that
+carry every requested label and returns:
+
+```json
+{"terminated": ["sb_..."], "failed": [{"id": "sb_...", "outcome": "failed", "status": "...", "error": {}}]}
+```
+
+(The existing `POST /v1/sandboxes/terminate` endpoint remains available and
+returns `{"items": [...]}`.)
+
+### Build from a remote context (`POST /v1/images/build`)
+
+Requires scope `sandboxes:create` (denied for per-resource tokens). Accepts a
+build context by reference (never inline):
+
+```json
+{
+  "backend": "modal",
+  "build_context_url": "https://example.com/context.tar.gz",
+  "dockerfile_path": "Dockerfile",
+  "context_sha256": "<64-hex-chars>"
+}
+```
+
+Supported URL schemes are `https`, `http`, `s3`, and `gs`. `dockerfile_path`
+must be a relative path without `..` segments. Gated by
+`BackendCapabilities.build_from_context` and a configured backend image builder
+(HTTP `422` when unsupported). Results are cached per organization, backend,
+`context_sha256`, and `dockerfile_path`; cache hits return `"cached": true`.
+Build failures return HTTP `422` with `detail.code == "build_failed"` and
+sanitized `detail.logs`.
+
+`POST /v1/sandboxes` also accepts optional `build_context_url`,
+`dockerfile_path`, and `context_sha256` (mutually exclusive with `image` and
+`snapshot_id`), plus `nested_containers`, `allowed_hosts`, and `volumes`.
+Placement rejects backends lacking requested capabilities.
+
+## Execution reconnect and cancel
+
+`POST /v1/sandboxes/{sandbox_id}/execute` returns `execution_id` alongside
+`request_id`, `stdout`, `stderr`, `exit_code`, and `usage`.
+
+- `GET /v1/sandboxes/{sandbox_id}/executions/{exec_id}` (scope
+  `sandboxes:execute`): returns buffered output sliced from `offset` (or opaque
+  `cursor`) and `stderr_offset`, together with `status`, `done`, `next_offset`,
+  `next_cursor`, and `next_stderr_offset`.
+- `POST /v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel` (scope
+  `sandboxes:execute`): cancels a `running` execution (calling the runtime's
+  `cancel_execution` hook when present) and returns
+  `{"execution_id", "sandbox_id", "status", "cancelled"}`. Idempotent if the
+  execution is already terminal.
+
+## API-key rotation (`POST /v1/api-keys/{key_id}/rotate`)
+
+Requires scope `keys:write` (denied for per-resource tokens). Atomically issues
+a new API key with the same organization and scopes and sets `expires_at` on the
+previous key to `now + overlap_secs` (default `3600`, bounded `0`–`2592000`;
+clamped if the old key already expires sooner). Optional body:
+`{"overlap_secs": 3600, "name": "..."}`. Both keys authenticate during the
+overlap window; once elapsed, the previous key is rejected with HTTP `401`.
+Recorded in the audit log as `api_key.rotate`.
+
+## Prometheus metrics (`GET /metrics`)
+
+Disabled by default (returns HTTP `404`). Enable with
+`create_app(..., enable_metrics_endpoint=True)` or `SANDBOX_METRICS_ENABLED=1`
+in the CLI. Requires scope `metrics:read` and is denied for per-resource signed
+tokens. Returns Prometheus text exposition format (`text/plain; version=0.0.4`)
+containing only low-cardinality operational labels (HTTP method, matched route
+template, status code, backend, state, outcome, and normalized placement failure
+reason) — never organization IDs, names, sandbox IDs, job IDs, or caller labels.

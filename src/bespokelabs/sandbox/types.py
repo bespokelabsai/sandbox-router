@@ -57,6 +57,12 @@ class BackendCapabilities:
     disk: bool | None = None
     max_labels: int | None = None
     label_value_pattern: str | None = None
+    sandbox_copy: bool | None = None
+    build_from_context: bool = False
+    nested_containers: bool | None = None
+    network_egress_rules: bool | None = None
+    persistent_volumes: bool = False
+    exec_stream_reconnect: bool = False
     # New fields go last so positional construction keeps working.
     filesystem_snapshot: bool = False
     memory_snapshot: bool = False
@@ -67,6 +73,16 @@ class BackendCapabilities:
             val = getattr(self, attr)
             if not isinstance(val, frozenset):
                 object.__setattr__(self, attr, frozenset(val))
+        if self.sandbox_copy is None:
+            object.__setattr__(self, "sandbox_copy", bool(self.snapshot_kinds))
+        if self.nested_containers is None:
+            object.__setattr__(self, "nested_containers", bool(self.docker))
+        if self.network_egress_rules is None:
+            object.__setattr__(
+                self,
+                "network_egress_rules",
+                "allowlist" in self.network_modes,
+            )
         if "filesystem" in self.snapshot_kinds and not self.filesystem_snapshot:
             object.__setattr__(self, "filesystem_snapshot", True)
         if "memory" in self.snapshot_kinds and not self.memory_snapshot:
@@ -237,6 +253,12 @@ class SandboxConfig:
     memory_limit_mb: int | None = None
     gpu_exact: bool = True
     name: str | None = None
+    build_context_url: str | None = None
+    dockerfile_path: str | None = None
+    context_sha256: str | None = None
+    nested_containers: bool = False
+    allowed_hosts: list[str] | None = None
+    volumes: list[dict[str, Any]] = field(default_factory=list)
     memory_snapshot: bool = False
 
     def __post_init__(self) -> None:

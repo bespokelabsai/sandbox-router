@@ -62,6 +62,7 @@ def matched_route_template(request: Request | None) -> str | None:
 _CREATE_APPROVAL_ROUTES = frozenset(
     {
         ("POST", "/v1/sandboxes"),
+        ("POST", "/v1/sandboxes/{sandbox_id}/copy"),
         ("POST", "/v1/jobs"),
     }
 )

@@ -233,6 +233,7 @@ class BoxdClient:
         filesystem_snapshot=True,
         memory_snapshot=True,
         resource_usage=True,
+        sandbox_copy=True,
     )
 
     def __init__(self) -> None:
