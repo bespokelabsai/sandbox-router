@@ -337,6 +337,11 @@ class PlacementRequest:
     strategy: RoutingStrategy = "balanced"
     requires_commands: bool = False
     requires_docker: bool = False
+    requires_nested_containers: bool = False
+    requires_network_egress_rules: bool = False
+    requires_persistent_volumes: bool = False
+    requires_build_from_context: bool = False
+    requires_exec_stream_reconnect: bool = False
 
     def __post_init__(self) -> None:
         if self.cpu <= 0:
@@ -571,6 +576,14 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             or bool(static_caps.get("snapshots", False)),
             "docker": backend_caps.docker
             or bool(static_caps.get("docker", False)),
+            "nested_containers": bool(backend_caps.nested_containers)
+            or bool(backend_caps.docker)
+            or bool(static_caps.get("docker", False)),
+            "sandbox_copy": bool(backend_caps.sandbox_copy),
+            "build_from_context": bool(backend_caps.build_from_context),
+            "network_egress_rules": bool(backend_caps.network_egress_rules),
+            "persistent_volumes": bool(backend_caps.persistent_volumes),
+            "exec_stream_reconnect": bool(backend_caps.exec_stream_reconnect),
             "disk": bool(static_caps.get("disk", normalized in _DISK_BACKENDS)),
             "network_modes": network_modes,
             "network_allowlist_domains": (
@@ -674,6 +687,22 @@ def _rejection_reason(
         return "missing_capability:snapshots", 2
     if request.requires_docker and not caps.get("docker", False):
         return "missing_capability:docker", 2
+    if request.requires_nested_containers and not (
+        caps.get("nested_containers", False) or caps.get("docker", False)
+    ):
+        return "missing_capability:nested_containers", 2
+    if request.requires_build_from_context and not caps.get(
+        "build_from_context", False
+    ):
+        return "missing_capability:build_from_context", 2
+    if request.requires_persistent_volumes and not caps.get(
+        "persistent_volumes", False
+    ):
+        return "missing_capability:persistent_volumes", 2
+    if request.requires_exec_stream_reconnect and not caps.get(
+        "exec_stream_reconnect", False
+    ):
+        return "missing_capability:exec_stream_reconnect", 2
     if request.disk_mb is not None and not caps.get("disk", True):
         return "missing_capability:disk", 2
 
@@ -683,6 +712,10 @@ def _rejection_reason(
         if raw_modes is not None
         else frozenset({"public"})
     )
+    if request.requires_network_egress_rules and not caps.get(
+        "network_egress_rules", "allowlist" in supported_modes
+    ):
+        return "missing_capability:network_egress_rules", 2
     if request.network_mode not in supported_modes:
         return f"unsupported_network_mode:{request.network_mode}", 2
     if request.network_mode == "allowlist":

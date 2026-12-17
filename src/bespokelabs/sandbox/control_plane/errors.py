@@ -58,3 +58,27 @@ def normalize_provider_error(
         op=op,
         outcome=ErrorOutcome.UNKNOWN,
     )
+
+
+class ImageBuildError(ControlPlaneError):
+    """Raised when building an image from a remote build context fails."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        backend: str,
+        logs: str = "",
+    ) -> None:
+        super().__init__(message)
+        self.backend = backend
+        self.logs = logs
+
+    def payload(self) -> dict[str, object]:
+        return {
+            "code": "build_failed",
+            "message": str(self),
+            "backend": self.backend,
+            "logs": self.logs,
+            "retryable": False,
+        }

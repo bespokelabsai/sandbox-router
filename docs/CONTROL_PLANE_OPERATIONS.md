@@ -38,6 +38,7 @@ Optional operational values are:
 | `BESPOKE_SESSION_COOKIE_SECURE` | `1` | Keep `1` behind HTTPS |
 | `BESPOKE_DASHBOARD_SESSION_TTL_SECS` | `28800` | Browser session lifetime |
 | `BESPOKE_ENABLE_LOCAL_DASHBOARD_LOGIN` | `0` | Enables `/dashboard/local`; development only |
+| `SANDBOX_METRICS_ENABLED` | `0` | Set `1` (`true`/`yes`) to expose `GET /metrics` (Prometheus text format 0.0.4, guarded by `metrics:read`, denied for per-resource tokens, zero tenant/sandbox labels) |
 | `HOST` / `PORT` | `127.0.0.1` / `8000` | Private application listener |
 
 Keep the pepper, admin token, product keys, session values, and provider

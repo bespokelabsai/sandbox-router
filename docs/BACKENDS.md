@@ -15,6 +15,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Kubernetes: pods on your own cluster](#kubernetes-pods-on-your-own-cluster)
 - [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)
 - [Feature Support Matrix](#feature-support-matrix)
+- [Remote-Driver Capability Table](#remote-driver-capability-table)
 - [Environment Variables](#environment-variables)
 
 ## Supported Backends
@@ -850,6 +851,33 @@ only backend that groups sandboxes into apps; see
 [Stopping a Modal app](SDK_REFERENCE.md#stopping-a-modal-app). boxd `expose_port` URLs are public and unauthenticated; the
 first one on a machine waits for its TLS certificate, which takes about 20
 seconds.
+
+## Remote-Driver Capability Table
+
+Summary of the seven remote-driver capability areas across built-in interactive
+sandbox backends (verified against `BackendCapabilities` and adapter code;
+`gcp_batch` is jobs-only and does not serve interactive sandboxes). Control-plane
+idle reaping (`claim_idle_sandboxes` in the watchdog loop when heartbeats stop)
+defaults to **disabled** (`BESPOKE_IDLE_TIMEOUT_SECS=0` /
+`ControlPlane(idle_timeout_secs=None)`); when enabled or passed per sandbox, the
+minimum is **60 seconds**.
+
+| Backend | 1. Build context (`dockerfile` / `build_from_context`) | 2. GPU | 3. Nested containers (`nested_containers`) | 4. Network egress rules (`network_egress_rules`) | 5. Long commands / reconnect & cancel | 6. Files / snapshots / copy / volumes | 7. Bulk terminate & default idle timeout |
+|---|---|---|---|---|---|---|---|
+| `daytona` | Local declarative Dockerfile (`build_from_context` requires builder) | No | Yes (Sysbox) | Yes (`public`, `none`, `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No (client CRUD only); Copy: No; Persistent volumes: No | Control-plane `POST /v1/sandboxes/bulk-terminate`; provider default `auto_stop_interval=240` min, control-plane default `0` (off) |
+| `modal` | Local `Image.from_dockerfile` (`build_from_context` requires builder) | Yes (e.g. `L4`, `H100:2`) | No | Yes (`public`, `none`, `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (filesystem); Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate` + native `list_sandboxes` (max 10 tags); control-plane default `0` (off) |
+| `tensorlake` | No (`build_from_context` requires builder) | Yes (e.g. `A10`, `H100:2`) | No | No (`public`, `none` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (filesystem & memory); Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `kubernetes` | In-cluster BuildKit Dockerfile (`build_from_context` requires builder) | Yes (count) | Yes (`privileged` pod) | Yes (`public`, `none`, CIDR `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes (tar over exec); Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate` + native label listing; control-plane default `0` (off) |
+| `boxd` | No (`build_from_context` requires builder) | No | No | Yes (`public`, `none`, `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes; Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `maritime` | No (`build_from_context` requires builder) | No | No | Yes (`public`, `none`, domain `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (disk); Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate` + metadata listing; ephemeral default idle 5 min, control-plane default `0` (off) |
+| `docker` | Local Dockerfile (`build_from_context` requires builder) | No | No | No (`public`, `none` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (`commit`); Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `runpod` | No | Yes | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes (SSH); Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `e2b` | No | No | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `novita` | No | No | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `local` | No | No | No | No | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `safehouse` | No | No | No | No | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `ray` | No | No | No | No | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `monty` | No | No | No | No (`none` only) | Python-only (no shell commands) | Files: Virtual in-memory; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 
 ## Environment Variables
 
