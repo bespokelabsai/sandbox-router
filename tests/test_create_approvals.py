@@ -679,17 +679,27 @@ def test_sandbox_stricter_wins_and_snapshot_restore(h: _Harness) -> None:
     assert no_apr.status_code == 403
     assert no_apr.json()["detail"]["code"] == "approval_required"
 
+    from unittest import mock
+
+    from bespokelabs.sandbox.backends import BACKENDS
+    from bespokelabs.sandbox.types import BackendCapabilities
+
     snap_tok = h.sign_approval(jti="apr-snap", limits={"max_cpu": 2})
-    restored = h.client.post(
-        "/v1/sandboxes",
-        headers={**h.auth(), "X-Create-Approval": snap_tok},
-        json={
-            "backend": "local",
-            "snapshot_id": "snap-1",
-            "cpu": 1,
-            "timeout_secs": 60,
-        },
-    )
+    with mock.patch.object(
+        BACKENDS["local"],
+        "capabilities",
+        BackendCapabilities(filesystem_snapshot=True),
+    ):
+        restored = h.client.post(
+            "/v1/sandboxes",
+            headers={**h.auth(), "X-Create-Approval": snap_tok},
+            json={
+                "backend": "local",
+                "snapshot_id": "snap-1",
+                "cpu": 1,
+                "timeout_secs": 60,
+            },
+        )
     assert restored.status_code == 201, restored.text
     assert restored.json()["approval_id"] == "apr-snap"
 

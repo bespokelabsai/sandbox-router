@@ -48,11 +48,8 @@ class BackendCapabilities:
     network_modes: frozenset[str] = frozenset()
     network_option_keys: frozenset[str] = frozenset()
     snapshot_kinds: frozenset[str] = frozenset()
-    filesystem_snapshot: bool = False
-    memory_snapshot: bool = False
     expose_port: bool = False
     suspend_wake: bool = False
-    suspend_resume: bool = False
     resource_usage: bool = False
     image_based: bool = False
     docker: bool = False
@@ -60,6 +57,10 @@ class BackendCapabilities:
     disk: bool | None = None
     max_labels: int | None = None
     label_value_pattern: str | None = None
+    # New fields go last so positional construction keeps working.
+    filesystem_snapshot: bool = False
+    memory_snapshot: bool = False
+    suspend_resume: bool = False
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):

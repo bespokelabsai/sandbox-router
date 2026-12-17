@@ -133,7 +133,7 @@ def test_backend_capability_flags() -> None:
         daytona.filesystem_snapshot,
         daytona.memory_snapshot,
         daytona.suspend_resume,
-    ) == (True, False, False)
+    ) == (False, False, False)
     docker = BACKENDS["docker"].capabilities
     assert (
         docker.filesystem_snapshot,
@@ -201,10 +201,10 @@ def test_admission_rejects_unsupported_capabilities(tmp_path) -> None:
         # Runtime was never invoked for any rejected call.
         assert rt.calls == []
 
-        # daytona has filesystem_snapshot=True, memory_snapshot=False
+        # docker has filesystem_snapshot=True, memory_snapshot=False
         r_d = client.post(
             "/v1/sandboxes",
-            json={"backend": "daytona"},
+            json={"backend": "docker"},
             headers=_auth(key.secret),
         )
         d_id = r_d.json()["id"]
@@ -218,10 +218,10 @@ def test_admission_rejects_unsupported_capabilities(tmp_path) -> None:
         assert d_mem.json()["detail"]["capability"] == "memory_snapshot"
         assert d_rt.calls == []
 
-        # Restoring with memory_snapshot=True on daytona is rejected at admission
+        # Restoring with memory_snapshot=True on docker is rejected at admission
         service.store.record_snapshot(
             service.store.list_organization_ids()[0],
-            backend="daytona",
+            backend="docker",
             snapshot_id="snap-d-mem",
             sandbox_id=d_id,
             kind="memory",
@@ -230,7 +230,7 @@ def test_admission_rejects_unsupported_capabilities(tmp_path) -> None:
         restore = client.post(
             "/v1/sandboxes",
             json={
-                "backend": "daytona",
+                "backend": "docker",
                 "snapshot_id": "snap-d-mem",
                 "memory_snapshot": True,
             },

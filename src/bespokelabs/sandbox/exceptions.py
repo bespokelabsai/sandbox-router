@@ -32,6 +32,7 @@ class ErrorCode(str, Enum):
     QUOTA_EXCEEDED = "quota_exceeded"
     RATE_LIMITED = "rate_limited"
     CAPACITY_UNAVAILABLE = "capacity_unavailable"
+    TOKEN_SOURCE = "token_source"
 
 
 class ErrorOutcome(str, Enum):
@@ -205,6 +206,23 @@ class SandboxAuthenticationError(SandboxCreationError):
     """A provider rejected its server-owned credentials."""
 
     code = ErrorCode.AUTHENTICATION
+
+
+class TokenSourceError(SandboxError):
+    """A caller-provided token source refused or failed to issue a token.
+
+    Distinct from service HTTP 401/403 responses so callers can tell an
+    issuer-side refusal apart from a rejection by the sandbox or job service.
+    """
+
+    code = ErrorCode.TOKEN_SOURCE
+    retryable = False
+
+    def __repr__(self) -> str:
+        return (
+            f"TokenSourceError(message={self.message!r}, "
+            f"code={self.code.value!r}, op={self.op!r})"
+        )
 
 
 class SandboxNotFoundError(SandboxError):

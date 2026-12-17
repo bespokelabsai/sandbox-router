@@ -778,7 +778,7 @@ using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
 |---|---|---|---|---|
 | `tensorlake` | Yes | Yes | Yes | Supports filesystem & memory snapshots and suspend/wake |
 | `modal` | Yes | SDK-gated | No | `memory_snapshot=True` when Modal SDK exposes `Sandbox.snapshot_memory` or `Sandbox.experimental_snapshot`; restore uses `from_memory_snapshot` / `from_snapshot` / `create(..., snapshot=...)` |
-| `daytona` | Yes | No | No | Filesystem snapshots via `DaytonaClient` snapshot APIs |
+| `daytona` | No | No | No | `DaytonaSession.snapshot()` is not supported; declarative client-level snapshots are managed via `DaytonaClient.create_snapshot` |
 | `docker` | Yes | No | No | Container commit filesystem snapshot |
 | `boxd` | Yes | Yes | No | Captures memory and disk |
 | `e2b`, `kubernetes`, `novita`, `runpod`, `local`, `safehouse`, `ray`, `monty`, `maritime`, `gcp_batch` | No | No | No | — |

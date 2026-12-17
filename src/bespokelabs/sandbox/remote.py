@@ -17,6 +17,14 @@ from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
 )
+from bespokelabs.sandbox.token_source import (
+    DEFAULT_REFRESH_MARGIN_SECS,
+    CreateApprovalRequest,
+    TokenSource,
+    _TokenManager,
+    is_token_expired_response,
+    resolve_sandbox_route_auth,
+)
 from bespokelabs.sandbox.types import (
     ExposedPort,
     ExternalFunctions,
@@ -37,6 +45,7 @@ _MAX_HEADER_VALUE_CHARS = 8192
 _PROTECTED_HEADERS = frozenset(
     {
         "authorization",
+        "x-create-approval",
         "accept",
         "content-type",
         "idempotency-key",
@@ -90,6 +99,35 @@ class RemoteAgentRunResult(RemoteSandboxResult):
 
     text: str = ""
     agent_usage: dict[str, Any] = field(default_factory=dict)
+
+
+def _sanitize_url_for_repr(url: str) -> str:
+    """Redact userinfo and strip query/fragment from a URL for ``repr``."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "[REDACTED_URL]"
+    has_userinfo = (
+        parsed.username is not None
+        or parsed.password is not None
+        or "@" in parsed.netloc
+    )
+    if not has_userinfo and not parsed.query and not parsed.fragment:
+        return url
+    if has_userinfo:
+        host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        netloc = f"[REDACTED]@{host}" if host else "[REDACTED]"
+        if port is not None:
+            netloc = f"{netloc}:{port}"
+    else:
+        netloc = parsed.netloc
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
 
 
 def _normalize_api_prefix(value: str) -> str:
@@ -218,22 +256,31 @@ class RemoteSandboxClient:
     def __init__(
         self,
         base_url: str,
-        api_key: str,
+        api_key: str | None = None,
         *,
         timeout_secs: float = 60,
         api_prefix: str = "/v1",
         extra_headers: ExtraHeaders | None = None,
         trust_env: bool = True,
+        token_source: TokenSource | None = None,
+        refresh_margin_secs: float = DEFAULT_REFRESH_MARGIN_SECS,
     ) -> None:
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must start with http:// or https://")
-        if not api_key:
+        if api_key is None and token_source is None:
+            raise ValueError("Either api_key or token_source must be provided")
+        if api_key is not None and not api_key:
             raise ValueError("api_key must not be empty")
         if type(trust_env) is not bool:
             raise ValueError("trust_env must be a boolean")
         self._base_url = base_url.rstrip("/")
         self._api_prefix = _normalize_api_prefix(api_prefix)
         self._api_key = api_key
+        self._token_manager = (
+            _TokenManager(token_source, refresh_margin_secs=refresh_margin_secs)
+            if token_source is not None
+            else None
+        )
         self._timeout_secs = timeout_secs
         self._extra_headers: (
             dict[str, str] | Callable[[], Mapping[str, str]] | None
@@ -244,6 +291,13 @@ class RemoteSandboxClient:
             None
             if trust_env
             else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        )
+
+    def __repr__(self) -> str:
+        safe_url = _sanitize_url_for_repr(self._base_url)
+        return (
+            f"RemoteSandboxClient(base_url={safe_url!r}, "
+            f"api_prefix={self._api_prefix!r})"
         )
 
     def create(
@@ -269,13 +323,44 @@ class RemoteSandboxClient:
                     "Pass either network or allow_internet, not both"
                 )
             payload["network"] = asdict(network)
-        record = self._request(
-            "POST",
-            "/sandboxes",
-            payload,
-            idempotency_key=idempotency_key,
-        )
+        if self._token_manager is not None:
+            body = json.dumps(
+                payload, separators=(",", ":"), sort_keys=True
+            ).encode("utf-8")
+            approval_req = CreateApprovalRequest(
+                resource_kind="sandbox",
+                method="POST",
+                path=self._api_prefix + "/sandboxes",
+                body=body,
+                json_body=payload,
+                idempotency_key=idempotency_key,
+            )
+            record = self._request(
+                "POST",
+                "/sandboxes",
+                idempotency_key=idempotency_key,
+                data=body,
+                content_type="application/json",
+                create_approval=approval_req,
+            )
+        else:
+            record = self._request(
+                "POST",
+                "/sandboxes",
+                payload,
+                idempotency_key=idempotency_key,
+            )
         return RemoteSandbox(self, record["id"], record["backend"])
+
+    def sandbox(self, sandbox_id: str, *, backend: str = "") -> RemoteSandbox:
+        """Return a handle for ``sandbox_id`` without making an HTTP request.
+
+        The handle reuses this client's authentication (including its
+        ``token_source`` and token cache) on every subsequent call.
+        """
+        if not sandbox_id:
+            raise ValueError("sandbox_id must not be empty")
+        return RemoteSandbox(self, sandbox_id, backend)
 
     def get(self, sandbox_id: str) -> dict:
         return self._request("GET", f"/sandboxes/{sandbox_id}")
@@ -356,6 +441,39 @@ class RemoteSandboxClient:
         """Run a configured provider reconciler for this tenant."""
         return self._request("POST", f"/reconciliation/{backend}")
 
+    def _auth_headers(
+        self,
+        *,
+        create_approval: CreateApprovalRequest | None,
+        resource_auth: tuple[str, str, tuple[str, ...]] | None,
+        force_refresh: bool,
+    ) -> tuple[dict[str, str], str | None]:
+        if self._token_manager is None:
+            assert self._api_key is not None
+            return {"Authorization": f"Bearer {self._api_key}"}, None
+        if create_approval is not None:
+            approval = self._token_manager.get_create_approval(create_approval)
+            if self._api_key is None:
+                return {"Authorization": f"Bearer {approval}"}, None
+            return {
+                "Authorization": f"Bearer {self._api_key}",
+                "X-Create-Approval": approval,
+            }, None
+        if resource_auth is not None:
+            kind, resource_id, actions = resource_auth
+            token = self._token_manager.get_resource_token(
+                kind, resource_id, actions, force_refresh=force_refresh
+            )
+            return {"Authorization": f"Bearer {token}"}, token
+        if self._api_key is not None:
+            return {"Authorization": f"Bearer {self._api_key}"}, None
+        raise RemoteSandboxError(
+            "An api_key is required for organization-wide routes; "
+            "per-resource tokens cannot access this endpoint.",
+            code="authentication",
+            op="auth",
+        )
+
     def _request(
         self,
         method: str,
@@ -365,6 +483,8 @@ class RemoteSandboxClient:
         idempotency_key: str | None = None,
         data: bytes | None = None,
         raw_response: bool = False,
+        content_type: str | None = None,
+        create_approval: CreateApprovalRequest | None = None,
     ) -> Any:
         """Send one request; *data* is a raw body, sent instead of *payload*."""
         if idempotency_key is not None and not (
@@ -372,63 +492,96 @@ class RemoteSandboxClient:
         ):
             raise ValueError("idempotency key must contain 1 to 255 characters")
         body = json.dumps(payload).encode() if payload is not None else data
-        headers = _resolve_extra_headers(self._extra_headers)
-        headers.update(
-            {
-                "Authorization": f"Bearer {self._api_key}",
-                "Accept": "application/json",
-            }
+        resource_auth = (
+            resolve_sandbox_route_auth(method, path)
+            if self._token_manager is not None and create_approval is None
+            else None
         )
-        if body is not None:
-            headers["Content-Type"] = (
-                "application/json"
-                if payload is not None
-                else "application/octet-stream"
-            )
-        if idempotency_key is not None:
-            headers["Idempotency-Key"] = idempotency_key
-        request = urllib.request.Request(
-            self._base_url + self._api_prefix + path,
-            data=body,
-            headers=headers,
-            method=method,
+        can_refresh = self._token_manager is not None and (
+            resource_auth is not None or create_approval is not None
         )
-        try:
-            response_ctx = (
-                urllib.request.urlopen(request, timeout=self._timeout_secs)
-                if self._opener is None
-                else self._opener.open(request, timeout=self._timeout_secs)
+        for attempt in range(2):
+            headers = _resolve_extra_headers(self._extra_headers)
+            auth_headers, used_token = self._auth_headers(
+                create_approval=create_approval,
+                resource_auth=resource_auth,
+                force_refresh=attempt > 0,
             )
-            with response_ctx as response:
-                raw = response.read()
-        except urllib.error.HTTPError as exc:
-            raw = exc.read()
+            headers.update(auth_headers)
+            headers["Accept"] = "application/json"
+            if body is not None:
+                headers["Content-Type"] = (
+                    content_type
+                    if content_type is not None
+                    else (
+                        "application/json"
+                        if payload is not None
+                        else "application/octet-stream"
+                    )
+                )
+            if idempotency_key is not None:
+                headers["Idempotency-Key"] = idempotency_key
+            request = urllib.request.Request(
+                self._base_url + self._api_prefix + path,
+                data=body,
+                headers=headers,
+                method=method,
+            )
             try:
-                detail = json.loads(raw).get("detail", raw.decode())
-            except (json.JSONDecodeError, UnicodeDecodeError):
-                detail = str(exc)
-            if isinstance(detail, dict):
+                response_ctx = (
+                    urllib.request.urlopen(request, timeout=self._timeout_secs)
+                    if self._opener is None
+                    else self._opener.open(request, timeout=self._timeout_secs)
+                )
+                with response_ctx as response:
+                    raw = response.read()
+                break
+            except urllib.error.HTTPError as exc:
+                raw = exc.read()
+                if (
+                    attempt == 0
+                    and can_refresh
+                    and is_token_expired_response(exc.code, raw)
+                ):
+                    if resource_auth is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate(
+                            resource_auth[0],
+                            resource_auth[1],
+                            resource_auth[2],
+                            failed_token=used_token,
+                        )
+                    continue
+                try:
+                    detail = json.loads(raw).get("detail", raw.decode())
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    detail = str(exc)
+                if isinstance(detail, dict):
+                    raise RemoteSandboxError(
+                        str(
+                            detail.get("message", "Provider operation failed.")
+                        ),
+                        status_code=exc.code,
+                        code=str(detail.get("code", "unknown")),
+                        backend=detail.get("backend"),
+                        op=detail.get("op"),
+                        retryable=bool(detail.get("retryable", False)),
+                        outcome=str(detail.get("outcome", "unknown")),
+                        context=detail.get("context")
+                        if isinstance(detail.get("context"), dict)
+                        else None,
+                    ) from exc
                 raise RemoteSandboxError(
-                    str(detail.get("message", "Provider operation failed.")),
-                    status_code=exc.code,
-                    code=str(detail.get("code", "unknown")),
-                    backend=detail.get("backend"),
-                    op=detail.get("op"),
-                    retryable=bool(detail.get("retryable", False)),
-                    outcome=str(detail.get("outcome", "unknown")),
-                    context=detail.get("context")
-                    if isinstance(detail.get("context"), dict)
-                    else None,
+                    str(detail), status_code=exc.code
                 ) from exc
-            raise RemoteSandboxError(str(detail), status_code=exc.code) from exc
-        except urllib.error.URLError as exc:
-            raise RemoteSandboxError(
-                "control plane unavailable",
-                code="connection",
-                op="http_request",
-                retryable=True,
-                outcome="unknown",
-            ) from exc
+            except urllib.error.URLError as exc:
+                raise RemoteSandboxError(
+                    "control plane unavailable",
+                    code="connection",
+                    op="http_request",
+                    retryable=True,
+                    outcome="unknown",
+                ) from exc
         if raw_response:
             return raw
         return json.loads(raw) if raw else None
@@ -448,6 +601,12 @@ class RemoteSandbox:
         self.id = sandbox_id
         self.backend_name = backend
         self._destroyed = False
+
+    def __repr__(self) -> str:
+        return (
+            f"RemoteSandbox(id={self.id!r}, "
+            f"backend={self.backend_name!r}, alive={self.is_alive!r})"
+        )
 
     def execute_code(
         self,

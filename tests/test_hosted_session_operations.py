@@ -151,10 +151,17 @@ def hosted(tmp_path):
         supervision_interval_secs=0,
     )
     _, key = service.bootstrap_organization("Operations tests")
-    with TestClient(
-        create_app(service, max_file_bytes=MAX_FILE_BYTES),
-        base_url="https://testserver",
-    ) as client:
+    from bespokelabs.sandbox.backends import BACKENDS
+
+    with (
+        mock.patch.object(
+            BACKENDS["daytona"], "capabilities", FakeSession.capabilities
+        ),
+        TestClient(
+            create_app(service, max_file_bytes=MAX_FILE_BYTES),
+            base_url="https://testserver",
+        ) as client,
+    ):
         yield service, client, key, runtimes
     service.close()
 

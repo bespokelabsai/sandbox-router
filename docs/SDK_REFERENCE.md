@@ -1691,6 +1691,54 @@ methods off the loop, e.g.
 (`BackendNotInstalledError`) surfaces at the first `await client.create()`
 rather than at `AsyncSandboxClient(...)` construction, which does no I/O.
 
+## Caller-provided token sources
+
+`RemoteSandboxClient` and `RemoteJobClient` (`JobClient`) accept an optional
+`token_source` (and `refresh_margin_secs: float = 30.0`) instead of, or
+alongside, `api_key`. The SDK stays issuer-neutral and Pydantic-only: it never
+signs or verifies tokens and reads only the unverified JWT `exp` claim (when no
+explicit `Token.expires_at` is given) to schedule proactive refreshes.
+
+Exported symbols from `bespokelabs.sandbox`:
+
+- `TokenSource` (sync `Protocol`) and `AsyncTokenSource` (async `Protocol`):
+  - `get_create_approval(request: CreateApprovalRequest) -> str | Token`
+  - `get_resource_token(resource_kind: str, resource_id: str, actions: Sequence[str] | frozenset[str]) -> str | Token`
+- `CreateApprovalRequest(resource_kind, method, path, body, json_body, idempotency_key=None)` —
+  `body` is the exact deterministically serialized UTF-8 request body the SDK
+  is about to send so issuers can bind `request_sha256` directly to
+  `hashlib.sha256(request.body).hexdigest()`.
+- `Token(value, expires_at=None)` — optional wrapper whose `repr()` and `str()`
+  always redact `value` to `'[REDACTED]'`.
+- `TokenSourceError` — `SandboxError` subclass (`ErrorCode.TOKEN_SOURCE`) raised
+  when `token_source` raises or returns an invalid token, keeping issuer-side
+  refusals distinct from service HTTP `401`/`403` responses without reflecting
+  exception messages or raw credentials.
+
+Header and refresh behavior:
+
+- **Create requests (`POST /v1/sandboxes`, `POST /v1/jobs`):** The body is
+  serialized once and passed to `get_create_approval(...)`. The approval is sent
+  as `Authorization: Bearer <approval>` when `api_key` is omitted, or as
+  `X-Create-Approval: <approval>` alongside `Authorization: Bearer <api_key>`
+  when both are provided. Approvals are never cached.
+- **Per-resource requests:** Tokens are fetched via
+  `get_resource_token(resource_kind, resource_id, actions)` using the action
+  names from `ROUTE_ACTION_MAP` and cached per
+  `(resource_kind, resource_id, frozenset(actions))` (thread-safe) until within
+  `refresh_margin_secs` of expiry.
+- **Organization-wide routes** (such as `list()`, `costs()`, `reconciliation()`):
+  Require an `api_key`; without one, the client raises `RemoteSandboxError` /
+  `RemoteJobError` with `code="authentication"`.
+- **Single retry on HTTP 401 `token_expired`:** On `401` with
+  `detail.code == "token_expired"`, the client invalidates the cached token,
+  requests one fresh token, and retries the request exactly once (reusing the
+  exact same body bytes on create). A second `401` raises without looping.
+- **Handles:** `RemoteSandbox` (returned by `create()`, `attach(id)`, or the
+  zero-RPC `client.sandbox(id)`) and `RemoteJob` (returned by `client.job(id)`)
+  reuse the parent client's `token_source` and token cache. Client, handle, and
+  `Token` `repr()` outputs never include raw keys, tokens, or approvals.
+
 ## Exceptions
 
 ```python
@@ -1702,6 +1750,7 @@ from bespokelabs.sandbox import (
     SandboxPathNotFoundError,  # File or directory path not found inside a sandbox
     BackendNotInstalledError,  # pip package missing for chosen backend
     FeatureNotSupportedError,  # Backend doesn't support this operation
+    TokenSourceError,          # Caller-provided token source failed or refused
 )
 ```
 
