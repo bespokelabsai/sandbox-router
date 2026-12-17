@@ -1,0 +1,977 @@
+"""Tests for cursor-based monotonic usage change listings."""
+
+from __future__ import annotations
+
+import base64
+import json
+import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.common.usage import (
+    MAX_CHANGE_SEQ,
+    MAX_USAGE_LIMIT,
+    decode_usage_cursor,
+    encode_usage_cursor,
+)
+from bespokelabs.sandbox.control_plane.api import create_app
+from bespokelabs.sandbox.control_plane.interfaces import (
+    SandboxRecordStore,
+    SandboxStore,
+)
+from bespokelabs.sandbox.control_plane.service import ControlPlane
+from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.control_plane.store_postgres import (
+    PostgresSandboxRecordStore,
+    PostgresStore,
+)
+from bespokelabs.sandbox.jobs.api import (
+    HostedJobConfiguration,
+    install_job_routes,
+)
+from bespokelabs.sandbox.jobs.interfaces import JobRepository
+from bespokelabs.sandbox.jobs.models import (
+    ConfiguredJobBinding,
+    JobBinding,
+    ObservationConfidence,
+)
+from bespokelabs.sandbox.jobs.store import HostedJobRepository, hosted_job_hmac
+from bespokelabs.sandbox.jobs.store_postgres import PostgresHostedJobRepository
+from tests.test_sandbox_record_store import (
+    _assert_implements,
+    _protocol_methods,
+)
+
+T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+_HMAC_SECRET = b"usage-listing-test-hmac-secret-32b!"
+_EXPECTED_ITEM_KEYS = frozenset(
+    {
+        "id",
+        "kind",
+        "organization_id",
+        "owner_ref",
+        "approval_id",
+        "labels",
+        "backend",
+        "region",
+        "machine_shape",
+        "task_count",
+        "created_at",
+        "started_at",
+        "ended_at",
+        "updated_at",
+        "state",
+        "final_state",
+        "reason",
+        "running_secs",
+        "suspended_secs",
+        "estimated_cost_usd",
+        "version",
+        "change_seq",
+    }
+)
+
+
+def _at(seconds: float) -> str:
+    return (T0 + timedelta(seconds=seconds)).isoformat()
+
+
+def _binding() -> JobBinding:
+    return JobBinding(
+        id="bind-1",
+        version=1,
+        backend="batch",
+        account="acct-1",
+        region="us-central1",
+    )
+
+
+class _DummyAdapter:
+
+    def submit(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def observe(self, *args, **kwargs):
+        raise NotImplementedError
+
+    def cancel(self, *args, **kwargs):
+        raise NotImplementedError
+
+
+def _make_harness(tmp_path: Path):
+    db_path = tmp_path / "usage.sqlite"
+    store = SQLiteStore(db_path, key_pepper="usage-test-pepper")
+    org_a = store.create_organization("Org A")["id"]
+    org_b = store.create_organization("Org B")["id"]
+    key_a_usage = store.issue_api_key(
+        org_a, name="reader", scopes=("usage:read",)
+    )
+    key_a_no_usage = store.issue_api_key(
+        org_a, name="other", scopes=("sandboxes:read", "jobs:read")
+    )
+    key_b_usage = store.issue_api_key(
+        org_b, name="reader-b", scopes=("usage:read",)
+    )
+    binding = _binding()
+    job_config = HostedJobConfiguration(
+        bindings=(
+            ConfiguredJobBinding(
+                binding, frozenset({org_a, org_b}), _DummyAdapter
+            ),
+        ),
+        submit_bindings={binding.id: binding.version},
+        hmac_secret=_HMAC_SECRET,
+        admit=lambda *_: True,
+    )
+    job_repo = HostedJobRepository(store.connect, hosted_job_hmac(_HMAC_SECRET))
+    service = ControlPlane(store=store)
+    app = create_app(
+        service,
+        hosted_job_configuration=job_config,
+        job_repository=job_repo,
+    )
+    client = TestClient(app)
+    return {
+        "path": db_path,
+        "store": store,
+        "job_repo": job_repo,
+        "binding": binding,
+        "org_a": org_a,
+        "org_b": org_b,
+        "key_a_usage": key_a_usage.secret,
+        "key_a_no_usage": key_a_no_usage.secret,
+        "key_b_usage": key_b_usage.secret,
+        "client": client,
+        "app": app,
+        "job_config": job_config,
+    }
+
+
+def _auth(secret: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {secret}"}
+
+
+def test_cursor_roundtrip_and_rejection():
+    encoded = encode_usage_cursor(42, "sbx_abc123")
+    assert decode_usage_cursor(encoded) == (42, "sbx_abc123")
+    max_encoded = encode_usage_cursor(MAX_CHANGE_SEQ, "sbx_max")
+    assert decode_usage_cursor(max_encoded) == (MAX_CHANGE_SEQ, "sbx_max")
+
+    for bad in (
+        "",
+        "not-base64!!!",
+        base64.urlsafe_b64encode(b"{}").decode().rstrip("="),
+        base64.urlsafe_b64encode(b'{"seq":-1,"id":"a"}').decode().rstrip("="),
+        base64.urlsafe_b64encode(
+            f'{{"seq":{MAX_CHANGE_SEQ + 1},"id":"a"}}'.encode()
+        )
+        .decode()
+        .rstrip("="),
+        base64.urlsafe_b64encode(b'{"seq":true,"id":"a"}').decode().rstrip("="),
+        base64.urlsafe_b64encode(b'{"seq":1.5,"id":"a"}').decode().rstrip("="),
+        base64.urlsafe_b64encode(b'{"seq":1,"id":""}').decode().rstrip("="),
+        base64.urlsafe_b64encode(b'{"seq":1,"id":"a","extra":2}')
+        .decode()
+        .rstrip("="),
+        # Non-canonical spacing
+        base64.urlsafe_b64encode(b'{"seq": 1, "id": "a"}').decode().rstrip("="),
+        # Padded cursor
+        encoded + "==",
+    ):
+        with pytest.raises(ValueError):
+            decode_usage_cursor(bad)
+
+
+def test_postgres_stores_match_protocol_signatures():
+    for name, declared in _protocol_methods(SandboxRecordStore).items():
+        _assert_implements(
+            declared, getattr(PostgresSandboxRecordStore, name), name
+        )
+    for name, declared in _protocol_methods(SandboxStore).items():
+        _assert_implements(declared, getattr(PostgresStore, name), name)
+    for name, declared in _protocol_methods(JobRepository).items():
+        _assert_implements(declared, getattr(HostedJobRepository, name), name)
+        _assert_implements(
+            declared, getattr(PostgresHostedJobRepository, name), name
+        )
+
+
+def test_sandbox_and_job_usage_fields_and_openapi(tmp_path):
+    h = _make_harness(tmp_path)
+    store: SQLiteStore = h["store"]
+    job_repo: HostedJobRepository = h["job_repo"]
+    org_a = h["org_a"]
+
+    sbx, claimed = store.claim_sandbox_creation(
+        org_a,
+        "docker",
+        {
+            "cpu": 4,
+            "memory_mb": 8192,
+            "gpu": "L4",
+            "gpu_count": 2,
+            "region": "us-east-1",
+        },
+        timestamp=_at(0),
+        labels={"env": "prod"},
+    )
+    assert claimed
+    store.complete_sandbox_creation(
+        sbx.id,
+        status="running",
+        provider_resource_id="prov-1",
+        timestamp=_at(10),
+    )
+    store.record_lifecycle_cost(
+        organization_id=org_a,
+        sandbox_id=sbx.id,
+        observation_id="obs-1",
+        billable_seconds=Decimal("120.5"),
+        estimated_cost_usd=Decimal("0.42"),
+        provider_reported_cost_usd=None,
+        customer_markup=Decimal("1"),
+        currency="USD",
+        pricing_source="bundled",
+        timestamp=_at(130),
+    )
+    store.mark_lifecycle(sbx.id, "destroyed", _at(130.5), reason="user_request")
+
+    resp = h["client"].get(
+        "/v1/usage/sandboxes", headers=_auth(h["key_a_usage"])
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["has_more"] is False
+    assert body["next_cursor"] is not None
+    assert len(body["items"]) == 1
+    item = body["items"][0]
+    assert set(item.keys()) == _EXPECTED_ITEM_KEYS
+    assert item["id"] == sbx.id
+    assert item["kind"] == "sandbox"
+    assert item["organization_id"] == org_a
+    assert item["owner_ref"] is None
+    assert item["approval_id"] is None
+    assert item["labels"] == {"env": "prod"}
+    assert item["backend"] == "docker"
+    assert item["region"] == "us-east-1"
+    assert item["machine_shape"] == {
+        "cpu": 4.0,
+        "memory_mb": 8192,
+        "gpu": "L4",
+        "gpu_count": 2,
+    }
+    assert item["task_count"] == 1
+    assert item["state"] == "destroyed"
+    assert item["final_state"] == "destroyed"
+    assert item["reason"] == "user_request"
+    assert item["running_secs"] == pytest.approx(120.5)
+    assert item["suspended_secs"] == 0.0
+    assert item["estimated_cost_usd"] == "0.42"
+    assert item["change_seq"] >= 4
+
+    # Job with multi-task terminal result
+    job = job_repo.reserve(
+        org_a, "k1", "fp1", h["binding"], "res-1", "marker-1"
+    )
+    assert job_repo.start_dispatch(job, now=100.0, duration=60.0)
+    job = job_repo.get(org_a, job.id)
+    claimed_job = job_repo.claim_observation(job, now=110.0, duration=30.0)
+    assert claimed_job is not None
+    # Lease-only claim must not bump change_seq.
+    assert claimed_job.change_seq == job.change_seq
+    assert job_repo.complete_observation(
+        claimed_job,
+        now=120.0,
+        uid="uid-1",
+        state="succeeded",
+        result={
+            "state": "succeeded",
+            "exit_code": 0,
+            "reason": None,
+            "started_at": _at(100),
+            "finished_at": _at(125),
+            "tasks": {
+                "count": 8,
+                "succeeded": 8,
+                "failed": 0,
+                "other": 0,
+                "failures": [],
+                "truncated": False,
+            },
+        },
+        confidence=ObservationConfidence.VERIFIED,
+    )
+    jresp = h["client"].get("/v1/usage/jobs", headers=_auth(h["key_a_usage"]))
+    assert jresp.status_code == 200
+    jbody = jresp.json()
+    assert jbody["has_more"] is False
+    assert len(jbody["items"]) == 1
+    jitem = jbody["items"][0]
+    assert set(jitem.keys()) == _EXPECTED_ITEM_KEYS
+    assert jitem["id"] == job.id
+    assert jitem["kind"] == "job"
+    assert jitem["region"] == "us-central1"
+    assert jitem["task_count"] == 8
+    assert jitem["state"] == "succeeded"
+    assert jitem["final_state"] == "succeeded"
+    assert jitem["running_secs"] == pytest.approx(25.0)
+    assert jitem["suspended_secs"] is None
+    assert jitem["estimated_cost_usd"] is None
+    assert jitem["change_seq"] > job.change_seq
+
+    # OpenAPI schema check
+    schema = h["app"].openapi()
+    assert "/v1/usage/sandboxes" in schema["paths"]
+    assert "/v1/usage/jobs" in schema["paths"]
+    assert "UsageChangePage" in schema["components"]["schemas"]
+    assert "UsageChangeItem" in schema["components"]["schemas"]
+
+
+def test_pagination_validation_org_isolation_and_scopes(tmp_path):
+    h = _make_harness(tmp_path)
+    store: SQLiteStore = h["store"]
+    job_repo: HostedJobRepository = h["job_repo"]
+    client: TestClient = h["client"]
+
+    # Empty listing starts with next_cursor=None
+    for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
+        r = client.get(path, headers=_auth(h["key_a_usage"]))
+        assert r.status_code == 200
+        assert r.json() == {"items": [], "next_cursor": None, "has_more": False}
+
+    # Populate 5 sandboxes and 5 jobs in org A, plus 2 in org B
+    for i in range(5):
+        store.claim_sandbox_creation(
+            h["org_a"], "local", {"cpu": 1}, timestamp=_at(i)
+        )
+        job_repo.reserve(
+            h["org_a"], f"ka-{i}", f"fpa-{i}", h["binding"], f"ra-{i}", "m"
+        )
+    for i in range(2):
+        store.claim_sandbox_creation(
+            h["org_b"], "local", {"cpu": 1}, timestamp=_at(i)
+        )
+        job_repo.reserve(
+            h["org_b"], f"kb-{i}", f"fpb-{i}", h["binding"], f"rb-{i}", "m"
+        )
+
+    for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
+        seen = []
+        cursor = None
+        pages = 0
+        while True:
+            params = {"limit": 2}
+            if cursor is not None:
+                params["cursor"] = cursor
+            r = client.get(path, params=params, headers=_auth(h["key_a_usage"]))
+            assert r.status_code == 200
+            data = r.json()
+            pages += 1
+            seen.extend(data["items"])
+            cursor = data["next_cursor"]
+            if not data["has_more"]:
+                break
+        assert pages == 3
+        assert len(seen) == 5
+        assert all(item["organization_id"] == h["org_a"] for item in seen)
+        keys = [(item["change_seq"], item["id"]) for item in seen]
+        assert keys == sorted(keys) and len(set(keys)) == 5
+
+        # Org B only sees its own 2 items
+        rb = client.get(path, headers=_auth(h["key_b_usage"]))
+        assert rb.status_code == 200
+        assert len(rb.json()["items"]) == 2
+        assert all(
+            item["organization_id"] == h["org_b"] for item in rb.json()["items"]
+        )
+
+        # Missing usage:read scope -> 403
+        r_forbid = client.get(path, headers=_auth(h["key_a_no_usage"]))
+        assert r_forbid.status_code == 403
+
+        # Unauthenticated -> 401
+        assert client.get(path).status_code == 401
+
+        # Bounded limit & invalid cursor -> 422
+        for bad_limit in (0, -1, MAX_USAGE_LIMIT + 1, "abc"):
+            assert (
+                client.get(
+                    path,
+                    params={"limit": bad_limit},
+                    headers=_auth(h["key_a_usage"]),
+                ).status_code
+                == 422
+            )
+        assert (
+            client.get(
+                path,
+                params={"cursor": "invalid!!!"},
+                headers=_auth(h["key_a_usage"]),
+            ).status_code
+            == 422
+        )
+
+    # Extra query param on /v1/usage/jobs -> 422
+    assert (
+        client.get(
+            "/v1/usage/jobs",
+            params={"unknown": "1"},
+            headers=_auth(h["key_a_usage"]),
+        ).status_code
+        == 422
+    )
+
+
+def test_per_resource_tokens_are_rejected(tmp_path):
+    h = _make_harness(tmp_path)
+
+    # 1. Principal with api_key_id starting with "tok:" on jobs app
+    app_tok = FastAPI()
+    install_job_routes(
+        app_tok,
+        None,
+        h["job_config"],
+        lambda _auth_hdr, _scope: Principal(
+            organization_id=h["org_a"],
+            api_key_id="tok:sbx_123",
+            scopes=frozenset({"usage:read"}),
+        ),
+        repository=h["job_repo"],
+    )
+    assert TestClient(app_tok).get("/v1/usage/jobs").status_code == 403
+
+    # 2. request.state.token_claims set via middleware on both endpoints
+    app_claims = create_app(
+        ControlPlane(store=h["store"]),
+        hosted_job_configuration=h["job_config"],
+        job_repository=h["job_repo"],
+    )
+
+    @app_claims.middleware("http")
+    async def inject_claims(request, call_next):
+        request.state.token_claims = {"sub": "sbx_123"}
+        return await call_next(request)
+
+    c = TestClient(app_claims)
+    assert (
+        c.get(
+            "/v1/usage/sandboxes", headers=_auth(h["key_a_usage"])
+        ).status_code
+        == 403
+    )
+    assert (
+        c.get("/v1/usage/jobs", headers=_auth(h["key_a_usage"])).status_code
+        == 403
+    )
+
+
+def test_concurrent_writers_and_polling_reader_sandboxes_and_jobs(tmp_path):
+    h = _make_harness(tmp_path)
+    store: SQLiteStore = h["store"]
+    job_repo: HostedJobRepository = h["job_repo"]
+    org_a = h["org_a"]
+    binding = h["binding"]
+
+    num_threads = 4
+    items_per_thread = 15
+    stop_event = threading.Event()
+    expected_sbx_ids: set[str] = set()
+    expected_job_ids: set[str] = set()
+    id_lock = threading.Lock()
+
+    def write_sandboxes(worker: int) -> None:
+        for i in range(items_per_thread):
+            rec, _ = store.claim_sandbox_creation(
+                org_a, "local", {"cpu": 1}, timestamp=_at(worker * 100 + i)
+            )
+            with id_lock:
+                expected_sbx_ids.add(rec.id)
+            store.complete_sandbox_creation(
+                rec.id, status="running", timestamp=_at(worker * 100 + i + 1)
+            )
+            if i % 2 == 0:
+                store.mark_lifecycle(
+                    rec.id, "destroyed", _at(worker * 100 + i + 2)
+                )
+
+    def write_jobs(worker: int) -> None:
+        for i in range(items_per_thread):
+            job = job_repo.reserve(
+                org_a,
+                f"k-{worker}-{i}",
+                f"fp-{worker}-{i}",
+                binding,
+                f"res-{worker}-{i}",
+                "marker",
+            )
+            with id_lock:
+                expected_job_ids.add(job.id)
+            assert job_repo.start_dispatch(
+                job, now=float(worker * 100 + i), duration=60.0
+            )
+            if i % 2 == 0:
+                job_repo.request_cancel(org_a, job.id)
+
+    seen_sbx: list[tuple[int, str, str]] = []
+    seen_jobs: list[tuple[int, str, str]] = []
+    poll_errors: list[BaseException] = []
+
+    def poll_sandboxes() -> None:
+        try:
+            cursor = None
+            while True:
+                items, cursor, has_more = store.list_sandbox_changes(
+                    org_a, limit=7, cursor=cursor
+                )
+                for item in items:
+                    seen_sbx.append((item.change_seq, item.id, item.status))
+                if not has_more and stop_event.is_set():
+                    # One final drain after writers finish
+                    items, cursor, _ = store.list_sandbox_changes(
+                        org_a, limit=500, cursor=cursor
+                    )
+                    for item in items:
+                        seen_sbx.append((item.change_seq, item.id, item.status))
+                    break
+        except BaseException as exc:
+            poll_errors.append(exc)
+
+    def poll_jobs() -> None:
+        try:
+            cursor = None
+            while True:
+                items, cursor, has_more = job_repo.list_changes(
+                    org_a, limit=7, cursor=cursor
+                )
+                for item in items:
+                    seen_jobs.append(
+                        (item.change_seq, item.id, item.phase.value)
+                    )
+                if not has_more and stop_event.is_set():
+                    items, cursor, _ = job_repo.list_changes(
+                        org_a, limit=500, cursor=cursor
+                    )
+                    for item in items:
+                        seen_jobs.append(
+                            (item.change_seq, item.id, item.phase.value)
+                        )
+                    break
+        except BaseException as exc:
+            poll_errors.append(exc)
+
+    t_sbx = threading.Thread(target=poll_sandboxes)
+    t_job = threading.Thread(target=poll_jobs)
+    t_sbx.start()
+    t_job.start()
+
+    with ThreadPoolExecutor(max_workers=num_threads * 2) as pool:
+        futs = [pool.submit(write_sandboxes, w) for w in range(num_threads)]
+        futs += [pool.submit(write_jobs, w) for w in range(num_threads)]
+        for fut in futs:
+            fut.result(30)
+    stop_event.set()
+    t_sbx.join(30)
+    t_job.join(30)
+    if poll_errors:
+        raise poll_errors[0]
+
+    assert len(expected_sbx_ids) == num_threads * items_per_thread
+    assert len(expected_job_ids) == num_threads * items_per_thread
+
+    # Strictly monotonic (change_seq, id) and zero missed latest rows
+    sbx_keys = [(seq, sid) for seq, sid, _ in seen_sbx]
+    assert sbx_keys == sorted(sbx_keys)
+    assert len(sbx_keys) == len(set(sbx_keys))
+    latest_sbx = {}
+    for seq, sid, _ in seen_sbx:
+        latest_sbx[sid] = seq
+    assert set(latest_sbx.keys()) == expected_sbx_ids
+    for sid in expected_sbx_ids:
+        assert latest_sbx[sid] == store.get_sandbox(org_a, sid).change_seq
+
+    job_keys = [(seq, jid) for seq, jid, _ in seen_jobs]
+    assert job_keys == sorted(job_keys)
+    assert len(job_keys) == len(set(job_keys))
+    latest_jobs = {}
+    for seq, jid, _ in seen_jobs:
+        latest_jobs[jid] = seq
+    assert set(latest_jobs.keys()) == expected_job_ids
+    for jid in expected_job_ids:
+        assert latest_jobs[jid] == job_repo.get(org_a, jid).change_seq
+
+    # Mutating a resource again surfaces it again at a higher change_seq
+    cursor_sbx = (sbx_keys[-1][0], sbx_keys[-1][1])
+    running_id = next(
+        sid
+        for sid in expected_sbx_ids
+        if store.get_sandbox(org_a, sid).status == "running"
+    )
+    old_seq = store.get_sandbox(org_a, running_id).change_seq
+    store.update_sandbox_network(org_a, running_id, {"mode": "none"})
+    items, _, _ = store.list_sandbox_changes(org_a, cursor=cursor_sbx)
+    assert [i.id for i in items] == [running_id]
+    assert items[0].change_seq > old_seq
+
+
+def test_migration_backfills_existing_rows_and_advances_sequence(tmp_path):
+    h = _make_harness(tmp_path)
+    path = h["path"]
+    org_a = h["org_a"]
+    s1, _ = h["store"].claim_sandbox_creation(
+        org_a, "local", {}, timestamp=_at(0)
+    )
+    s2, _ = h["store"].claim_sandbox_creation(
+        org_a, "local", {}, timestamp=_at(1)
+    )
+    j1 = h["job_repo"].reserve(org_a, "mk1", "mfp1", h["binding"], "mr1", "m")
+    j2 = h["job_repo"].reserve(org_a, "mk2", "mfp2", h["binding"], "mr2", "m")
+
+    # Simulate pre-v17 / pre-v6 tables
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP INDEX idx_sandboxes_org_change_seq")
+        conn.execute("DROP TABLE sandbox_change_seq")
+        conn.execute("ALTER TABLE sandboxes DROP COLUMN change_seq")
+        conn.execute("ALTER TABLE sandboxes DROP COLUMN owner_ref")
+        conn.execute("ALTER TABLE sandboxes DROP COLUMN approval_id")
+        conn.execute("DELETE FROM schema_migrations WHERE version = 17")
+
+        conn.execute("DROP INDEX idx_hosted_jobs_org_change_seq")
+        conn.execute("DROP TABLE hosted_job_change_seq")
+        conn.execute("ALTER TABLE hosted_jobs DROP COLUMN change_seq")
+        conn.execute("ALTER TABLE hosted_jobs DROP COLUMN updated_at")
+        conn.execute(
+            "DELETE FROM hosted_jobs_schema_migrations WHERE version = 6"
+        )
+
+    reopened_store = SQLiteStore(path, key_pepper="usage-test-pepper")
+    reopened_jobs = HostedJobRepository(
+        reopened_store.connect, hosted_job_hmac(_HMAC_SECRET)
+    )
+    sbx_items, _, _ = reopened_store.list_sandbox_changes(org_a)
+    assert [i.id for i in sbx_items] == [s1.id, s2.id]
+    assert 0 < sbx_items[0].change_seq < sbx_items[1].change_seq
+    s3, _ = reopened_store.claim_sandbox_creation(
+        org_a, "local", {}, timestamp=_at(2)
+    )
+    assert s3.change_seq > sbx_items[1].change_seq
+
+    job_items, _, _ = reopened_jobs.list_changes(org_a)
+    assert [i.id for i in job_items] == [j1.id, j2.id]
+    assert 0 < job_items[0].change_seq < job_items[1].change_seq
+    j3 = reopened_jobs.reserve(org_a, "mk3", "mfp3", h["binding"], "mr3", "m")
+    assert j3.change_seq > job_items[1].change_seq
+
+
+def test_sqlite_index_plan_and_10k_row_latency(tmp_path):
+    h = _make_harness(tmp_path)
+    path = h["path"]
+    org_a = h["org_a"]
+    binding_json = json.dumps(h["binding"].to_dict(), sort_keys=True)
+
+    n = 10_000
+    with sqlite3.connect(path) as conn:
+        conn.executemany(
+            """INSERT INTO sandboxes(
+                id, organization_id, backend, status, config_json,
+                created_at, change_seq
+            ) VALUES (?, ?, 'local', 'destroyed', '{}', ?, ?)""",
+            [(f"sbx_{i:06d}", org_a, _at(i), i + 1) for i in range(n)],
+        )
+        conn.execute("UPDATE sandbox_change_seq SET seq = ? WHERE id = 1", (n,))
+        conn.executemany(
+            """INSERT INTO hosted_jobs(
+                id, organization_id, operation, key_digest, fingerprint,
+                binding_json, backend, account, resource_name,
+                ownership_marker, phase, created_at, change_seq
+            ) VALUES (?, ?, 'submit', ?, ?, ?, 'batch', 'acct-1', ?, 'm', 'terminal', ?, ?)""",
+            [
+                (
+                    f"hjob_{i:06d}",
+                    org_a,
+                    f"{i:064x}",
+                    f"{i:064x}",
+                    binding_json,
+                    f"res-{i:06d}",
+                    float(i),
+                    i + 1,
+                )
+                for i in range(n)
+            ],
+        )
+        conn.execute(
+            "UPDATE hosted_job_change_seq SET seq = ? WHERE id = 1", (n,)
+        )
+
+        sbx_plan = "\n".join(
+            row[3]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT * FROM sandboxes "
+                "WHERE organization_id = ? AND (change_seq, id) > (?, ?) "
+                "ORDER BY change_seq ASC, id ASC LIMIT 101",
+                (org_a, 5000, "sbx_004999"),
+            ).fetchall()
+        )
+        job_plan = "\n".join(
+            row[3]
+            for row in conn.execute(
+                "EXPLAIN QUERY PLAN "
+                "SELECT * FROM hosted_jobs "
+                "WHERE organization_id = ? AND (change_seq, id) > (?, ?) "
+                "ORDER BY change_seq ASC, id ASC LIMIT 101",
+                (org_a, 5000, "hjob_004999"),
+            ).fetchall()
+        )
+
+    assert "USING INDEX idx_sandboxes_org_change_seq" in sbx_plan
+    assert "SCAN" not in sbx_plan
+    assert "TEMP B-TREE" not in sbx_plan
+
+    assert "USING INDEX idx_hosted_jobs_org_change_seq" in job_plan
+    assert "SCAN" not in job_plan
+    assert "TEMP B-TREE" not in job_plan
+
+    t0 = time.perf_counter()
+    items, _, has_more = h["store"].list_sandbox_changes(
+        org_a, limit=100, cursor=(9500, "sbx_009499")
+    )
+    sbx_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(items) == 100 and has_more is True
+
+    t0 = time.perf_counter()
+    jitems, _, jmore = h["job_repo"].list_changes(
+        org_a, limit=100, cursor=(9500, "hjob_009499")
+    )
+    job_ms = (time.perf_counter() - t0) * 1000.0
+    assert len(jitems) == 100 and jmore is True
+
+    # Generous upper bound for CI; typically < 5 ms.
+    assert sbx_ms < 250.0, f"sandbox 10k query took {sbx_ms:.2f} ms"
+    assert job_ms < 250.0, f"job 10k query took {job_ms:.2f} ms"
+
+
+def test_int64_overflow_cursor_returns_422_and_store_raises(tmp_path):
+    h = _make_harness(tmp_path)
+    overflow_cursor = (
+        base64.urlsafe_b64encode(
+            f'{{"seq":{MAX_CHANGE_SEQ + 1},"id":"sbx_1"}}'.encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
+    for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
+        r = h["client"].get(
+            path,
+            params={"cursor": overflow_cursor},
+            headers=_auth(h["key_a_usage"]),
+        )
+        assert r.status_code == 422
+    with pytest.raises(ValueError, match="Invalid pagination cursor"):
+        h["store"].list_sandbox_changes(
+            h["org_a"], cursor=(MAX_CHANGE_SEQ + 1, "sbx_1")
+        )
+    with pytest.raises(ValueError, match="Invalid pagination cursor"):
+        h["job_repo"].list_changes(
+            h["org_a"], cursor=(MAX_CHANGE_SEQ + 1, "hjob_1")
+        )
+
+
+def test_placement_gpu_fields_and_cost_updated_at_and_noop_cost(tmp_path):
+    h = _make_harness(tmp_path)
+    store: SQLiteStore = h["store"]
+    org_a = h["org_a"]
+
+    sbx, _ = store.claim_sandbox_creation(
+        org_a,
+        "local",
+        {"cpu": 2, "gpu": "H100", "gpu_count": 4},
+        timestamp=_at(0),
+    )
+    store.complete_sandbox_creation(sbx.id, status="running", timestamp=_at(5))
+    store.record_lifecycle_cost(
+        organization_id=org_a,
+        sandbox_id=sbx.id,
+        observation_id="obs-a",
+        billable_seconds=Decimal("10"),
+        estimated_cost_usd=Decimal("1.00"),
+        provider_reported_cost_usd=None,
+        customer_markup=Decimal("1"),
+        currency="USD",
+        pricing_source="bundled",
+        timestamp=_at(500),
+    )
+    seq_after_cost = store.get_sandbox(org_a, sbx.id).change_seq
+    # Identical cost values with a new observation_id must not bump change_seq.
+    store.record_lifecycle_cost(
+        organization_id=org_a,
+        sandbox_id=sbx.id,
+        observation_id="obs-b",
+        billable_seconds=Decimal("10"),
+        estimated_cost_usd=Decimal("1.00"),
+        provider_reported_cost_usd=None,
+        customer_markup=Decimal("1"),
+        currency="USD",
+        pricing_source="bundled",
+        timestamp=_at(600),
+    )
+    assert store.get_sandbox(org_a, sbx.id).change_seq == seq_after_cost
+
+    # Placement fallback when nested in config dict
+    sbx_p, _ = store.claim_sandbox_creation(
+        org_a,
+        "local",
+        {"placement": {"gpu_class": "A100", "gpu_count": 2}},
+        timestamp=_at(1),
+    )
+    resp = h["client"].get(
+        "/v1/usage/sandboxes", headers=_auth(h["key_a_usage"])
+    )
+    assert resp.status_code == 200
+    by_id = {item["id"]: item for item in resp.json()["items"]}
+    assert by_id[sbx.id]["machine_shape"]["gpu"] == "H100"
+    assert by_id[sbx.id]["machine_shape"]["gpu_count"] == 4
+    assert by_id[sbx.id]["updated_at"] == _at(500)
+    assert by_id[sbx_p.id]["machine_shape"]["gpu"] == "A100"
+    assert by_id[sbx_p.id]["machine_shape"]["gpu_count"] == 2
+
+    # Placement passed to ControlPlane.create_sandbox persists gpu/gpu_count
+    from tests.test_control_plane import FakeFactory
+
+    cp = ControlPlane(
+        store=store,
+        allowed_backends={"local"},
+        sandbox_factory=FakeFactory(),
+    )
+    root_key = store.issue_api_key(org_a, name="root-placement", scopes=("*",))
+    root_principal = store.authenticate(root_key.secret)
+    created = cp.create_sandbox(
+        root_principal,
+        "local",
+        {"cpu": 2},
+        placement={"gpu_class": "L40S", "gpu_count": 3},
+    )
+    assert created.config["gpu"] == "L40S"
+    assert created.config["gpu_count"] == 3
+    cp.close()
+
+
+def test_job_updated_at_advances_on_cancel_not_lease_and_reads_are_audited(
+    tmp_path,
+):
+    h = _make_harness(tmp_path)
+    job_repo: HostedJobRepository = h["job_repo"]
+    org_a = h["org_a"]
+
+    # Reserved job cancelled before dispatch advances updated_at
+    job = job_repo.reserve(
+        org_a, "cancel-k", "fp-c", h["binding"], "res-c", "m"
+    )
+    assert job.updated_at is not None
+    initial_updated = job.updated_at
+    time.sleep(0.01)
+    cancelled = job_repo.request_cancel(org_a, job.id)
+    assert cancelled.updated_at is not None
+    assert cancelled.updated_at > initial_updated
+    assert cancelled.change_seq > job.change_seq
+
+    # Lease-only claim/release does not advance updated_at or change_seq
+    job2 = job_repo.reserve(
+        org_a, "lease-k", "fp-l", h["binding"], "res-l", "m"
+    )
+    assert job_repo.start_dispatch(job2, now=100.0, duration=60.0)
+    dispatched = job_repo.get(org_a, job2.id)
+    claimed = job_repo.claim_observation(dispatched, now=110.0, duration=30.0)
+    assert claimed is not None
+    assert claimed.updated_at == dispatched.updated_at
+    assert claimed.change_seq == dispatched.change_seq
+    assert job_repo.release_observation(claimed)
+    released = job_repo.get(org_a, job2.id)
+    assert released.updated_at == dispatched.updated_at
+    assert released.change_seq == dispatched.change_seq
+
+    # Successful usage reads are audited
+    assert (
+        h["client"]
+        .get("/v1/usage/sandboxes", headers=_auth(h["key_a_usage"]))
+        .status_code
+        == 200
+    )
+    assert (
+        h["client"]
+        .get("/v1/usage/jobs", headers=_auth(h["key_a_usage"]))
+        .status_code
+        == 200
+    )
+    audit_rows, _ = h["store"].list_audit(org_a, offset=0, limit=50)
+    actions = {row["action"] for row in audit_rows}
+    assert "usage.list_sandboxes" in actions
+    assert "usage.list_jobs" in actions
+
+
+def test_signed_token_rejected_with_403_when_token_verifier_configured(
+    tmp_path,
+):
+    from datetime import timedelta as td
+
+    from bespokelabs.sandbox.authority.tokens import (
+        TokenVerifier,
+        TrustedIssuerConfig,
+    )
+
+    try:
+        import jwt
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError:
+        pytest.skip("PyJWT/cryptography not installed")
+
+    h = _make_harness(tmp_path)
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_pem = priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "iss": "https://issuer.example.test",
+            "aud": "sandbox-api",
+            "sub": "user-1",
+            "jti": "tok-123",
+            "iat": int(now.timestamp()),
+            "exp": int((now + td(minutes=5)).timestamp()),
+        },
+        priv,
+        algorithm="ES256",
+        headers={"kid": "k1"},
+    )
+    verifier = TokenVerifier(
+        [
+            TrustedIssuerConfig(
+                issuer="https://issuer.example.test",
+                audience="sandbox-api",
+                algorithms=("ES256",),
+                public_keys={"k1": pub_pem},
+                organization_id=h["org_a"],
+            )
+        ]
+    )
+    app = create_app(
+        ControlPlane(store=h["store"]),
+        hosted_job_configuration=h["job_config"],
+        job_repository=h["job_repo"],
+        token_verifier=verifier,
+    )
+    client = TestClient(app)
+    for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
+        resp = client.get(path, headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 403

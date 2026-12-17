@@ -5,6 +5,16 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added indexed, cursor-based monotonic usage change listings
+  (`GET /v1/usage/sandboxes` and `GET /v1/usage/jobs`, scope `usage:read`,
+  `limit` 1–500, opaque base64url JSON `{"seq", "id"}` cursor, rejecting
+  per-resource tokens with `403`). Added `change_seq` (plus nullable `owner_ref`
+  and `approval_id` on `sandboxes`) with SQLite schema v17 / hosted-jobs v6 and
+  PostgreSQL migrations (`sandbox_schema_migrations` v4 /
+  `hosted_jobs_schema_migrations` v5), composite `(organization_id, change_seq, id)`
+  indexes, backfill of existing rows, and per-organization PostgreSQL advisory
+  locking (`pg_advisory_xact_lock`) for commit-ordered visibility under
+  concurrency.
 - Made `Sandbox.destroy()` and `AsyncSandbox.destroy()` bounded, idempotent,
   and retrying (`timeout_secs: float | None = 30.0`, `retries: int = 3`),
   returning a new frozen `DestroyResult(gone, outcome)` dataclass (exported from

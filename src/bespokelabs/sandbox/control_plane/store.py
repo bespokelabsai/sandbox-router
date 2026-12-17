@@ -17,6 +17,10 @@ from pathlib import Path
 from bespokelabs.sandbox.authority.crypto import (
     api_key_digest as api_key_digest,
 )
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    validate_usage_list_args,
+)
 from bespokelabs.sandbox.control_plane.accounting import LifecycleAccounting
 from bespokelabs.sandbox.control_plane.attachments import AttachmentRepository
 from bespokelabs.sandbox.control_plane.costs import (
@@ -579,6 +583,23 @@ _MIGRATIONS = (
             "ON webhook_deliveries(organization_id, created_at)",
         ),
     ),
+    (
+        17,
+        (
+            "ALTER TABLE sandboxes ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE sandboxes ADD COLUMN owner_ref TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN approval_id TEXT",
+            """CREATE TABLE IF NOT EXISTS sandbox_change_seq (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                seq INTEGER NOT NULL
+            )""",
+            "UPDATE sandboxes SET change_seq = rowid WHERE change_seq = 0",
+            "INSERT OR REPLACE INTO sandbox_change_seq (id, seq) "
+            "VALUES (1, COALESCE((SELECT MAX(change_seq) FROM sandboxes), 0))",
+            "CREATE INDEX idx_sandboxes_org_change_seq "
+            "ON sandboxes(organization_id, change_seq, id)",
+        ),
+    ),
 )
 
 _LIFECYCLE_ISSUE_TYPES = frozenset(
@@ -760,6 +781,17 @@ class SQLiteStore(LifecycleAccounting):
         preserves connection configuration without exposing storage internals.
         """
         return self._connect()
+
+    @staticmethod
+    def _next_sandbox_change_seq(connection: sqlite3.Connection) -> int:
+        connection.execute(
+            "UPDATE sandbox_change_seq SET seq = seq + 1 WHERE id = 1"
+        )
+        return int(
+            connection.execute(
+                "SELECT seq FROM sandbox_change_seq WHERE id = 1"
+            ).fetchone()[0]
+        )
 
     def _invalidate_attachment(
         self, connection: sqlite3.Connection, sandbox_id: str
@@ -2018,6 +2050,7 @@ class SQLiteStore(LifecycleAccounting):
                         ),
                     )
             if existing_id is None and denied is None:
+                change_seq = self._next_sandbox_change_seq(connection)
                 connection.execute(
                     """
                     INSERT INTO sandboxes(
@@ -2026,8 +2059,8 @@ class SQLiteStore(LifecycleAccounting):
                         requested_at, provisioning_at, hourly_rate_usd,
                         currency, pricing_source, creator_api_key_id, expires_at,
                         last_activity_at, idle_timeout_secs, labels_json,
-                        desired_state, incarnation_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?)
+                        desired_state, incarnation_id, change_seq
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'running', ?, ?)
                     """,
                     (
                         record.id,
@@ -2051,6 +2084,7 @@ class SQLiteStore(LifecycleAccounting):
                         else None,
                         json.dumps(labels or {}, sort_keys=True),
                         incarnation_token,
+                        change_seq,
                     ),
                 )
                 connection.execute(
@@ -2158,12 +2192,14 @@ class SQLiteStore(LifecycleAccounting):
                 """,
                 (_id("att"), sandbox_id, latest + 1, now, incarnation_token),
             )
+            change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 """
                 UPDATE sandboxes
                 SET backend = ?, hourly_rate_usd = ?,
                     latest_error_json = ?, retry_status = ?,
-                    cleanup_status = ?, incarnation_id = ?, version = version + 1
+                    cleanup_status = ?, incarnation_id = ?,
+                    change_seq = ?, version = version + 1
                 WHERE id = ?
                 """,
                 (
@@ -2173,6 +2209,7 @@ class SQLiteStore(LifecycleAccounting):
                     retry_status,
                     cleanup_status,
                     incarnation_token,
+                    change_seq,
                     sandbox_id,
                 ),
             )
@@ -2239,23 +2276,26 @@ class SQLiteStore(LifecycleAccounting):
                 # A late allocation/failure must not reverse a stop or terminal
                 # observation, but its known identity still needs durable cleanup
                 # metadata. Never overwrite an already authoritative identity.
+                change_seq = self._next_sandbox_change_seq(connection)
                 connection.execute(
                     """UPDATE sandboxes SET
                        provider_resource_id=COALESCE(provider_resource_id, ?),
                        provider_uid=COALESCE(provider_uid, ?),
                        latest_error_json=?, retry_status=?, cleanup_status=?,
-                       version=version+1 WHERE id=?""",
+                       change_seq=?, version=version+1 WHERE id=?""",
                     (
                         provider_resource_id,
                         provider_uid,
                         error_json,
                         retry_status,
                         cleanup_status,
+                        change_seq,
                         sandbox_id,
                     ),
                 )
                 self._invalidate_attachment(connection, sandbox_id)
                 return
+            change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 """
                 UPDATE sandboxes
@@ -2268,6 +2308,7 @@ class SQLiteStore(LifecycleAccounting):
                     last_activity_at = CASE WHEN ? = 'running' THEN ? ELSE last_activity_at END,
                     failed_at = CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
                     resource_hold = ?,
+                    change_seq = ?,
                     version = version + 1
                 WHERE id = ?
                 """,
@@ -2299,6 +2340,7 @@ class SQLiteStore(LifecycleAccounting):
                             )
                         )
                     ),
+                    change_seq,
                     sandbox_id,
                 ),
             )
@@ -2333,6 +2375,7 @@ class SQLiteStore(LifecycleAccounting):
                 current[0] in {"destroyed", "failed"} and not current[1]
             ):
                 return
+            change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 f"""UPDATE sandboxes SET status = ?, {column} = ?,
                    desired_state=CASE WHEN ? IN ('stopping', 'destroyed') THEN 'terminated' ELSE desired_state END,
@@ -2342,7 +2385,7 @@ class SQLiteStore(LifecycleAccounting):
                    termination_reason=CASE WHEN ? = 'destroyed'
                        THEN ? ELSE termination_reason END,
                    supervision_owner=NULL, supervision_claimed_at=NULL,
-                   version = version + 1 WHERE id = ?""",
+                   change_seq = ?, version = version + 1 WHERE id = ?""",
                 (
                     status,
                     timestamp,
@@ -2352,6 +2395,7 @@ class SQLiteStore(LifecycleAccounting):
                     actor_api_key_id,
                     status,
                     reason,
+                    change_seq,
                     sandbox_id,
                 ),
             )
@@ -2389,10 +2433,11 @@ class SQLiteStore(LifecycleAccounting):
                 raise ConflictError(
                     "sandbox termination is already in progress"
                 )
+            change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 """UPDATE sandboxes SET status='stopping', desired_state='terminated',
-                   stopping_at=?, version=version+1 WHERE id=? AND organization_id=?""",
-                (timestamp, sandbox_id, organization_id),
+                   stopping_at=?, change_seq=?, version=version+1 WHERE id=? AND organization_id=?""",
+                (timestamp, change_seq, sandbox_id, organization_id),
             )
             self._invalidate_attachment(connection, sandbox_id)
         return self.get_sandbox(organization_id, sandbox_id)
@@ -2423,14 +2468,15 @@ class SQLiteStore(LifecycleAccounting):
             ).fetchall()
             ids = [row["id"] for row in rows if row["id"] not in excluded]
             for sandbox_id in ids:
+                change_seq = self._next_sandbox_change_seq(connection)
                 connection.execute(
                     """UPDATE sandboxes SET status='stopping',
                        desired_state='terminated',
                        stopping_at=COALESCE(stopping_at, ?),
                        supervision_owner=?, supervision_claimed_at=?,
                        supervision_reason=NULL,
-                       version=version+1 WHERE id=?""",
-                    (timestamp, owner, timestamp, sandbox_id),
+                       change_seq=?, version=version+1 WHERE id=?""",
+                    (timestamp, owner, timestamp, change_seq, sandbox_id),
                 )
                 self._invalidate_attachment(connection, sandbox_id)
         return [self.get_sandbox_internal(sandbox_id) for sandbox_id in ids]
@@ -2509,14 +2555,15 @@ class SQLiteStore(LifecycleAccounting):
                         continue
                 ids.append(row["id"])
             for sandbox_id in ids:
+                change_seq = self._next_sandbox_change_seq(connection)
                 connection.execute(
                     """UPDATE sandboxes SET status='stopping',
                        desired_state='terminated',
                        stopping_at=COALESCE(stopping_at, ?),
                        supervision_owner=?, supervision_claimed_at=?,
                        supervision_reason='idle_timeout',
-                       version=version+1 WHERE id=?""",
-                    (timestamp, owner, timestamp, sandbox_id),
+                       change_seq=?, version=version+1 WHERE id=?""",
+                    (timestamp, owner, timestamp, change_seq, sandbox_id),
                 )
                 self._invalidate_attachment(connection, sandbox_id)
         return [self.get_sandbox_internal(sandbox_id) for sandbox_id in ids]
@@ -3037,10 +3084,11 @@ class SQLiteStore(LifecycleAccounting):
         # message. Fence late callbacks against both closure and newer attempts.
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
+            change_seq = self._next_sandbox_change_seq(connection)
             cursor = connection.execute(
                 """UPDATE sandboxes SET status='failed', failed_at=?,
                    latest_error_json=?, retry_status='not_retryable',
-                   resource_hold=1, version=version+1
+                   resource_hold=1, change_seq=?, version=version+1
                    WHERE id=? AND (status IN ('creating', 'running', 'stopping')
                                    OR resource_hold=1)
                    AND terminated_at IS NULL AND destroyed_at IS NULL
@@ -3048,6 +3096,7 @@ class SQLiteStore(LifecycleAccounting):
                 (
                     timestamp,
                     json.dumps(error, sort_keys=True),
+                    change_seq,
                     sandbox_id,
                     expected_version,
                     expected_version,
@@ -3125,6 +3174,7 @@ class SQLiteStore(LifecycleAccounting):
         observed_state: str | None = None,
         provider_uid: str | None = None,
     ) -> int:
+        change_seq = self._next_sandbox_change_seq(tx)
         return tx.execute(
             """UPDATE sandboxes SET last_provider_observed_at=?,
                provider_missing=?, status=COALESCE(?, status),
@@ -3136,6 +3186,7 @@ class SQLiteStore(LifecycleAccounting):
                stopping_at=CASE WHEN ? = 'stopping' THEN COALESCE(stopping_at, ?) ELSE stopping_at END,
                failed_at=CASE WHEN ? = 'failed' THEN ? ELSE failed_at END,
                terminated_at=CASE WHEN ? = 'destroyed' THEN ? ELSE terminated_at END,
+               change_seq=?,
                version=version+1
                WHERE id=? AND organization_id=?""",
             (
@@ -3155,6 +3206,7 @@ class SQLiteStore(LifecycleAccounting):
                 observed_at,
                 normalized,
                 observed_at,
+                change_seq,
                 sandbox_id,
                 organization_id,
             ),
@@ -3199,6 +3251,20 @@ class SQLiteStore(LifecycleAccounting):
         currency: str,
         pricing_source: str,
     ) -> None:
+        previous = tx.execute(
+            """SELECT billable_seconds, estimated_cost_usd,
+                      provider_reported_cost_usd, effective_cost_usd,
+                      customer_cost_usd, currency, pricing_source, cost_state,
+                      updated_at
+               FROM lifecycle_costs WHERE sandbox_id = ?""",
+            (sandbox_id,),
+        ).fetchone()
+        cost_changed = previous is None or tuple(previous[:8]) != tuple(
+            cost[:8]
+        )
+        persisted_cost = (
+            cost if cost_changed else (*cost[:8], previous["updated_at"])
+        )
         tx.executemany(
             """
                 INSERT INTO lifecycle_ledger_entries(
@@ -3224,27 +3290,37 @@ class SQLiteStore(LifecycleAccounting):
                 currency=excluded.currency, pricing_source=excluded.pricing_source,
                 cost_state=excluded.cost_state, updated_at=excluded.updated_at
             """,
-            (sandbox_id, organization_id, *cost),
+            (sandbox_id, organization_id, *persisted_cost),
         )
-        tx.execute(
-            """UPDATE sandboxes SET cost_state = ?, currency = ?,
-               pricing_source = ? WHERE id = ?""",
-            (state, currency, pricing_source, sandbox_id),
-        )
+        if cost_changed:
+            change_seq = self._next_sandbox_change_seq(tx)
+            tx.execute(
+                """UPDATE sandboxes SET cost_state = ?, currency = ?,
+                   pricing_source = ?, change_seq = ? WHERE id = ?""",
+                (state, currency, pricing_source, change_seq, sandbox_id),
+            )
+        else:
+            tx.execute(
+                """UPDATE sandboxes SET cost_state = ?, currency = ?,
+                   pricing_source = ? WHERE id = ?""",
+                (state, currency, pricing_source, sandbox_id),
+            )
 
     def update_sandbox_status(
         self, sandbox_id: str, status: str, *, error: str | None = None
     ) -> None:
         destroyed_at = _now() if status == "destroyed" else None
         with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 """
                 UPDATE sandboxes
                 SET status = ?, error = ?, destroyed_at = COALESCE(?, destroyed_at),
-                    version = version + 1
+                    change_seq = ?, version = version + 1
                 WHERE id = ?
                 """,
-                (status, error, destroyed_at, sandbox_id),
+                (status, error, destroyed_at, change_seq, sandbox_id),
             )
             if status != "running":
                 self._invalidate_attachment(connection, sandbox_id)
@@ -3266,11 +3342,13 @@ class SQLiteStore(LifecycleAccounting):
             config = json.loads(row["config_json"])
             config["network"] = network
             config.pop("allow_internet", None)
+            change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
-                """UPDATE sandboxes SET config_json=?, version=version+1
+                """UPDATE sandboxes SET config_json=?, change_seq=?, version=version+1
                    WHERE id=? AND organization_id=?""",
                 (
                     json.dumps(config, sort_keys=True),
+                    change_seq,
                     sandbox_id,
                     organization_id,
                 ),
@@ -3323,6 +3401,85 @@ class SQLiteStore(LifecycleAccounting):
         return [
             record for record in records if labels_match(record.labels, labels)
         ]
+
+    def list_sandbox_changes(
+        self,
+        organization_id: str,
+        *,
+        limit: int = DEFAULT_USAGE_LIMIT,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[SandboxRecord], tuple[int, str] | None, bool]:
+        """Return sandboxes ordered by ``(change_seq ASC, id ASC)``."""
+        limit, keyset = validate_usage_list_args(limit=limit, cursor=cursor)
+        with self._connect() as connection:
+            if keyset is not None:
+                rows = connection.execute(
+                    """
+                    SELECT s.*,
+                           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                            WHERE a.sandbox_id = s.id) AS attempt_count,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                    FROM sandboxes s
+                    WHERE s.organization_id = ?
+                      AND (s.change_seq, s.id) > (?, ?)
+                    ORDER BY s.change_seq ASC, s.id ASC
+                    LIMIT ?
+                    """,
+                    (organization_id, keyset[0], keyset[1], limit + 1),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    """
+                    SELECT s.*,
+                           (SELECT COUNT(*) FROM sandbox_creation_attempts a
+                            WHERE a.sandbox_id = s.id) AS attempt_count,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
+                           (SELECT name FROM api_keys k
+                            WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                    FROM sandboxes s
+                    WHERE s.organization_id = ?
+                    ORDER BY s.change_seq ASC, s.id ASC
+                    LIMIT ?
+                    """,
+                    (organization_id, limit + 1),
+                ).fetchall()
+        has_more = len(rows) > limit
+        items = [self._sandbox_from_row(row) for row in rows[:limit]]
+        next_cursor = (items[-1].change_seq, items[-1].id) if items else keyset
+        return items, next_cursor, has_more
+
+    def sandbox_lifecycle_costs(
+        self, organization_id: str, sandbox_ids: Iterable[str]
+    ) -> dict[str, dict[str, str | None]]:
+        """Return latest lifecycle cost rows keyed by ``sandbox_id``."""
+        ids = list(dict.fromkeys(sandbox_ids))
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" for _ in ids)
+        with self._connect() as connection:
+            rows = connection.execute(
+                f"""
+                SELECT sandbox_id, billable_seconds, estimated_cost_usd,
+                       effective_cost_usd, updated_at
+                FROM lifecycle_costs
+                WHERE organization_id = ?
+                  AND sandbox_id IN ({placeholders})
+                """,
+                (organization_id, *ids),
+            ).fetchall()
+        return {
+            row["sandbox_id"]: {
+                "billable_seconds": row["billable_seconds"],
+                "estimated_cost_usd": row["estimated_cost_usd"],
+                "effective_cost_usd": row["effective_cost_usd"],
+                "updated_at": row["updated_at"],
+            }
+            for row in rows
+        }
 
     def list_accruable_sandboxes(
         self, organization_id: str
@@ -3910,6 +4067,9 @@ class SQLiteStore(LifecycleAccounting):
             resource_hold=bool(row["resource_hold"])
             if "resource_hold" in keys
             else False,
+            change_seq=int(row["change_seq"]) if "change_seq" in keys else 0,
+            owner_ref=row["owner_ref"] if "owner_ref" in keys else None,
+            approval_id=row["approval_id"] if "approval_id" in keys else None,
         )
 
     def _policy_violation(

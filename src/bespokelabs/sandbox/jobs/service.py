@@ -21,6 +21,7 @@ from bespokelabs.sandbox.authority.errors import (
     ControlPlaneError,
 )
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.common.usage import DEFAULT_USAGE_LIMIT
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -393,6 +394,20 @@ class HostedJobService:
             backend=backend,
             limit=limit,
             cursor=cursor,
+        )
+
+    def list_usage_changes(
+        self,
+        principal: Principal,
+        *,
+        limit: int = DEFAULT_USAGE_LIMIT,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[int, str] | None, bool]:
+        """List durable jobs ordered by monotonic ``(change_seq, id)``."""
+        if "*" not in principal.scopes and "usage:read" not in principal.scopes:
+            raise AuthorizationError("API key requires scope: usage:read")
+        return self.repository.list_changes(
+            principal.organization_id, limit=limit, cursor=cursor
         )
 
     def wait(
