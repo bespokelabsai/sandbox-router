@@ -10,24 +10,43 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   - Added `SandboxConfig.name` and keyword-only `name: str | None = None` on
     `Sandbox`, `SandboxClient.create`, `AsyncSandbox.create`, and
     `AsyncSandboxClient.create` (rejecting empty or whitespace-only strings
-    with `SandboxConfigurationError`).
+    with `SandboxConfigurationError`, before initializing the backend client on
+    async callers, and raising `FeatureNotSupportedError` on Modal SDKs older
+    than `1.1.1` whose `Sandbox.create` does not accept `name`).
   - Added deterministic normalization in `bespokelabs.sandbox._labels` for
     Daytona and Modal label values and sandbox names: already-valid short values
     are kept unchanged, while values that exceed provider length limits or
     contain disallowed characters are sanitized and suffixed with
-    `-<8-hex-sha256>` of the raw UTF-8 value so distinct inputs sharing a prefix
-    never collide.
+    `-<8-hex-sha256>` of the raw value (encoded with `utf-8` / `surrogatepass`)
+    so distinct inputs sharing a prefix never collide.
   - Updated `DaytonaClient.list_sandboxes` and `ModalClient.list_sandboxes` to
     apply the same label-value normalization to query filters so callers can
     look up sandboxes by their original raw values (`SandboxListing.labels`
     returns the provider-stored normalized values, as neither provider exposes
-    a separate unbounded annotation map).
+    a separate unbounded annotation map). `SandboxClient.list_sandboxes` and
+    `AsyncSandboxClient.list_sandboxes` now accept empty string label values
+    (`""`) while still rejecting empty selectors, empty keys, and `None` values.
   - Added `BackendCapabilities.max_labels` and
     `BackendCapabilities.label_value_pattern` (defaulting to `None`), populated
     for Modal (`max_labels=10`, `^[A-Za-z0-9._-]{0,63}$`), Daytona
     (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`), and Kubernetes
     (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`).
-
+- Added per-resource signed-token scope enforcement and an exhaustive
+  fail-closed route-to-action map in `bespokelabs.sandbox.authority.scopes`
+  (`TOKEN_ACTIONS`, `ACTION_TO_API_KEY_SCOPE`, `ROUTE_ACTION_MAP`,
+  `RouteAction`, `PerResourceScope`, `TokenScopeError`,
+  `parse_per_resource_scope`, `authorize_per_resource_token`,
+  `is_per_resource_token`, `api_key_scope_for`, `api_key_scopes_for`),
+  rejecting wildcards (`*`, `?`), create/list/org-wide routes, and unmapped
+  routes with structured `403` error codes while mapping allowed requests onto
+  the existing API-key scope(s) (`read_resources` grants both `sandboxes:read`
+  and `usage:read`). Added `POST /v1/sandboxes/{sandbox_id}/heartbeat` (and
+  `ControlPlane.heartbeat_sandbox`) to refresh `last_activity_at` on a running
+  sandbox without changing its version, and added cooperative mid-stream SSE
+  expiry on `GET /v1/jobs/{job_id}/logs/stream` (`token_stream_grace_secs`,
+  default `5.0`s, using `stop_event` on `HostedJobService.stream_logs`),
+  emitting `event: token_expired` before closing without cancelling the
+  underlying job.
 - Added bounded Daytona control, Modal filesystem support, and provider end
   reasons:
   - Updated `SandboxResult.exit_code` to `int | None` (default `0`) and stopped

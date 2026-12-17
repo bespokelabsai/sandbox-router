@@ -1052,6 +1052,22 @@ class ControlPlane:
         self.require(principal, "sandboxes:read")
         return self.store.get_sandbox(principal.organization_id, sandbox_id)
 
+    def heartbeat_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        """Record activity on a running sandbox without changing its version."""
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        self.store.touch_sandbox_activity(
+            (sandbox_id,), self._now().isoformat()
+        )
+        updated = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if updated.status != "running":
+            raise ConflictError(f"sandbox is {updated.status}")
+        return updated
+
     def _lifecycle_lock(self, sandbox_id: str) -> threading.Lock:
         """Share a per-sandbox lock across policy updates and termination."""
         with self._lock:
