@@ -5,6 +5,35 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added caller-provided signed token source and automatic refresh support to
+  `RemoteSandboxClient` and `RemoteJobClient` (`JobClient`), keeping the core
+  SDK strictly issuer-neutral and Pydantic-only (no `jwt` import):
+  - Added and exported `TokenSource`, `AsyncTokenSource`,
+    `CreateApprovalRequest`, `Token` (redacting `value` in `repr`/`str`), and
+    `TokenSourceError` (`ErrorCode.TOKEN_SOURCE`, distinct from service
+    `401`/`403` errors and never reflecting raw tokens or issuer exception
+    messages).
+  - Updated `RemoteSandboxClient` and `RemoteJobClient` to accept optional
+    `token_source` and `refresh_margin_secs` (default `30.0`), preserving plain
+    `api_key` behavior unchanged.
+  - Serialized create request bodies once deterministically before calling
+    `get_create_approval(...)` with exact bytes (for `request_sha256` binding),
+    sending approvals via `Authorization: Bearer` (when `api_key` is omitted)
+    or `X-Create-Approval` (when `api_key` is also supplied), and reusing the
+    exact same bytes on retry/replay. Allowed omitting `idempotency_key` on
+    `RemoteJobClient.submit()` when using `token_source`, and added optional
+    `owner_ref`, `approval_id`, and `labels` fields to `RemoteJobStatus`.
+  - Added thread-safe per-`(resource_kind, resource_id, frozenset(actions))`
+    token caching with proactive refresh based on `Token.expires_at` or the
+    unverified JWT `exp` claim, single retry on HTTP `401` `token_expired` (no
+    retry loop), and automatic SSE reconnect on `event: token_expired` (plus
+    `401` `token_expired` on open/reconnect) in `RemoteJobClient.stream_logs()`,
+    forwarding `Last-Event-ID` when present.
+  - Added `RemoteSandboxClient.sandbox(sandbox_id)` and `RemoteJob` /
+    `RemoteJobClient.job(job_id)` zero-RPC handle builders bound to the
+    client's `token_source` and cache, plus secret-free `__repr__`
+    implementations on clients and handles.
+
 - Added single-use signed create approvals with limit enforcement and per-org
   modes (`"ignored"`, `"accepted"`, `"required"`) in
   `bespokelabs.sandbox.authority.approvals` (`CreateApproval`,

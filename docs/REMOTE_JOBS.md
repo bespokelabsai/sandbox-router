@@ -48,7 +48,8 @@ authoritative; this client does not add policy or discover provider credentials.
 
 | Client method | Route | Required scope | Return |
 | --- | --- | --- | --- |
-| `submit(spec, *, binding_id, idempotency_key, binding_version=None)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202); optional `binding_version` pins replay |
+| `submit(spec, *, binding_id, idempotency_key, binding_version=None)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202); optional `binding_version` pins replay; `idempotency_key` may be omitted when using `token_source` |
+| `job(job_id)` | *(none)* | *(none)* | `RemoteJob` handle bound to this client's auth and token cache |
 | `list(*, phase=None, state=None, backend=None, cursor=None, limit=50)` | `GET /v1/jobs` | `jobs:read` | `RemoteJobList` (`items`, `next_cursor`; `limit` 1–200, newest first) |
 | `status(job_id)` | `GET /v1/jobs/{id}` | `jobs:read` | `RemoteJobStatus` |
 | `find(idempotency_key)` | `GET /v1/jobs` with `Idempotency-Key` header | `jobs:read` | `RemoteJobStatus`, or `None` on 404 |
@@ -170,6 +171,34 @@ parse as before.
   discarded. `retryable=True` on transport errors is not authorization to
   create a new submission operation. Log content is authorized workload output,
   not automatically redacted data; callers must handle it accordingly.
+
+## Calling a service with a signed token source
+
+Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
+`RemoteJobClient(base_url, token_source=...)` instead of, or alongside,
+`api_key`:
+
+- `submit()` serializes the JSON body deterministically once, calls
+  `token_source.get_create_approval(CreateApprovalRequest(...))`, and sends the
+  approval as `Authorization: Bearer <approval>` (or `X-Create-Approval` when
+  `api_key` is also passed). `idempotency_key` may be omitted so the approval's
+  `jti` (`approval:<jti>`) acts as the idempotency key.
+- Per-job methods (`status`, `wait`, `result`, `logs`, `stream_logs`, `cancel`)
+  request cached, short-lived per-resource tokens matching `ROUTE_ACTION_MAP`
+  (`read_status`, `read_result`, `read_logs`, `stream_logs`, `cancel`).
+- Organization-wide methods (`list`, `find`) require an `api_key`.
+- On HTTP `401` with `detail.code == "token_expired"`, the client invalidates
+  the cached token, fetches one fresh token, and retries once (still never
+  reflecting the error body in `RemoteJobError`).
+- In `stream_logs()`, when the service emits `event: token_expired`, the client
+  invalidates the expired token, fetches a fresh `stream_logs` token, and
+  reconnects automatically, sending `Last-Event-ID` when the stream included
+  SSE `id:` fields.
+- Use `client.job(job_id)` to rebuild a `RemoteJob` handle in any process with
+  only a `job_id` and `token_source`. Issuer failures raise `TokenSourceError`
+  without exposing raw tokens or exception messages.
+- `RemoteJobStatus` also accepts optional `owner_ref`, `approval_id`, and
+  `labels` fields when returned by approval-enabled servers.
 
 ## Calling a service behind a platform that authenticates requests
 
