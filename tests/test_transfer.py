@@ -396,5 +396,421 @@ class UploadDirExecBitTests(unittest.TestCase):
             _transfer.upload_dir(sb, self.src, "dest", method="per_file")
 
 
+class _ArchiveCaptureSandbox(_UploadOnlySandbox):
+    """Fake sandbox that records raw uploaded archives for byte-level inspection."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.archives: list[bytes] = []
+
+    def write_file(self, path: str, content) -> None:
+        self.archives.append(
+            content if isinstance(content, bytes) else content.encode()
+        )
+
+
+class UploadDirSafetyTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+
+    def test_exclude_patterns_and_trailing_slash(self) -> None:
+        src = self.root / "proj"
+        (src / "sub").mkdir(parents=True)
+        (src / "other" / "sub").mkdir(parents=True)
+        (src / "__pycache__").mkdir()
+        (src / ".git" / "objects").mkdir(parents=True)
+        (src / "web" / "node_modules" / "pkg").mkdir(parents=True)
+
+        (src / "app.py").write_text("print(1)\n")
+        (src / "app.pyc").write_bytes(b"\x00")
+        (src / ".env").write_text("SECRET=1\n")
+        (src / "sub" / ".env").write_text("SECRET=2\n")
+        (src / "sub" / "secret.txt").write_text("nope\n")
+        (src / "sub" / "keep.txt").write_text("ok\n")
+        (src / "other" / "sub" / "secret.txt").write_text("keep-nested\n")
+        (src / "__pycache__" / "app.cpython.pyc").write_bytes(b"\x00")
+        (src / ".git" / "objects" / "ab").write_bytes(b"\x01")
+        (src / "web" / "node_modules" / "pkg" / "index.js").write_text("")
+
+        patterns = (
+            ".env",
+            "*.pyc",
+            "__pycache__",
+            ".git",
+            "node_modules/",
+            "sub/secret.txt",
+        )
+        expected = ["app.py", "other/sub/secret.txt", "sub/keep.txt"]
+
+        for method in ("tar", "per_file"):
+            with Sandbox("local") as sb:
+                n = sb.upload_dir(
+                    src, f"out_{method}", method=method, exclude=patterns
+                )
+                listing = sb.execute_command(
+                    "sh", ["-c", f"find out_{method} -type f | sort"]
+                ).stdout
+            rels = [
+                line[len(f"out_{method}") :].lstrip("/")
+                for line in listing.splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(n, 3, method)
+            self.assertEqual(rels, expected, method)
+
+    def test_exclude_prunes_directories_without_traversing(self) -> None:
+        src = self.root / "prune"
+        (src / "keep").mkdir(parents=True)
+        (src / "node_modules" / "deep").mkdir(parents=True)
+        (src / "keep" / "a.txt").write_text("a")
+        (src / "node_modules" / "deep" / "b.js").write_text("b")
+
+        visited: list[str] = []
+        real_walk = os.walk
+
+        def tracking_walk(top, *args, **kwargs):
+            for entry in real_walk(top, *args, **kwargs):
+                visited.append(entry[0])
+                yield entry
+
+        with mock.patch("os.walk", side_effect=tracking_walk):
+            rels = [
+                rel
+                for _, rel in _transfer._iter_files(
+                    src, exclude=("node_modules",)
+                )
+            ]
+        self.assertEqual(rels, ["keep/a.txt"])
+        self.assertFalse(any("node_modules" in path for path in visited))
+
+    def test_exclude_rejects_bare_string(self) -> None:
+        src = self.root / "bare"
+        src.mkdir()
+        sb = _ArchiveCaptureSandbox()
+        with self.assertRaises(TypeError):
+            _transfer.upload_dir(sb, src, "dest", method="tar", exclude="*.pyc")
+
+    def test_deterministic_tar_is_byte_identical_across_mtimes_and_modes(
+        self,
+    ) -> None:
+        src = self.root / "det"
+        (src / "bin").mkdir(parents=True)
+        plain = src / "data.txt"
+        script = src / "bin" / "run.sh"
+        plain.write_text("hello\n")
+        script.write_text("#!/bin/sh\necho hi\n")
+
+        plain.chmod(0o640)
+        script.chmod(0o750)
+        os.utime(plain, (1_600_000_000, 1_600_000_000))
+        os.utime(script, (1_600_000_100, 1_600_000_100))
+
+        sb1 = _ArchiveCaptureSandbox()
+        _transfer.upload_dir(sb1, src, "dest", method="tar", deterministic=True)
+
+        # Mutate timestamps and minor mode bits while keeping content & exec bit.
+        plain.chmod(0o644)
+        script.chmod(0o755)
+        os.utime(plain, (1_700_000_000, 1_700_000_000))
+        os.utime(script, (1_700_000_500, 1_700_000_500))
+
+        sb2 = _ArchiveCaptureSandbox()
+        _transfer.upload_dir(sb2, src, "dest", method="tar", deterministic=True)
+
+        self.assertEqual(len(sb1.archives), 1)
+        self.assertEqual(sb1.archives[0], sb2.archives[0])
+
+        with tarfile.open(
+            fileobj=io.BytesIO(sb1.archives[0]), mode="r:gz"
+        ) as tar:
+            members = tar.getmembers()
+            self.assertEqual(
+                [m.name for m in members], ["bin/run.sh", "data.txt"]
+            )
+            for member in members:
+                self.assertEqual(member.uid, 0)
+                self.assertEqual(member.gid, 0)
+                self.assertEqual(member.uname, "")
+                self.assertEqual(member.gname, "")
+                self.assertEqual(member.mtime, 0)
+                self.assertEqual(member.pax_headers, {})
+            self.assertEqual(members[0].mode, 0o755)
+            self.assertEqual(members[1].mode, 0o644)
+
+    def test_upload_tar_skips_vanishing_file(self) -> None:
+        src = self.root / "vanish_tar"
+        src.mkdir()
+        keep = src / "keep.txt"
+        gone = src / "gone.txt"
+        keep.write_text("stay")
+        gone.write_text("bye")
+
+        real_open = open
+
+        def flaky_open(path, *args, **kwargs):
+            if Path(path) == gone:
+                raise FileNotFoundError(path)
+            return real_open(path, *args, **kwargs)
+
+        sb = _ArchiveCaptureSandbox()
+        with mock.patch("builtins.open", side_effect=flaky_open):
+            n = _transfer.upload_dir(sb, src, "dest", method="tar")
+        self.assertEqual(n, 1)
+        with tarfile.open(
+            fileobj=io.BytesIO(sb.archives[0]), mode="r:gz"
+        ) as tar:
+            self.assertEqual([m.name for m in tar.getmembers()], ["keep.txt"])
+
+    def test_upload_tar_returns_zero_when_all_files_vanish(self) -> None:
+        src = self.root / "vanish_all"
+        src.mkdir()
+        gone = src / "gone.txt"
+        gone.write_text("bye")
+
+        sb = _ArchiveCaptureSandbox()
+        with mock.patch("builtins.open", side_effect=FileNotFoundError(gone)):
+            n = _transfer.upload_dir(sb, src, "dest", method="tar")
+        self.assertEqual(n, 0)
+        self.assertEqual(sb.archives, [])
+
+    def test_upload_per_file_skips_vanishing_file(self) -> None:
+        src = self.root / "vanish_pf"
+        src.mkdir()
+        keep = src / "keep.txt"
+        gone = src / "gone.txt"
+        keep.write_text("stay")
+        gone.write_text("bye")
+
+        class _FlakyUploadSandbox(_UploadOnlySandbox):
+
+            def upload_file(self, local: str, remote: str) -> None:
+                if Path(local) == gone:
+                    raise FileNotFoundError(local)
+                super().upload_file(local, remote)
+
+        sb = _FlakyUploadSandbox()
+        n = _transfer.upload_dir(sb, src, "dest", method="per_file")
+        self.assertEqual(n, 1)
+        self.assertEqual(sb.uploaded, [(str(keep), "dest/keep.txt")])
+
+
+class DownloadDirSafetyTests(unittest.TestCase):
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.dest = self.root / "out"
+        self.dest.mkdir()
+
+    def _build_archive(
+        self, entries: list[tuple[tarfile.TarInfo, bytes | None]]
+    ) -> Path:
+        archive = self.root / "test.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for info, data in entries:
+                if data is not None:
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                else:
+                    tar.addfile(info)
+        return archive
+
+    def test_rejects_in_tree_symlink_and_hardlink_by_default(self) -> None:
+        target = tarfile.TarInfo("target.txt")
+        sym = tarfile.TarInfo("sym.txt")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "target.txt"
+        archive_sym = self._build_archive([(target, b"hi"), (sym, None)])
+
+        with tarfile.open(archive_sym, "r:gz") as tar:
+            with self.assertRaises(WorkspaceError):
+                _transfer._safe_extract(tar, self.dest)
+
+        lnk = tarfile.TarInfo("lnk.txt")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "target.txt"
+        archive_lnk = self._build_archive([(target, b"hi"), (lnk, None)])
+
+        with tarfile.open(archive_lnk, "r:gz") as tar:
+            with self.assertRaises(WorkspaceError):
+                _transfer._safe_extract(tar, self.dest)
+
+    def test_allows_in_tree_links_when_enabled_and_blocks_escaping_links(
+        self,
+    ) -> None:
+        target = tarfile.TarInfo("target.txt")
+        sym = tarfile.TarInfo("sym.txt")
+        sym.type = tarfile.SYMTYPE
+        sym.linkname = "target.txt"
+        lnk = tarfile.TarInfo("lnk.txt")
+        lnk.type = tarfile.LNKTYPE
+        lnk.linkname = "target.txt"
+        archive = self._build_archive(
+            [(target, b"hi"), (sym, None), (lnk, None)]
+        )
+
+        with tarfile.open(archive, "r:gz") as tar:
+            _transfer._safe_extract(tar, self.dest, allow_links=True)
+        self.assertTrue((self.dest / "sym.txt").is_symlink())
+        self.assertEqual((self.dest / "sym.txt").read_bytes(), b"hi")
+        self.assertEqual((self.dest / "lnk.txt").read_bytes(), b"hi")
+
+        # Escaping symlink is still rejected even when allow_links=True.
+        esc_dest = self.root / "out_esc"
+        esc_dest.mkdir()
+        esc_sym = tarfile.TarInfo("escape")
+        esc_sym.type = tarfile.SYMTYPE
+        esc_sym.linkname = "../outside.txt"
+        esc_archive = self._build_archive([(esc_sym, None)])
+        with tarfile.open(esc_archive, "r:gz") as tar:
+            with self.assertRaises((tarfile.TarError, WorkspaceError)):
+                _transfer._safe_extract(tar, esc_dest, allow_links=True)
+
+    def test_download_dir_rejects_symlink_by_default_and_allows_when_enabled(
+        self,
+    ) -> None:
+        with Sandbox("local") as sb:
+            sb.execute_command(
+                "sh",
+                [
+                    "-c",
+                    "mkdir -p src && echo ok > src/a.txt && ln -s a.txt src/b.txt",
+                ],
+            )
+            with self.assertRaises(WorkspaceError):
+                sb.download_dir("src", self.root / "dl_blocked", method="tar")
+            n = sb.download_dir(
+                "src", self.root / "dl_ok", method="tar", allow_links=True
+            )
+        self.assertEqual(n, 1)
+        self.assertTrue((self.root / "dl_ok" / "b.txt").is_symlink())
+
+    def test_max_entries_enforced(self) -> None:
+        archive = self._build_archive(
+            [
+                (tarfile.TarInfo("a.txt"), b"1"),
+                (tarfile.TarInfo("b.txt"), b"2"),
+                (tarfile.TarInfo("c.txt"), b"3"),
+            ]
+        )
+        with tarfile.open(archive, "r:gz") as tar:
+            with self.assertRaises(WorkspaceError):
+                _transfer._safe_extract(tar, self.dest, max_entries=2)
+        with tarfile.open(archive, "r:gz") as tar:
+            _transfer._safe_extract(tar, self.dest, max_entries=3)
+        self.assertTrue((self.dest / "c.txt").is_file())
+
+    def test_max_bytes_header_and_zero_and_exec_bit(self) -> None:
+        script = tarfile.TarInfo("run.sh")
+        script.mode = 0o755
+        archive = self._build_archive(
+            [(tarfile.TarInfo("a.txt"), b"123"), (script, b"45")]
+        )
+        with tarfile.open(archive, "r:gz") as tar:
+            with self.assertRaises(WorkspaceError):
+                _transfer._safe_extract(tar, self.dest, max_bytes=4)
+        with tarfile.open(archive, "r:gz") as tar:
+            _transfer._safe_extract(tar, self.dest, max_bytes=5)
+        self.assertEqual((self.dest / "a.txt").read_bytes(), b"123")
+        self.assertTrue(os.access(self.dest / "run.sh", os.X_OK))
+
+        # max_bytes=0 permits empty files and rejects non-empty ones.
+        empty_dest = self.root / "empty_out"
+        empty_dest.mkdir()
+        empty_archive = self._build_archive([(tarfile.TarInfo("e.txt"), b"")])
+        with tarfile.open(empty_archive, "r:gz") as tar:
+            _transfer._safe_extract(tar, empty_dest, max_bytes=0)
+        self.assertEqual((empty_dest / "e.txt").read_bytes(), b"")
+
+        nonempty_archive = self._build_archive(
+            [(tarfile.TarInfo("x.txt"), b"a")]
+        )
+        with tarfile.open(nonempty_archive, "r:gz") as tar:
+            with self.assertRaises(WorkspaceError):
+                _transfer._safe_extract(tar, empty_dest, max_bytes=0)
+
+    def test_max_bytes_streaming_check_catches_underreported_header(
+        self,
+    ) -> None:
+        info = tarfile.TarInfo("lie.txt")
+        archive = self._build_archive([(info, b"12")])
+        with tarfile.open(archive, "r:gz") as tar:
+            with mock.patch.object(
+                tar, "extractfile", return_value=io.BytesIO(b"1234567890")
+            ):
+                with self.assertRaises(WorkspaceError):
+                    _transfer._safe_extract(tar, self.dest, max_bytes=5)
+        self.assertFalse((self.dest / "lie.txt").exists())
+
+    def test_invalid_limits_raise_value_error(self) -> None:
+        for bad in (0, -1, True, False, 1.5):
+            with self.assertRaises(ValueError):
+                _transfer._validate_limits(bad, None)  # type: ignore[arg-type]
+        for bad in (-1, True, False, 1.5):
+            with self.assertRaises(ValueError):
+                _transfer._validate_limits(None, bad)  # type: ignore[arg-type]
+
+    def test_per_file_download_enforces_limits(self) -> None:
+        with Sandbox("local") as sb:
+            sb.execute_command(
+                "sh",
+                [
+                    "-c",
+                    "mkdir -p pf && printf '1234' > pf/a.txt && printf '5678' > pf/b.txt",
+                ],
+            )
+            with self.assertRaises(WorkspaceError):
+                sb.download_dir(
+                    "pf", self.root / "pf_e", method="per_file", max_entries=1
+                )
+            with self.assertRaises(WorkspaceError):
+                sb.download_dir(
+                    "pf", self.root / "pf_b", method="per_file", max_bytes=5
+                )
+            n = sb.download_dir(
+                "pf",
+                self.root / "pf_ok",
+                method="per_file",
+                max_entries=2,
+                max_bytes=8,
+            )
+        self.assertEqual(n, 2)
+
+
+class AsyncTransferSafetyForwardingTests(unittest.IsolatedAsyncioTestCase):
+
+    async def test_async_forwards_safety_options(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "src"
+            src.mkdir()
+            (src / "keep.txt").write_text("hi")
+            (src / ".env").write_text("SECRET=1")
+            out = root / "out"
+            async with await AsyncSandbox.create("local") as sb:
+                n_up = await sb.upload_dir(
+                    src,
+                    "rt",
+                    method="tar",
+                    exclude=(".env",),
+                    deterministic=True,
+                )
+                n_down = await sb.download_dir(
+                    "rt",
+                    out,
+                    method="tar",
+                    allow_links=False,
+                    max_entries=10,
+                    max_bytes=1024,
+                )
+            self.assertEqual(n_up, 1)
+            self.assertEqual(n_down, 1)
+            self.assertFalse((out / ".env").exists())
+
+
 if __name__ == "__main__":
     unittest.main()

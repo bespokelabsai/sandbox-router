@@ -26,7 +26,7 @@ import asyncio
 import copy
 import logging
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeVar, overload
 
@@ -342,19 +342,43 @@ class AsyncSandbox:
         )
 
     async def upload_dir(
-        self, local_dir: str | Path, remote_dir: str, *, method: str = "auto"
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        *,
+        method: str = "auto",
+        exclude: Iterable[str] = (),
+        deterministic: bool = False,
     ) -> int:
         """Async version of :meth:`Sandbox.upload_dir`."""
         return await asyncio.to_thread(
-            self._sandbox.upload_dir, local_dir, remote_dir, method=method
+            self._sandbox.upload_dir,
+            local_dir,
+            remote_dir,
+            method=method,
+            exclude=exclude,
+            deterministic=deterministic,
         )
 
     async def download_dir(
-        self, remote_dir: str, local_dir: str | Path, *, method: str = "auto"
+        self,
+        remote_dir: str,
+        local_dir: str | Path,
+        *,
+        method: str = "auto",
+        allow_links: bool = False,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
     ) -> int:
         """Async version of :meth:`Sandbox.download_dir`."""
         return await asyncio.to_thread(
-            self._sandbox.download_dir, remote_dir, local_dir, method=method
+            self._sandbox.download_dir,
+            remote_dir,
+            local_dir,
+            method=method,
+            allow_links=allow_links,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
         )
 
     # -- Lifecycle ---------------------------------------------------------
