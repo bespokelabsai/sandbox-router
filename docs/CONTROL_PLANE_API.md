@@ -45,11 +45,10 @@ keys and `bss_` sessions):
   `ES512`, `EdDSA`) are accepted; symmetric algorithms and `none` are rejected.
 - On success, `VerifiedTokenClaims` is attached to `request.state.token_claims`
   and the caller receives a `Principal` with `api_key_id="tok:<jti>"` and
-  `scopes=frozenset()` (no wildcard `*` scope is granted; explicit
-  create-approval and per-resource scope enforcement will layer on top of
-  `request.state.token_claims`). `GET /v1/session` reports
-  `"auth_mode": "signed_token"`. Audit entries record `api_key_id=null` along
-  with `token_id`, `key_id`, and `issuer` in `details`.
+  `scopes=frozenset()` (no wildcard `*` scope is granted; per-resource tokens
+  are evaluated against `ROUTE_ACTION_MAP` as described below). `GET /v1/session`
+  reports `"auth_mode": "signed_token"`. Audit entries record `api_key_id=null`
+  along with `token_id`, `key_id`, and `issuer` in `details`.
 - On failure, the server returns HTTP `401` with
   `WWW-Authenticate: Bearer error="invalid_token"` and
   `{"detail": {"code": "<error_code>", "message": "..."}}`. Raw token strings
@@ -72,6 +71,148 @@ Stable signed-token error codes:
 | `token_missing_claim` | Required claim (`exp`, `iss`, `aud`, or `jti`) is missing or empty |
 | `token_invalid_organization` | Configured organization claim is missing or not allowlisted |
 | `token_jwks_unavailable` | JWKS fetch failed and no valid cached keyset remains within `jwks_max_age_secs` |
+
+### Per-resource token scopes
+
+A verified signed token is treated as a **per-resource token** when `kind`,
+`token_use`, or `token_type` equals `"resource"`, or when any of `resource`,
+`resources`, `actions`, or `resource_kind` is present in its payload:
+
+- `resource` or `resources` (mutually exclusive): either a single non-empty
+  resource identifier string or a non-empty list of at most `32` (`MAX_TOKEN_RESOURCES`)
+  identifiers. Wildcards (`*`, `?`) are rejected.
+- `actions`: a non-empty list of actions drawn from `TOKEN_ACTIONS`
+  (`bespokelabs.sandbox.authority`). Wildcards (`*`, `?`) and unknown actions
+  are rejected.
+- `resource_kind` (optional): `"sandbox"` or `"job"`. When present, it must
+  match the route's resource kind.
+
+Per-resource tokens are evaluated **fail-closed** against `ROUTE_ACTION_MAP` in
+both `create_app(...)` and `create_job_app(...)`. Any route absent from
+`ROUTE_ACTION_MAP` is refused for signed-token callers, and any route whose
+descriptor sets `action=None` (including create, list, bulk, session, and
+organization-wide admin/usage routes) is refused for per-resource tokens.
+When a per-resource token passes validation, route, action, resource-kind, and
+resource-ID checks, it is granted only the mapped API-key scope(s) for that
+request (a single scope for every action except `read_resources`, which maps to
+both `sandboxes:read` and `usage:read` to match `ControlPlane.resource_usage`)
+so downstream service and organization checks remain authoritative.
+API-key and dashboard-session authentication are unchanged.
+
+Stable per-resource scope rejection codes (HTTP `403`,
+`{"detail": {"code": "<error_code>", "message": "..."}}`):
+
+| Code | Meaning |
+|---|---|
+| `token_invalid_scope` | Missing, empty, conflicting, oversized, or unrecognized scope claims |
+| `token_wildcard_forbidden` | A resource identifier or action contains `*` or `?` |
+| `token_route_not_allowed` | Route is unmapped or explicitly refused for per-resource tokens |
+| `token_action_not_allowed` | Token does not grant the action required by the matched route |
+| `token_resource_not_allowed` | Resource ID or `resource_kind` does not match the token's scope |
+
+#### Action-to-API-key scope mapping
+
+| Resource kind | Action | API-key scope |
+|---|---|---|
+| `sandbox` | `read_status` | `sandboxes:read` |
+| `sandbox` | `read_resources` | `sandboxes:read`, `usage:read` |
+| `sandbox` | `heartbeat` | `sandboxes:execute` |
+| `sandbox` | `exec` | `sandboxes:execute` |
+| `sandbox` | `read_files` | `sandboxes:execute` |
+| `sandbox` | `write_files` | `sandboxes:execute` |
+| `sandbox` | `snapshot` | `sandboxes:snapshot` |
+| `sandbox` | `suspend` | `sandboxes:execute` |
+| `sandbox` | `wake` | `sandboxes:execute` |
+| `sandbox` | `network` | `sandboxes:network` |
+| `sandbox` | `ports` | `sandboxes:network` |
+| `sandbox` | `delete` | `sandboxes:terminate` |
+| `job` | `read_status` | `jobs:read` |
+| `job` | `read_logs` | `jobs:logs` |
+| `job` | `stream_logs` | `jobs:logs` |
+| `job` | `read_result` | `jobs:result` |
+| `job` | `cancel` | `jobs:cancel` |
+
+#### Route-to-action map
+
+<!-- ROUTE_ACTION_MAP_START -->
+| Method | Route | Action | Resource kind | Resource param | API-key scope |
+|---|---|---|---|---|---|
+| `POST` | `/v1/dashboard/session` | denied | — | — | — |
+| `DELETE` | `/v1/dashboard/session` | denied | — | — | — |
+| `GET` | `/v1/session` | denied | — | — | — |
+| `POST` | `/v1/organizations` | denied | — | — | — |
+| `GET` | `/v1/api-keys` | denied | — | — | — |
+| `POST` | `/v1/api-keys` | denied | — | — | — |
+| `DELETE` | `/v1/api-keys/{key_id}` | denied | — | — | — |
+| `GET` | `/v1/policies/current` | denied | — | — | — |
+| `PUT` | `/v1/policies/current` | denied | — | — | — |
+| `GET` | `/v1/policy-summary` | denied | — | — | — |
+| `GET` | `/v1/providers` | denied | — | — | — |
+| `POST` | `/v1/providers/{backend}/health-check` | denied | — | — | — |
+| `GET` | `/v1/alerts/configuration` | denied | — | — | — |
+| `PUT` | `/v1/alerts/configuration` | denied | — | — | — |
+| `GET` | `/v1/alerts` | denied | — | — | — |
+| `GET` | `/v1/lifecycle/overview` | denied | — | — | — |
+| `POST` | `/v1/webhooks` | denied | — | — | — |
+| `GET` | `/v1/webhooks` | denied | — | — | — |
+| `DELETE` | `/v1/webhooks/{webhook_id}` | denied | — | — | — |
+| `GET` | `/v1/audit` | denied | — | — | — |
+| `GET` | `/v1/retention/current` | denied | — | — | — |
+| `PUT` | `/v1/retention/current` | denied | — | — | — |
+| `POST` | `/v1/retention/apply` | denied | — | — | — |
+| `GET` | `/v1/exports/{kind}.csv` | denied | — | — | — |
+| `GET` | `/v1/costs` | denied | — | — | — |
+| `GET` | `/v1/usage/sandboxes` | denied | — | — | — |
+| `GET` | `/v1/usage/jobs` | denied | — | — | — |
+| `GET` | `/v1/reconciliation` | denied | — | — | — |
+| `GET` | `/v1/reconciliation/quarantine` | denied | — | — | — |
+| `POST` | `/v1/reconciliation/quarantine/{quarantine_id}/resolve` | denied | — | — | — |
+| `POST` | `/v1/reconciliation/{backend}` | denied | — | — | — |
+| `POST` | `/v1/sandboxes` | denied | — | — | — |
+| `GET` | `/v1/sandboxes` | denied | — | — | — |
+| `POST` | `/v1/sandboxes/terminate` | denied | — | — | — |
+| `GET` | `/v1/snapshots` | denied | — | — | — |
+| `GET` | `/v1/sandboxes/{sandbox_id}` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
+| `GET` | `/v1/sandboxes/{sandbox_id}/detail` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
+| `GET` | `/v1/sandboxes/{sandbox_id}/resources` | `read_resources` | `sandbox` | `sandbox_id` | `sandboxes:read`, `usage:read` |
+| `PUT` | `/v1/sandboxes/{sandbox_id}/network` | `network` | `sandbox` | `sandbox_id` | `sandboxes:network` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/attach` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/heartbeat` | `heartbeat` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/execute` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `GET` | `/v1/sandboxes/{sandbox_id}/files` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `GET` | `/v1/sandboxes/{sandbox_id}/files/content` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `PUT` | `/v1/sandboxes/{sandbox_id}/files/content` | `write_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/snapshots` | `snapshot` | `sandbox` | `sandbox_id` | `sandboxes:snapshot` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/suspend` | `suspend` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/wake` | `wake` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/ports` | `ports` | `sandbox` | `sandbox_id` | `sandboxes:network` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/agent` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `DELETE` | `/v1/sandboxes/{sandbox_id}` | `delete` | `sandbox` | `sandbox_id` | `sandboxes:terminate` |
+| `POST` | `/v1/jobs` | denied | — | — | — |
+| `GET` | `/v1/jobs` | denied | — | — | — |
+| `GET` | `/v1/jobs/{job_id}` | `read_status` | `job` | `job_id` | `jobs:read` |
+| `GET` | `/v1/jobs/{job_id}/wait` | `read_status` | `job` | `job_id` | `jobs:read` |
+| `GET` | `/v1/jobs/{job_id}/result` | `read_result` | `job` | `job_id` | `jobs:result` |
+| `GET` | `/v1/jobs/{job_id}/logs` | `read_logs` | `job` | `job_id` | `jobs:logs` |
+| `GET` | `/v1/jobs/{job_id}/logs/stream` | `stream_logs` | `job` | `job_id` | `jobs:logs` |
+| `POST` | `/v1/jobs/{job_id}/cancel` | `cancel` | `job` | `job_id` | `jobs:cancel` |
+<!-- ROUTE_ACTION_MAP_END -->
+
+#### Long-running streams and token expiry
+
+On `GET /v1/jobs/{job_id}/logs/stream`, when authenticated via a signed token
+with `exp`, the server stops the SSE stream cleanly at
+`expires_at + token_stream_grace_secs` (configurable on `create_app(...)`,
+`create_postgres_app(...)`, `create_job_app(...)`, and `install_job_routes(...)`;
+default `5.0` seconds). Before closing, it emits a terminal SSE frame:
+
+```text
+event: token_expired
+data: {"code": "token_expired", "message": "Token has expired; reconnect with a fresh token."}
+```
+
+Token expiry closes only the caller's stream; it **never** terminates or cancels
+the running job or sandbox.
 
 ## Scopes
 
@@ -113,6 +254,7 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/sandboxes/{id}` | `sandboxes:read` | Lifecycle record |
 | `GET /v1/sandboxes/{id}/detail` | `sandboxes:read` | Timeline, attempts, executions, cost, observations |
 | `PUT /v1/sandboxes/{id}/network` | `sandboxes:network` | Replace egress policy; returns updated lifecycle record |
+| `POST /v1/sandboxes/{id}/heartbeat` | `sandboxes:execute` | Refresh `last_activity_at` on a running sandbox without changing its version |
 | `POST /v1/sandboxes/{id}/execute` | `sandboxes:execute` | Exactly one code or command request |
 | `GET /v1/sandboxes/{id}/files?path=` | `sandboxes:execute` | List a directory (default `/`) |
 | `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |
