@@ -209,6 +209,7 @@ _CONTROL_PLANE_ONLY_CONFIG_KEYS = frozenset(
         "context_sha256",
         "nested_containers",
         "allowed_hosts",
+        "volumes",
     }
 )
 
@@ -658,6 +659,24 @@ class ControlPlane:
                 "overlap_secs must be an integer between 0 and "
                 f"{MAX_KEY_ROTATION_OVERLAP_SECS}"
             )
+        if "*" not in principal.scopes:
+            keys = {
+                item["id"]: item
+                for item in self.store.list_api_keys(principal.organization_id)
+            }
+            target = keys.get(key_id)
+            if target is None or target.get("revoked_at") is not None:
+                raise NotFoundError("API key not found")
+            disallowed = sorted(
+                scope
+                for scope in target.get("scopes", ())
+                if not principal.allows(scope)
+            )
+            if disallowed:
+                raise AuthorizationError(
+                    "API key cannot rotate a key with scopes it does not "
+                    f"possess: {', '.join(disallowed)}"
+                )
         issued, old_expires_at = self.store.rotate_api_key(
             principal.organization_id,
             key_id,
@@ -1127,6 +1146,10 @@ class ControlPlane:
         env_vars = persisted_config.pop("env_vars", None)
         if env_vars:
             persisted_config["env_var_names"] = sorted(env_vars)
+        # Signed build URLs may embed temporary credentials; keep them out of
+        # persisted config and GET responses while retaining request_payload
+        # for idempotency fingerprinting.
+        persisted_config.pop("build_context_url", None)
         if isinstance(placement, dict):
             p_gpu_count = placement.get("gpu_count")
             if (
@@ -2393,7 +2416,37 @@ class ControlPlane:
                 backend=source.backend,
                 op="copy",
             )
-        snap = self.snapshot_sandbox(principal, sandbox_id, kind=kind)
+        effective_kind = kind
+        if kind is not None:
+            raw_kinds = caps.get("snapshot_kinds")
+            if raw_kinds is None:
+                client_cls = BACKENDS.get(source.backend)
+                raw_kinds = (
+                    get_backend_capabilities(
+                        client_cls, backend=source.backend
+                    ).snapshot_kinds
+                    if client_cls is not None
+                    else frozenset()
+                )
+            supported_kinds = set(raw_kinds)
+            if supported_kinds:
+                if kind not in supported_kinds:
+                    raise FeatureNotSupportedError(
+                        f"Backend does not support {kind!r} snapshots.",
+                        backend=source.backend,
+                        op="copy",
+                    )
+            elif kind == "filesystem":
+                # Filesystem-only adapters (such as Modal, boxd, and Maritime)
+                # expose a no-argument snapshot() method.
+                effective_kind = None
+            else:
+                raise FeatureNotSupportedError(
+                    f"Backend does not support {kind!r} snapshots.",
+                    backend=source.backend,
+                    op="copy",
+                )
+        snap = self.snapshot_sandbox(principal, sandbox_id, kind=effective_kind)
         snapshot_id = str(snap["snapshot_id"])
         copy_config: dict[str, Any] = {}
         for key, value in (source.config or {}).items():

@@ -560,6 +560,14 @@ class ParityAndRemoteDriverTest(unittest.TestCase):
         self.assertNotIn(new_secret, str(rot_events))
         self.assertNotIn(orig.secret, str(rot_events))
 
+        # A keys:write-only caller cannot escalate by rotating a wildcard key.
+        escalate = self.client.post(
+            f"/v1/api-keys/{self.key.id}/rotate",
+            json={"overlap_secs": 60},
+            headers=new_headers,
+        )
+        self.assertEqual(escalate.status_code, 403, escalate.text)
+
     def test_bulk_terminate_by_label_org_scoped_and_empty_rejected(
         self,
     ) -> None:
@@ -768,11 +776,14 @@ class ParityAndRemoteDriverTest(unittest.TestCase):
 
     def test_e2e_remote_driver_flow_two_fake_backends(self) -> None:
         # 1. Auto-route with build context + nested containers + network + volume -> beta.
+        signed_url = (
+            "https://example.com/driver.tar.gz?X-Amz-Signature=topsecret123"
+        )
         created = self.client.post(
             "/v1/sandboxes",
             json={
                 "backend": "auto",
-                "build_context_url": "https://example.com/driver.tar.gz",
+                "build_context_url": signed_url,
                 "dockerfile_path": "Dockerfile",
                 "context_sha256": SHA_A,
                 "nested_containers": True,
@@ -787,6 +798,16 @@ class ParityAndRemoteDriverTest(unittest.TestCase):
         sb_id = created.json()["id"]
         self.assertEqual(created.json()["backend"], "beta")
         self.assertEqual(len(self.build_calls), 1)
+        # Signed build URL must not leak in create/GET responses, and
+        # control-plane-only fields like volumes must not reach the factory.
+        self.assertNotIn("build_context_url", created.json().get("config", {}))
+        fetched = self.client.get(
+            f"/v1/sandboxes/{sb_id}", headers=self.headers
+        )
+        self.assertEqual(fetched.status_code, 200, fetched.text)
+        self.assertNotIn("topsecret123", fetched.text)
+        self.assertNotIn("build_context_url", fetched.json().get("config", {}))
+        self.assertNotIn("volumes", self.factory.runtimes[0].config)
 
         # 2. Execute command, reconnect via offset and cursor.
         ex = self.client.post(
@@ -828,10 +849,20 @@ class ParityAndRemoteDriverTest(unittest.TestCase):
             running_exec_id, self.factory.runtimes[0].cancelled_executions
         )
 
-        # 4. Copy sandbox and verify second sandbox uses beta and preserves labels.
+        # 4. Copy sandbox with explicit kind="filesystem" on a no-arg snapshot
+        # runtime (and verify unsupported kind="memory" is rejected).
+        src_rt = self.factory.runtimes[0]
+        orig_snapshot = src_rt.snapshot
+        src_rt.snapshot = lambda: orig_snapshot()  # type: ignore[method-assign]
+        bad_kind = self.client.post(
+            f"/v1/sandboxes/{sb_id}/copy",
+            json={"kind": "memory"},
+            headers=self.headers,
+        )
+        self.assertEqual(bad_kind.status_code, 422, bad_kind.text)
         clone = self.client.post(
             f"/v1/sandboxes/{sb_id}/copy",
-            json={"labels": {"copy": "yes"}},
+            json={"labels": {"copy": "yes"}, "kind": "filesystem"},
             headers=self.headers,
         )
         self.assertEqual(clone.status_code, 201, clone.text)
