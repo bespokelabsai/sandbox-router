@@ -1,6 +1,7 @@
 # Remote hosted-job SDK
 
-`RemoteJobClient` is a new, opt-in synchronous HTTP client for the
+`RemoteJobClient` (also exported as the canonical alias `JobClient`) is a
+synchronous HTTP client for the
 [existing hosted-job API](HOSTED_JOBS.md). It does not enable that API, deploy a
 service, or change `Sandbox`, `SandboxClient`, `RemoteSandboxClient`, native
 job methods, their defaults, or their return types. Importing it requires only
@@ -45,19 +46,21 @@ storage, and credentials configured by its operator. Only the opaque binding ID
 and existing `JobSpec` fields are sent. Server admission and validation remain
 authoritative; this client does not add policy or discover provider credentials.
 
-| Client method | Existing route | Existing scope | Return |
+| Client method | Route | Required scope | Return |
 | --- | --- | --- | --- |
-| `submit(spec, *, binding_id, idempotency_key)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202) |
+| `submit(spec, *, binding_id, idempotency_key, binding_version=None)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202); optional `binding_version` pins replay |
+| `list(*, phase=None, state=None, backend=None, cursor=None, limit=50)` | `GET /v1/jobs` | `jobs:read` | `RemoteJobList` (`items`, `next_cursor`; `limit` 1–200, newest first) |
 | `status(job_id)` | `GET /v1/jobs/{id}` | `jobs:read` | `RemoteJobStatus` |
-| `find(idempotency_key)` | `GET /v1/jobs` with the key as a header | `jobs:read` | `RemoteJobStatus`, or `None` on 404 |
+| `find(idempotency_key)` | `GET /v1/jobs` with `Idempotency-Key` header | `jobs:read` | `RemoteJobStatus`, or `None` on 404 |
+| `wait(job_id, *, timeout_secs=None, poll_interval_secs=1.0, request_wait_secs=30.0)` | `GET /v1/jobs/{id}/wait` | `jobs:read` | `RemoteJobStatus` (loops bounded server-side waits until terminal or timeout) |
 | `result(job_id)` | `GET /v1/jobs/{id}/result` | `jobs:result` | `RemoteJobResult` or `None` |
 | `logs(job_id, *, tail=1000)` | `GET /v1/jobs/{id}/logs` | `jobs:logs` | `str` |
+| `stream_logs(job_id, *, tail=1000, follow=False)` | `GET /v1/jobs/{id}/logs/stream` | `jobs:logs` | `Iterator[str]` over SSE (bounded frame and total limits; `tail` 0–1000) |
 | `cancel(job_id)` | `POST /v1/jobs/{id}/cancel` | `jobs:cancel` | `RemoteJobStatus` |
 
-There is no list, wait, streaming log, delete, binding discovery, async wrapper,
-or provider fallback method. Clients in separate processes can observe the same
-opaque job ID; no local handle registry is required. Retain IDs yourself because
-the existing API has no list/discovery route.
+There is no delete, binding discovery, async wrapper, or provider fallback
+method. Clients in separate processes can observe the same opaque job ID or
+discover organization jobs via `list()`; no local handle registry is required.
 
 ## Idempotency, timeouts, and uncertainty
 

@@ -375,15 +375,19 @@ The registered routes are:
 
 | Route | Required scope | Response |
 | --- | --- | --- |
-| `POST /v1/jobs` | `jobs:submit` | 202 job DTO |
-| `GET /v1/jobs/{id}` | `jobs:read` | 200 job DTO |
+| `POST /v1/jobs` | `jobs:submit` | 202 job DTO (accepts optional positive integer `binding_version` for pinned replay) |
+| `GET /v1/jobs` (no `Idempotency-Key` header) | `jobs:read` | 200 `{"items": [...], "next_cursor": string\|null}`; keyset-paginated list (`phase`, `state`, `backend`, `cursor`, `limit`) |
 | `GET /v1/jobs` with an `Idempotency-Key` header | `jobs:read` | 200 job DTO of the job this organization submitted under that key, or 404 |
+| `GET /v1/jobs/{id}` | `jobs:read` | 200 job DTO |
+| `GET /v1/jobs/{id}/wait` | `jobs:read` | 200 job DTO after server-side wait (`timeout_secs`, `poll_interval_secs`) |
 | `GET /v1/jobs/{id}/result` | `jobs:result` | 200 `{"result": null}` or terminal result |
 | `GET /v1/jobs/{id}/logs?tail=1000` | `jobs:logs` | 200 `{"logs": "..."}` |
+| `GET /v1/jobs/{id}/logs/stream` | `jobs:logs` | 200 `text/event-stream` SSE log chunks (`tail` 0–1000, `follow` `true`\|`false`) |
 | `POST /v1/jobs/{id}/cancel` | `jobs:cancel` | 200 job DTO; durable intent, not proof of completion |
 
-There is deliberately **no list route**. Submission requires a printable,
-nonempty `Idempotency-Key` header (at most 512 characters) and a JSON body:
+Submission requires a printable, nonempty `Idempotency-Key` header (at most 512
+characters) and a JSON body (optional `binding_version` pins admission/replay to
+that binding version):
 
 ```json
 {"binding_id": "batch", "spec": {"command": ["python", "worker.py"]}}
@@ -627,7 +631,9 @@ It needs `jobs:read` and behaves like the read by ID: the job is observed and
 a previously authorized cancellation may be resumed, but nothing is
 dispatched. A `reserved` job stays `reserved`; the payload it needs exists
 only in a submit request, so a replay of that request is still what runs it.
-There is no listing: without a key the route answers 422.
+Without an `Idempotency-Key` header, `GET /v1/jobs` returns a keyset-cursor
+paginated list of the organization's jobs (`phase`, `state`, `backend`,
+`cursor`, `limit`).
 
 ## Ownership, observation, and results
 

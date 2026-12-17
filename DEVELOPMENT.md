@@ -259,6 +259,14 @@ Possible integration points:
 - conversion helpers between this package's workspace model and the OpenAI
   Agents SDK manifest model
 
+## Documentation Rule
+
+Every PR that adds, changes, deprecates, or removes a feature, API, CLI option,
+environment variable, backend capability, or operational behavior must update
+the matching Markdown docs and remove any stale statements in the same PR, and
+record user-facing changes under `## [Unreleased]` in `CHANGELOG.md`. See
+`AGENTS.md` for the full file-mapping table.
+
 ## Compatibility Rules
 
 When adding agent features:

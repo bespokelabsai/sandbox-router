@@ -48,8 +48,9 @@ invalidates all existing keys and sessions.
 ## Provider setup
 
 Install only the extras for enabled providers. Configure provider credentials
-on the server (`DAYTONA_API_KEY`, `E2B_API_KEY`, `MODAL_TOKEN_ID` plus
-`MODAL_TOKEN_SECRET`, `RUNPOD_API_KEY`, `TENSORLAKE_API_KEY`, or
+on the server (`DAYTONA_API_KEY`, `E2B_API_KEY`, `KUBECONFIG` /
+`KUBERNETES_CONTEXT` / `KUBERNETES_NAMESPACE` for `kubernetes`, `MODAL_TOKEN_ID`
+plus `MODAL_TOKEN_SECRET`, `RUNPOD_API_KEY`, `TENSORLAKE_API_KEY`, or
 `BOXD_API_KEY`). Credential values remain in process memory and are neither
 persisted nor returned by the API. A configured provider is `unchecked` until a deployment-supplied checker
 runs; it is `healthy` only after a successful check.
@@ -90,20 +91,20 @@ All provider SDK imports stay lazy inside the default client factories so the
 module loads with zero optional provider packages installed and tests can inject
 deterministic fakes without network I/O.
 
-The stock `bespokelabs-sandbox-api` CLI reads provider settings and derives
-`provenance_key` from `BESPOKE_API_KEY_PEPPER`, but does **not** automatically
-attach live provider health checkers, reconcilers, or out-of-process
-terminators. With the stock CLI alone, configured providers remain `unchecked`,
-reconciliation cannot run, and a restarted process cannot terminate a cloud
-resource whose in-memory runtime was lost. Production deployments requiring
-verified health, restart recovery, and orphan reconciliation should construct
-`ControlPlane` in deployment code with `build_provider_ops(...)` (or custom
-adapters) after passing the staging checklist above.
+The stock `bespokelabs-sandbox-api` CLI reads provider settings, derives
+`provenance_key` from `BESPOKE_API_KEY_PEPPER`, and automatically attaches lazy
+`build_provider_ops(...)` health checkers, reconcilers, and out-of-process
+terminators for every backend in `BESPOKE_ALLOWED_BACKENDS` that belongs to
+`SUPPORTED_PROVIDERS`. For `kubernetes`, it forwards `KUBECONFIG`,
+`KUBERNETES_CONTEXT` (or `KUBE_CONTEXT`), and `KUBERNETES_NAMESPACE` into the
+lazy client factory. Providers outside `SUPPORTED_PROVIDERS` still require
+custom adapters, and you can also construct `ControlPlane` directly in Python
+with `build_provider_ops(...)` (or custom adapters) to override defaults.
 
 ## Migrations and releases
 
 Schema migrations are ordered, transactional, and applied automatically when
-`SQLiteStore` opens. The current schema version is 15. Before upgrading:
+`SQLiteStore` opens. The current schema version is 16. Before upgrading:
 
 1. Stop the API cleanly and confirm no supervisor process still owns the DB.
 2. Checkpoint the WAL and take a consistent backup of the database.
@@ -245,6 +246,24 @@ failovers:
 
 Callers pass the lease's `fencing_token` to `renew()` and `release()`, and can
 fence downstream writes against stale leaders.
+
+### Bounded reconciliation worker and webhook delivery
+
+`ControlPlane` (and `create_postgres_app(..., lease_coordinator=...)`) accepts:
+
+- `lease_coordinator`, `lease_owner_id`, `lease_ttl_secs` (default `60.0`):
+  when set, `run_watchdog_once()` acquires and renews the
+  `control_plane:watchdog` lease before scanning idle/expired sandboxes, running
+  provider reconciliation, or evaluating alerts.
+- `reconciliation_batch_limit` (default `100`),
+  `reconciliation_backoff_base_secs` (default `5.0`),
+  `reconciliation_backoff_max_secs` (default `300.0`): bound per-cycle
+  reconciliation with a rotating per-backend cursor and exponential backoff on
+  provider errors.
+- `webhook_url_resolver`, `webhook_sender`: optional overrides for webhook DNS
+  resolution and HTTP delivery (useful for tests or custom egress). Call
+  `control_plane.dispatch_pending_webhooks(...)` to flush queued outbox
+  deliveries.
 
 ### What a second instance can and cannot do
 
