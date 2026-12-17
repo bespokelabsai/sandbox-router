@@ -171,6 +171,14 @@ def main() -> None:
             SQLiteImageStore(store.connect, encryption_key=cred_key),
             allowed_registries=allowed_registries,
         )
+        previous_shutdown = on_shutdown
+
+        def _shutdown() -> None:
+            image_service.close()
+            if previous_shutdown is not None:
+                previous_shutdown()
+
+        on_shutdown = _shutdown
     control_plane = ControlPlane(
         store,
         customer_markup=Decimal(os.environ.get("BESPOKE_CUSTOMER_MARKUP", "1")),

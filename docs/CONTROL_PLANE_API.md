@@ -875,7 +875,13 @@ per-resource signed tokens).
 
 - `POST /v1/registry-credentials` (`201`, scope `images:write`): body
   `{"name", "registry", "username", "secret"}`. Stores the secret encrypted at
-  rest and returns credential metadata without `secret`.
+  rest whenever an encryption key or `SecretCipher` is configured (`bespokelabs-sandbox-api`
+  always configures one via `BESPOKE_IMAGE_CREDENTIAL_KEY` or a key derived from
+  `BESPOKE_API_KEY_PEPPER`, and an embedded `ControlPlane` derives one from
+  `provenance_key`; when neither a key nor a cipher is supplied in an embedded
+  deployment, `SQLiteImageStore` defaults to `PlaintextSecretCipher`, which only
+  base64-encodes secrets and must not be used in production). Returns credential
+  metadata without `secret`.
 - `GET /v1/registry-credentials` (`200`, scope `images:read`): returns
   `{"items": [...]}` for the authenticated organization (never returns raw
   secrets).

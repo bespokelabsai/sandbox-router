@@ -46,6 +46,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
+    TokenSourceError,
     WorkspaceError,
 )
 from bespokelabs.sandbox.presets import SandboxPreset
@@ -58,6 +59,7 @@ from bespokelabs.sandbox.remote import (
 )
 from bespokelabs.sandbox.remote_jobs import (
     JobClient,
+    RemoteJob,
     RemoteJobClient,
     RemoteJobError,
     RemoteJobResult,
@@ -66,6 +68,12 @@ from bespokelabs.sandbox.remote_jobs import (
     RemoteJobTasks,
 )
 from bespokelabs.sandbox.sandbox import Sandbox, SandboxClient, json_schema
+from bespokelabs.sandbox.token_source import (
+    AsyncTokenSource,
+    CreateApprovalRequest,
+    Token,
+    TokenSource,
+)
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     AppListing,
@@ -106,6 +114,7 @@ __all__ = [
     "SandboxClient",
     "RemoteAgentRunResult",
     "JobClient",
+    "RemoteJob",
     "RemoteJobClient",
     "RemoteJobError",
     "RemoteJobResult",
@@ -162,6 +171,11 @@ __all__ = [
     "SandboxExecutionError",
     "CommandFailedError",
     "SandboxTimeoutError",
+    "TokenSourceError",
+    "Token",
+    "TokenSource",
+    "AsyncTokenSource",
+    "CreateApprovalRequest",
     "SandboxConnectionError",
     "SandboxAuthenticationError",
     "SandboxNotFoundError",

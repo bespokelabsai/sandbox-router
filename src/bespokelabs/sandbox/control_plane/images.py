@@ -232,6 +232,19 @@ class SubprocessImageImporter:
         self._extra_env = dict(extra_env or {})
         self._timeout_secs = timeout_secs
 
+    def _redact_output(self, text: str, env: Mapping[str, str]) -> str:
+        cleaned = text
+        for value in (
+            *self._extra_env.values(),
+            env.get("REGISTRY_PASSWORD", ""),
+        ):
+            if value:
+                cleaned = cleaned.replace(value, "[REDACTED]")
+        cleaned, _ = sanitize_stream_text(
+            cleaned, max_bytes=_DEFAULT_LOG_MAX_BYTES
+        )
+        return cleaned
+
     def import_image(
         self,
         source_ref: str,
@@ -258,7 +271,8 @@ class SubprocessImageImporter:
             timeout=self._timeout_secs,
         )
         if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout or "").strip()
+            raw_detail = (completed.stderr or completed.stdout or "").strip()
+            detail = self._redact_output(raw_detail, env) if raw_detail else ""
             raise RuntimeError(
                 f"Image import subprocess failed (exit {completed.returncode})"
                 + (f": {detail}" if detail else "")
@@ -278,7 +292,7 @@ class SubprocessImageImporter:
         return ImportResult(
             provider_image_id=provider_id,
             digest=resolved_digest,
-            logs=completed.stderr or "",
+            logs=self._redact_output(completed.stderr or "", env),
         )
 
     def delete_image(self, provider_image_id: str) -> None:
@@ -545,6 +559,7 @@ class ImageService:
             max_workers=max(1, int(max_workers)),
             thread_name_prefix="sandbox-images",
         )
+        self._adapters_lock = threading.Lock()
         self._futures_lock = threading.Lock()
         self._pending_futures: set[Future[Any]] = set()
         self._closed = False
@@ -585,8 +600,9 @@ class ImageService:
         return self._allowed_registries
 
     def _is_direct_backend(self, backend: str) -> bool:
-        if backend in self._preparers:
-            return False
+        with self._adapters_lock:
+            if backend in self._preparers:
+                return False
         return backend in self._direct_prepare_backends or (
             _backend_supports_direct_container(backend)
             and not bool(
@@ -601,13 +617,14 @@ class ImageService:
         )
 
     def _get_importer(self, backend: str, *, op: str) -> ImageImporter:
-        importer = self._importers.get(backend)
-        if importer is not None:
-            return importer
-        if backend == "tensorlake" and _backend_supports_import(backend):
-            adapter = TensorlakeImageAdapter()
-            self._importers[backend] = adapter
-            return adapter
+        with self._adapters_lock:
+            importer = self._importers.get(backend)
+            if importer is not None:
+                return importer
+            if backend == "tensorlake" and _backend_supports_import(backend):
+                adapter = TensorlakeImageAdapter()
+                self._importers[backend] = adapter
+                return adapter
         raise FeatureNotSupportedError(
             f"Backend {backend!r} does not support image import.",
             backend=backend,
@@ -734,7 +751,7 @@ class ImageService:
             result = importer.import_image(
                 source_ref, digest=digest, env=env, shared=shared
             )
-            self.store.update_image_status(
+            updated = self.store.update_image_status(
                 image_id,
                 status="ready",
                 provider_image_id=result.provider_image_id,
@@ -742,6 +759,21 @@ class ImageService:
                 error=None,
                 updated_at=self._now().isoformat(),
             )
+            if updated is None and result.provider_image_id:
+                logger.warning(
+                    "Image %s was deleted while importing; cleaning up "
+                    "provider image %s",
+                    image_id,
+                    result.provider_image_id,
+                )
+                try:
+                    importer.delete_image(result.provider_image_id)
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up orphaned provider image %s: %s",
+                        result.provider_image_id,
+                        cleanup_exc,
+                    )
         except Exception as exc:
             safe_error = _scrub_secret(
                 str(exc) or type(exc).__name__, secret_value
@@ -807,7 +839,8 @@ class ImageService:
         for artifact in artifacts:
             if not artifact.artifact_id:
                 continue
-            preparer = self._preparers.get(artifact.backend)
+            with self._adapters_lock:
+                preparer = self._preparers.get(artifact.backend)
             if preparer is not None:
                 try:
                     preparer.delete_artifact(artifact.artifact_id)
@@ -819,7 +852,8 @@ class ImageService:
                         exc,
                     )
         if deleted_image.provider_image_id:
-            importer = self._importers.get(deleted_image.backend)
+            with self._adapters_lock:
+                importer = self._importers.get(deleted_image.backend)
             if importer is not None:
                 try:
                     importer.delete_image(deleted_image.provider_image_id)
@@ -915,16 +949,17 @@ class ImageService:
                 timestamp=self._now().isoformat(),
             )
             return artifact
-        preparer = self._preparers.get(target_backend)
-        if preparer is None and target_backend == "tensorlake":
-            existing_importer = self._importers.get("tensorlake")
-            if isinstance(existing_importer, ImagePreparer):
-                preparer = existing_importer
-                self._preparers["tensorlake"] = preparer
-            else:
-                adapter = TensorlakeImageAdapter()
-                self._preparers["tensorlake"] = adapter
-                preparer = adapter
+        with self._adapters_lock:
+            preparer = self._preparers.get(target_backend)
+            if preparer is None and target_backend == "tensorlake":
+                existing_importer = self._importers.get("tensorlake")
+                if isinstance(existing_importer, ImagePreparer):
+                    preparer = existing_importer
+                    self._preparers["tensorlake"] = preparer
+                else:
+                    adapter = TensorlakeImageAdapter()
+                    self._preparers["tensorlake"] = adapter
+                    preparer = adapter
         if preparer is None:
             raise FeatureNotSupportedError(
                 f"Backend {target_backend!r} does not support image prepare.",
@@ -975,7 +1010,7 @@ class ImageService:
             clean_logs, _ = sanitize_stream_text(
                 result.logs, max_bytes=_DEFAULT_LOG_MAX_BYTES
             )
-            self.store.update_artifact_state(
+            updated = self.store.update_artifact_state(
                 record_id,
                 state="ready",
                 artifact_id=result.artifact_id,
@@ -984,6 +1019,21 @@ class ImageService:
                 error=None,
                 updated_at=self._now().isoformat(),
             )
+            if updated is None and result.artifact_id:
+                logger.warning(
+                    "Artifact %s was deleted while preparing; cleaning up "
+                    "provider artifact %s",
+                    record_id,
+                    result.artifact_id,
+                )
+                try:
+                    preparer.delete_artifact(result.artifact_id)
+                except Exception as cleanup_exc:
+                    logger.warning(
+                        "Failed to clean up orphaned provider artifact %s: %s",
+                        result.artifact_id,
+                        cleanup_exc,
+                    )
         except Exception as exc:
             safe_error = _scrub_secret(str(exc) or type(exc).__name__, None)
             logger.warning(

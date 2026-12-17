@@ -278,6 +278,34 @@ class ImageHelpersTest(unittest.TestCase):
             self.assertNotIn("UNRELATED_HOST_SECRET", captured)
             self.assertNotIn("REGISTRY_PASSWORD", os.environ)
 
+    def test_subprocess_importer_redacts_extra_env_secrets_on_error(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            script = Path(tmpdir) / "fail_importer.py"
+            script.write_text(
+                "import os, sys\n"
+                "sys.stderr.write('bad key=' + os.environ['TENSORLAKE_API_KEY'])\n"
+                "sys.exit(1)\n"
+            )
+            api_key = "tl_live_super_secret_key_999"
+            importer = SubprocessImageImporter(
+                [sys.executable, str(script)],
+                extra_env={"TENSORLAKE_API_KEY": api_key},
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                importer.import_image("ghcr.io/acme/app:1", digest=None, env={})
+            self.assertNotIn(api_key, str(ctx.exception))
+            self.assertIn("[REDACTED]", str(ctx.exception))
+
+    def test_backend_capabilities_appends_new_fields(self) -> None:
+        from dataclasses import fields
+
+        from bespokelabs.sandbox.types import BackendCapabilities
+
+        names = [f.name for f in fields(BackendCapabilities)]
+        self.assertEqual(names[-2:], ["image_import", "image_prepare"])
+
 
 @unittest.skipIf(TestClient is None, "fastapi server extra not installed")
 class ImagePipelineAPITest(unittest.TestCase):
@@ -850,6 +878,192 @@ class ImagePipelineAPITest(unittest.TestCase):
         self.assertEqual(
             self.factory.created[-1].config["image"], "ghcr.io/a/shared:1"
         )
+
+        # placement.gpu_count without gpu or approval resolves the GPU variant.
+        sbx_tl_placement_gpu = self.client.post(
+            "/v1/sandboxes",
+            json={
+                "backend": "tensorlake",
+                "image_id": shared_id,
+                "placement": {"gpu_count": 1},
+            },
+            headers=_headers(self.key_b.secret),
+        )
+        self.assertEqual(
+            sbx_tl_placement_gpu.status_code, 201, sbx_tl_placement_gpu.text
+        )
+        self.assertTrue(
+            self.factory.created[-1].config["image"].startswith("tl-tmpl-gpu-")
+        )
+
+    def test_stale_artifact_ignored_after_digest_resolves(self) -> None:
+        from bespokelabs.sandbox.authority.models import Principal
+
+        principal_a = Principal(
+            organization_id=self.org_a["id"],
+            api_key_id=self.key_a.id,
+            scopes=frozenset({"images:read", "images:write"}),
+        )
+        image, _ = self.image_store.create_or_get_image(
+            self.org_a["id"],
+            backend="tensorlake",
+            source_ref="ghcr.io/a/mutable:latest",
+            digest=None,
+            credential_id=None,
+            shared=False,
+            timestamp="2026-01-01T00:00:00+00:00",
+        )
+        # Artifact prepared before digest was resolved.
+        self.image_store.create_or_get_artifact(
+            image,
+            backend="tensorlake",
+            gpu_variant=False,
+            options=None,
+            initial_state="ready",
+            artifact_id="tl-tmpl-stale",
+            timestamp="2026-01-01T00:00:01+00:00",
+        )
+        # Import now resolves the digest.
+        self.image_store.update_image_status(
+            image.id,
+            status="ready",
+            provider_image_id="tl-img-mutable",
+            digest="sha256:newdigest",
+            updated_at="2026-01-01T00:00:02+00:00",
+        )
+        self.assertIsNone(
+            self.image_store.find_ready_artifact(
+                image.id, "tensorlake", gpu_variant=False
+            )
+        )
+        # Preparing again against the resolved digest succeeds and resolves.
+        art = self.image_service.prepare_image(
+            principal_a, image.id, backend="tensorlake"
+        )
+        self.image_service.wait_for_pending()
+        self.assertNotEqual(art.artifact_id, "tl-tmpl-stale")
+        resolved = self.image_service.resolve_sandbox_image(
+            principal_a, image.id, backend="tensorlake"
+        )
+        self.assertNotEqual(resolved["artifact_id"], "tl-tmpl-stale")
+
+    def test_delete_racing_import_and_prepare_cleans_up_provider(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        deleted_images: list[str] = []
+        deleted_artifacts: list[str] = []
+
+        class _SlowAdapter:
+
+            def import_image(
+                self,
+                source_ref: str,
+                *,
+                digest: str | None,
+                env: Mapping[str, str],
+                shared: bool = False,
+            ):
+                del source_ref, digest, env, shared
+                from bespokelabs.sandbox.control_plane.images import (
+                    ImportResult,
+                )
+
+                started.set()
+                release.wait(timeout=5.0)
+                return ImportResult(provider_image_id="orphan-img-1")
+
+            def delete_image(self, provider_image_id: str) -> None:
+                deleted_images.append(provider_image_id)
+
+            def list_images(self):
+                return []
+
+            def prepare_image(
+                self,
+                image: ImageRecord,
+                *,
+                gpu_variant: bool = False,
+                options: Mapping[str, Any] | None = None,
+            ) -> PrepareResult:
+                del image, gpu_variant, options
+                started.set()
+                release.wait(timeout=5.0)
+                return PrepareResult(artifact_id="orphan-art-1")
+
+            def delete_artifact(self, artifact_id: str) -> None:
+                deleted_artifacts.append(artifact_id)
+
+        adapter = _SlowAdapter()
+        svc = ImageService(
+            self.image_store,
+            importers={"tensorlake": adapter},
+            preparers={"tensorlake": adapter},
+        )
+        try:
+            from bespokelabs.sandbox.authority.models import Principal
+
+            principal_a = Principal(
+                organization_id=self.org_a["id"],
+                api_key_id=self.key_a.id,
+                scopes=frozenset({"images:read", "images:write"}),
+            )
+            rec = svc.import_image(
+                principal_a, source_ref="ghcr.io/a/race-imp:1"
+            )
+            self.assertTrue(started.wait(timeout=5.0))
+            svc.delete_image(principal_a, rec.id)
+            release.set()
+            svc.wait_for_pending()
+            self.assertEqual(deleted_images, ["orphan-img-1"])
+
+            started.clear()
+            release.clear()
+            img2, _ = self.image_store.create_or_get_image(
+                self.org_a["id"],
+                backend="tensorlake",
+                source_ref="ghcr.io/a/race-prep:1",
+                digest="sha256:rp1",
+                credential_id=None,
+                shared=False,
+                timestamp="2026-01-01T00:00:00+00:00",
+            )
+            self.image_store.update_image_status(
+                img2.id,
+                status="ready",
+                provider_image_id="tl-race-2",
+                updated_at="2026-01-01T00:00:01+00:00",
+            )
+            svc.prepare_image(principal_a, img2.id, backend="tensorlake")
+            self.assertTrue(started.wait(timeout=5.0))
+            svc.delete_image(principal_a, img2.id)
+            release.set()
+            svc.wait_for_pending()
+            self.assertEqual(deleted_artifacts, ["orphan-art-1"])
+        finally:
+            svc.close()
+
+    def test_create_app_shares_injected_image_service_and_rejects_conflict(
+        self,
+    ) -> None:
+        cp_plain = ControlPlane(
+            self.store,
+            sandbox_factory=self.factory,
+            allowed_backends={"docker"},
+            supervision_interval_secs=0,
+            resource_sampling_interval_secs=0,
+        )
+        try:
+            assert create_app is not None
+            create_app(cp_plain, image_service=self.image_service)
+            self.assertIs(cp_plain.image_service, self.image_service)
+            other_svc = ImageService(self.image_store)
+            try:
+                with self.assertRaises(ValueError):
+                    create_app(cp_plain, image_service=other_svc)
+            finally:
+                other_svc.close()
+        finally:
+            cp_plain.close()
 
 
 if __name__ == "__main__":

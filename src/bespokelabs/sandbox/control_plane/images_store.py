@@ -882,13 +882,15 @@ class SQLiteImageStore:
         with self._connection() as conn:
             row = conn.execute(
                 """
-                SELECT * FROM image_artifacts
-                WHERE image_id = ?
-                  AND backend = ?
-                  AND gpu_variant = ?
-                  AND state = 'ready'
-                  AND artifact_id IS NOT NULL
-                ORDER BY updated_at DESC, id DESC
+                SELECT a.* FROM image_artifacts a
+                JOIN managed_images m ON m.id = a.image_id
+                WHERE a.image_id = ?
+                  AND a.backend = ?
+                  AND a.gpu_variant = ?
+                  AND a.state = 'ready'
+                  AND a.artifact_id IS NOT NULL
+                  AND a.image_digest = COALESCE(m.digest, '')
+                ORDER BY a.updated_at DESC, a.id DESC
                 LIMIT 1
                 """,
                 (image_id, backend, 1 if gpu_variant else 0),

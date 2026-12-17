@@ -634,13 +634,12 @@ def create_app(
         control_plane.require(principal, scope)
         return principal
 
+    if image_service is not None:
+        control_plane.set_image_service(image_service)
+
     install_image_routes(
         app,
-        lambda: (
-            image_service
-            if image_service is not None
-            else control_plane.image_service
-        ),
+        lambda: control_plane.image_service,
         authenticate,
     )
 

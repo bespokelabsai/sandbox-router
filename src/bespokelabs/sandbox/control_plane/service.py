@@ -931,6 +931,7 @@ class ControlPlane:
             resolved_image_variant = bool(
                 config.get("gpu")
                 or persisted_config.get("gpu")
+                or (persisted_config.get("gpu_count") or 0) > 0
                 or (coerced_gpu_count or 0) > 0
             )
             resolved_image = img_svc.resolve_sandbox_image(
@@ -3519,6 +3520,18 @@ class ControlPlane:
                 )
                 self._owns_image_service = True
             return self._image_service
+
+    def set_image_service(self, service: ImageService) -> None:
+        """Attach an ``ImageService`` if unset, rejecting conflicting instances."""
+        with self._lock:
+            if (
+                self._image_service is not None
+                and self._image_service is not service
+            ):
+                raise ValueError(
+                    "ControlPlane already has a different image_service configured"
+                )
+            self._image_service = service
 
     def close(self) -> None:
         """Stop background workers and clean up or detach process-owned runtimes."""
