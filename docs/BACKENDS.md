@@ -13,6 +13,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Monty: local Python execution](#monty-local-python-execution)
 - [Novita: Code Interpreter](#novita-code-interpreter)
 - [Kubernetes: pods on your own cluster](#kubernetes-pods-on-your-own-cluster)
+- [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)
 - [Feature Support Matrix](#feature-support-matrix)
 - [Environment Variables](#environment-variables)
 
@@ -631,6 +632,74 @@ verbs above):
 | `events` | `list` | Status of a job that has no pod yet |
 | `networkpolicies` (`networking.k8s.io`) | `create` | Only for `allow_internet=False` |
 
+## Daytona: lifecycle defaults, keepalive, and idle-gap metrics
+
+### Lifecycle defaults
+
+Daytona's documented 15-minute idle auto-stop is an SDK-side default; an
+organization's effective default can be disabled, and auto-delete/auto-archive
+timers only count while stopped. When the caller does not specify a field (or
+passes `None` in `backend_options`), the Daytona backend fills:
+
+| Field | Default | Notes |
+|---|---|---|
+| `auto_stop_interval` | `240` min (4h) | Skipped when `auto_pause_interval` is non-zero or when `timeout_secs` is passed explicitly (which sets `auto_stop_interval=0` so `ttl_minutes` governs lifetime) |
+| `auto_delete_interval` | `60` min after stop | Skipped when `ephemeral` is set (since `ephemeral` controls auto-delete) |
+| `ttl_minutes` | `1440` min (24h) | Wall-clock backstop when `timeout_secs` is omitted; an explicit `timeout_secs` replaces it |
+
+Explicit values in `backend_options` — including `0` ("disabled" for auto-stop
+and TTL, or "delete on stop" for auto-delete) — are always preserved.
+
+### In-flight keepalive (heartbeat)
+
+While a blocking `execute_command` or `execute_code` call is in flight, the
+Daytona backend calls `Sandbox.refresh_activity()` every 5 minutes (`300s`) so
+Daytona's idle auto-stop clock cannot expire mid-call. The heartbeat stops when
+the call returns or raises. Each refresh uses a 30-second request timeout, logs
+failures without breaking the call, and gives up for the remainder of that call
+after 3 consecutive failures.
+
+Configure the interval in seconds with
+`backend_options={"keepalive_interval_secs": ...}` or
+`BESPOKELABS_SANDBOX_DAYTONA_KEEPALIVE_SECS` (`0` disables it). The active
+interval (from either source) is persisted in `session_state()` so a resumed
+session keeps it regardless of the resuming process's environment. Processes
+started in the background and polled are not covered; the polling calls
+themselves count as activity.
+
+### Idle-gap metrics
+
+The Daytona backend records two distribution metrics per session:
+
+- `bespokelabs.sandbox.idle_gap_seconds` — emitted (at `DEBUG` on logger
+  `bespokelabs.sandbox.metrics`) after each Toolbox call (`execute_command`,
+  `execute_code`, `list_files`, `read_file`, `write_file`, `upload_file`,
+  `download_file`), measuring seconds since the previous activity mark (session
+  start/resume, previous call start/end, or successful keepalive). Includes
+  `op`.
+- `bespokelabs.sandbox.max_idle_gap_seconds` — emitted once (at `INFO`) at
+  `destroy()` (after the delete, so a slow sink cannot delay cleanup),
+  including trailing idle time before `destroy()`.
+
+Default tags are `backend:daytona`, `sandbox_class` (e.g. `cpu2-mem4g` or
+`unknown`), and `caller` (from `BESPOKELABS_SANDBOX_CALLER` when set). Optional
+sandbox-label mappings can be configured via
+`backend_options={"metric_tag_labels": {"tag": "label-key"}}` or
+`BESPOKELABS_SANDBOX_METRIC_TAG_LABELS="tag=label-key,..."` (persisted in
+`session_state()`, including `{}`; a mapped `caller` label overrides
+`BESPOKELABS_SANDBOX_CALLER`). `backend_options={"metric_tags": {...}}` is
+applied last and wins.
+
+Points go to the first configured sink (with no extra dependency), in order:
+1. A callable registered with `bespokelabs.sandbox.set_metrics_sink(fn)`
+   (`fn(name, value, tags)`), run synchronously on the caller's thread.
+2. DogStatsD to a local Datadog Agent via `DD_DOGSTATSD_SOCKET` (Unix datagram
+   socket) or `DD_AGENT_HOST` / `DD_DOGSTATSD_HOST` (UDP, port
+   `DD_DOGSTATSD_PORT`, default `8125`), appending `env` / `service` from
+   `DD_ENV` / `DD_SERVICE` when set. Failed socket setup retries every 30s.
+3. No-op (structured JSON lines are still written to
+   `bespokelabs.sandbox.metrics`). Emission never raises.
+
 ## Feature Support Matrix
 
 This table describes the adapters in this repository, not every feature offered
@@ -671,9 +740,12 @@ Novita's reattachment limitations are covered in the
 
 Daytona applies CPU/RAM/disk overrides when creating from `image`; the snapshot
 creation path uses the snapshot's resources. Passing `timeout_secs` explicitly
-on Daytona sets `ttl_minutes` and `auto_stop_interval=0` (preventing Daytona's
-15-minute default idle auto-stop from stopping long-running sandboxes such as
-24-hour runs, unless `auto_stop_interval` is overridden in `backend_options`).
+on Daytona sets `ttl_minutes` and `auto_stop_interval=0` (preventing idle
+auto-stop from stopping long-running sandboxes such as 24-hour runs, unless
+`auto_stop_interval` is overridden in `backend_options`). When `timeout_secs`
+and lifecycle options are omitted, Daytona defaults to
+`auto_stop_interval=240`, `auto_delete_interval=60`, and `ttl_minutes=1440`
+(see [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)).
 Modal enforces a limit of 10 tags per sandbox (validated across merged `labels`
 and `backend_options["tags"]` before creation). RunPod CPU/RAM values are minimums
 per GPU, not exact allocations. Ray reserves CPU scheduling resources without
@@ -716,6 +788,9 @@ export RAY_ADDRESS=ray://head-node:10001  # omit for local cluster
 export DAYTONA_API_KEY=your_key
 export DAYTONA_API_URL=https://app.daytona.io/api   # optional
 export DAYTONA_TARGET=us                              # optional
+export BESPOKELABS_SANDBOX_DAYTONA_KEEPALIVE_SECS=300 # optional; 0 disables in-flight heartbeat
+export BESPOKELABS_SANDBOX_CALLER=my-job              # optional; adds caller metric tag
+export BESPOKELABS_SANDBOX_METRIC_TAG_LABELS=team=t   # optional; tag=label pairs for metrics
 
 # Tensorlake
 export TENSORLAKE_API_KEY=your_key

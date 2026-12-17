@@ -623,7 +623,7 @@ class LongTimeoutTests(unittest.TestCase):
         self.assertEqual(params.ttl_minutes, 1440)
         self.assertEqual(params.auto_stop_interval, 30)
 
-    def test_daytona_non_explicit_timeout_omits_ttl_and_auto_stop(self) -> None:
+    def test_daytona_non_explicit_timeout_uses_lifecycle_defaults(self) -> None:
         with mock.patch.dict(sys.modules, _fake_daytona_modules()):
             params = _build_params(
                 SandboxConfig(
@@ -634,8 +634,9 @@ class LongTimeoutTests(unittest.TestCase):
                 ),
                 create_token="tok-default",
             )
-        self.assertNotIn("ttl_minutes", params._kwargs)
-        self.assertNotIn("auto_stop_interval", params._kwargs)
+        self.assertEqual(params.ttl_minutes, 1440)
+        self.assertEqual(params.auto_stop_interval, 240)
+        self.assertEqual(params.auto_delete_interval, 60)
 
     def test_modal_24h_timeout_sets_timeout_86400(self) -> None:
         modal = mock.MagicMock()

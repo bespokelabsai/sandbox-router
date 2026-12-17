@@ -76,11 +76,14 @@ isolation on RunPod or `docker=True` on backends without
   on **Daytona** (`labels`), **Kubernetes** (`labels`), **Modal** (`tags`, at
   most 10 tags per sandbox — validated before creating), and **E2B**
   (`metadata`). Entries inside `backend_options` merge on top of `labels`.
-- **Daytona explicit `timeout_secs`:** Passing `timeout_secs` explicitly on
-  Daytona sets `ttl_minutes` (rounded up, minimum 1) and also sets
+- **Daytona `timeout_secs` and lifecycle defaults:** Passing `timeout_secs`
+  explicitly on Daytona sets `ttl_minutes` (rounded up, minimum 1) and
   `auto_stop_interval=0` so long-running lifetimes (such as `86400` / 24 hours)
-  are governed by `ttl_minutes` rather than Daytona's default 15-minute idle
-  auto-stop. Pass `backend_options={"auto_stop_interval": ...}` to override.
+  are governed by `ttl_minutes` rather than idle auto-stop. When omitted (or
+  `None`), Daytona defaults to `auto_stop_interval=240` (4h),
+  `auto_delete_interval=60` (1h after stop), and `ttl_minutes=1440` (24h). Pass
+  explicit values in `backend_options` (including `0`) to override. See
+  [BACKENDS.md](BACKENDS.md#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics).
 
 Modal GPU sandboxes accept Modal's GPU reservation strings, including a GPU
 type such as `gpu="L4"` or a type and count such as `gpu="H100:2"`:
@@ -1470,3 +1473,10 @@ telemetry.add_listener(
 
 A command that exits non-zero is `outcome="ok"` with `exit_code` set. Events
 never include commands, code, paths, env vars, or error messages.
+
+For distribution metrics (such as Daytona's idle-gap metrics), register a
+custom callback with `bespokelabs.sandbox.set_metrics_sink(fn)` (`fn(name,
+value, tags)`) or set DogStatsD env vars (`DD_DOGSTATSD_SOCKET`,
+`DD_AGENT_HOST` / `DD_DOGSTATSD_HOST`, `DD_DOGSTATSD_PORT`). Pass `None` to
+reset. See
+[Daytona idle-gap metrics](BACKENDS.md#idle-gap-metrics).

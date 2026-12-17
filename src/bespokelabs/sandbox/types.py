@@ -140,7 +140,8 @@ class SandboxConfig:
         Set by ``Sandbox(...)``; only Daytona, boxd and Kubernetes read it,
         because there timeout_secs becomes a hard wall-clock destroy
         (ttl_minutes, delete_after, activeDeadlineSeconds) and a value nobody asked for must not silently cap a
-        sandbox's lifetime.
+        sandbox's lifetime (without it Daytona gets a 24-hour TTL backstop
+        instead).
       - workdir: Local, Safehouse (host directory used as the sandbox root),
                  Tensorlake, Daytona, RunPod, boxd (command working directory;
                  Tensorlake defaults to /tmp, RunPod to /workspace, boxd to

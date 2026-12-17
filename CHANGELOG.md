@@ -5,6 +5,14 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added Daytona lifecycle defaults (`auto_stop_interval=240`,
+  `auto_delete_interval=60`, `ttl_minutes=1440` when omitted or `None`),
+  in-flight `refresh_activity()` keepalive heartbeat during blocking
+  `execute_command` / `execute_code` calls (`keepalive_interval_secs` /
+  `BESPOKELABS_SANDBOX_DAYTONA_KEEPALIVE_SECS`, default `300s`), and idle-gap
+  distribution metrics (`bespokelabs.sandbox.idle_gap_seconds`,
+  `bespokelabs.sandbox.max_idle_gap_seconds`, `set_metrics_sink()`, and
+  optional dependency-free DogStatsD / JSON logging).
 - Added `AGENTS.md`, `CHANGELOG.md`, and `.github/pull_request_template.md`
   establishing the repository rule that every feature or behavior change
   updates its Markdown docs in the same PR.
