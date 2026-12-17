@@ -147,10 +147,13 @@ RunPod creation has a separate 10-minute default readiness timeout, adjustable
 with `backend_options={"create_timeout_secs": ...}`. Daytona
 destroys the sandbox when that deadline elapses in whatever state it is in,
 running work included; no activity resets the clock, and the clock starts at
-creation, so image pull and boot count against it. The mapping happens only
-when you pass `timeout_secs` yourself. Omit it — including when a preset
-supplies its own recommended value — and the Daytona sandbox gets no TTL at
-all, leaving it bounded only by Daytona's default 15-minute idle auto-stop.
+creation, so image pull and boot count against it. Passing `timeout_secs`
+explicitly also sets `auto_stop_interval=0` so `ttl_minutes` governs lifetime
+(unless overridden in `backend_options`). Omit it — including when a preset
+supplies its own recommended value — and the Daytona sandbox gets a 24-hour
+`ttl_minutes` backstop (`1440`), `auto_stop_interval=240`, and
+`auto_delete_interval=60` (see
+[Daytona lifecycle defaults](BACKENDS.md#lifecycle-defaults)).
 boxd treats an explicit value the same way, as a `delete_after` deadline that
 the platform enforces even while the machine sleeps. Without one, a boxd
 machine lives until `destroy()`, and hibernates after 4 hours without network

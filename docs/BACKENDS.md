@@ -662,8 +662,11 @@ after 3 consecutive failures.
 Configure the interval in seconds with
 `backend_options={"keepalive_interval_secs": ...}` or
 `BESPOKELABS_SANDBOX_DAYTONA_KEEPALIVE_SECS` (`0` disables it). The active
-interval (from either source) is persisted in `session_state()` so a resumed
-session keeps it regardless of the resuming process's environment. Processes
+interval (from either source) is persisted in `session_state()` so a session
+resumed from `session_state()` keeps it regardless of the resuming process's
+environment. Note that `list_sandboxes()` listings carry only `sandbox_id`, so
+resuming from a listing falls back to the resuming process's environment and
+default (just like `workdir`). Processes
 started in the background and polled are not covered; the polling calls
 themselves count as activity.
 
@@ -686,7 +689,8 @@ Default tags are `backend:daytona`, `sandbox_class` (e.g. `cpu2-mem4g` or
 sandbox-label mappings can be configured via
 `backend_options={"metric_tag_labels": {"tag": "label-key"}}` or
 `BESPOKELABS_SANDBOX_METRIC_TAG_LABELS="tag=label-key,..."` (persisted in
-`session_state()`, including `{}`; a mapped `caller` label overrides
+`session_state()`, including `{}` — not recovered when resuming from
+`list_sandboxes()`; a mapped `caller` label overrides
 `BESPOKELABS_SANDBOX_CALLER`). `backend_options={"metric_tags": {...}}` is
 applied last and wins.
 

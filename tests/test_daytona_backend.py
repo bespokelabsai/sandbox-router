@@ -7,6 +7,7 @@ never create, start, stop or delete a real sandbox.
 from __future__ import annotations
 
 import contextlib
+import inspect
 import logging
 import os
 import socket
@@ -730,6 +731,20 @@ class DaytonaLifecycleDefaultsTests(unittest.TestCase):
         self.assertEqual(params.auto_delete_interval, 60)
         self.assertEqual(params.ttl_minutes, 24 * 60)
 
+        # When timeout_secs is explicit, None must not overwrite the derived
+        # ttl_minutes or auto_stop_interval=0 with the omitted-caller defaults.
+        explicit = self._params(
+            timeout_secs=3 * 24 * 60 * 60,
+            timeout_secs_explicit=True,
+            backend_options={
+                "auto_stop_interval": None,
+                "ttl_minutes": None,
+            },
+        )
+        self.assertEqual(explicit.ttl_minutes, 3 * 24 * 60)
+        self.assertEqual(explicit.auto_stop_interval, 0)
+        self.assertEqual(explicit.auto_delete_interval, 60)
+
     def test_each_field_defaults_independently(self) -> None:
         # A caller who bounded only idle time still gets the other two.
         params = self._params(backend_options={"auto_stop_interval": 0})
@@ -857,6 +872,14 @@ class DaytonaKeepaliveTests(unittest.TestCase):
         from daytona import Sandbox as DaytonaSandbox
 
         self.assertTrue(callable(DaytonaSandbox.refresh_activity))
+        sig = inspect.signature(DaytonaSandbox.refresh_activity)
+        self.assertTrue(
+            "request_timeout" in sig.parameters
+            or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD
+                for p in sig.parameters.values()
+            )
+        )
 
     def test_heartbeat_runs_during_a_long_call_and_stops_after(self) -> None:
         sandbox = _SlowSandbox()
@@ -1263,6 +1286,7 @@ class MetricsSinkTests(unittest.TestCase):
     def _reset_statsd() -> None:
         state = _metrics._statsd
         _metrics._statsd = None
+        _metrics._statsd_resolving_key = None
         if state is not None and state[1] is not None:
             try:
                 state[1].close()
@@ -1330,12 +1354,16 @@ class MetricsSinkTests(unittest.TestCase):
                 self.assertEqual(server.recv(1024), b"x.y:3|d")
 
     def test_a_failing_sink_never_raises(self) -> None:
+        called: list[tuple[str, float, dict]] = []
+
         def broken(name, value, tags):
+            called.append((name, value, dict(tags)))
             raise RuntimeError("sink down")
 
         _metrics.set_metrics_sink(broken)
         self.addCleanup(_metrics.set_metrics_sink, None)
         _metrics.emit("x.y", 1.0, {})
+        self.assertEqual(called, [("x.y", 1.0, {})])
 
 
 if __name__ == "__main__":

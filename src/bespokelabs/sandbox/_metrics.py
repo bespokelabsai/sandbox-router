@@ -25,6 +25,7 @@ at most every ``_RETRY_SECS`` seconds, so metrics resume once it is.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
@@ -47,6 +48,7 @@ _sink: MetricsSink | None = None
 # environment (tests, a late DD_AGENT_HOST) rebuilds it.  A failed setup is
 # cached as None with the monotonic time it may next be retried.
 _statsd: tuple[tuple, socket.socket | None, float] | None = None
+_statsd_resolving_key: tuple | None = None
 
 
 def set_metrics_sink(sink: MetricsSink | None) -> None:
@@ -74,39 +76,105 @@ def _port(raw: str) -> int:
     return port if 1 <= port <= 65535 else _DEFAULT_PORT
 
 
+def _is_ip_literal(host: str) -> bool:
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+def _connect_statsd(path: str, host: str, port: str) -> socket.socket | None:
+    sock: socket.socket | None = None
+    try:
+        if path:
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sock.connect(path)
+        elif host:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.setblocking(False)
+            sock.connect((host, _port(port)))
+    except OSError:
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+        metrics_logger.debug("DogStatsD socket unavailable", exc_info=True)
+        return None
+    return sock
+
+
+def _resolve_and_store_statsd(key: tuple, host: str, port: str) -> None:
+    global _statsd, _statsd_resolving_key
+    sock = _connect_statsd("", host, port)
+    stale: socket.socket | None = None
+    with _lock:
+        if _statsd_resolving_key == key:
+            _statsd_resolving_key = None
+        if _statsd_key() != key:
+            stale = sock
+        else:
+            if _statsd is not None and _statsd[1] is not None:
+                stale = _statsd[1]
+            _statsd = (key, sock, time.monotonic() + _RETRY_SECS)
+    if stale is not None:
+        try:
+            stale.close()
+        except OSError:
+            pass
+
+
 def _statsd_socket() -> socket.socket | None:
-    global _statsd
+    global _statsd, _statsd_resolving_key
     key = _statsd_key()
+    path, host, port = key
+    stale: socket.socket | None = None
     with _lock:
         if _statsd is not None and _statsd[0] == key:
             if _statsd[1] is not None or time.monotonic() < _statsd[2]:
                 return _statsd[1]
-        if _statsd is not None and _statsd[1] is not None:
-            try:
-                _statsd[1].close()
-            except OSError:
-                pass
-        sock: socket.socket | None = None
-        path, host, port = key
-        try:
-            if path:
-                sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-                sock.setblocking(False)
-                sock.connect(path)
-            elif host:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.setblocking(False)
-                sock.connect((host, _port(port)))
-        except OSError:
-            if sock is not None:
+        if not path and not host:
+            if _statsd is not None and _statsd[1] is not None:
+                stale = _statsd[1]
+            _statsd = (key, None, time.monotonic() + _RETRY_SECS)
+            if stale is not None:
                 try:
-                    sock.close()
+                    stale.close()
                 except OSError:
                     pass
-            metrics_logger.debug("DogStatsD socket unavailable", exc_info=True)
-            sock = None
-        _statsd = (key, sock, time.monotonic() + _RETRY_SECS)
-        return sock
+            return None
+        # Non-IP hostnames are resolved on a background daemon thread so slow
+        # DNS never blocks the caller's emit() or stalls concurrent emitters.
+        if not path and not _is_ip_literal(host):
+            if _statsd_resolving_key != key:
+                _statsd_resolving_key = key
+                threading.Thread(
+                    target=_resolve_and_store_statsd,
+                    args=(key, host, port),
+                    name="sandbox-metrics-dns",
+                    daemon=True,
+                ).start()
+            return None
+
+    # Connect Unix sockets and literal IPs outside the lock.
+    sock = _connect_statsd(path, host, port)
+    chosen = sock
+    with _lock:
+        if _statsd is not None and _statsd[0] == key and _statsd[1] is not None:
+            stale = sock
+            chosen = _statsd[1]
+        else:
+            if _statsd is not None and _statsd[1] is not None:
+                stale = _statsd[1]
+            _statsd = (key, sock, time.monotonic() + _RETRY_SECS)
+    if stale is not None:
+        try:
+            stale.close()
+        except OSError:
+            pass
+    return chosen
 
 
 def _clean(value: str) -> str:

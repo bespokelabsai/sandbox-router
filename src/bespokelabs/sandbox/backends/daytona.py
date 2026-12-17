@@ -72,6 +72,18 @@ _METRIC_TAGS_OPTION = "metric_tags"
 # var is the fallback, as "tag=label,tag=label".  There is no default mapping.
 _METRIC_TAG_LABELS_OPTION = "metric_tag_labels"
 _METRIC_TAG_LABELS_ENV = "BESPOKELABS_SANDBOX_METRIC_TAG_LABELS"
+# Lifecycle keys where ``None`` in backend_options means "unset", so it must
+# not wipe out values derived from an explicit ``timeout_secs`` before
+# _apply_lifecycle_defaults runs.
+_LIFECYCLE_OPTION_KEYS = frozenset(
+    {
+        "auto_stop_interval",
+        "auto_delete_interval",
+        "auto_pause_interval",
+        "ephemeral",
+        "ttl_minutes",
+    }
+)
 # Options this backend consumes itself; none of them reach the params object.
 _LOCAL_OPTIONS = frozenset(
     {
@@ -359,6 +371,10 @@ class DaytonaClient:
             sandbox = getter(data["sandbox_id"])
         except Exception as exc:
             raise _classify_daytona_error(exc, op="connect") from exc
+        # Client-local options (workdir, keepalive, metric tags/label mappings)
+        # are restored when resuming from session_state().  Listings from
+        # list_sandboxes() carry only sandbox_id, so resuming a listing falls
+        # back to the resuming process's environment and built-in defaults.
         return DaytonaSession(
             client=client,
             sandbox=sandbox,
@@ -1225,10 +1241,14 @@ def _build_params(config: SandboxConfig, *, create_token: str) -> object:
         # backend_options wins, as the documented escape hatch -- except that
         # env_vars and labels are merged rather than replaced, so a caller
         # adding one entry here cannot silently drop everything passed via
-        # env_vars= or labels=.
+        # env_vars= or labels=, and ``None`` for a lifecycle key is treated as
+        # unset so it cannot erase values derived from explicit timeout_secs.
         option_env = options.get("env_vars")
         option_labels = options.get("labels")
-        common.update(options)
+        for key, value in options.items():
+            if value is None and key in _LIFECYCLE_OPTION_KEYS:
+                continue
+            common[key] = value
         if option_env and config.env_vars:
             common["env_vars"] = {**config.env_vars, **option_env}
         if config.labels and isinstance(option_labels, dict):

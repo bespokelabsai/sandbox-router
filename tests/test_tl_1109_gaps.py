@@ -638,6 +638,27 @@ class LongTimeoutTests(unittest.TestCase):
         self.assertEqual(params.auto_stop_interval, 240)
         self.assertEqual(params.auto_delete_interval, 60)
 
+    def test_daytona_explicit_timeout_preserves_zero_when_options_none(
+        self,
+    ) -> None:
+        with mock.patch.dict(sys.modules, _fake_daytona_modules()):
+            params = _build_params(
+                SandboxConfig(
+                    backend="daytona",
+                    snapshot_id="snap-1",
+                    timeout_secs=86400,
+                    timeout_secs_explicit=True,
+                    backend_options={
+                        "auto_stop_interval": None,
+                        "ttl_minutes": None,
+                    },
+                ),
+                create_token="tok-24h-none",
+            )
+        self.assertEqual(params.ttl_minutes, 1440)
+        self.assertEqual(params.auto_stop_interval, 0)
+        self.assertEqual(params.auto_delete_interval, 60)
+
     def test_modal_24h_timeout_sets_timeout_86400(self) -> None:
         modal = mock.MagicMock()
         modal.App.lookup.return_value = mock.sentinel.app
