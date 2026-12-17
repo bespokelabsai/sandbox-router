@@ -172,6 +172,17 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 "Hosted jobs require the organization authority database"
             ),
         )
+        lock_key = int.from_bytes(
+            hashlib.sha256(_JOURNAL.encode()).digest()[:8], "big", signed=True
+        )
+        with transaction(self._connections) as cursor:
+            cursor.execute("SELECT pg_advisory_xact_lock(%s)", (lock_key,))
+            cursor.execute(
+                """CREATE TABLE IF NOT EXISTS hosted_job_secrets (
+                    job_id TEXT PRIMARY KEY REFERENCES hosted_jobs(id),
+                    secret_ref TEXT NOT NULL
+                )"""
+            )
 
     def get(self, organization_id: str, job_id: str) -> HostedJob:
         with transaction(self._connections) as cursor:
@@ -492,3 +503,70 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 ),
             )
             return cursor.rowcount == 1
+
+    def set_secret_ref(self, job_id: str, secret_ref: str) -> None:
+        """Persist the opaque secret reference name for *job_id* (never the value)."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "INSERT INTO hosted_job_secrets(job_id, secret_ref) "
+                "VALUES (%s, %s) "
+                "ON CONFLICT (job_id) DO UPDATE SET secret_ref = EXCLUDED.secret_ref",
+                (job_id, secret_ref),
+            )
+
+    def get_secret_ref(self, job_id: str) -> str | None:
+        """Return the opaque secret reference stored for *job_id*, or ``None``."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT secret_ref FROM hosted_job_secrets WHERE job_id = %s",
+                (job_id,),
+            )
+            row = cursor.fetchone()
+        if row is None:
+            return None
+        return str(row["secret_ref"] if isinstance(row, dict) else row[0])
+
+    def delete_secret_ref(self, job_id: str) -> None:
+        """Remove the stored secret reference mapping for *job_id*."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "DELETE FROM hosted_job_secrets WHERE job_id = %s",
+                (job_id,),
+            )
+
+    def delete_secret_ref_by_ref(self, secret_ref: str) -> None:
+        """Remove any stored secret reference mapping matching *secret_ref*."""
+        base = secret_ref.split("/versions/", 1)[0]
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "DELETE FROM hosted_job_secrets "
+                "WHERE secret_ref = %s OR secret_ref = %s OR secret_ref LIKE %s",
+                (secret_ref, base, f"{base}/versions/%"),
+            )
+
+    def list_active_secret_refs(self) -> set[str]:
+        """Return opaque secret refs belonging to non-terminal hosted jobs."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT s.secret_ref
+                   FROM hosted_job_secrets s
+                   JOIN hosted_jobs j ON j.id = s.job_id
+                   WHERE j.phase != 'terminal'"""
+            )
+            rows = cursor.fetchall()
+        return {
+            str(row["secret_ref"] if isinstance(row, dict) else row[0])
+            for row in rows
+        }
+
+    def list_in_flight_secret_job_ids(self) -> set[str]:
+        """Return IDs of jobs still in ``submitting`` whose cap is unreleased."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT id FROM hosted_jobs "
+                "WHERE phase = 'submitting' AND cap_released = 0"
+            )
+            rows = cursor.fetchall()
+        return {
+            str(row["id"] if isinstance(row, dict) else row[0]) for row in rows
+        }

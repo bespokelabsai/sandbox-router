@@ -322,7 +322,7 @@ features:
 | Feature | `backend_options` |
 |---|---|
 | Container (default) or a shell script on the VM | `runnable` (`container` / `script`); a script job takes `command` as the script text and no `image` |
-| Environment variables from Secret Manager | `secret_env_vars` (`{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`); the VMs' service account needs `roles/secretmanager.secretAccessor` |
+| Environment variables from Secret Manager | `secret_env_vars` (`{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`); the VMs' service account needs `roles/secretmanager.secretAccessor`. `GcpBatchClient.capabilities.ephemeral_job_secret` is `True` (all other built-in backends default to `False`). |
 | Boot disk | `boot_disk_image`, `boot_disk_type` (size is `JobSpec.disk_mb`, raised to the image's minimum when smaller unless `boot_disk_fit_image` is `False`) |
 | GPU drivers | Installed when `JobSpec.gpu` is set; `install_gpu_drivers` requests them for an accelerator-optimized `machine_type`, or turns them off |
 | VM hardening | `block_project_ssh_keys`, `no_external_ip`, `network` / `subnetwork`, `service_account` |
@@ -772,6 +772,17 @@ using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
   with `reason="job_not_found"` if already gone).
 
 ## Feature Support Matrix
+
+### Snapshot & Suspend Capabilities (`BackendCapabilities`)
+
+| Backend | `filesystem_snapshot` | `memory_snapshot` | `suspend_resume` | Notes |
+|---|---|---|---|---|
+| `tensorlake` | Yes | Yes | Yes | Supports filesystem & memory snapshots and suspend/wake |
+| `modal` | Yes | SDK-gated | No | `memory_snapshot=True` when Modal SDK exposes `Sandbox.snapshot_memory` or (`Sandbox.experimental_snapshot` / `Sandbox._experimental_snapshot` with `Sandbox.create(..., _experimental_enable_snapshot=...)`); restore uses `from_memory_snapshot` / `from_snapshot` / `_experimental_from_snapshot` / `create(..., snapshot=...)` |
+| `daytona` | No | No | No | `DaytonaSession.snapshot()` is not supported; declarative client-level snapshots are managed via `DaytonaClient.create_snapshot` |
+| `docker` | Yes | No | No | Container commit filesystem snapshot |
+| `boxd` | No | No | No | `BoxdSession.snapshot()` captures memory and disk without a kind parameter; kind-aware snapshot capabilities are not declared |
+| `e2b`, `kubernetes`, `novita`, `runpod`, `local`, `safehouse`, `ray`, `monty`, `maritime`, `gcp_batch` | No | No | No | — |
 
 This table describes the adapters in this repository, not every feature offered
 by each provider's native SDK. “Interpreter” means an installed binary that

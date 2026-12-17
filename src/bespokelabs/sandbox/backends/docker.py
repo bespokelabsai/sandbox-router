@@ -127,6 +127,7 @@ class DockerClient:
             }
         ),
         expose_port=True,
+        filesystem_snapshot=True,
         resource_usage=True,
         image_based=True,
     )

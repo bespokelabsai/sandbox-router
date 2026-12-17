@@ -196,6 +196,7 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
         ("POST", "/v1/sandboxes/bulk-terminate"): _DENIED,
         ("POST", "/v1/sandboxes/{sandbox_id}/copy"): _DENIED,
         ("GET", "/v1/snapshots"): _DENIED,
+        ("DELETE", "/v1/snapshots/{snapshot_id}"): _DENIED,
         # Registry credentials and managed images (refused for per-resource tokens)
         ("POST", "/v1/registry-credentials"): _DENIED,
         ("GET", "/v1/registry-credentials"): _DENIED,
@@ -303,6 +304,11 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             resource_param="sandbox_id",
         ),
         ("POST", "/v1/sandboxes/{sandbox_id}/wake"): RouteAction(
+            action="wake",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
+        ("POST", "/v1/sandboxes/{sandbox_id}/resume"): RouteAction(
             action="wake",
             resource_kind="sandbox",
             resource_param="sandbox_id",

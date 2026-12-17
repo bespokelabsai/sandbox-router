@@ -14,8 +14,9 @@ import secrets
 import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from collections import Counter
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -74,6 +75,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     FileTooLargeError,
     ImageBuildError,
     NotFoundError,
+    PolicyDeniedError,
     normalize_provider_error,
     provider_error_payload,
 )
@@ -125,7 +127,9 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
     ResourceMonitor,
 )
 from bespokelabs.sandbox.control_plane.router import (
+    AccountCandidate,
     BackendRouter,
+    NoBackendCapacityError,
     NoEligibleBackendError,
     PlacementDecision,
     PlacementRequest,
@@ -137,6 +141,10 @@ from bespokelabs.sandbox.control_plane.security import (
     redact_payload,
     sanitize_stream_text,
 )
+from bespokelabs.sandbox.control_plane.storage_reaper import (
+    StorageReaper,
+    StorageReapReport,
+)
 from bespokelabs.sandbox.control_plane.webhooks import (
     WEBHOOK_EVENT_TYPES,
     WebhookResolver,
@@ -147,18 +155,21 @@ from bespokelabs.sandbox.control_plane.webhooks import (
     validate_webhook_url,
 )
 from bespokelabs.sandbox.exceptions import (
+    CapabilityNotSupportedError,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.protocols import get_backend_capabilities
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    BackendCapabilities,
     DestroyResult,
     NetworkPolicy,
     SandboxResult,
@@ -190,6 +201,7 @@ _SANDBOX_CONFIG_FIELDS = {
     "idle_timeout_secs",
     "image",
     "image_id",
+    "memory_snapshot",
     "env_vars",
     "allow_internet",
     "network",
@@ -359,6 +371,7 @@ def _sandbox_usage_item(
             record.destroyed_at,
             record.failed_at,
             record.stopping_at,
+            record.suspended_at,
             record.running_at,
             record.provisioning_at,
             record.last_provider_observed_at,
@@ -368,17 +381,26 @@ def _sandbox_usage_item(
         if ts is not None
     ]
     updated_at = max(candidates) if candidates else record.created_at
+    suspended_secs = float(record.suspended_secs or 0.0)
+    if record.status == "suspended" and record.suspended_at is not None:
+        susp_dt = _parse_iso_utc(record.suspended_at)
+        if susp_dt is not None:
+            suspended_secs += max(0.0, (now - susp_dt).total_seconds())
     running_secs: float = 0.0
     if cost is not None and cost.get("billable_seconds") is not None:
         try:
-            running_secs = max(0.0, float(cost["billable_seconds"]))  # type: ignore[arg-type]
+            running_secs = max(
+                0.0, float(cost["billable_seconds"]) - suspended_secs  # type: ignore[arg-type]
+            )
         except ValueError:
             running_secs = 0.0
     elif started_at is not None:
         start_dt = _parse_iso_utc(started_at)
         end_dt = _parse_iso_utc(ended_at) if ended_at is not None else now
         if start_dt is not None and end_dt is not None:
-            running_secs = max(0.0, (end_dt - start_dt).total_seconds())
+            running_secs = max(
+                0.0, (end_dt - start_dt).total_seconds() - suspended_secs
+            )
     estimated_cost_usd: str | None = None
     if cost is not None:
         estimated_cost_usd = cost.get("effective_cost_usd") or cost.get(
@@ -413,7 +435,7 @@ def _sandbox_usage_item(
         final_state=final_state,
         reason=reason,
         running_secs=running_secs,
-        suspended_secs=0.0,
+        suspended_secs=suspended_secs,
         estimated_cost_usd=estimated_cost_usd,
         version=record.version,
         change_seq=record.change_seq,
@@ -454,12 +476,19 @@ class ControlPlane:
         reconciliation_backoff_max_secs: float = 300.0,
         webhook_url_resolver: WebhookResolver | None = None,
         webhook_sender: WebhookSender | None = None,
+        provider_snapshot_deleters: (
+            dict[str, Callable[[str], None]] | None
+        ) = None,
+        storage_reaper: StorageReaper | None = None,
         image_service: ImageService | None = None,
         image_builders: (
             dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None
         ) = None,
         metrics: MetricsRegistry | None = None,
         now: Callable[[], datetime] | None = None,
+        accounts: Iterable[AccountCandidate] | None = None,
+        max_total_concurrent_sandboxes: int | None = None,
+        org_allowed_accounts: Mapping[str, Collection[str]] | None = None,
         object_store: ObjectStore | None = None,
         file_set_service: FileSetService | None = None,
         transfer_store: Any | None = None,
@@ -479,6 +508,31 @@ class ControlPlane:
         else:
             raise TypeError("provenance_key must be str, bytes, or None")
         self._router = router if router is not None else BackendRouter()
+        if max_total_concurrent_sandboxes is not None and (
+            isinstance(max_total_concurrent_sandboxes, bool)
+            or not isinstance(max_total_concurrent_sandboxes, int)
+            or max_total_concurrent_sandboxes < 0
+        ):
+            raise ValueError(
+                "max_total_concurrent_sandboxes must be a non-negative "
+                "integer or None"
+            )
+        self._max_total_concurrent_sandboxes = max_total_concurrent_sandboxes
+        self._accounts: dict[str, AccountCandidate] = {}
+        for account in accounts or ():
+            if not isinstance(account, AccountCandidate):
+                raise TypeError(
+                    "accounts entries must be AccountCandidate instances"
+                )
+            if account.name in self._accounts:
+                raise ValueError(f"duplicate account name: {account.name}")
+            self._accounts[account.name] = account
+        self._org_allowed_accounts: dict[str, frozenset[str]] = {
+            org_id: frozenset(
+                name.strip().lower() for name in names if name.strip()
+            )
+            for org_id, names in (org_allowed_accounts or {}).items()
+        }
         self._image_builders = {
             name.lower().strip(): builder
             for name, builder in (image_builders or {}).items()
@@ -492,6 +546,13 @@ class ControlPlane:
         # the caller's organization.
         self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
         self._sandbox_factory = sandbox_factory
+        self._provider_snapshot_deleters = dict(
+            provider_snapshot_deleters or {}
+        )
+        self._storage_reaper = storage_reaper
+        self._snapshot_pins_lock = threading.Lock()
+        self._snapshot_pins: Counter[tuple[str, str]] = Counter()
+        self._snapshot_locks: dict[tuple[str, str], threading.Lock] = {}
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
             raise ValueError("customer_markup must be non-negative")
@@ -911,6 +972,66 @@ class ControlPlane:
             )
         return count
 
+    def set_org_allowed_accounts(
+        self, organization_id: str, accounts: Collection[str] | None
+    ) -> None:
+        """Restrict which named accounts *organization_id* may be placed on."""
+        if accounts is None:
+            self._org_allowed_accounts.pop(organization_id, None)
+        else:
+            self._org_allowed_accounts[organization_id] = frozenset(
+                name.strip().lower() for name in accounts if name.strip()
+            )
+
+    def _active_sandbox_counts(self) -> tuple[int, dict[str, int]]:
+        counter = getattr(self.store, "count_active_sandboxes", None)
+        if callable(counter):
+            return counter()
+        return 0, {}
+
+    def _effective_org_allowed_accounts(
+        self, organization_id: str, policy: OrganizationPolicy | None
+    ) -> frozenset[str] | None:
+        service_allowed = self._org_allowed_accounts.get(organization_id)
+        raw_policy_allowed = (
+            getattr(policy, "allowed_accounts", None)
+            if policy is not None
+            else None
+        )
+        policy_allowed = (
+            frozenset(
+                name.strip().lower()
+                for name in raw_policy_allowed
+                if isinstance(name, str) and name.strip()
+            )
+            if raw_policy_allowed is not None
+            else None
+        )
+        if service_allowed is not None and policy_allowed is not None:
+            return service_allowed & policy_allowed
+        return (
+            service_allowed if service_allowed is not None else policy_allowed
+        )
+
+    def _raise_if_org_concurrency_exceeded(self, principal: Principal) -> None:
+        policy = self.store.get_policy(principal.organization_id)
+        if policy is None or policy.max_concurrent_sandboxes is None:
+            return
+        counter = getattr(self.store, "count_org_active_sandboxes", None)
+        if not callable(counter):
+            return
+        active = counter(principal.organization_id)
+        if active >= policy.max_concurrent_sandboxes:
+            raise PolicyDeniedError(
+                "Concurrent sandbox limit has been reached.",
+                policy="max_concurrent_sandboxes",
+                current=active,
+                limit=policy.max_concurrent_sandboxes,
+                code="org_concurrency_limit_exceeded",
+                retryable=True,
+                status_code=429,
+            )
+
     def resolve_placement(
         self,
         principal: Principal,
@@ -1019,12 +1140,29 @@ class ControlPlane:
             and isinstance(row, dict)
             and isinstance(row.get("status"), str)
         }
+        org_allowed_accounts = self._effective_org_allowed_accounts(
+            principal.organization_id, policy
+        )
+        accounts_to_use = (
+            tuple(self._accounts.values()) if self._accounts else None
+        )
+        active_total: int | None = None
+        active_by_account: dict[str, int] | None = None
+        if accounts_to_use or self._max_total_concurrent_sandboxes is not None:
+            active_total, active_by_account = self._active_sandbox_counts()
         try:
             return self._router.select(
                 request,
                 allowed_backends=self._allowed_backends,
                 org_allowed_backends=org_allowed,
                 health_by_backend=health_by_backend or None,
+                accounts=accounts_to_use,
+                org_allowed_accounts=org_allowed_accounts,
+                active_by_account=active_by_account,
+                active_total=active_total,
+                max_total_concurrent_sandboxes=(
+                    self._max_total_concurrent_sandboxes
+                ),
             )
         except NoEligibleBackendError as exc:
             if exc.rejected:
@@ -1043,6 +1181,93 @@ class ControlPlane:
             Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
         )
 
+    @contextmanager
+    def _pin_snapshot(
+        self, backend: str | None, snapshot_id: object
+    ) -> Iterator[None]:
+        if (
+            backend is None
+            or not isinstance(snapshot_id, str)
+            or not snapshot_id
+        ):
+            yield
+            return
+        normalized = backend.lower().strip()
+        if normalized == "auto":
+            yield
+            return
+        key = (normalized, snapshot_id)
+        with self._snapshot_pins_lock:
+            self._snapshot_pins[key] += 1
+        try:
+            yield
+        finally:
+            with self._snapshot_pins_lock:
+                remaining = self._snapshot_pins.get(key, 0) - 1
+                if remaining <= 0:
+                    self._snapshot_pins.pop(key, None)
+                else:
+                    self._snapshot_pins[key] = remaining
+
+    def _active_snapshot_pins(self) -> set[tuple[str, str]]:
+        with self._snapshot_pins_lock:
+            return set(self._snapshot_pins.keys())
+
+    @contextmanager
+    def lock_snapshot(
+        self, backend: str, snapshot_id: str, *, blocking: bool = True
+    ) -> Iterator[bool]:
+        """Serialize snapshot restore admission and deletion across threads and replicas."""
+        normalized = backend.lower().strip()
+        key = (normalized, snapshot_id)
+        with self._snapshot_pins_lock:
+            local_lock = self._snapshot_locks.setdefault(key, threading.Lock())
+        if not local_lock.acquire(blocking=blocking):
+            yield False
+            return
+        snap_lease: Lease | None = None
+        lease_name = f"snapshot:{normalized}:{snapshot_id}"
+        holder = f"{self._supervisor_owner}:{uuid.uuid4().hex[:8]}"
+        try:
+            coordinator = self._lease_coordinator
+            if coordinator is not None:
+                ttl = max(10.0, min(self._lease_ttl_secs, 60.0))
+                if not blocking:
+                    snap_lease = coordinator.try_acquire(
+                        lease_name, holder, ttl_secs=ttl
+                    )
+                    if snap_lease is None:
+                        yield False
+                        return
+                else:
+                    deadline = time.monotonic() + 5.0
+                    while True:
+                        snap_lease = coordinator.try_acquire(
+                            lease_name, holder, ttl_secs=ttl
+                        )
+                        if snap_lease is not None:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise SandboxCreationError(
+                                "Snapshot is currently busy; retry sandbox creation.",
+                                backend=normalized,
+                                op="create",
+                                retryable=True,
+                            )
+                        time.sleep(0.05)
+            yield True
+        finally:
+            if snap_lease is not None and self._lease_coordinator is not None:
+                try:
+                    self._lease_coordinator.release(
+                        lease_name,
+                        holder,
+                        fencing_token=snap_lease.fencing_token,
+                    )
+                except Exception:
+                    pass
+            local_lock.release()
+
     def create_sandbox(
         self,
         principal: Principal,
@@ -1056,6 +1281,50 @@ class ControlPlane:
         raw_body: bytes | None = None,
         owner_ref: str | None = None,
         approval_id: str | None = None,
+    ) -> SandboxRecord:
+        self.require(principal, "sandboxes:create")
+        snap_id = (
+            config.get("snapshot_id") if isinstance(config, dict) else None
+        )
+        normalized = backend.lower().strip() if isinstance(backend, str) else ""
+        with self._pin_snapshot(backend, snap_id), ExitStack() as lock_stack:
+            if (
+                normalized
+                and normalized != "auto"
+                and isinstance(snap_id, str)
+                and snap_id
+            ):
+                lock_stack.enter_context(
+                    self.lock_snapshot(normalized, snap_id, blocking=True)
+                )
+            return self._create_sandbox_impl(
+                principal,
+                backend,
+                config,
+                idempotency_key=idempotency_key,
+                labels=labels,
+                placement=placement,
+                approval=approval,
+                raw_body=raw_body,
+                owner_ref=owner_ref,
+                approval_id=approval_id,
+                release_snapshot_lock=lock_stack.close,
+            )
+
+    def _create_sandbox_impl(
+        self,
+        principal: Principal,
+        backend: str | None,
+        config: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        placement: dict[str, Any] | None = None,
+        approval: CreateApproval | None = None,
+        raw_body: bytes | None = None,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+        release_snapshot_lock: Callable[[], None] | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
         # Validated caller labels are persisted on the sandbox record and
@@ -1119,6 +1388,20 @@ class ControlPlane:
                 raise ValueError("snapshot_id requires an explicit backend")
             self._require_snapshot_access(
                 principal, normalized_backend, config["snapshot_id"]
+            )
+            recorded_snap = self.store.get_snapshot(
+                principal.organization_id,
+                str(config["snapshot_id"]),
+                backend=normalized_backend,
+            )
+            wants_memory = bool(config.get("memory_snapshot")) or (
+                recorded_snap is not None
+                and recorded_snap.get("kind") == "memory"
+            )
+            self._require_capability(
+                normalized_backend,
+                "memory_snapshot" if wants_memory else "filesystem_snapshot",
+                op="create",
             )
         if config.get("build_context_url") is not None:
             if config.get("image") is not None or (
@@ -1247,6 +1530,10 @@ class ControlPlane:
                     )
                 return existing
 
+        has_backend_accounts = (not auto_route) and any(
+            acct.backend == normalized_backend
+            for acct in self._accounts.values()
+        )
         if auto_route:
             extra_backends = (
                 approval.limits.allowed_backends
@@ -1265,12 +1552,27 @@ class ControlPlane:
                         "No enabled backend is allowed by create approval.",
                         limit="allowed_backends",
                     )
-            decision = self.resolve_placement(
-                principal,
-                config=config,
-                placement=placement,
-                extra_allowed_backends=extra_backends,
-            )
+            try:
+                decision = self.resolve_placement(
+                    principal,
+                    config=config,
+                    placement=placement,
+                    extra_allowed_backends=extra_backends,
+                )
+            except NoBackendCapacityError:
+                self._raise_if_org_concurrency_exceeded(principal)
+                raise
+        elif has_backend_accounts:
+            try:
+                decision = self.resolve_placement(
+                    principal,
+                    config=config,
+                    placement=placement,
+                    extra_allowed_backends=(normalized_backend,),
+                )
+            except NoBackendCapacityError:
+                self._raise_if_org_concurrency_exceeded(principal)
+                raise
         else:
             decision = PlacementDecision(
                 selected_backend=normalized_backend,
@@ -1396,6 +1698,36 @@ class ControlPlane:
         if owner_ref is not None or approval_id is not None:
             approval_kwargs["owner_ref"] = owner_ref
             approval_kwargs["approval_id"] = approval_id
+        selected_acct = (
+            self._accounts.get(decision.selected_account)
+            if decision.selected_account is not None
+            else None
+        )
+        capacity_kwargs: dict[str, Any] = {}
+        if (
+            decision.selected_account is not None
+            or self._max_total_concurrent_sandboxes is not None
+        ):
+            claim_params = inspect.signature(
+                self.store.claim_sandbox_creation
+            ).parameters
+            if "account" in claim_params:
+                capacity_kwargs["account"] = decision.selected_account
+            if (
+                "max_total_concurrent_sandboxes" in claim_params
+                and self._max_total_concurrent_sandboxes is not None
+            ):
+                capacity_kwargs["max_total_concurrent_sandboxes"] = (
+                    self._max_total_concurrent_sandboxes
+                )
+            if (
+                "max_account_concurrent_sandboxes" in claim_params
+                and selected_acct is not None
+                and selected_acct.max_concurrent_sandboxes is not None
+            ):
+                capacity_kwargs["max_account_concurrent_sandboxes"] = (
+                    selected_acct.max_concurrent_sandboxes
+                )
         record, claimed = self.store.claim_sandbox_creation(
             principal.organization_id,
             decision.selected_backend,
@@ -1409,11 +1741,17 @@ class ControlPlane:
             enforce_policy=True,
             labels=labels,
             **approval_kwargs,
+            **capacity_kwargs,
         )
+        # Durable 'creating' row is now committed (or idempotent hit returned);
+        # release the per-snapshot admission lock before calling the provider.
+        if release_snapshot_lock is not None:
+            release_snapshot_lock()
         if not claimed:
             return record
 
         candidates = decision.ordered_backends
+        ordered_candidates = decision.ordered_candidates
         last_index = len(candidates) - 1
         attempt_index = 0
         current_incarnation_id = record.incarnation_id
@@ -1422,6 +1760,7 @@ class ControlPlane:
             nonlocal attempt_index, current_incarnation_id
             current_index = attempt_index
             attempt_index += 1
+            chosen_account = ordered_candidates[current_index][1]
             runtime = None
             runtime_verified = False
             binding = None
@@ -1466,6 +1805,11 @@ class ControlPlane:
                 runtime_config = apply_provider_labels(
                     chosen, attempt_config, labels
                 )
+                if chosen_account is not None:
+                    acct_obj = self._accounts.get(chosen_account)
+                    if acct_obj is not None and acct_obj.credentials:
+                        for cred_key, cred_val in acct_obj.credentials.items():
+                            runtime_config.setdefault(cred_key, cred_val)
                 if runtime_config.get("nested_containers") and not (
                     runtime_config.get("docker")
                 ):
@@ -1600,20 +1944,55 @@ class ControlPlane:
                 if current_index < last_index and is_retryable_placement_error(
                     provider_error
                 ):
-                    next_backend = candidates[current_index + 1]
+                    next_backend, next_account = ordered_candidates[
+                        current_index + 1
+                    ]
                     next_incarnation_id = f"inc_{uuid.uuid4().hex}"
-                    self.store.advance_sandbox_creation_failover(
-                        record.id,
-                        next_backend=next_backend,
-                        next_hourly_rate_usd=self._estimate_hourly_rate(
-                            next_backend, config
-                        ),
-                        error=payload,
-                        retry_status=retry_status,
-                        cleanup_status=cleanup_status,
-                        timestamp=completed_at,
-                        next_incarnation_id=next_incarnation_id,
+                    failover_params = inspect.signature(
+                        self.store.advance_sandbox_creation_failover
+                    ).parameters
+                    failover_kwargs: dict[str, Any] = {}
+                    if "next_account" in failover_params:
+                        failover_kwargs["next_account"] = next_account
+                    next_acct = (
+                        self._accounts.get(next_account)
+                        if next_account is not None
+                        else None
                     )
+                    if (
+                        "next_max_account_concurrent_sandboxes"
+                        in failover_params
+                        and next_acct is not None
+                        and next_acct.max_concurrent_sandboxes is not None
+                    ):
+                        failover_kwargs[
+                            "next_max_account_concurrent_sandboxes"
+                        ] = next_acct.max_concurrent_sandboxes
+                    try:
+                        self.store.advance_sandbox_creation_failover(
+                            record.id,
+                            next_backend=next_backend,
+                            next_hourly_rate_usd=self._estimate_hourly_rate(
+                                next_backend, config
+                            ),
+                            error=payload,
+                            retry_status=retry_status,
+                            cleanup_status=cleanup_status,
+                            timestamp=completed_at,
+                            next_incarnation_id=next_incarnation_id,
+                            **failover_kwargs,
+                        )
+                    except NoBackendCapacityError:
+                        self.store.complete_sandbox_creation(
+                            record.id,
+                            status="failed",
+                            error=payload,
+                            retry_status=retry_status,
+                            cleanup_status=cleanup_status,
+                            provider_resource_id=provider_resource_id,
+                            timestamp=completed_at,
+                        )
+                        raise
                     current_incarnation_id = next_incarnation_id
                 else:
                     self.store.complete_sandbox_creation(
@@ -1682,7 +2061,7 @@ class ControlPlane:
         costs = self.store.sandbox_lifecycle_costs(
             principal.organization_id, [rec.id for rec in records]
         )
-        now = datetime.now(timezone.utc)
+        now = self._now()
         items = [
             _sandbox_usage_item(rec, costs.get(rec.id), now=now)
             for rec in records
@@ -1839,11 +2218,16 @@ class ControlPlane:
             raise AttachmentConflict("Runtime attachment changed.")
 
     def _resolve_runtime(
-        self, principal: Principal, sandbox_id: str, *, scope: str
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        scope: str,
+        allowed_statuses: tuple[str, ...] = ("running",),
     ) -> SandboxRuntime:
         """Caller holds the lifecycle lock; install only under DB authority."""
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
-        if record.status != "running":
+        if record.status not in allowed_statuses:
             raise ConflictError(f"sandbox is {record.status}")
         with self._runtime_lock:
             runtime = self._runtimes.get(sandbox_id)
@@ -2287,6 +2671,59 @@ class ControlPlane:
                     raise
                 raise provider_error from exc
 
+    def _capabilities_for(
+        self, backend: str, runtime: Any = None
+    ) -> BackendCapabilities:
+        if runtime is not None:
+            caps = getattr(runtime, "capabilities", None)
+            if isinstance(caps, BackendCapabilities):
+                return caps
+        normalized = backend.lower().strip()
+        client_cls = BACKENDS.get(normalized)
+        if client_cls is not None:
+            return get_backend_capabilities(client_cls, backend=normalized)
+        profile = self._router.profiles.get(normalized)
+        if profile is not None:
+            pc = profile.capabilities
+            raw_kinds = pc.get("snapshot_kinds")
+            kinds = (
+                frozenset(raw_kinds)
+                if isinstance(raw_kinds, (frozenset, set, list, tuple))
+                else frozenset()
+            )
+            fs_default = bool(pc.get("sandbox_copy")) or bool(
+                pc.get("snapshots")
+            )
+            return BackendCapabilities(
+                snapshot_kinds=kinds,
+                filesystem_snapshot=bool(
+                    pc.get("filesystem_snapshot", fs_default)
+                ),
+                memory_snapshot=bool(pc.get("memory_snapshot", False)),
+                suspend_resume=bool(
+                    pc.get("suspend_resume", pc.get("suspend_wake", False))
+                ),
+                sandbox_copy=bool(pc.get("sandbox_copy", False)),
+            )
+        return get_backend_capabilities(None, backend=normalized)
+
+    def _require_capability(
+        self,
+        backend: str,
+        capability: str,
+        *,
+        op: str,
+        runtime: Any = None,
+    ) -> None:
+        caps = self._capabilities_for(backend, runtime=runtime)
+        if not getattr(caps, capability, False):
+            raise CapabilityNotSupportedError(
+                f"Backend '{backend}' does not support {capability}.",
+                capability=capability,
+                backend=backend,
+                op=op,
+            )
+
     def _call_runtime(
         self,
         principal: Principal,
@@ -2296,8 +2733,9 @@ class ControlPlane:
         op: str,
         method: str,
         args: tuple = (),
+        allowed_statuses: tuple[str, ...] = ("running",),
     ) -> Any:
-        """Run one session operation on a running sandbox, metered as use.
+        """Run one session operation on a sandbox, metered as use.
 
         The call counts as sandbox activity for its whole duration and records
         its runtime like an execution. A backend without *method* reports the
@@ -2305,7 +2743,7 @@ class ControlPlane:
         """
         self.require(principal, scope)
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
-        if record.status != "running":
+        if record.status not in allowed_statuses:
             raise ConflictError(f"sandbox is {record.status}")
         if (
             op == "expose_port"
@@ -2320,7 +2758,10 @@ class ControlPlane:
         with self._sandbox_activity(sandbox_id):
             with self._lifecycle_lock(sandbox_id):
                 runtime = self._resolve_runtime(
-                    principal, sandbox_id, scope=scope
+                    principal,
+                    sandbox_id,
+                    scope=scope,
+                    allowed_statuses=allowed_statuses,
                 )
             started = time.monotonic()
             try:
@@ -2993,13 +3434,55 @@ class ControlPlane:
         }
 
     def snapshot_sandbox(
-        self, principal: Principal, sandbox_id: str, kind: str | None = None
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        kind: str | None = None,
+        *,
+        memory: bool | None = None,
     ) -> dict:
         """Save the sandbox's state and return the provider's snapshot info."""
         self.require(principal, "sandboxes:snapshot")
+        if memory is not None:
+            resolved = "memory" if memory else "filesystem"
+            if kind is not None and kind != resolved:
+                raise ValueError(
+                    f"conflicting snapshot options: kind={kind!r} and "
+                    f"memory={memory!r}"
+                )
+            kind = resolved
         # Read before the provider call: nothing between the snapshot and its
         # ownership record can then fail without naming the snapshot.
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        caps = self._capabilities_for(record.backend, runtime=runtime)
+        if kind == "memory":
+            if not caps.memory_snapshot:
+                raise CapabilityNotSupportedError(
+                    f"Backend '{record.backend}' does not support "
+                    "memory_snapshot.",
+                    capability="memory_snapshot",
+                    backend=record.backend,
+                    op="snapshot",
+                )
+        elif kind == "filesystem":
+            if not caps.filesystem_snapshot:
+                raise CapabilityNotSupportedError(
+                    f"Backend '{record.backend}' does not support "
+                    "filesystem_snapshot.",
+                    capability="filesystem_snapshot",
+                    backend=record.backend,
+                    op="snapshot",
+                )
+        elif not (caps.filesystem_snapshot or caps.memory_snapshot):
+            raise CapabilityNotSupportedError(
+                f"Backend '{record.backend}' does not support "
+                "filesystem_snapshot.",
+                capability="filesystem_snapshot",
+                backend=record.backend,
+                op="snapshot",
+            )
         snapshot = self._call_runtime(
             principal,
             sandbox_id,
@@ -3170,6 +3653,65 @@ class ControlPlane:
         self.require(principal, "sandboxes:read")
         return self.store.list_snapshots(principal.organization_id)
 
+    def delete_snapshot(
+        self,
+        principal: Principal,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict:
+        """Delete an organization-owned snapshot and its ownership record."""
+        self.require(principal, "sandboxes:snapshot")
+        record = self.store.get_snapshot(
+            principal.organization_id, snapshot_id, backend=backend
+        )
+        if record is None:
+            raise NotFoundError("snapshot not found")
+        deleter = self._provider_snapshot_deleters.get(record["backend"])
+        if deleter is not None:
+            try:
+                deleter(snapshot_id)
+            except SandboxNotFoundError as exc:
+                if exc.outcome is not ErrorOutcome.FAILED:
+                    raise
+        else:
+            if not self._delete_unrecorded_snapshot(
+                record["sandbox_id"], snapshot_id
+            ):
+                raise SandboxExecutionError(
+                    "Failed to delete snapshot from provider; ownership record retained.",
+                    backend=record["backend"],
+                    op="delete_snapshot",
+                    outcome=ErrorOutcome.UNKNOWN,
+                )
+        deleted = self.store.delete_snapshot(
+            principal.organization_id,
+            snapshot_id,
+            backend=record["backend"],
+        )
+        if deleted is None:
+            raise NotFoundError("snapshot not found")
+        return {**deleted, "deleted": True}
+
+    def run_storage_reap_once(
+        self, *, dry_run: bool = True
+    ) -> StorageReapReport:
+        """Run one pass of the configured storage reaper (or an empty one)."""
+        deleters = {
+            backend: (lambda candidate, fn=fn: fn(candidate.resource_id))
+            for backend, fn in self._provider_snapshot_deleters.items()
+        }
+        reaper = self._storage_reaper or StorageReaper(
+            self.store,
+            deleters=deleters,
+            referenced_ids=self._active_snapshot_pins,
+            lock_snapshot=lambda b, s: self.lock_snapshot(b, s, blocking=False),
+            lease_coordinator=self._lease_coordinator,
+            owner_id=self._supervisor_owner,
+            now=self._now,
+        )
+        return reaper.run_once(dry_run=dry_run)
+
     def _require_snapshot_access(
         self, principal: Principal, backend: str, snapshot_id: object
     ) -> None:
@@ -3188,26 +3730,62 @@ class ControlPlane:
     def suspend_sandbox(
         self, principal: Principal, sandbox_id: str
     ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        self._require_capability(
+            record.backend, "suspend_resume", op="suspend", runtime=runtime
+        )
         self._call_runtime(
             principal,
             sandbox_id,
             scope="sandboxes:execute",
             op="suspend",
             method="suspend",
+            allowed_statuses=("running",),
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        return self.store.mark_sandbox_suspended(
+            principal.organization_id,
+            sandbox_id,
+            timestamp=self._now().isoformat(),
+        )
 
     def wake_sandbox(
         self, principal: Principal, sandbox_id: str
     ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        if record.status not in {"running", "suspended"}:
+            raise ConflictError(f"sandbox is {record.status}")
+        self._require_capability(
+            record.backend, "suspend_resume", op="resume", runtime=runtime
+        )
         self._call_runtime(
             principal,
             sandbox_id,
             scope="sandboxes:execute",
             op="wake",
             method="wake",
+            allowed_statuses=("running", "suspended"),
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status == "running":
+            return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        return self.store.mark_sandbox_resumed(
+            principal.organization_id,
+            sandbox_id,
+            timestamp=self._now().isoformat(),
+        )
+
+    def resume_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        """Resume a suspended sandbox (alias of :meth:`wake_sandbox`)."""
+        return self.wake_sandbox(principal, sandbox_id)
 
     def expose_port(
         self, principal: Principal, sandbox_id: str, port: int
@@ -4111,17 +4689,27 @@ class ControlPlane:
         *,
         operational_days: int,
         audit_days: int,
+        snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
     ) -> RetentionPolicy:
         self.require(principal, "retention:write")
         if not 1 <= operational_days <= 3650:
             raise ValueError("operational retention must be 1 to 3650 days")
         if not 1 <= audit_days <= 3650:
             raise ValueError("audit retention must be 1 to 3650 days")
+        if (
+            update_snapshot_retention
+            and snapshot_retention_days is not None
+            and not (1 <= snapshot_retention_days <= 3650)
+        ):
+            raise ValueError("snapshot retention must be 1 to 3650 days")
         return self.store.set_retention_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
             operational_days=operational_days,
             audit_days=audit_days,
+            snapshot_retention_days=snapshot_retention_days,
+            update_snapshot_retention=update_snapshot_retention,
             timestamp=self._now().isoformat(),
         )
 

@@ -386,8 +386,11 @@ class ParityAndRemoteDriverTest(unittest.TestCase):
             f"/v1/sandboxes/{src_id}/copy",
             headers=self.headers,
         )
-        self.assertEqual(over_limit.status_code, 403, over_limit.text)
-        self.assertEqual(over_limit.json()["detail"]["code"], "policy_denied")
+        self.assertEqual(over_limit.status_code, 429, over_limit.text)
+        self.assertEqual(
+            over_limit.json()["detail"]["code"],
+            "org_concurrency_limit_exceeded",
+        )
         # Temporary snapshot was cleaned up on failure.
         self.assertEqual(len(self.factory.deleted_snapshots), snaps_before + 1)
 

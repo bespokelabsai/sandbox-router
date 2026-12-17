@@ -35,6 +35,64 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     `POST /v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply`
     (supporting `.tar.gz` archives with traversal/link checks, SHA-256
     verification, size limits, and mid-transfer termination handling).
+- Added multi-account placement and service/per-account sandbox capacity caps:
+  - Added `AccountCandidate` and `NoBackendCapacityError` in
+    `bespokelabs.sandbox.control_plane.router` (re-exported from
+    `bespokelabs.sandbox.control_plane`), supporting multiple named credential
+    accounts per backend type, per-account `max_concurrent_sandboxes`, optional
+    `remaining_capacity` hooks, `max_total_concurrent_sandboxes` on
+    `ControlPlane`, and per-organization `org_allowed_accounts` filtering
+    (plus `set_org_allowed_accounts`). Active sandbox counts are read from
+    durable SQLite state (`sandbox_accounts`) so they survive restarts.
+  - Mapped organization concurrency exhaustion (`max_concurrent_sandboxes`) to
+    HTTP `429` (`org_concurrency_limit_exceeded`, `retryable: true`) and
+    service-wide or all-accounts-full/unhealthy capacity exhaustion to HTTP
+    `503` (`no_backend_capacity`, `retryable: true`), with org `429` taking
+    precedence over `503`.
+- Added per-job short-lived ephemeral secrets for hosted jobs:
+  - Added `BackendCapabilities.ephemeral_job_secret` (default `False`, `True`
+    on `GcpBatchClient`) and `GcpBatchHostedAdapter.supports_ephemeral_job_secret`.
+  - Added `bespokelabs.sandbox.jobs.secrets` defining the `SecretStore`
+    protocol, `InMemorySecretStore`, and `GCPSecretManagerStore` (with lazy
+    `google.cloud.secretmanager` import), plus strict validation (16 KiB max).
+  - Extended `POST /v1/jobs` and `HostedJobService.submit` with optional
+    `ephemeral_secret: dict[str, str] | None`. Secret values are never written
+    to the database, logs, error messages, `repr()`, or API responses; only the
+    opaque reference is persisted (`hosted_job_secrets`) and forwarded to the
+    adapter. Idempotency hashes include a keyed HMAC of the secret. Secrets are
+    deleted on terminal transitions and via `sweep_orphan_secrets(prefix)`.
+- Added granular `BackendCapabilities` flags (`filesystem_snapshot`,
+  `memory_snapshot`, `suspend_resume`) populated across built-in backends and
+  `BackendRouter`, plus admission-time rejection via
+  `CapabilityNotSupportedError` (HTTP `501`, `code: "capability_not_supported"`).
+- Added memory snapshot & restore support:
+  - Added `memory: bool | None` shorthand on `Sandbox.snapshot`,
+    `AsyncSandbox.snapshot`, `RemoteSandbox.snapshot`, and
+    `POST /v1/sandboxes/{sandbox_id}/snapshots`, plus `memory_snapshot: bool`
+    on `SandboxConfig`, `Sandbox`, `AsyncSandbox`, `SandboxClient.create`, and
+    `POST /v1/sandboxes`.
+  - Added SDK-gated Modal memory snapshot and restore in `ModalClient` /
+    `ModalSession` (`snapshot_memory` / `experimental_snapshot` /
+    `_experimental_snapshot`, and `from_memory_snapshot` / `from_snapshot` /
+    `_experimental_from_snapshot` / `create(..., snapshot=...)`),
+    raising `FeatureNotSupportedError` when the installed Modal SDK lacks them.
+  - Added `DELETE /v1/snapshots/{snapshot_id}` (org-scoped, `404` for
+    cross-org/unknown) and `RemoteSandboxClient.delete_snapshot`.
+- Added tracked `suspended` lifecycle state in the control plane:
+  - Added `POST /v1/sandboxes/{sandbox_id}/resume` alongside `/wake`, and
+    persisted `status = "suspended"`, `suspended_at`, and cumulative
+    `suspended_secs` (SQLite v20 / PostgreSQL sandbox v6).
+  - Updated `GET /v1/usage/sandboxes` to report cumulative `suspended_secs` and
+    exclude suspension time from fallback `running_secs`.
+  - Ensured `suspended` sandboxes are skipped by idle reaping and
+    reconciliation while still being reaped when their hard lifetime cap
+    (`expires_at`) is reached.
+- Added `StorageReaper` (`bespokelabs.sandbox.control_plane.storage_reaper`) for
+  fail-closed, ownership-proof-only reaping of unreferenced owned snapshots,
+  templates, and storage objects with grace period, per-organization
+  `RetentionPolicy.snapshot_retention_days` (SQLite v20 / PostgreSQL
+  control-plane v8), `dry_run` mode, audit logging (`storage.reap`), and HA
+  lease fencing via `LeaseCoordinator`.
 - Added backend-neutral managed image import, per-organization registry
   credentials, inventory, reconciliation, and per-backend image preparation in
   `bespokelabs.sandbox.control_plane.images`, `images_store`, and `images_api`

@@ -42,6 +42,7 @@ from ..models import (
     bounded_log_text,
     bounded_tail,
 )
+from ..secrets import EPHEMERAL_SECRET_ENV_VAR
 
 OWNERSHIP_LABEL = "hosted-job-owner"
 _RESERVED_OPTIONS = frozenset({"project", "region", "job_id", "job_id_prefix"})
@@ -92,6 +93,7 @@ class GcpBatchHostedAdapter:
 
     reserved_options: frozenset[str] = _RESERVED_OPTIONS
     known_failure_reasons: frozenset[str] = DEFAULT_FAILURE_REASONS
+    supports_ephemeral_job_secret: bool = True
 
     def __init__(
         self,
@@ -266,10 +268,12 @@ class GcpBatchHostedAdapter:
 
     def submit(self, record: HostedJob, spec: JobSpec) -> str:
         self._check_record(record)
+        options = copy.deepcopy(spec.backend_options)
+        ephemeral_secret_ref = options.pop("ephemeral_secret_ref", None)
+        options.pop("ephemeral_secret_keys", None)
         # Revalidation after dispatch authorization fails closed if policy
         # changed. It must never reset the consumed authorization for retry.
-        self.validate(spec, record.binding)
-        options = copy.deepcopy(spec.backend_options)
+        self.validate(replace(spec, backend_options=options), record.binding)
         # The region was chosen before dispatch; the native client must not
         # choose again from the request's candidates.
         options.pop("regions", None)
@@ -286,6 +290,17 @@ class GcpBatchHostedAdapter:
             region=region,
             job_id=record.resource_name.rsplit("/", 1)[-1],
         )
+        if isinstance(ephemeral_secret_ref, str) and ephemeral_secret_ref:
+            merged_secrets = dict(options.get("secret_env_vars") or {})
+            if (
+                EPHEMERAL_SECRET_ENV_VAR in spec.env_vars
+                or EPHEMERAL_SECRET_ENV_VAR in merged_secrets
+            ):
+                raise ValueError(
+                    f"{EPHEMERAL_SECRET_ENV_VAR} is reserved for ephemeral job secrets"
+                )
+            merged_secrets[EPHEMERAL_SECRET_ENV_VAR] = ephemeral_secret_ref
+            options["secret_env_vars"] = merged_secrets
         runtime_spec = replace(
             spec,
             backend_options=options,

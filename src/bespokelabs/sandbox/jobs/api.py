@@ -89,6 +89,11 @@ from .models import (
     JobPhase,
     bounded_task_summary,
 )
+from .secrets import (
+    DEFAULT_EPHEMERAL_SECRET_PREFIX,
+    SecretStore,
+    validate_secret_prefix,
+)
 from .service import HostedJobService, _accepts_stop_event
 from .store import HostedJobRepository, hosted_job_hmac
 
@@ -217,6 +222,10 @@ class HostedJobConfiguration:
     estimate_hourly_rate: (
         Callable[[JobBinding, JobSpec], Decimal | None] | None
     ) = field(default=None, repr=False)
+    #: Optional store for per-job short-lived ephemeral secrets.
+    secret_store: SecretStore | None = field(default=None, repr=False)
+    #: Name prefix used when creating per-job ephemeral secrets.
+    secret_prefix: str = DEFAULT_EPHEMERAL_SECRET_PREFIX
 
     def __post_init__(self) -> None:
         if (
@@ -248,6 +257,9 @@ class HostedJobConfiguration:
             raise ValueError("Invalid hosted-job submission binding versions")
         object.__setattr__(self, "bindings", bindings)
         object.__setattr__(self, "submit_bindings", dict(self.submit_bindings))
+        object.__setattr__(
+            self, "secret_prefix", validate_secret_prefix(self.secret_prefix)
+        )
 
 
 class _Spec(BaseModel):
@@ -275,6 +287,7 @@ class _Submission(BaseModel):
     binding_id: str = Field(min_length=1, max_length=255)
     binding_version: int | None = Field(default=None, ge=1)
     spec: _Spec
+    ephemeral_secret: dict[str, str] | None = Field(default=None, repr=False)
     file_set_ids: list[str] = Field(default_factory=list, max_length=64)
 
 
@@ -512,6 +525,8 @@ def install_job_routes(
         job_lifetime=configuration.job_lifetime,
         get_policy=get_policy,
         estimate_hourly_rate=configuration.estimate_hourly_rate,
+        secret_store=configuration.secret_store,
+        secret_prefix=configuration.secret_prefix,
     )
 
     if (
@@ -810,6 +825,7 @@ def install_job_routes(
                     max_lifetime_secs=(
                         approval.limits.max_lifetime_secs if approval else None
                     ),
+                    ephemeral_secret=body.ephemeral_secret,
                     file_set_digests=file_set_digests,
                     staged_files=staged_files,
                 ),

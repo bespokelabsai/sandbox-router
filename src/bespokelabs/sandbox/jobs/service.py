@@ -73,6 +73,16 @@ from .models import (
     bounded_tail,
     bounded_task_summary,
 )
+from .secrets import (
+    DEFAULT_EPHEMERAL_SECRET_PREFIX,
+    EPHEMERAL_SECRET_ENV_VAR,
+    SecretStore,
+    adapter_supports_ephemeral_secret,
+    normalize_secret_ref,
+    secret_name_for_job,
+    validate_ephemeral_secret,
+    validate_secret_prefix,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -186,6 +196,8 @@ class HostedJobService:
         estimate_hourly_rate: (
             Callable[[JobBinding, JobSpec], Decimal | None] | None
         ) = None,
+        secret_store: SecretStore | None = None,
+        secret_prefix: str = DEFAULT_EPHEMERAL_SECRET_PREFIX,
     ) -> None:
         if not 0 < observation_lease_secs < float("inf"):
             raise ValueError("Observation lease must be positive and finite")
@@ -216,6 +228,10 @@ class HostedJobService:
         self._job_lifetime = job_lifetime
         self._get_policy = get_policy
         self._estimate_hourly_rate = estimate_hourly_rate
+        self._secret_store = secret_store
+        self._secret_prefix = validate_secret_prefix(secret_prefix)
+        self._secret_refs_lock = threading.Lock()
+        self._secret_refs: dict[str, str] = {}
         self._reserve_supports_caps = _accepts_kwarg(repository.reserve, "caps")
         self._sweeper: threading.Thread | None = None
         self._sweeper_stop = threading.Event()
@@ -315,6 +331,104 @@ class HostedJobService:
         except Exception:
             return DEFAULT_FAILURE_REASONS
 
+    def _save_secret_ref(self, job_id: str, secret_ref: str) -> None:
+        setter = getattr(self.repository, "set_secret_ref", None)
+        if callable(setter):
+            setter(job_id, secret_ref)
+        else:
+            with self._secret_refs_lock:
+                self._secret_refs[job_id] = secret_ref
+
+    def _get_secret_ref(self, job_id: str) -> str | None:
+        getter = getattr(self.repository, "get_secret_ref", None)
+        if callable(getter):
+            return getter(job_id)
+        with self._secret_refs_lock:
+            return self._secret_refs.get(job_id)
+
+    def _delete_secret_ref(self, job_id: str) -> None:
+        deleter = getattr(self.repository, "delete_secret_ref", None)
+        if callable(deleter):
+            deleter(job_id)
+        else:
+            with self._secret_refs_lock:
+                self._secret_refs.pop(job_id, None)
+
+    def _active_secret_refs(self) -> set[str]:
+        lister = getattr(self.repository, "list_active_secret_refs", None)
+        if callable(lister):
+            return set(lister())
+        with self._secret_refs_lock:
+            return set(self._secret_refs.values())
+
+    def _in_flight_secret_job_ids(self) -> set[str]:
+        lister = getattr(self.repository, "list_in_flight_secret_job_ids", None)
+        if callable(lister):
+            return set(lister())
+        return set()
+
+    def _cleanup_job_secret(self, job_id: str) -> None:
+        """Delete the ephemeral secret associated with *job_id*, if any."""
+        if self._secret_store is None:
+            return
+        ref = self._get_secret_ref(job_id)
+        if ref is None:
+            return
+        try:
+            self._secret_store.delete_secret(ref)
+        except Exception as exc:
+            logger.warning(
+                "hosted-job secret cleanup failed for %s: %s",
+                job_id,
+                type(exc).__name__,
+            )
+            return
+        self._delete_secret_ref(job_id)
+
+    def sweep_orphan_secrets(self, prefix: str | None = None) -> int:
+        """Delete secrets under *prefix* that do not belong to an active job."""
+        if self._secret_store is None:
+            return 0
+        effective_prefix = validate_secret_prefix(
+            self._secret_prefix if prefix is None else prefix
+        )
+        # List secrets BEFORE querying active/in-flight rows so a secret
+        # created concurrently after listing is not in `refs`, while one created
+        # before listing already has its job row committed as `submitting`.
+        refs = self._secret_store.list_secrets(effective_prefix)
+        active_normalized = {
+            normalize_secret_ref(ref) for ref in self._active_secret_refs()
+        }
+        in_flight_ids = self._in_flight_secret_job_ids()
+        in_flight_names = {
+            secret_name_for_job(self._secret_prefix, job_id)
+            for job_id in in_flight_ids
+        }
+        if effective_prefix != self._secret_prefix:
+            in_flight_names.update(
+                secret_name_for_job(effective_prefix, job_id)
+                for job_id in in_flight_ids
+            )
+        deleted = 0
+        for ref in refs:
+            normalized = normalize_secret_ref(ref)
+            short_name = normalized.removeprefix("memory://").rsplit("/", 1)[-1]
+            if normalized in active_normalized or short_name in in_flight_names:
+                continue
+            try:
+                self._secret_store.delete_secret(ref)
+            except Exception as exc:
+                logger.warning(
+                    "orphan hosted-job secret deletion failed: %s",
+                    type(exc).__name__,
+                )
+                continue
+            deleter = getattr(self.repository, "delete_secret_ref_by_ref", None)
+            if callable(deleter):
+                deleter(ref)
+            deleted += 1
+        return deleted
+
     def submit(
         self,
         principal: Principal,
@@ -327,6 +441,7 @@ class HostedJobService:
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
         max_lifetime_secs: int | None = None,
+        ephemeral_secret: dict[str, str] | None = None,
         file_set_digests: Iterable[tuple[str, str]] | None = None,
         staged_files: Sequence[Mapping[str, Any]] | None = None,
     ) -> HostedJob:
@@ -342,6 +457,9 @@ class HostedJobService:
             or principal.organization_id not in configured.organizations
         ):
             raise AuthorizationError("Hosted-job binding not allowed")
+        validated_secret: dict[str, str] | None = None
+        if ephemeral_secret is not None:
+            validated_secret = validate_ephemeral_secret(ephemeral_secret)
         # Freeze the runtime request so caller mutation cannot change a dispatch
         # after its canonical HMAC was reserved. Only the HMAC reaches storage.
         try:
@@ -350,14 +468,25 @@ class HostedJobService:
                 "binding": configured.binding.to_dict(),
                 "spec": asdict(runtime_spec),
             }
+            if validated_secret is not None:
+                # Hash secret values with the repository's keyed HMAC so replays
+                # cannot collide and the stored digest cannot reveal values.
+                fingerprint_payload["ephemeral_secret_digest"] = (
+                    self.repository.digest(
+                        "ephemeral-secret",
+                        {
+                            k: validated_secret[k]
+                            for k in sorted(validated_secret)
+                        },
+                    )
+                )
             if file_set_digests:
                 fingerprint_payload["file_sets"] = [
                     [fs_id, digest]
                     for fs_id, digest in sorted(file_set_digests)
                 ]
             fingerprint = self.repository.digest(
-                "submit-payload",
-                fingerprint_payload,
+                "submit-payload", fingerprint_payload
             )
         except Exception:
             raise ValueError("Invalid hosted-job request") from None
@@ -377,6 +506,22 @@ class HostedJobService:
         ):
             raise ValueError("Hosted resource routing is server-controlled")
         adapter.validate(runtime_spec, configured.binding)
+        if validated_secret is not None:
+            if not adapter_supports_ephemeral_secret(adapter):
+                raise ValueError(
+                    "Backend does not support ephemeral job secrets"
+                )
+            if self._secret_store is None:
+                raise ValueError("Ephemeral job secrets are not configured")
+            secret_env_opt = runtime_spec.backend_options.get("secret_env_vars")
+            if EPHEMERAL_SECRET_ENV_VAR in runtime_spec.env_vars or (
+                isinstance(secret_env_opt, dict)
+                and EPHEMERAL_SECRET_ENV_VAR in secret_env_opt
+            ):
+                raise ValueError(
+                    f"{EPHEMERAL_SECRET_ENV_VAR} is reserved for ephemeral "
+                    "job secrets"
+                )
         if staged_files:
             if FILE_SETS_ENV_VAR in runtime_spec.env_vars:
                 raise ValueError(
@@ -531,29 +676,72 @@ class HostedJobService:
             # not a second attempt. A pre-dispatch reservation needs client replay.
             record = self.repository.get(principal.organization_id, record.id)
             dispatch_spec = runtime_spec
-            if staged_files:
-                dispatch_spec = replace(
-                    runtime_spec,
-                    command=wrap_command_with_file_set_staging(
-                        runtime_spec.command
-                    ),
-                    env_vars={
-                        **runtime_spec.env_vars,
-                        FILE_SETS_ENV_VAR: json.dumps(
-                            [dict(item) for item in staged_files],
-                            separators=(",", ":"),
-                        ),
-                    },
-                )
+            secret_ref: str | None = None
+            provider_submit_attempted = False
             try:
+                if staged_files:
+                    dispatch_spec = replace(
+                        dispatch_spec,
+                        command=wrap_command_with_file_set_staging(
+                            dispatch_spec.command
+                        ),
+                        env_vars={
+                            **dispatch_spec.env_vars,
+                            FILE_SETS_ENV_VAR: json.dumps(
+                                [dict(item) for item in staged_files],
+                                separators=(",", ":"),
+                            ),
+                        },
+                    )
+                if (
+                    validated_secret is not None
+                    and self._secret_store is not None
+                ):
+                    secret_name = secret_name_for_job(
+                        self._secret_prefix, record.id
+                    )
+                    reader_identity = configured.reader_identity or getattr(
+                        adapter, "reader_identity", None
+                    )
+                    secret_ref = self._secret_store.create_secret(
+                        secret_name,
+                        json.dumps(validated_secret, sort_keys=True),
+                        reader_identity=reader_identity,
+                    )
+                    self._save_secret_ref(record.id, secret_ref)
+                    dispatch_options = copy.deepcopy(
+                        dispatch_spec.backend_options
+                    )
+                    dispatch_options["ephemeral_secret_ref"] = secret_ref
+                    dispatch_options["ephemeral_secret_keys"] = sorted(
+                        validated_secret
+                    )
+                    dispatch_spec = replace(
+                        dispatch_spec, backend_options=dispatch_options
+                    )
+                provider_submit_attempted = True
                 accepted = adapter.submit(record, dispatch_spec)
                 if accepted != record.resource_name:
                     raise OwnershipConflict()
             except Exception as exc:
-                proven_not_created = (
+                proven_not_created = (not provider_submit_attempted) or (
                     isinstance(exc, SandboxError)
                     and exc.outcome is ErrorOutcome.FAILED
                 )
+                if proven_not_created:
+                    if (
+                        secret_ref is not None
+                        and self._secret_store is not None
+                    ):
+                        try:
+                            self._secret_store.delete_secret(secret_ref)
+                        except Exception as del_exc:
+                            logger.warning(
+                                "hosted-job secret cleanup failed for %s: %s",
+                                record.id,
+                                type(del_exc).__name__,
+                            )
+                    self._delete_secret_ref(record.id)
                 if proven_not_created and _accepts_kwarg(
                     self.repository.dispatch_unconfirmed, "release_cap"
                 ):
@@ -681,6 +869,8 @@ class HostedJobService:
         record = self.repository.request_cancel(
             principal.organization_id, job_id
         )
+        if record.phase is JobPhase.TERMINAL:
+            self._cleanup_job_secret(record.id)
         return self._refresh(principal, record)
 
     def result(self, principal: Principal, job_id: str) -> dict | None:
@@ -1208,7 +1398,10 @@ class HostedJobService:
             ):
                 break
             claimed = None
-        return self.repository.get(principal.organization_id, record.id)
+        final = self.repository.get(principal.organization_id, record.id)
+        if final.phase is JobPhase.TERMINAL:
+            self._cleanup_job_secret(final.id)
+        return final
 
     def _save(
         self,
@@ -1251,13 +1444,16 @@ class HostedJobService:
             )
             if tasks is not None:
                 result["tasks"] = tasks
-        return self.repository.complete_observation(
+        applied = self.repository.complete_observation(
             record,
             now=self._clock(),
             uid=observation.uid,
             state=status.state.value,
             result=result,
         )
+        if applied and status.state in _TERMINAL:
+            self._cleanup_job_secret(record.id)
+        return applied
 
     def _cancel_verified(
         self,
@@ -1269,7 +1465,10 @@ class HostedJobService:
             record, self._clock(), self._lease_secs
         )
         if claimed is None:
-            return self.repository.get(principal.organization_id, record.id)
+            final = self.repository.get(principal.organization_id, record.id)
+            if final.phase is JobPhase.TERMINAL:
+                self._cleanup_job_secret(final.id)
+            return final
         try:
             # Adapters must re-observe actual ownership/UID before cancellation.
             observation = adapter.cancel(claimed)
@@ -1310,7 +1509,10 @@ class HostedJobService:
         current = self.repository.get(principal.organization_id, record.id)
         if current.lease_token == claimed.lease_token:
             self.repository.release_observation(current)
-        return self.repository.get(principal.organization_id, record.id)
+        final = self.repository.get(principal.organization_id, record.id)
+        if final.phase is JobPhase.TERMINAL:
+            self._cleanup_job_secret(final.id)
+        return final
 
 
 JobService = HostedJobService
