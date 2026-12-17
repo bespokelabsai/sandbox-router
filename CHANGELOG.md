@@ -9,7 +9,7 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   signed-URL large file export/import for sandboxes:
   - Added `bespokelabs.sandbox.common.object_store` with the `ObjectStore`
     protocol (`sign_upload_url`, `sign_download_url`, `stat`, `delete`,
-    `list_prefix`), `InMemoryObjectStore` (for dev/tests), and `GCSObjectStore`
+    `list_prefix`, `compute_sha256`), `InMemoryObjectStore` (for dev/tests), and `GCSObjectStore`
     (lazy `google.cloud.storage` import, V4 signed URLs with
     `x-goog-content-length-range`, `Content-Type`,
     `x-goog-if-generation-match: 0`, and `x-goog-meta-sha256`), enforcing

@@ -1111,14 +1111,37 @@ def install_fileset_routes(
         return {"deleted": True, "id": file_set_id}
 
 
+_POSIX_SHELLS = frozenset({"sh", "bash", "dash", "ash", "zsh"})
+
+
+def _is_posix_shell_shebang(shebang_line: str) -> bool:
+    """Return True when *shebang_line* invokes a POSIX-compatible shell."""
+    tokens = shebang_line[2:].strip().split()
+    if not tokens:
+        return False
+    interp = tokens[0]
+    if interp == "env" or interp.endswith("/env"):
+        for token in tokens[1:]:
+            if not token.startswith("-"):
+                interp = token
+                break
+        else:
+            return False
+    return interp.rsplit("/", 1)[-1] in _POSIX_SHELLS
+
+
 def wrap_command_with_file_set_staging(
     command: str | list[str],
 ) -> str | list[str]:
     """Wrap *command* so staged file sets are downloaded and verified first.
 
-    String commands (such as shell script jobs) remain strings with a leading
-    staging invocation (placed after any ``#!`` shebang). Argv lists remain
-    argv lists executing the bootstrap before ``os.execvp``.
+    String commands remain strings: POSIX shell scripts (or commands without a
+    shebang) get a leading staging invocation (placed after any shell ``#!``
+    shebang), while non-shell shebang scripts (such as
+    ``#!/usr/bin/env python3``) are wrapped in ``#!/bin/sh`` which stages files,
+    unsets ``BESPOKE_FILE_SETS_JSON``, writes the original script to a temporary
+    executable file, executes it with ``"$@"``, and removes it on exit. Argv
+    lists remain argv lists executing the bootstrap before ``os.execvp``.
     """
     if isinstance(command, str):
         script_b64 = base64.b64encode(STAGE_ONLY_SCRIPT.encode("utf-8")).decode(
@@ -1134,8 +1157,24 @@ def wrap_command_with_file_set_staging(
         )
         if command.startswith("#!"):
             first, sep, rest = command.partition("\n")
+            if _is_posix_shell_shebang(first):
+                return (
+                    f"{first}\n{preamble}{rest}"
+                    if sep
+                    else f"{first}\n{preamble}"
+                )
+            cmd_b64 = base64.b64encode(command.encode("utf-8")).decode("ascii")
             return (
-                f"{first}\n{preamble}{rest}" if sep else f"{first}\n{preamble}"
+                "#!/bin/sh\n"
+                f"{preamble}"
+                "_bsk_script=$(mktemp) || exit $?\n"
+                "trap 'rm -f \"$_bsk_script\"' EXIT INT TERM\n"
+                "python3 -c "
+                '"import base64, sys; '
+                "open(sys.argv[1], 'wb').write(base64.b64decode(sys.argv[2]))\" "
+                f'"$_bsk_script" {shlex.quote(cmd_b64)} || exit $?\n'
+                'chmod +x "$_bsk_script" || exit $?\n'
+                '"$_bsk_script" "$@"\n'
             )
         return preamble + command
     encoded = base64.b64encode(

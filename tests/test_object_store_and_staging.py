@@ -27,6 +27,7 @@ from bespokelabs.sandbox.common.filesets import (  # noqa: E402
     FileSetLimits,
     FileSetRepository,
     FileSetService,
+    wrap_command_with_file_set_staging,
 )
 from bespokelabs.sandbox.common.object_store import (  # noqa: E402
     GCSObjectStore,
@@ -110,6 +111,7 @@ class _FakeTransferRuntime:
         self.on_command = on_command
         self.commands: list[tuple[str, list[str] | None]] = []
         self.upload_chunks: list[int] = []
+        self.upload_headers: dict[str, str] = {}
 
     def _resolve(self, arg: str) -> str:
         if os.path.isabs(arg):
@@ -149,7 +151,7 @@ class _FakeTransferRuntime:
                 self._target = url
 
             def putheader(self, header, value):
-                del header, value
+                runtime_self.upload_headers[str(header)] = str(value)
 
             def endheaders(self):
                 pass
@@ -1052,6 +1054,35 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
             submitted[0].command.startswith("#!/bin/bash\npython3 -c ")
         )
         self.assertIn(f"unset {FILE_SETS_ENV_VAR}\n", submitted[0].command)
+        self.assertIn("echo hello", submitted[0].command)
+        self.assertLess(
+            submitted[0].command.index(f"unset {FILE_SETS_ENV_VAR}\n"),
+            submitted[0].command.index("echo hello"),
+        )
+
+        # Non-shell shebang (e.g. #!/usr/bin/env python3) is wrapped in #!/bin/sh
+        # and executes the original script via a temp file while preserving exit code.
+        import subprocess
+
+        py_script = (
+            "#!/usr/bin/env python3\n"
+            "import os, sys\n"
+            "assert 'BESPOKE_FILE_SETS_JSON' not in os.environ\n"
+            "print('from-py', sys.argv[1:])\n"
+            "sys.exit(7)\n"
+        )
+        wrapped_py = wrap_command_with_file_set_staging(py_script)
+        self.assertIsInstance(wrapped_py, str)
+        self.assertTrue(wrapped_py.startswith("#!/bin/sh\n"))
+        proc = subprocess.run(
+            ["/bin/sh", "-c", wrapped_py, "--", "arg1"],
+            env={**os.environ, FILE_SETS_ENV_VAR: "[]"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 7, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "from-py ['arg1']")
 
         # jobs:read-only key does NOT receive output_files signed URLs on GET /v1/jobs/{id}.
         job_id = rs.json()["id"]
@@ -1166,6 +1197,18 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
         self.assertEqual(
             self.object_store.fulfill_download(edata["download_url"]),
             b"large-ish file data",
+        )
+        self.assertEqual(
+            rt.upload_headers.get("Content-Type"), "application/octet-stream"
+        )
+        self.assertEqual(
+            rt.upload_headers.get("Content-Length"),
+            str(len(b"large-ish file data")),
+        )
+        self.assertEqual(rt.upload_headers.get("If-None-Match"), "*")
+        self.assertEqual(
+            rt.upload_headers.get("x-object-sha256"),
+            _sha256(b"large-ish file data"),
         )
 
         # Directory archive export.

@@ -214,6 +214,9 @@ class ObjectStore(Protocol):
     def list_prefix(self, prefix: str) -> list[ObjectStat]:
         ...
 
+    def compute_sha256(self, key: str) -> str | None:
+        ...
+
 
 @dataclass
 class _StoredObject:
@@ -687,8 +690,5 @@ def read_object_sha256(
     """Return the verified SHA-256 hex digest for *key*, or ``None``."""
     if stat is not None and stat.sha256 is not None:
         return stat.sha256.lower()
-    computer = getattr(store, "compute_sha256", None)
-    if callable(computer):
-        digest = computer(key)
-        return digest.lower() if isinstance(digest, str) else None
-    return None
+    digest = store.compute_sha256(key)
+    return digest.lower() if isinstance(digest, str) else None
