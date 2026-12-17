@@ -92,6 +92,7 @@ class GcpBatchHostedAdapter:
 
     reserved_options: frozenset[str] = _RESERVED_OPTIONS
     known_failure_reasons: frozenset[str] = DEFAULT_FAILURE_REASONS
+    supports_ephemeral_job_secret: bool = True
 
     def __init__(
         self,
@@ -266,10 +267,11 @@ class GcpBatchHostedAdapter:
 
     def submit(self, record: HostedJob, spec: JobSpec) -> str:
         self._check_record(record)
+        options = copy.deepcopy(spec.backend_options)
+        options.pop("ephemeral_secret_ref", None)
         # Revalidation after dispatch authorization fails closed if policy
         # changed. It must never reset the consumed authorization for retry.
-        self.validate(spec, record.binding)
-        options = copy.deepcopy(spec.backend_options)
+        self.validate(replace(spec, backend_options=options), record.binding)
         # The region was chosen before dispatch; the native client must not
         # choose again from the request's candidates.
         options.pop("regions", None)

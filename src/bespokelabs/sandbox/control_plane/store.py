@@ -57,6 +57,7 @@ from bespokelabs.sandbox.control_plane.policy import (
     spend_window_starts,
     sum_amounts,
 )
+from bespokelabs.sandbox.control_plane.router import NoBackendCapacityError
 from bespokelabs.sandbox.control_plane.security import (
     redact_payload,
     sanitize_execution_response,
@@ -873,6 +874,14 @@ class SQLiteStore(LifecycleAccounting):
                     "VALUES (?, ?)",
                     (version, _now()),
                 )
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sandbox_accounts (
+                    sandbox_id TEXT PRIMARY KEY REFERENCES sandboxes(id),
+                    account TEXT NOT NULL
+                )
+                """
+            )
 
     def create_organization(self, name: str) -> dict[str, str]:
         name = name.strip()
@@ -2044,6 +2053,9 @@ class SQLiteStore(LifecycleAccounting):
         incarnation_id: str | None = None,
         owner_ref: str | None = None,
         approval_id: str | None = None,
+        account: str | None = None,
+        max_total_concurrent_sandboxes: int | None = None,
+        max_account_concurrent_sandboxes: int | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt.
 
@@ -2077,6 +2089,7 @@ class SQLiteStore(LifecycleAccounting):
             ).isoformat()
         existing_id: str | None = None
         denied: PolicyDeniedError | None = None
+        capacity_error: NoBackendCapacityError | None = None
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if idempotency_key is not None:
@@ -2128,6 +2141,49 @@ class SQLiteStore(LifecycleAccounting):
                         ),
                     )
             if existing_id is None and denied is None:
+                if max_total_concurrent_sandboxes is not None:
+                    active_total = int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM sandboxes "
+                            "WHERE status IN ('creating', 'running', 'stopping') "
+                            "OR resource_hold=1"
+                        ).fetchone()[0]
+                    )
+                    if active_total >= max_total_concurrent_sandboxes:
+                        capacity_error = NoBackendCapacityError(
+                            message=(
+                                "Service-wide concurrent sandbox limit has been "
+                                f"reached ({active_total}/{max_total_concurrent_sandboxes})."
+                            ),
+                            current=active_total,
+                            limit=max_total_concurrent_sandboxes,
+                        )
+                if (
+                    capacity_error is None
+                    and account is not None
+                    and max_account_concurrent_sandboxes is not None
+                ):
+                    active_acct = int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM sandboxes s "
+                            "JOIN sandbox_accounts sa ON sa.sandbox_id = s.id "
+                            "WHERE sa.account = ? "
+                            "AND (s.status IN ('creating', 'running', 'stopping') "
+                            "OR s.resource_hold=1)",
+                            (account,),
+                        ).fetchone()[0]
+                    )
+                    if active_acct >= max_account_concurrent_sandboxes:
+                        capacity_error = NoBackendCapacityError(
+                            rejected={account: "at_capacity"},
+                            current=active_acct,
+                            limit=max_account_concurrent_sandboxes,
+                        )
+            if (
+                existing_id is None
+                and denied is None
+                and capacity_error is None
+            ):
                 change_seq = self._next_sandbox_change_seq(connection)
                 connection.execute(
                     """
@@ -2182,10 +2238,18 @@ class SQLiteStore(LifecycleAccounting):
                         incarnation_token,
                     ),
                 )
+                if account is not None:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO sandbox_accounts("
+                        "sandbox_id, account) VALUES (?, ?)",
+                        (record.id, account),
+                    )
         if existing_id is not None:
             return self.get_sandbox(organization_id, existing_id), False
         if denied is not None:
             raise denied
+        if capacity_error is not None:
+            raise capacity_error
         return self.get_sandbox(organization_id, record.id), True
 
     def find_idempotent_sandbox(
@@ -2227,6 +2291,7 @@ class SQLiteStore(LifecycleAccounting):
         cleanup_status: str | None = None,
         timestamp: str | None = None,
         next_incarnation_id: str | None = None,
+        next_account: str | None = None,
     ) -> None:
         """Record a failed attempt and switch the sandbox to *next_backend*.
 
@@ -2294,6 +2359,17 @@ class SQLiteStore(LifecycleAccounting):
                     sandbox_id,
                 ),
             )
+            if next_account is not None:
+                connection.execute(
+                    "INSERT OR REPLACE INTO sandbox_accounts("
+                    "sandbox_id, account) VALUES (?, ?)",
+                    (sandbox_id, next_account),
+                )
+            else:
+                connection.execute(
+                    "DELETE FROM sandbox_accounts WHERE sandbox_id = ?",
+                    (sandbox_id,),
+                )
 
     def complete_sandbox_creation(
         self,
@@ -3447,7 +3523,9 @@ class SQLiteStore(LifecycleAccounting):
                        (SELECT name FROM api_keys k
                         WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
                        (SELECT name FROM api_keys k
-                        WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                        WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name,
+                       (SELECT sa.account FROM sandbox_accounts sa
+                        WHERE sa.sandbox_id = s.id) AS account
                 FROM sandboxes s
                 WHERE s.id = ? AND s.organization_id = ?
                 """,
@@ -3470,7 +3548,9 @@ class SQLiteStore(LifecycleAccounting):
                        (SELECT name FROM api_keys k
                         WHERE k.id = s.creator_api_key_id) AS creator_api_key_name,
                        (SELECT name FROM api_keys k
-                        WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name
+                        WHERE k.id = s.terminated_by_api_key_id) AS terminated_by_api_key_name,
+                       (SELECT sa.account FROM sandbox_accounts sa
+                        WHERE sa.sandbox_id = s.id) AS account
                 FROM sandboxes s WHERE s.organization_id = ?
                 ORDER BY s.created_at DESC
                 """,
@@ -3482,6 +3562,39 @@ class SQLiteStore(LifecycleAccounting):
         return [
             record for record in records if labels_match(record.labels, labels)
         ]
+
+    def count_active_sandboxes(self) -> tuple[int, dict[str, int]]:
+        """Return ``(total_active, active_by_account)`` from durable state."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT sa.account, COUNT(*)
+                FROM sandboxes s
+                LEFT JOIN sandbox_accounts sa ON sa.sandbox_id = s.id
+                WHERE s.status IN ('creating', 'running', 'stopping')
+                   OR s.resource_hold = 1
+                GROUP BY sa.account
+                """
+            ).fetchall()
+        total = 0
+        by_account: dict[str, int] = {}
+        for account_name, count in rows:
+            cnt = int(count)
+            total += cnt
+            if isinstance(account_name, str) and account_name:
+                by_account[account_name] = cnt
+        return total, by_account
+
+    def count_org_active_sandboxes(self, organization_id: str) -> int:
+        """Return active sandbox count for one organization."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT COUNT(*) FROM sandboxes WHERE organization_id=?
+                   AND (status IN ('creating', 'running', 'stopping')
+                        OR resource_hold=1)""",
+                (organization_id,),
+            ).fetchone()
+        return int(row[0]) if row is not None else 0
 
     def list_sandbox_changes(
         self,
@@ -4151,6 +4264,7 @@ class SQLiteStore(LifecycleAccounting):
             change_seq=int(row["change_seq"]) if "change_seq" in keys else 0,
             owner_ref=row["owner_ref"] if "owner_ref" in keys else None,
             approval_id=row["approval_id"] if "approval_id" in keys else None,
+            account=row["account"] if "account" in keys else None,
         )
 
     def _policy_violation(

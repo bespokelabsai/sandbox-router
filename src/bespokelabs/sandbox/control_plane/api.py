@@ -68,7 +68,10 @@ from bespokelabs.sandbox.control_plane.labels import (
 )
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
 from bespokelabs.sandbox.control_plane.policy import MAX_POLICY_COUNT
-from bespokelabs.sandbox.control_plane.router import NoEligibleBackendError
+from bespokelabs.sandbox.control_plane.router import (
+    NoBackendCapacityError,
+    NoEligibleBackendError,
+)
 from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
     encode_cursor,
@@ -276,6 +279,8 @@ class ResolveQuarantineRequest(BaseModel):
 def _sandbox_response(record: SandboxRecord) -> dict[str, Any]:
     result = dataclasses.asdict(record)
     result.pop("organization_id")
+    if result.get("account") is None:
+        result.pop("account", None)
     if result.get("error"):
         result["error"] = "Sandbox operation failed."
     return result
@@ -550,6 +555,12 @@ def create_app(
             request_auth.reset(context_token)
 
     install_exception_handlers(app)
+
+    @app.exception_handler(NoBackendCapacityError)
+    async def no_backend_capacity_error(
+        _: Request, exc: NoBackendCapacityError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=503, content={"detail": exc.payload()})
 
     @app.exception_handler(NoEligibleBackendError)
     async def no_eligible_backend_error(

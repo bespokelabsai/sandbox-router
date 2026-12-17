@@ -60,6 +60,7 @@ class SandboxRecord:
     change_seq: int = 0
     owner_ref: str | None = None
     approval_id: str | None = None
+    account: str | None = None
 
 
 @dataclass(frozen=True)

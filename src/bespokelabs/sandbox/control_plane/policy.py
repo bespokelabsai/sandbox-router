@@ -149,6 +149,9 @@ def policy_violation(
                 policy="max_concurrent_sandboxes",
                 current=active,
                 limit=policy.max_concurrent_sandboxes,
+                code="org_concurrency_limit_exceeded",
+                retryable=True,
+                status_code=429,
             )
     when, hour_start, day_start = spend_window_starts(timestamp)
     spend_windows = (

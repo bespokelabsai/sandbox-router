@@ -10,8 +10,9 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
+from types import MappingProxyType
 from typing import Any, Literal, TypeVar
 
 from bespokelabs.sandbox.backends import BACKENDS
@@ -387,6 +388,49 @@ class PlacementRequest:
 
 
 @dataclass(frozen=True)
+class AccountCandidate:
+    """One named credential account registered under a sandbox backend type."""
+
+    name: str
+    backend: str
+    max_concurrent_sandboxes: int | None = None
+    credentials: Mapping[str, Any] = field(default_factory=dict, repr=False)
+    healthy: bool = True
+    priority: int = 0
+    remaining_capacity: Callable[[], int | None] | None = field(
+        default=None, repr=False
+    )
+
+    def __post_init__(self) -> None:
+        normalized_name = _normalize_name(self.name)
+        normalized_backend = _normalize_name(self.backend)
+        if not normalized_name:
+            raise ValueError("AccountCandidate.name must not be empty")
+        if not normalized_backend:
+            raise ValueError("AccountCandidate.backend must not be empty")
+        if self.max_concurrent_sandboxes is not None and (
+            isinstance(self.max_concurrent_sandboxes, bool)
+            or not isinstance(self.max_concurrent_sandboxes, int)
+            or self.max_concurrent_sandboxes < 0
+        ):
+            raise ValueError(
+                "AccountCandidate.max_concurrent_sandboxes must be a "
+                "non-negative integer or None"
+            )
+        if self.remaining_capacity is not None and not callable(
+            self.remaining_capacity
+        ):
+            raise ValueError(
+                "AccountCandidate.remaining_capacity must be callable or None"
+            )
+        object.__setattr__(self, "name", normalized_name)
+        object.__setattr__(self, "backend", normalized_backend)
+        object.__setattr__(
+            self, "credentials", MappingProxyType(dict(self.credentials))
+        )
+
+
+@dataclass(frozen=True)
 class BackendCandidate:
     """Static and runtime profile for one candidate sandbox backend."""
 
@@ -398,6 +442,11 @@ class BackendCandidate:
     priority: int = 0
     vcpu_hourly_rate_usd: Decimal | None = None
     ram_gib_hourly_rate_usd: Decimal | None = None
+    account: str | None = None
+    max_concurrent_sandboxes: int | None = None
+    remaining_capacity: Callable[[], int | None] | None = field(
+        default=None, repr=False
+    )
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "backend", _normalize_name(self.backend))
@@ -449,11 +498,33 @@ class PlacementDecision:
     fallback_backends: tuple[str, ...]
     rejected: dict[str, str]
     strategy: str
+    selected_account: str | None = None
+    fallback_accounts: tuple[str | None, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.fallback_accounts and self.fallback_backends:
+            object.__setattr__(
+                self,
+                "fallback_accounts",
+                tuple(None for _ in self.fallback_backends),
+            )
+        elif len(self.fallback_accounts) != len(self.fallback_backends):
+            raise ValueError(
+                "fallback_accounts must match the length of fallback_backends"
+            )
 
     @property
     def ordered_backends(self) -> tuple[str, ...]:
         """Return selected backend followed by ordered fallbacks."""
         return (self.selected_backend, *self.fallback_backends)
+
+    @property
+    def ordered_candidates(self) -> tuple[tuple[str, str | None], ...]:
+        """Return selected ``(backend, account)`` followed by ordered fallbacks."""
+        return (
+            (self.selected_backend, self.selected_account),
+            *zip(self.fallback_backends, self.fallback_accounts, strict=True),
+        )
 
 
 @dataclass(frozen=True)
@@ -497,6 +568,46 @@ class NoEligibleBackendError(ControlPlaneError):
             "retryable": False,
             "rejected": dict(self.rejected),
         }
+
+
+class NoBackendCapacityError(NoEligibleBackendError):
+    """Raised when the service or all eligible accounts are full or unhealthy."""
+
+    def __init__(
+        self,
+        rejected: Mapping[str, str] | None = None,
+        *,
+        message: str | None = None,
+        request: PlacementRequest | None = None,
+        current: int | None = None,
+        limit: int | None = None,
+    ) -> None:
+        self.current = current
+        self.limit = limit
+        if message is None:
+            if rejected:
+                details = ", ".join(
+                    f"{name}: {reason}"
+                    for name, reason in sorted(rejected.items())
+                )
+                message = f"No backend capacity available ({details})."
+            else:
+                message = "No backend capacity available."
+        super().__init__(rejected or {}, message=message, request=request)
+
+    def payload(self) -> dict[str, Any]:
+        """Return a structured, JSON-serializable error payload."""
+        data: dict[str, Any] = {
+            "message": str(self),
+            "code": "no_backend_capacity",
+            "retryable": True,
+            "rejected": dict(self.rejected),
+        }
+        if self.current is not None:
+            data["current"] = self.current
+        if self.limit is not None:
+            data["limit"] = self.limit
+        return data
 
 
 def is_retryable_placement_error(exc: Exception) -> bool:
@@ -626,7 +737,13 @@ def _health_tier(
         return False, 2
     if health_by_backend is None:
         return True, 0
-    raw_status = health_by_backend.get(candidate.backend)
+    raw_status = (
+        health_by_backend.get(candidate.account)
+        if candidate.account is not None
+        else None
+    )
+    if raw_status is None:
+        raw_status = health_by_backend.get(candidate.backend)
     if raw_status is None:
         return True, 0
     status = raw_status.strip().lower()
@@ -643,8 +760,10 @@ def _rejection_reason(
     *,
     allowed: frozenset[str],
     org_allowed: frozenset[str] | None,
+    org_allowed_accounts: frozenset[str] | None = None,
     excluded: frozenset[str],
     health_by_backend: Mapping[str, str] | None,
+    active_by_account: Mapping[str, int] | None = None,
 ) -> tuple[str | None, int]:
     """Return ``(reason, health_rank)``; ``reason`` is ``None`` if eligible."""
     name = candidate.backend
@@ -652,12 +771,37 @@ def _rejection_reason(
         return "not_allowed", 2
     if org_allowed is not None and name not in org_allowed:
         return "not_allowed", 2
+    if (
+        org_allowed_accounts is not None
+        and candidate.account is not None
+        and candidate.account not in org_allowed_accounts
+    ):
+        return "account_not_allowed", 2
     if name in excluded:
         return "excluded", 2
 
     healthy, health_rank = _health_tier(candidate, health_by_backend)
     if not healthy:
         return "unhealthy", 2
+
+    if candidate.remaining_capacity is not None:
+        try:
+            remaining = candidate.remaining_capacity()
+        except Exception:
+            remaining = None
+        if isinstance(remaining, int) and not isinstance(remaining, bool):
+            if remaining <= 0:
+                return "at_capacity", 2
+        elif candidate.max_concurrent_sandboxes is not None:
+            active_key = candidate.account or candidate.backend
+            active = (active_by_account or {}).get(active_key, 0)
+            if active >= candidate.max_concurrent_sandboxes:
+                return "at_capacity", 2
+    elif candidate.max_concurrent_sandboxes is not None:
+        active_key = candidate.account or candidate.backend
+        active = (active_by_account or {}).get(active_key, 0)
+        if active >= candidate.max_concurrent_sandboxes:
+            return "at_capacity", 2
 
     caps = candidate.capabilities
     if not caps.get("sessions", True):
@@ -738,12 +882,37 @@ class BackendRouter:
         allowed_backends: Collection[str],
         org_allowed_backends: Collection[str] | None = None,
         health_by_backend: Mapping[str, str] | None = None,
+        accounts: Collection[AccountCandidate] | None = None,
+        org_allowed_accounts: Collection[str] | None = None,
+        active_by_account: Mapping[str, int] | None = None,
+        active_total: int | None = None,
+        max_total_concurrent_sandboxes: int | None = None,
     ) -> PlacementDecision:
         """Select the best backend and ordered fallbacks for *request*."""
+        if (
+            max_total_concurrent_sandboxes is not None
+            and active_total is not None
+            and active_total >= max_total_concurrent_sandboxes
+        ):
+            raise NoBackendCapacityError(
+                message=(
+                    "Service-wide concurrent sandbox limit has been reached "
+                    f"({active_total}/{max_total_concurrent_sandboxes})."
+                ),
+                request=request,
+                current=active_total,
+                limit=max_total_concurrent_sandboxes,
+            )
+
         allowed = frozenset(_normalize_name(b) for b in allowed_backends)
         org_allowed = (
             frozenset(_normalize_name(b) for b in org_allowed_backends)
             if org_allowed_backends is not None
+            else None
+        )
+        org_accounts = (
+            frozenset(_normalize_name(a) for a in org_allowed_accounts)
+            if org_allowed_accounts is not None
             else None
         )
         excluded = frozenset(request.excluded_backends)
@@ -752,19 +921,52 @@ class BackendRouter:
             if health_by_backend is not None
             else None
         )
+        normalized_active: dict[str, int] | None = (
+            {_normalize_name(k): int(v) for k, v in active_by_account.items()}
+            if active_by_account is not None
+            else None
+        )
 
         rejected: dict[str, str] = {}
         eligible: list[tuple[BackendCandidate, int, Decimal]] = []
 
-        for name in sorted(self._profiles):
-            candidate = self._profiles[name]
+        if accounts is not None and len(accounts) > 0:
+            candidate_entries: list[tuple[str, BackendCandidate]] = []
+            for acct in sorted(accounts, key=lambda a: a.name):
+                base = self._profiles.get(acct.backend)
+                if base is None:
+                    rejected[acct.name] = "unknown_backend"
+                    continue
+                candidate_entries.append(
+                    (
+                        acct.name,
+                        replace(
+                            base,
+                            healthy=base.healthy and acct.healthy,
+                            priority=acct.priority,
+                            account=acct.name,
+                            max_concurrent_sandboxes=(
+                                acct.max_concurrent_sandboxes
+                            ),
+                            remaining_capacity=acct.remaining_capacity,
+                        ),
+                    )
+                )
+        else:
+            candidate_entries = [
+                (name, self._profiles[name]) for name in sorted(self._profiles)
+            ]
+
+        for name, candidate in candidate_entries:
             reason, health_rank = _rejection_reason(
                 candidate,
                 request,
                 allowed=allowed,
                 org_allowed=org_allowed,
+                org_allowed_accounts=org_accounts,
                 excluded=excluded,
                 health_by_backend=normalized_health,
+                active_by_account=normalized_active,
             )
             if reason is not None:
                 rejected[name] = reason
@@ -775,16 +977,24 @@ class BackendRouter:
                 eligible.append((candidate, health_rank, rate))
 
         if not eligible:
+            if any(
+                r in {"at_capacity", "unhealthy"} for r in rejected.values()
+            ):
+                raise NoBackendCapacityError(rejected, request=request)
             raise NoEligibleBackendError(rejected, request=request)
 
         ordered = self._rank(eligible, request)
         selected = ordered[0].backend
+        selected_account = ordered[0].account
         fallbacks = tuple(c.backend for c in ordered[1:])
+        fallback_accounts = tuple(c.account for c in ordered[1:])
         return PlacementDecision(
             selected_backend=selected,
             fallback_backends=fallbacks,
             rejected=rejected,
             strategy=request.strategy,
+            selected_account=selected_account,
+            fallback_accounts=fallback_accounts,
         )
 
     def execute_with_failover(
@@ -863,6 +1073,7 @@ class BackendRouter:
                     -item[0].priority,
                     item[2],  # hourly cost
                     item[0].backend,
+                    item[0].account or "",
                 ),
             )
             return [item[0] for item in ranked]
@@ -876,6 +1087,7 @@ class BackendRouter:
                     pref_order.get(item[0].backend, pref_count),
                     -item[0].priority,
                     item[0].backend,
+                    item[0].account or "",
                 ),
             )
             return [item[0] for item in ranked]
@@ -892,7 +1104,7 @@ class BackendRouter:
 
         def balanced_key(
             item: tuple[BackendCandidate, int, Decimal],
-        ) -> tuple[int, Decimal, Decimal, int, int, str]:
+        ) -> tuple[int, Decimal, Decimal, int, int, str, str]:
             candidate, health_rank, rate = item
             cost_norm = (
                 (rate - min_rate) / rate_span if rate_span > 0 else Decimal("0")
@@ -925,6 +1137,7 @@ class BackendRouter:
                 pref_order.get(candidate.backend, pref_count),
                 -candidate.priority,
                 candidate.backend,
+                candidate.account or "",
             )
 
         ranked = sorted(eligible, key=balanced_key)

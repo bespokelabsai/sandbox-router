@@ -99,18 +99,24 @@ class PolicyDeniedError(ControlPlaneError):
         policy: str,
         current: str | int | None = None,
         limit: str | int | None = None,
+        code: str = "policy_denied",
+        retryable: bool = False,
+        status_code: int = 403,
     ) -> None:
         super().__init__(message)
         self.policy = policy
         self.current = current
         self.limit = limit
+        self.code = code
+        self.retryable = retryable
+        self.status_code = status_code
 
     def payload(self) -> dict[str, object]:
         return {
             "message": str(self),
-            "code": "policy_denied",
+            "code": self.code,
             "policy": self.policy,
-            "retryable": False,
+            "retryable": self.retryable,
             "current": self.current,
             "limit": self.limit,
         }

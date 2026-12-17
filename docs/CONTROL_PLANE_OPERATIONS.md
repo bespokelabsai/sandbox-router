@@ -154,6 +154,22 @@ lazy client factory. Providers outside `SUPPORTED_PROVIDERS` still require
 custom adapters, and you can also construct `ControlPlane` directly in Python
 with `build_provider_ops(...)` (or custom adapters) to override defaults.
 
+### Multi-account capacity caps
+
+Pass `accounts=[AccountCandidate(...), ...]`, `max_total_concurrent_sandboxes`,
+and optional `org_allowed_accounts` (or call `set_org_allowed_accounts`) when
+constructing `ControlPlane` / `SandboxService`. Account credentials are stored
+with `repr=False`, merged into the runtime config only at provisioning time,
+and never written to SQLite or API responses.
+
+Placement checks any `remaining_capacity` hook first; otherwise it queries
+durable active sandbox counts from SQLite (`creating`, `running`, `stopping`,
+or `resource_hold=1`) so caps remain accurate across process restarts. When
+all eligible accounts are full or unhealthy, or the service-wide cap is hit,
+the API returns HTTP `503` (`no_backend_capacity`); when an organization hits
+its own `max_concurrent_sandboxes`, the API returns HTTP `429`
+(`org_concurrency_limit_exceeded`).
+
 ## Migrations and releases
 
 Schema migrations are ordered, transactional, and applied automatically when

@@ -321,7 +321,7 @@ features:
 | Feature | `backend_options` |
 |---|---|
 | Container (default) or a shell script on the VM | `runnable` (`container` / `script`); a script job takes `command` as the script text and no `image` |
-| Environment variables from Secret Manager | `secret_env_vars` (`{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`); the VMs' service account needs `roles/secretmanager.secretAccessor` |
+| Environment variables from Secret Manager | `secret_env_vars` (`{"NAME": "projects/<project>/secrets/<name>/versions/<version>"}`); the VMs' service account needs `roles/secretmanager.secretAccessor`. `GcpBatchClient.capabilities.ephemeral_job_secret` is `True` (all other built-in backends default to `False`). |
 | Boot disk | `boot_disk_image`, `boot_disk_type` (size is `JobSpec.disk_mb`, raised to the image's minimum when smaller unless `boot_disk_fit_image` is `False`) |
 | GPU drivers | Installed when `JobSpec.gpu` is set; `install_gpu_drivers` requests them for an accelerator-optimized `machine_type`, or turns them off |
 | VM hardening | `block_project_ssh_keys`, `no_external_ip`, `network` / `subnetwork`, `service_account` |

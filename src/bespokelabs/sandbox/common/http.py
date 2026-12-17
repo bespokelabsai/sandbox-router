@@ -232,7 +232,9 @@ def install_exception_handlers(app: FastAPI) -> None:
     async def policy_denied_error(
         _: Request, exc: PolicyDeniedError
     ) -> JSONResponse:
-        return JSONResponse(status_code=403, content={"detail": exc.payload()})
+        return JSONResponse(
+            status_code=exc.status_code, content={"detail": exc.payload()}
+        )
 
     @app.exception_handler(JobCapExceededError)
     async def job_cap_exceeded_error(

@@ -589,9 +589,10 @@ class ProductionEndToEndTest(unittest.TestCase):
                     headers={"X-CSRF-Token": csrf},
                 )
                 self.assertEqual(policy.status_code, 200)
-                self.assertEqual(denied.status_code, 403)
+                self.assertEqual(denied.status_code, 429)
                 self.assertEqual(
-                    denied.json()["detail"]["code"], "policy_denied"
+                    denied.json()["detail"]["code"],
+                    "org_concurrency_limit_exceeded",
                 )
 
                 exported = client.get("/v1/exports/costs.csv?limit=1")

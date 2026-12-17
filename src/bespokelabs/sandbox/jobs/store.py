@@ -675,6 +675,12 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (8, CURRENT_TIMESTAMP)"
             )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS hosted_job_secrets (
+                    job_id TEXT PRIMARY KEY REFERENCES hosted_jobs(id),
+                    secret_ref TEXT NOT NULL
+                )"""
+            )
 
     @contextmanager
     def _transaction(
@@ -970,3 +976,48 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 ).rowcount
                 == 1
             )
+
+    def set_secret_ref(self, job_id: str, secret_ref: str) -> None:
+        """Persist the opaque secret reference name for *job_id* (never the value)."""
+        with self._transaction() as connection:
+            connection.execute(
+                "INSERT OR REPLACE INTO hosted_job_secrets(job_id, secret_ref) "
+                "VALUES (?, ?)",
+                (job_id, secret_ref),
+            )
+
+    def get_secret_ref(self, job_id: str) -> str | None:
+        """Return the opaque secret reference stored for *job_id*, or ``None``."""
+        with self._transaction() as connection:
+            row = connection.execute(
+                "SELECT secret_ref FROM hosted_job_secrets WHERE job_id = ?",
+                (job_id,),
+            ).fetchone()
+        return str(row[0]) if row is not None else None
+
+    def delete_secret_ref(self, job_id: str) -> None:
+        """Remove the stored secret reference mapping for *job_id*."""
+        with self._transaction() as connection:
+            connection.execute(
+                "DELETE FROM hosted_job_secrets WHERE job_id = ?",
+                (job_id,),
+            )
+
+    def delete_secret_ref_by_ref(self, secret_ref: str) -> None:
+        """Remove any stored secret reference mapping matching *secret_ref*."""
+        with self._transaction() as connection:
+            connection.execute(
+                "DELETE FROM hosted_job_secrets WHERE secret_ref = ?",
+                (secret_ref,),
+            )
+
+    def list_active_secret_refs(self) -> set[str]:
+        """Return opaque secret refs belonging to non-terminal hosted jobs."""
+        with self._transaction() as connection:
+            rows = connection.execute(
+                """SELECT s.secret_ref
+                   FROM hosted_job_secrets s
+                   JOIN hosted_jobs j ON j.id = s.job_id
+                   WHERE j.phase != 'terminal'"""
+            ).fetchall()
+        return {str(row[0]) for row in rows}
