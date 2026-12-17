@@ -304,7 +304,16 @@ class ImageHelpersTest(unittest.TestCase):
         from bespokelabs.sandbox.types import BackendCapabilities
 
         names = [f.name for f in fields(BackendCapabilities)]
-        self.assertEqual(names[-2:], ["image_import", "image_prepare"])
+        self.assertGreater(
+            names.index("image_import"), names.index("exec_stream_reconnect")
+        )
+        self.assertEqual(
+            names.index("image_prepare"), names.index("image_import") + 1
+        )
+        self.assertEqual(
+            names[-3:],
+            ["filesystem_snapshot", "memory_snapshot", "suspend_resume"],
+        )
 
 
 @unittest.skipIf(TestClient is None, "fastapi server extra not installed")

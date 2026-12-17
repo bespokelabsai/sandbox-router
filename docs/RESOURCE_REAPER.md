@@ -231,3 +231,32 @@ replacing them:
   `bespokelabs.sandbox.common.coordination` (`PostgresLeaseCoordinator`,
   `SQLiteLeaseCoordinator`, or `LocalLeaseCoordinator`) and renew with its
   monotonic `fencing_token` so only one replica plans and deletes at a time.
+
+## Owned snapshot, template, and storage object reaper (`StorageReaper`)
+
+`bespokelabs.sandbox.control_plane.storage_reaper.StorageReaper` implements a
+periodic, fail-closed, HA-safe reaping pass for organization-owned snapshots
+(`sandbox_snapshots`), prepared templates, and storage objects:
+
+- **Ownership proof only:** Deletes only items backed by a stored
+  `sandbox_snapshots` record or carrying complete labels matching
+  `ownership_labels`. Unowned or unknown items are returned in
+  `StorageReapReport.unowned` and are **never** deleted.
+- **References preserved:** Any snapshot ID referenced by a non-terminal
+  sandbox (`creating`, `running`, `suspended`, `stopping`) or returned by the
+  optional `referenced_ids` callback is kept (`reason="referenced"`).
+- **Grace period & per-organization retention:** Items younger than
+  `grace_period` (default 1 hour) or the owning organization's
+  `RetentionPolicy.snapshot_retention_days` (configured via
+  `PUT /v1/retention/current`, falling back to `default_retention_days`) are
+  kept (`"within_grace_period"` / `"within_retention"`). Items with missing or
+  naive `created_at` timestamps are kept (`"age_unknown"`).
+- **Dry-run mode:** `run_once(dry_run=True)` (the default) reports eligible IDs
+  in `StorageReapReport.would_delete` without calling any deleter, deleting
+  store rows, or writing deletion audit records.
+- **Audit logging:** Every applied deletion records a `storage.reap` entry in
+  the owning organization's `audit_log`.
+- **HA lease fencing:** Pass a `LeaseCoordinator` to guard `run_once` so only
+  one replica executes a pass at a time (`skipped_not_leader=True` when another
+  replica holds the lease). The lease is renewed before each deletion; if lost,
+  the pass stops immediately (`lease_lost=True`).

@@ -16,6 +16,7 @@ import threading
 import time
 import types
 from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import replace
 from datetime import datetime
 from typing import Any, TypeVar
 
@@ -414,6 +415,112 @@ def _classify_modal_error(
     return SandboxExecutionError(msg, **common)
 
 
+def _modal_memory_snapshot_method(target: Any) -> Callable[[], Any] | None:
+    """Return Modal's memory-snapshot callable when supported by the SDK."""
+    for name in (
+        "snapshot_memory",
+        "experimental_snapshot",
+        "_experimental_snapshot",
+    ):
+        method = getattr(target, name, None)
+        if callable(method):
+            return method
+    return None
+
+
+def _modal_create_accepts_kwarg(modal_mod: Any, name: str) -> bool:
+    """Return True when ``modal.Sandbox.create`` declares keyword *name*."""
+    sandbox_cls = getattr(modal_mod, "Sandbox", None)
+    create_fn = getattr(sandbox_cls, "create", None)
+    if not callable(create_fn):
+        return False
+    try:
+        params = inspect.signature(create_fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in params
+
+
+def _modal_supports_memory_snapshot(modal_mod: Any = None) -> bool:
+    """Return True when the installed or supplied Modal SDK supports memory snapshots."""
+    if modal_mod is None:
+        try:
+            modal_mod = importlib.import_module("modal")
+        except ImportError:
+            return False
+    sandbox_cls = getattr(modal_mod, "Sandbox", None)
+    if sandbox_cls is None:
+        return False
+    if callable(getattr(sandbox_cls, "snapshot_memory", None)):
+        return True
+    if callable(getattr(sandbox_cls, "experimental_snapshot", None)) or (
+        callable(getattr(sandbox_cls, "_experimental_snapshot", None))
+    ):
+        return _modal_create_accepts_kwarg(
+            modal_mod, "_experimental_enable_snapshot"
+        )
+    return False
+
+
+def _restore_modal_memory_snapshot(
+    modal: Any,
+    snapshot_id: str,
+    *,
+    app: Any,
+    client: Any,
+    environment_name: str | None,
+    create_kwargs: dict[str, Any],
+) -> Any:
+    """Restore a Modal sandbox from a memory snapshot when SDK supports it."""
+    sandbox_cls = getattr(modal, "Sandbox", None)
+    snap_ref: Any = snapshot_id
+    snap_cls = getattr(modal, "SandboxSnapshot", None)
+    from_id = getattr(snap_cls, "from_id", None) if snap_cls else None
+    if callable(from_id):
+        extra = _optional_kwargs(
+            from_id, client=client, environment_name=environment_name
+        )
+        snap_ref = from_id(snapshot_id, **extra)
+
+    for method_name in (
+        "from_memory_snapshot",
+        "from_snapshot",
+        "_experimental_from_snapshot",
+    ):
+        restore = getattr(sandbox_cls, method_name, None)
+        if callable(restore):
+            extra = _optional_kwargs(
+                restore,
+                app=app,
+                client=client,
+                environment_name=environment_name,
+            )
+            return restore(snap_ref, **extra)
+
+    create_fn = getattr(sandbox_cls, "create", None)
+    if callable(create_fn):
+        try:
+            params = inspect.signature(create_fn).parameters
+        except (TypeError, ValueError):
+            params = {}
+        if "snapshot" in params:
+            return create_fn(**{**create_kwargs, "snapshot": snap_ref})
+        if "memory_snapshot" in params:
+            return create_fn(**{**create_kwargs, "memory_snapshot": snap_ref})
+
+    raise FeatureNotSupportedError(
+        "Restoring a Modal memory snapshot requires a Modal SDK supporting "
+        "Sandbox.from_memory_snapshot, Sandbox.from_snapshot, "
+        "Sandbox._experimental_from_snapshot, or a "
+        "snapshot/memory_snapshot parameter on Sandbox.create",
+        backend="modal",
+        op="create",
+    )
+
+
+_MODAL_MEMORY_SNAPSHOT = _modal_supports_memory_snapshot()
+
+
 class ModalClient:
     """Factory for Modal sandboxes."""
 
@@ -429,6 +536,13 @@ class ModalClient:
                 "cidr_allowlist",
             }
         ),
+        snapshot_kinds=(
+            frozenset({"filesystem", "memory"})
+            if _MODAL_MEMORY_SNAPSHOT
+            else frozenset({"filesystem"})
+        ),
+        filesystem_snapshot=True,
+        memory_snapshot=_MODAL_MEMORY_SNAPSHOT,
         expose_port=True,
         resource_usage=True,
         image_based=True,
@@ -487,6 +601,17 @@ class ModalClient:
         self._server_url = server_url
         self._owned_client = None
         self._client_lock = threading.Lock()
+        mem_supported = _modal_supports_memory_snapshot(modal)
+        if mem_supported != self.capabilities.memory_snapshot:
+            self.capabilities = replace(
+                self.capabilities,
+                memory_snapshot=mem_supported,
+                snapshot_kinds=(
+                    frozenset({"filesystem", "memory"})
+                    if mem_supported
+                    else frozenset({"filesystem"})
+                ),
+            )
 
     def _ensure_client(self, op: str) -> Any:
         if self._token_id is None and self._token_secret is None:
@@ -679,10 +804,28 @@ class ModalClient:
 
             if remaining_options:
                 create_kwargs.update(remaining_options)
+            if (
+                self.capabilities.memory_snapshot
+                and "_experimental_enable_snapshot" not in create_kwargs
+                and _modal_create_accepts_kwarg(
+                    modal, "_experimental_enable_snapshot"
+                )
+            ):
+                create_kwargs["_experimental_enable_snapshot"] = True
             if merged_tags is not None:
                 create_kwargs["tags"] = merged_tags
 
-            sandbox = modal.Sandbox.create(**create_kwargs)
+            if config.snapshot_id and config.memory_snapshot:
+                sandbox = _restore_modal_memory_snapshot(
+                    modal,
+                    config.snapshot_id,
+                    app=app,
+                    client=client,
+                    environment_name=self._environment,
+                    create_kwargs=create_kwargs,
+                )
+            else:
+                sandbox = modal.Sandbox.create(**create_kwargs)
         except SandboxError:
             raise
         except Exception as exc:
@@ -842,7 +985,7 @@ class ModalClient:
         if config.dockerfile:
             return _image_from_dockerfile(modal, config)
 
-        if config.snapshot_id:
+        if config.snapshot_id and not config.memory_snapshot:
             return modal.Image.from_id(config.snapshot_id)
 
         return None
@@ -1928,12 +2071,44 @@ class ModalSession:
                 default_msg=f"Modal set_network failed: {exc}",
             ) from exc
 
-    def snapshot(self) -> SnapshotInfo:
+    def snapshot(self, kind: str | None = None) -> SnapshotInfo:
+        if kind not in (None, "filesystem", "memory"):
+            raise SandboxConfigurationError(
+                f"kind must be 'filesystem' or 'memory', got {kind!r}",
+                backend="modal",
+                op="snapshot",
+            )
+        if kind == "memory":
+            method = _modal_memory_snapshot_method(self._sandbox)
+            if method is None:
+                raise FeatureNotSupportedError(
+                    "Modal memory snapshots require a Modal SDK supporting "
+                    "Sandbox.snapshot_memory, Sandbox.experimental_snapshot, "
+                    "or Sandbox._experimental_snapshot",
+                    backend="modal",
+                    op="snapshot",
+                )
+            try:
+                snap = method()
+                return SnapshotInfo(
+                    snapshot_id=getattr(snap, "object_id", str(snap)),
+                    backend="modal",
+                    kind="memory",
+                )
+            except SandboxError:
+                raise
+            except Exception as exc:
+                raise _classify_modal_error(
+                    exc,
+                    op="snapshot",
+                    default_msg=f"Modal memory snapshot failed: {exc}",
+                ) from exc
         try:
             image = self._sandbox.snapshot_filesystem()
             return SnapshotInfo(
                 snapshot_id=getattr(image, "object_id", str(image)),
                 backend="modal",
+                kind="filesystem",
             )
         except Exception as exc:
             raise _classify_modal_error(

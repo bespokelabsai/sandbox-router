@@ -626,6 +626,16 @@ _MIGRATIONS = (
             "ADD COLUMN max_job_spend_daily_usd TEXT",
         ),
     ),
+    (
+        20,
+        (
+            "ALTER TABLE sandboxes ADD COLUMN suspended_at TEXT",
+            "ALTER TABLE sandboxes ADD COLUMN suspended_secs REAL NOT NULL DEFAULT 0.0",
+            "ALTER TABLE retention_policies "
+            "ADD COLUMN snapshot_retention_days INTEGER "
+            "CHECK(snapshot_retention_days IS NULL OR snapshot_retention_days >= 1)",
+        ),
+    ),
 )
 
 _LIFECYCLE_ISSUE_TYPES = frozenset(
@@ -751,6 +761,22 @@ def request_fingerprint(pepper: bytes, payload: dict) -> str:
         payload, sort_keys=True, separators=(",", ":")
     ).encode()
     return hmac.new(pepper, canonical, hashlib.sha256).hexdigest()
+
+
+def _elapsed_suspended_secs(
+    suspended_at: str | None, timestamp: str, existing: float = 0.0
+) -> float:
+    """Add elapsed seconds since *suspended_at* to *existing*, clamped >= 0."""
+    base = float(existing or 0.0)
+    if not suspended_at:
+        return base
+    try:
+        start = datetime.fromisoformat(suspended_at)
+        end = datetime.fromisoformat(timestamp)
+        delta = (end - start).total_seconds()
+    except (TypeError, ValueError):
+        return base
+    return base + max(0.0, delta)
 
 
 def snapshot_from_row(row, organization_id: str) -> dict:
@@ -2019,10 +2045,14 @@ class SQLiteStore(LifecycleAccounting):
             ).fetchone()
         if row is None:
             return RetentionPolicy(organization_id=organization_id)
+        keys = set(row.keys())
         return RetentionPolicy(
             organization_id=row["organization_id"],
             operational_days=row["operational_days"],
             audit_days=row["audit_days"],
+            snapshot_retention_days=row["snapshot_retention_days"]
+            if "snapshot_retention_days" in keys
+            else None,
             version=row["version"],
             updated_at=row["updated_at"],
             updated_by_api_key_id=row["updated_by_api_key_id"],
@@ -2035,18 +2065,25 @@ class SQLiteStore(LifecycleAccounting):
         actor_api_key_id: str,
         operational_days: int,
         audit_days: int,
+        snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
         timestamp: str | None = None,
     ) -> RetentionPolicy:
         updated_at = timestamp or _now()
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO retention_policies(
-                   organization_id, operational_days, audit_days, version,
-                   updated_at, updated_by_api_key_id
-                   ) VALUES (?, ?, ?, 1, ?, ?)
+                   organization_id, operational_days, audit_days,
+                   snapshot_retention_days, version, updated_at,
+                   updated_by_api_key_id
+                   ) VALUES (?, ?, ?, ?, 1, ?, ?)
                    ON CONFLICT(organization_id) DO UPDATE SET
                    operational_days=excluded.operational_days,
                    audit_days=excluded.audit_days,
+                   snapshot_retention_days=CASE
+                       WHEN ? THEN excluded.snapshot_retention_days
+                       ELSE retention_policies.snapshot_retention_days
+                   END,
                    version=retention_policies.version+1,
                    updated_at=excluded.updated_at,
                    updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -2054,8 +2091,12 @@ class SQLiteStore(LifecycleAccounting):
                     organization_id,
                     operational_days,
                     audit_days,
+                    snapshot_retention_days
+                    if update_snapshot_retention
+                    else None,
                     updated_at,
                     actor_api_key_id,
+                    1 if update_snapshot_retention else 0,
                 ),
             )
         return self.get_retention_policy(organization_id)
@@ -2527,16 +2568,23 @@ class SQLiteStore(LifecycleAccounting):
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             current = connection.execute(
-                "SELECT status, resource_hold FROM sandboxes WHERE id=?",
+                "SELECT status, resource_hold, suspended_at, suspended_secs "
+                "FROM sandboxes WHERE id=?",
                 (sandbox_id,),
             ).fetchone()
             if current is None or (
                 current[0] in {"destroyed", "failed"} and not current[1]
             ):
                 return
+            total_suspended = (
+                _elapsed_suspended_secs(current[2], timestamp, current[3])
+                if current[0] == "suspended"
+                else float(current[3] or 0.0)
+            )
             change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 f"""UPDATE sandboxes SET status = ?, {column} = ?,
+                   suspended_at = NULL, suspended_secs = ?,
                    desired_state=CASE WHEN ? IN ('stopping', 'destroyed') THEN 'terminated' ELSE desired_state END,
                    resource_hold=CASE WHEN ? IN ('destroyed', 'failed') THEN 0 ELSE resource_hold END,
                    terminated_by_api_key_id=CASE WHEN ? = 'destroyed'
@@ -2548,6 +2596,7 @@ class SQLiteStore(LifecycleAccounting):
                 (
                     status,
                     timestamp,
+                    total_suspended,
                     status,
                     status,
                     status,
@@ -2572,7 +2621,8 @@ class SQLiteStore(LifecycleAccounting):
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             row = connection.execute(
-                "SELECT status, version, resource_hold FROM sandboxes WHERE id=? AND organization_id=?",
+                "SELECT status, version, resource_hold, suspended_at, suspended_secs "
+                "FROM sandboxes WHERE id=? AND organization_id=?",
                 (sandbox_id, organization_id),
             ).fetchone()
             if row is None:
@@ -2592,13 +2642,86 @@ class SQLiteStore(LifecycleAccounting):
                 raise ConflictError(
                     "sandbox termination is already in progress"
                 )
+            total_suspended = (
+                _elapsed_suspended_secs(
+                    row["suspended_at"], timestamp, row["suspended_secs"]
+                )
+                if row["status"] == "suspended"
+                else float(row["suspended_secs"] or 0.0)
+            )
             change_seq = self._next_sandbox_change_seq(connection)
             connection.execute(
                 """UPDATE sandboxes SET status='stopping', desired_state='terminated',
-                   stopping_at=?, change_seq=?, version=version+1 WHERE id=? AND organization_id=?""",
-                (timestamp, change_seq, sandbox_id, organization_id),
+                   stopping_at=?, suspended_at=NULL, suspended_secs=?,
+                   change_seq=?, version=version+1 WHERE id=? AND organization_id=?""",
+                (
+                    timestamp,
+                    total_suspended,
+                    change_seq,
+                    sandbox_id,
+                    organization_id,
+                ),
             )
             self._invalidate_attachment(connection, sandbox_id)
+        return self.get_sandbox(organization_id, sandbox_id)
+
+    def mark_sandbox_suspended(
+        self, organization_id: str, sandbox_id: str, *, timestamp: str
+    ) -> SandboxRecord:
+        """Atomically transition a running sandbox to suspended."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status FROM sandboxes WHERE id=? AND organization_id=?",
+                (sandbox_id, organization_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] != "running":
+                raise ConflictError(f"sandbox is {row['status']}")
+            change_seq = self._next_sandbox_change_seq(connection)
+            connection.execute(
+                """UPDATE sandboxes SET status='suspended',
+                   desired_state='suspended', suspended_at=?,
+                   change_seq=?, version=version+1
+                   WHERE id=? AND organization_id=?""",
+                (timestamp, change_seq, sandbox_id, organization_id),
+            )
+        return self.get_sandbox(organization_id, sandbox_id)
+
+    def mark_sandbox_resumed(
+        self, organization_id: str, sandbox_id: str, *, timestamp: str
+    ) -> SandboxRecord:
+        """Atomically transition a suspended sandbox back to running."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT status, suspended_at, suspended_secs "
+                "FROM sandboxes WHERE id=? AND organization_id=?",
+                (sandbox_id, organization_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] != "suspended":
+                raise ConflictError(f"sandbox is {row['status']}")
+            total_suspended = _elapsed_suspended_secs(
+                row["suspended_at"], timestamp, row["suspended_secs"]
+            )
+            change_seq = self._next_sandbox_change_seq(connection)
+            connection.execute(
+                """UPDATE sandboxes SET status='running',
+                   desired_state='running', suspended_at=NULL,
+                   suspended_secs=?, last_activity_at=?,
+                   change_seq=?, version=version+1
+                   WHERE id=? AND organization_id=?""",
+                (
+                    total_suspended,
+                    timestamp,
+                    change_seq,
+                    sandbox_id,
+                    organization_id,
+                ),
+            )
         return self.get_sandbox(organization_id, sandbox_id)
 
     def claim_expired_sandboxes(
@@ -2614,9 +2737,9 @@ class SQLiteStore(LifecycleAccounting):
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             rows = connection.execute(
-                """SELECT id FROM sandboxes
+                """SELECT id, status, suspended_at, suspended_secs FROM sandboxes
                    WHERE expires_at IS NOT NULL AND expires_at <= ?
-                   AND ((status IN ('creating', 'running')
+                   AND ((status IN ('creating', 'running', 'suspended')
                          AND (supervision_claimed_at IS NULL
                               OR supervision_claimed_at < ?))
                         OR (status='stopping'
@@ -2625,17 +2748,34 @@ class SQLiteStore(LifecycleAccounting):
                    ORDER BY expires_at""",
                 (timestamp, stale_before, stale_before),
             ).fetchall()
-            ids = [row["id"] for row in rows if row["id"] not in excluded]
-            for sandbox_id in ids:
+            selected = [row for row in rows if row["id"] not in excluded]
+            ids = [row["id"] for row in selected]
+            for row in selected:
+                sandbox_id = row["id"]
+                total_suspended = (
+                    _elapsed_suspended_secs(
+                        row["suspended_at"], timestamp, row["suspended_secs"]
+                    )
+                    if row["status"] == "suspended"
+                    else float(row["suspended_secs"] or 0.0)
+                )
                 change_seq = self._next_sandbox_change_seq(connection)
                 connection.execute(
                     """UPDATE sandboxes SET status='stopping',
                        desired_state='terminated',
                        stopping_at=COALESCE(stopping_at, ?),
+                       suspended_at=NULL, suspended_secs=?,
                        supervision_owner=?, supervision_claimed_at=?,
                        supervision_reason=NULL,
                        change_seq=?, version=version+1 WHERE id=?""",
-                    (timestamp, owner, timestamp, change_seq, sandbox_id),
+                    (
+                        timestamp,
+                        total_suspended,
+                        owner,
+                        timestamp,
+                        change_seq,
+                        sandbox_id,
+                    ),
                 )
                 self._invalidate_attachment(connection, sandbox_id)
         return [self.get_sandbox_internal(sandbox_id) for sandbox_id in ids]
@@ -2783,6 +2923,100 @@ class SQLiteStore(LifecycleAccounting):
                 (organization_id,),
             ).fetchall()
         return [snapshot_from_row(row, organization_id) for row in rows]
+
+    def get_snapshot(
+        self,
+        organization_id: str,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict | None:
+        """Return one tenant-owned snapshot record, or ``None`` if absent."""
+        with self._connect() as connection:
+            if backend is not None:
+                row = connection.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=? AND snapshot_id=? AND backend=?""",
+                    (organization_id, snapshot_id, backend),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=? AND snapshot_id=?
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (organization_id, snapshot_id),
+                ).fetchone()
+        return snapshot_from_row(row, organization_id) if row else None
+
+    def delete_snapshot(
+        self,
+        organization_id: str,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict | None:
+        """Delete one tenant-owned snapshot record and return it, or ``None``."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if backend is not None:
+                row = connection.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=? AND snapshot_id=? AND backend=?""",
+                    (organization_id, snapshot_id, backend),
+                ).fetchone()
+            else:
+                row = connection.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=? AND snapshot_id=?
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (organization_id, snapshot_id),
+                ).fetchone()
+            if row is None:
+                return None
+            record = snapshot_from_row(row, organization_id)
+            connection.execute(
+                """DELETE FROM sandbox_snapshots
+                   WHERE organization_id=? AND backend=? AND snapshot_id=?""",
+                (organization_id, row["backend"], snapshot_id),
+            )
+        return record
+
+    def list_all_snapshots(self) -> list[dict]:
+        """List all recorded snapshots across organizations."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                          kind, created_at
+                   FROM sandbox_snapshots
+                   ORDER BY created_at ASC, snapshot_id"""
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def referenced_snapshot_ids(self) -> set[tuple[str, str]]:
+        """Return ``(backend, snapshot_id)`` pairs referenced by non-terminal sandboxes."""
+        with self._connect() as connection:
+            rows = connection.execute(
+                """SELECT backend, config_json FROM sandboxes
+                   WHERE status IN ('creating', 'running', 'suspended', 'stopping')"""
+            ).fetchall()
+        referenced: set[tuple[str, str]] = set()
+        for row in rows:
+            try:
+                cfg = json.loads(row["config_json"])
+            except (TypeError, ValueError):
+                continue
+            snap_id = cfg.get("snapshot_id") if isinstance(cfg, dict) else None
+            if isinstance(snap_id, str) and snap_id:
+                referenced.add((str(row["backend"]), snap_id))
+        return referenced
 
     def list_organization_ids(self) -> list[str]:
         with self._connect() as connection:
@@ -4298,6 +4532,12 @@ class SQLiteStore(LifecycleAccounting):
             change_seq=int(row["change_seq"]) if "change_seq" in keys else 0,
             owner_ref=row["owner_ref"] if "owner_ref" in keys else None,
             approval_id=row["approval_id"] if "approval_id" in keys else None,
+            suspended_at=row["suspended_at"]
+            if "suspended_at" in keys
+            else None,
+            suspended_secs=float(row["suspended_secs"])
+            if "suspended_secs" in keys and row["suspended_secs"] is not None
+            else 0.0,
         )
 
     def _policy_violation(

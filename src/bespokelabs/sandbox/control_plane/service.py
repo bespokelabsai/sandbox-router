@@ -12,8 +12,9 @@ import secrets
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -120,6 +121,10 @@ from bespokelabs.sandbox.control_plane.security import (
     redact_payload,
     sanitize_stream_text,
 )
+from bespokelabs.sandbox.control_plane.storage_reaper import (
+    StorageReaper,
+    StorageReapReport,
+)
 from bespokelabs.sandbox.control_plane.webhooks import (
     WEBHOOK_EVENT_TYPES,
     WebhookResolver,
@@ -130,18 +135,21 @@ from bespokelabs.sandbox.control_plane.webhooks import (
     validate_webhook_url,
 )
 from bespokelabs.sandbox.exceptions import (
+    CapabilityNotSupportedError,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.protocols import get_backend_capabilities
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    BackendCapabilities,
     DestroyResult,
     NetworkPolicy,
     SandboxResult,
@@ -173,6 +181,7 @@ _SANDBOX_CONFIG_FIELDS = {
     "idle_timeout_secs",
     "image",
     "image_id",
+    "memory_snapshot",
     "env_vars",
     "allow_internet",
     "network",
@@ -342,6 +351,7 @@ def _sandbox_usage_item(
             record.destroyed_at,
             record.failed_at,
             record.stopping_at,
+            record.suspended_at,
             record.running_at,
             record.provisioning_at,
             record.last_provider_observed_at,
@@ -351,17 +361,26 @@ def _sandbox_usage_item(
         if ts is not None
     ]
     updated_at = max(candidates) if candidates else record.created_at
+    suspended_secs = float(record.suspended_secs or 0.0)
+    if record.status == "suspended" and record.suspended_at is not None:
+        susp_dt = _parse_iso_utc(record.suspended_at)
+        if susp_dt is not None:
+            suspended_secs += max(0.0, (now - susp_dt).total_seconds())
     running_secs: float = 0.0
     if cost is not None and cost.get("billable_seconds") is not None:
         try:
-            running_secs = max(0.0, float(cost["billable_seconds"]))  # type: ignore[arg-type]
+            running_secs = max(
+                0.0, float(cost["billable_seconds"]) - suspended_secs  # type: ignore[arg-type]
+            )
         except ValueError:
             running_secs = 0.0
     elif started_at is not None:
         start_dt = _parse_iso_utc(started_at)
         end_dt = _parse_iso_utc(ended_at) if ended_at is not None else now
         if start_dt is not None and end_dt is not None:
-            running_secs = max(0.0, (end_dt - start_dt).total_seconds())
+            running_secs = max(
+                0.0, (end_dt - start_dt).total_seconds() - suspended_secs
+            )
     estimated_cost_usd: str | None = None
     if cost is not None:
         estimated_cost_usd = cost.get("effective_cost_usd") or cost.get(
@@ -396,7 +415,7 @@ def _sandbox_usage_item(
         final_state=final_state,
         reason=reason,
         running_secs=running_secs,
-        suspended_secs=0.0,
+        suspended_secs=suspended_secs,
         estimated_cost_usd=estimated_cost_usd,
         version=record.version,
         change_seq=record.change_seq,
@@ -437,6 +456,10 @@ class ControlPlane:
         reconciliation_backoff_max_secs: float = 300.0,
         webhook_url_resolver: WebhookResolver | None = None,
         webhook_sender: WebhookSender | None = None,
+        provider_snapshot_deleters: (
+            dict[str, Callable[[str], None]] | None
+        ) = None,
+        storage_reaper: StorageReaper | None = None,
         image_service: ImageService | None = None,
         image_builders: (
             dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None
@@ -471,6 +494,13 @@ class ControlPlane:
         # the caller's organization.
         self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
         self._sandbox_factory = sandbox_factory
+        self._provider_snapshot_deleters = dict(
+            provider_snapshot_deleters or {}
+        )
+        self._storage_reaper = storage_reaper
+        self._snapshot_pins_lock = threading.Lock()
+        self._snapshot_pins: Counter[tuple[str, str]] = Counter()
+        self._snapshot_locks: dict[tuple[str, str], threading.Lock] = {}
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
             raise ValueError("customer_markup must be non-negative")
@@ -1012,6 +1042,93 @@ class ControlPlane:
             Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
         )
 
+    @contextmanager
+    def _pin_snapshot(
+        self, backend: str | None, snapshot_id: object
+    ) -> Iterator[None]:
+        if (
+            backend is None
+            or not isinstance(snapshot_id, str)
+            or not snapshot_id
+        ):
+            yield
+            return
+        normalized = backend.lower().strip()
+        if normalized == "auto":
+            yield
+            return
+        key = (normalized, snapshot_id)
+        with self._snapshot_pins_lock:
+            self._snapshot_pins[key] += 1
+        try:
+            yield
+        finally:
+            with self._snapshot_pins_lock:
+                remaining = self._snapshot_pins.get(key, 0) - 1
+                if remaining <= 0:
+                    self._snapshot_pins.pop(key, None)
+                else:
+                    self._snapshot_pins[key] = remaining
+
+    def _active_snapshot_pins(self) -> set[tuple[str, str]]:
+        with self._snapshot_pins_lock:
+            return set(self._snapshot_pins.keys())
+
+    @contextmanager
+    def lock_snapshot(
+        self, backend: str, snapshot_id: str, *, blocking: bool = True
+    ) -> Iterator[bool]:
+        """Serialize snapshot restore admission and deletion across threads and replicas."""
+        normalized = backend.lower().strip()
+        key = (normalized, snapshot_id)
+        with self._snapshot_pins_lock:
+            local_lock = self._snapshot_locks.setdefault(key, threading.Lock())
+        if not local_lock.acquire(blocking=blocking):
+            yield False
+            return
+        snap_lease: Lease | None = None
+        lease_name = f"snapshot:{normalized}:{snapshot_id}"
+        holder = f"{self._supervisor_owner}:{uuid.uuid4().hex[:8]}"
+        try:
+            coordinator = self._lease_coordinator
+            if coordinator is not None:
+                ttl = max(10.0, min(self._lease_ttl_secs, 60.0))
+                if not blocking:
+                    snap_lease = coordinator.try_acquire(
+                        lease_name, holder, ttl_secs=ttl
+                    )
+                    if snap_lease is None:
+                        yield False
+                        return
+                else:
+                    deadline = time.monotonic() + 5.0
+                    while True:
+                        snap_lease = coordinator.try_acquire(
+                            lease_name, holder, ttl_secs=ttl
+                        )
+                        if snap_lease is not None:
+                            break
+                        if time.monotonic() >= deadline:
+                            raise SandboxCreationError(
+                                "Snapshot is currently busy; retry sandbox creation.",
+                                backend=normalized,
+                                op="create",
+                                retryable=True,
+                            )
+                        time.sleep(0.05)
+            yield True
+        finally:
+            if snap_lease is not None and self._lease_coordinator is not None:
+                try:
+                    self._lease_coordinator.release(
+                        lease_name,
+                        holder,
+                        fencing_token=snap_lease.fencing_token,
+                    )
+                except Exception:
+                    pass
+            local_lock.release()
+
     def create_sandbox(
         self,
         principal: Principal,
@@ -1025,6 +1142,50 @@ class ControlPlane:
         raw_body: bytes | None = None,
         owner_ref: str | None = None,
         approval_id: str | None = None,
+    ) -> SandboxRecord:
+        self.require(principal, "sandboxes:create")
+        snap_id = (
+            config.get("snapshot_id") if isinstance(config, dict) else None
+        )
+        normalized = backend.lower().strip() if isinstance(backend, str) else ""
+        with self._pin_snapshot(backend, snap_id), ExitStack() as lock_stack:
+            if (
+                normalized
+                and normalized != "auto"
+                and isinstance(snap_id, str)
+                and snap_id
+            ):
+                lock_stack.enter_context(
+                    self.lock_snapshot(normalized, snap_id, blocking=True)
+                )
+            return self._create_sandbox_impl(
+                principal,
+                backend,
+                config,
+                idempotency_key=idempotency_key,
+                labels=labels,
+                placement=placement,
+                approval=approval,
+                raw_body=raw_body,
+                owner_ref=owner_ref,
+                approval_id=approval_id,
+                release_snapshot_lock=lock_stack.close,
+            )
+
+    def _create_sandbox_impl(
+        self,
+        principal: Principal,
+        backend: str | None,
+        config: dict[str, Any],
+        *,
+        idempotency_key: str | None = None,
+        labels: dict[str, str] | None = None,
+        placement: dict[str, Any] | None = None,
+        approval: CreateApproval | None = None,
+        raw_body: bytes | None = None,
+        owner_ref: str | None = None,
+        approval_id: str | None = None,
+        release_snapshot_lock: Callable[[], None] | None = None,
     ) -> SandboxRecord:
         self.require(principal, "sandboxes:create")
         # Validated caller labels are persisted on the sandbox record and
@@ -1088,6 +1249,20 @@ class ControlPlane:
                 raise ValueError("snapshot_id requires an explicit backend")
             self._require_snapshot_access(
                 principal, normalized_backend, config["snapshot_id"]
+            )
+            recorded_snap = self.store.get_snapshot(
+                principal.organization_id,
+                str(config["snapshot_id"]),
+                backend=normalized_backend,
+            )
+            wants_memory = bool(config.get("memory_snapshot")) or (
+                recorded_snap is not None
+                and recorded_snap.get("kind") == "memory"
+            )
+            self._require_capability(
+                normalized_backend,
+                "memory_snapshot" if wants_memory else "filesystem_snapshot",
+                op="create",
             )
         if config.get("build_context_url") is not None:
             if config.get("image") is not None or (
@@ -1379,6 +1554,10 @@ class ControlPlane:
             labels=labels,
             **approval_kwargs,
         )
+        # Durable 'creating' row is now committed (or idempotent hit returned);
+        # release the per-snapshot admission lock before calling the provider.
+        if release_snapshot_lock is not None:
+            release_snapshot_lock()
         if not claimed:
             return record
 
@@ -1651,7 +1830,7 @@ class ControlPlane:
         costs = self.store.sandbox_lifecycle_costs(
             principal.organization_id, [rec.id for rec in records]
         )
-        now = datetime.now(timezone.utc)
+        now = self._now()
         items = [
             _sandbox_usage_item(rec, costs.get(rec.id), now=now)
             for rec in records
@@ -1808,11 +1987,16 @@ class ControlPlane:
             raise AttachmentConflict("Runtime attachment changed.")
 
     def _resolve_runtime(
-        self, principal: Principal, sandbox_id: str, *, scope: str
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        scope: str,
+        allowed_statuses: tuple[str, ...] = ("running",),
     ) -> SandboxRuntime:
         """Caller holds the lifecycle lock; install only under DB authority."""
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
-        if record.status != "running":
+        if record.status not in allowed_statuses:
             raise ConflictError(f"sandbox is {record.status}")
         with self._runtime_lock:
             runtime = self._runtimes.get(sandbox_id)
@@ -2256,6 +2440,59 @@ class ControlPlane:
                     raise
                 raise provider_error from exc
 
+    def _capabilities_for(
+        self, backend: str, runtime: Any = None
+    ) -> BackendCapabilities:
+        if runtime is not None:
+            caps = getattr(runtime, "capabilities", None)
+            if isinstance(caps, BackendCapabilities):
+                return caps
+        normalized = backend.lower().strip()
+        client_cls = BACKENDS.get(normalized)
+        if client_cls is not None:
+            return get_backend_capabilities(client_cls, backend=normalized)
+        profile = self._router.profiles.get(normalized)
+        if profile is not None:
+            pc = profile.capabilities
+            raw_kinds = pc.get("snapshot_kinds")
+            kinds = (
+                frozenset(raw_kinds)
+                if isinstance(raw_kinds, (frozenset, set, list, tuple))
+                else frozenset()
+            )
+            fs_default = bool(pc.get("sandbox_copy")) or bool(
+                pc.get("snapshots")
+            )
+            return BackendCapabilities(
+                snapshot_kinds=kinds,
+                filesystem_snapshot=bool(
+                    pc.get("filesystem_snapshot", fs_default)
+                ),
+                memory_snapshot=bool(pc.get("memory_snapshot", False)),
+                suspend_resume=bool(
+                    pc.get("suspend_resume", pc.get("suspend_wake", False))
+                ),
+                sandbox_copy=bool(pc.get("sandbox_copy", False)),
+            )
+        return get_backend_capabilities(None, backend=normalized)
+
+    def _require_capability(
+        self,
+        backend: str,
+        capability: str,
+        *,
+        op: str,
+        runtime: Any = None,
+    ) -> None:
+        caps = self._capabilities_for(backend, runtime=runtime)
+        if not getattr(caps, capability, False):
+            raise CapabilityNotSupportedError(
+                f"Backend '{backend}' does not support {capability}.",
+                capability=capability,
+                backend=backend,
+                op=op,
+            )
+
     def _call_runtime(
         self,
         principal: Principal,
@@ -2265,8 +2502,9 @@ class ControlPlane:
         op: str,
         method: str,
         args: tuple = (),
+        allowed_statuses: tuple[str, ...] = ("running",),
     ) -> Any:
-        """Run one session operation on a running sandbox, metered as use.
+        """Run one session operation on a sandbox, metered as use.
 
         The call counts as sandbox activity for its whole duration and records
         its runtime like an execution. A backend without *method* reports the
@@ -2274,7 +2512,7 @@ class ControlPlane:
         """
         self.require(principal, scope)
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
-        if record.status != "running":
+        if record.status not in allowed_statuses:
             raise ConflictError(f"sandbox is {record.status}")
         if (
             op == "expose_port"
@@ -2289,7 +2527,10 @@ class ControlPlane:
         with self._sandbox_activity(sandbox_id):
             with self._lifecycle_lock(sandbox_id):
                 runtime = self._resolve_runtime(
-                    principal, sandbox_id, scope=scope
+                    principal,
+                    sandbox_id,
+                    scope=scope,
+                    allowed_statuses=allowed_statuses,
                 )
             started = time.monotonic()
             try:
@@ -2396,13 +2637,55 @@ class ControlPlane:
         )
 
     def snapshot_sandbox(
-        self, principal: Principal, sandbox_id: str, kind: str | None = None
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        kind: str | None = None,
+        *,
+        memory: bool | None = None,
     ) -> dict:
         """Save the sandbox's state and return the provider's snapshot info."""
         self.require(principal, "sandboxes:snapshot")
+        if memory is not None:
+            resolved = "memory" if memory else "filesystem"
+            if kind is not None and kind != resolved:
+                raise ValueError(
+                    f"conflicting snapshot options: kind={kind!r} and "
+                    f"memory={memory!r}"
+                )
+            kind = resolved
         # Read before the provider call: nothing between the snapshot and its
         # ownership record can then fail without naming the snapshot.
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        caps = self._capabilities_for(record.backend, runtime=runtime)
+        if kind == "memory":
+            if not caps.memory_snapshot:
+                raise CapabilityNotSupportedError(
+                    f"Backend '{record.backend}' does not support "
+                    "memory_snapshot.",
+                    capability="memory_snapshot",
+                    backend=record.backend,
+                    op="snapshot",
+                )
+        elif kind == "filesystem":
+            if not caps.filesystem_snapshot:
+                raise CapabilityNotSupportedError(
+                    f"Backend '{record.backend}' does not support "
+                    "filesystem_snapshot.",
+                    capability="filesystem_snapshot",
+                    backend=record.backend,
+                    op="snapshot",
+                )
+        elif not (caps.filesystem_snapshot or caps.memory_snapshot):
+            raise CapabilityNotSupportedError(
+                f"Backend '{record.backend}' does not support "
+                "filesystem_snapshot.",
+                capability="filesystem_snapshot",
+                backend=record.backend,
+                op="snapshot",
+            )
         snapshot = self._call_runtime(
             principal,
             sandbox_id,
@@ -2573,6 +2856,65 @@ class ControlPlane:
         self.require(principal, "sandboxes:read")
         return self.store.list_snapshots(principal.organization_id)
 
+    def delete_snapshot(
+        self,
+        principal: Principal,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict:
+        """Delete an organization-owned snapshot and its ownership record."""
+        self.require(principal, "sandboxes:snapshot")
+        record = self.store.get_snapshot(
+            principal.organization_id, snapshot_id, backend=backend
+        )
+        if record is None:
+            raise NotFoundError("snapshot not found")
+        deleter = self._provider_snapshot_deleters.get(record["backend"])
+        if deleter is not None:
+            try:
+                deleter(snapshot_id)
+            except SandboxNotFoundError as exc:
+                if exc.outcome is not ErrorOutcome.FAILED:
+                    raise
+        else:
+            if not self._delete_unrecorded_snapshot(
+                record["sandbox_id"], snapshot_id
+            ):
+                raise SandboxExecutionError(
+                    "Failed to delete snapshot from provider; ownership record retained.",
+                    backend=record["backend"],
+                    op="delete_snapshot",
+                    outcome=ErrorOutcome.UNKNOWN,
+                )
+        deleted = self.store.delete_snapshot(
+            principal.organization_id,
+            snapshot_id,
+            backend=record["backend"],
+        )
+        if deleted is None:
+            raise NotFoundError("snapshot not found")
+        return {**deleted, "deleted": True}
+
+    def run_storage_reap_once(
+        self, *, dry_run: bool = True
+    ) -> StorageReapReport:
+        """Run one pass of the configured storage reaper (or an empty one)."""
+        deleters = {
+            backend: (lambda candidate, fn=fn: fn(candidate.resource_id))
+            for backend, fn in self._provider_snapshot_deleters.items()
+        }
+        reaper = self._storage_reaper or StorageReaper(
+            self.store,
+            deleters=deleters,
+            referenced_ids=self._active_snapshot_pins,
+            lock_snapshot=lambda b, s: self.lock_snapshot(b, s, blocking=False),
+            lease_coordinator=self._lease_coordinator,
+            owner_id=self._supervisor_owner,
+            now=self._now,
+        )
+        return reaper.run_once(dry_run=dry_run)
+
     def _require_snapshot_access(
         self, principal: Principal, backend: str, snapshot_id: object
     ) -> None:
@@ -2591,26 +2933,62 @@ class ControlPlane:
     def suspend_sandbox(
         self, principal: Principal, sandbox_id: str
     ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        self._require_capability(
+            record.backend, "suspend_resume", op="suspend", runtime=runtime
+        )
         self._call_runtime(
             principal,
             sandbox_id,
             scope="sandboxes:execute",
             op="suspend",
             method="suspend",
+            allowed_statuses=("running",),
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        return self.store.mark_sandbox_suspended(
+            principal.organization_id,
+            sandbox_id,
+            timestamp=self._now().isoformat(),
+        )
 
     def wake_sandbox(
         self, principal: Principal, sandbox_id: str
     ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        if record.status not in {"running", "suspended"}:
+            raise ConflictError(f"sandbox is {record.status}")
+        self._require_capability(
+            record.backend, "suspend_resume", op="resume", runtime=runtime
+        )
         self._call_runtime(
             principal,
             sandbox_id,
             scope="sandboxes:execute",
             op="wake",
             method="wake",
+            allowed_statuses=("running", "suspended"),
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status == "running":
+            return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        return self.store.mark_sandbox_resumed(
+            principal.organization_id,
+            sandbox_id,
+            timestamp=self._now().isoformat(),
+        )
+
+    def resume_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        """Resume a suspended sandbox (alias of :meth:`wake_sandbox`)."""
+        return self.wake_sandbox(principal, sandbox_id)
 
     def expose_port(
         self, principal: Principal, sandbox_id: str, port: int
@@ -3514,17 +3892,27 @@ class ControlPlane:
         *,
         operational_days: int,
         audit_days: int,
+        snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
     ) -> RetentionPolicy:
         self.require(principal, "retention:write")
         if not 1 <= operational_days <= 3650:
             raise ValueError("operational retention must be 1 to 3650 days")
         if not 1 <= audit_days <= 3650:
             raise ValueError("audit retention must be 1 to 3650 days")
+        if (
+            update_snapshot_retention
+            and snapshot_retention_days is not None
+            and not (1 <= snapshot_retention_days <= 3650)
+        ):
+            raise ValueError("snapshot retention must be 1 to 3650 days")
         return self.store.set_retention_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
             operational_days=operational_days,
             audit_days=audit_days,
+            snapshot_retention_days=snapshot_retention_days,
+            update_snapshot_retention=update_snapshot_retention,
             timestamp=self._now().isoformat(),
         )
 

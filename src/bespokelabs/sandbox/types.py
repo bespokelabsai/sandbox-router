@@ -65,6 +65,10 @@ class BackendCapabilities:
     exec_stream_reconnect: bool = False
     image_import: bool = False
     image_prepare: bool = False
+    # New fields go last so positional construction keeps working.
+    filesystem_snapshot: bool = False
+    memory_snapshot: bool = False
+    suspend_resume: bool = False
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):
@@ -81,6 +85,12 @@ class BackendCapabilities:
                 "network_egress_rules",
                 "allowlist" in self.network_modes,
             )
+        if "filesystem" in self.snapshot_kinds and not self.filesystem_snapshot:
+            object.__setattr__(self, "filesystem_snapshot", True)
+        if "memory" in self.snapshot_kinds and not self.memory_snapshot:
+            object.__setattr__(self, "memory_snapshot", True)
+        if self.suspend_wake and not self.suspend_resume:
+            object.__setattr__(self, "suspend_resume", True)
 
 
 @dataclass(frozen=True)
@@ -251,6 +261,7 @@ class SandboxConfig:
     nested_containers: bool = False
     allowed_hosts: list[str] | None = None
     volumes: list[dict[str, Any]] = field(default_factory=list)
+    memory_snapshot: bool = False
 
     def __post_init__(self) -> None:
         if self.idle_timeout_secs is not None:
