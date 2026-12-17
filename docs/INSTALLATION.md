@@ -9,7 +9,7 @@ Install the core SDK, provider extras, or the self-hosted server. For a first ru
 This repository publishes two Python distributions from one codebase:
 
 - **`bespokelabs-sandbox`** (root `pyproject.toml`) — lean Python SDK for callers running sandboxes directly or talking to a remote control plane / jobs API. Requires Python **3.10+** and only depends on Pydantic; provider SDKs are optional.
-- **`bespokelabs-sandbox-server`** (`packages/server/pyproject.toml`) — self-hosted control plane and jobs service distribution. Requires Python **3.11+**, depends on `bespokelabs-sandbox`, `fastapi`, `uvicorn`, `psycopg[binary]`, and `psycopg-pool`, and exposes the `bespokelabs-sandbox-api` and `bespokelabs-sandbox-jobs-seed` CLIs.
+- **`bespokelabs-sandbox-server`** (`packages/server/pyproject.toml`) — self-hosted control plane and jobs service distribution. Requires Python **3.11+**, depends on `bespokelabs-sandbox`, `fastapi`, `uvicorn`, `PyJWT[crypto]`, `psycopg[binary]`, and `psycopg-pool`, and exposes the `bespokelabs-sandbox-api` and `bespokelabs-sandbox-jobs-seed` CLIs.
 
 ### SDK callers
 
@@ -27,7 +27,7 @@ pip install ./packages/server
 pip install 'bespokelabs-sandbox[e2b]' ./packages/server
 ```
 
-Existing root installs with extras remain fully supported for backward compatibility:
+Existing root installs with extras remain fully supported for backward compatibility (`[server]` installs `fastapi`, `uvicorn`, and `PyJWT[crypto]`):
 
 ```bash
 pip install 'bespokelabs-sandbox[server,e2b]'
@@ -84,6 +84,9 @@ Maritime needs no extra package: set `MARITIME_API_KEY` and use
 `[all]` installs all optional provider SDKs, but does not include `[server]`
 or `[dev]`. Install `'bespokelabs-sandbox[server,e2b]'`, for example, to run
 the API with E2B support. The remote HTTP client needs only the core package.
+
+The Tensorlake extra installs `tensorlake>=0.5.1`, the first SDK release whose
+sandbox creation methods accept `disk_mb`.
 
 The Novita extra installs `novita-sandbox>=2.1.3,<2.2`, the inspected SDK baseline
 for the Code Interpreter adapter. Set `NOVITA_API_KEY`; optionally select an

@@ -71,6 +71,7 @@ _SCHEMA = (
         deadline REAL,
         checked_at REAL,
         created_at REAL NOT NULL DEFAULT 0,
+        updated_at REAL,
         change_seq INTEGER NOT NULL DEFAULT 0,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
@@ -226,6 +227,9 @@ class HostedJobRepositoryBase:
             deadline=row["deadline"],
             checked_at=row["checked_at"],
             created_at=row["created_at"],
+            updated_at=row["updated_at"]
+            if "updated_at" in row.keys()
+            else None,
             change_seq=int(row["change_seq"])
             if "change_seq" in row.keys()
             else 0,
@@ -442,6 +446,10 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     "ALTER TABLE hosted_jobs "
                     "ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0"
                 )
+            if "updated_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE hosted_jobs ADD COLUMN updated_at REAL"
+                )
             connection.execute(
                 "CREATE TABLE IF NOT EXISTS hosted_job_change_seq ("
                 "id INTEGER PRIMARY KEY CHECK (id = 1), "
@@ -620,12 +628,13 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 return self._decode(row)
             job_id = "hjob_" + uuid.uuid4().hex
             change_seq = self._next_change_seq(connection)
+            now_ts = time.time()
             connection.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name, ownership_marker,
-                 phase, created_at, change_seq)
-                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?)""",
+                 phase, created_at, updated_at, change_seq)
+                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)""",
                 (
                     job_id,
                     organization_id,
@@ -636,7 +645,8 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     binding.account,
                     resource_name,
                     marker,
-                    time.time(),
+                    now_ts,
+                    now_ts,
                     change_seq,
                 ),
             )
@@ -682,6 +692,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 updated_changes["change_seq"] = self._next_change_seq(
                     connection
                 )
+                updated_changes["updated_at"] = time.time()
             assignments = ", ".join(f"{key}=?" for key in updated_changes)
             return (
                 connection.execute(

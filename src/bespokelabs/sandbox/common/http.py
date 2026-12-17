@@ -18,6 +18,7 @@ from bespokelabs.sandbox.authority.errors import (
     provider_error_payload,
 )
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.authority.tokens import TokenVerificationError
 from bespokelabs.sandbox.exceptions import ErrorCode, SandboxError
 
 _JOB_ROUTE_ACTIONS = {
@@ -102,6 +103,16 @@ def audit_outcome(status_code: int) -> str:
 
 def install_exception_handlers(app: FastAPI) -> None:
     """Map control-plane errors to fixed JSON responses."""
+
+    @app.exception_handler(TokenVerificationError)
+    async def token_verification_error(
+        _: Request, exc: TokenVerificationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=401,
+            content={"detail": {"code": exc.code, "message": exc.message}},
+            headers={"WWW-Authenticate": 'Bearer error="invalid_token"'},
+        )
 
     @app.exception_handler(AuthenticationError)
     async def authentication_error(

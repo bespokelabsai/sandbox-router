@@ -3251,6 +3251,14 @@ class SQLiteStore(LifecycleAccounting):
         currency: str,
         pricing_source: str,
     ) -> None:
+        previous = tx.execute(
+            """SELECT billable_seconds, estimated_cost_usd,
+                      provider_reported_cost_usd, effective_cost_usd,
+                      customer_cost_usd, currency, pricing_source, cost_state
+               FROM lifecycle_costs WHERE sandbox_id = ?""",
+            (sandbox_id,),
+        ).fetchone()
+        cost_changed = previous is None or tuple(previous) != tuple(cost[:8])
         tx.executemany(
             """
                 INSERT INTO lifecycle_ledger_entries(
@@ -3278,12 +3286,19 @@ class SQLiteStore(LifecycleAccounting):
             """,
             (sandbox_id, organization_id, *cost),
         )
-        change_seq = self._next_sandbox_change_seq(tx)
-        tx.execute(
-            """UPDATE sandboxes SET cost_state = ?, currency = ?,
-               pricing_source = ?, change_seq = ? WHERE id = ?""",
-            (state, currency, pricing_source, change_seq, sandbox_id),
-        )
+        if cost_changed:
+            change_seq = self._next_sandbox_change_seq(tx)
+            tx.execute(
+                """UPDATE sandboxes SET cost_state = ?, currency = ?,
+                   pricing_source = ?, change_seq = ? WHERE id = ?""",
+                (state, currency, pricing_source, change_seq, sandbox_id),
+            )
+        else:
+            tx.execute(
+                """UPDATE sandboxes SET cost_state = ?, currency = ?,
+                   pricing_source = ? WHERE id = ?""",
+                (state, currency, pricing_source, sandbox_id),
+            )
 
     def update_sandbox_status(
         self, sandbox_id: str, status: str, *, error: str | None = None
@@ -3443,7 +3458,7 @@ class SQLiteStore(LifecycleAccounting):
             rows = connection.execute(
                 f"""
                 SELECT sandbox_id, billable_seconds, estimated_cost_usd,
-                       effective_cost_usd
+                       effective_cost_usd, updated_at
                 FROM lifecycle_costs
                 WHERE organization_id = ?
                   AND sandbox_id IN ({placeholders})
@@ -3455,6 +3470,7 @@ class SQLiteStore(LifecycleAccounting):
                 "billable_seconds": row["billable_seconds"],
                 "estimated_cost_usd": row["estimated_cost_usd"],
                 "effective_cost_usd": row["effective_cost_usd"],
+                "updated_at": row["updated_at"],
             }
             for row in rows
         }

@@ -338,7 +338,12 @@ def _job_usage_item(
     created_at = _epoch_to_iso(record.created_at)
     started_at = result.get("started_at") if result else None
     ended_at = result.get("finished_at") if result else None
-    updated_at = ended_at or _epoch_to_iso(record.checked_at) or created_at
+    updated_at = (
+        _epoch_to_iso(record.updated_at)
+        or ended_at
+        or _epoch_to_iso(record.checked_at)
+        or created_at
+    )
     running_secs: float | None = None
     if started_at is not None and ended_at is not None:
         try:

@@ -45,6 +45,59 @@ credentials out of source control, process arguments, logs, and support
 transcripts. Rotate a disclosed product key immediately. Changing the pepper
 invalidates all existing keys and sessions.
 
+## Trusted signed-token issuers and JWKS rotation
+
+To accept offline-verified Bearer JWTs alongside API keys, construct a
+`TokenVerifier` from one or more `TrustedIssuerConfig` entries and pass it via
+`token_verifier=` to `create_app(...)`, `create_postgres_app(...)`, or
+`create_job_app(...)` (requires `bespokelabs-sandbox[server]` or
+`bespokelabs-sandbox-server` for `PyJWT[crypto]`):
+
+```python
+from bespokelabs.sandbox.authority import TokenVerifier, TrustedIssuerConfig
+from bespokelabs.sandbox.control_plane.api import create_app
+
+verifier = TokenVerifier(
+    [
+        TrustedIssuerConfig(
+            issuer="https://issuer.example",
+            audience="https://sandbox.example",
+            algorithms=("ES256",),
+            jwks_url="https://issuer.example/.well-known/jwks.json",
+            jwks_refresh_secs=300.0,
+            jwks_max_age_secs=3600.0,
+            jwks_min_refetch_interval_secs=10.0,
+            organization_id="org_123",
+            clock_skew_secs=30.0,
+        )
+    ]
+)
+app = create_app(control_plane, token_verifier=verifier)
+```
+
+Configuration and rotation rules:
+
+- **Asymmetric algorithms only:** Pin `algorithms` to values in
+  `ALLOWED_TOKEN_ALGORITHMS` (`RS256`–`RS512`, `PS256`–`PS512`,
+  `ES256`–`ES512`, `EdDSA`). Symmetric algorithms (`HS256`) and `none` are
+  rejected at configuration time with `ValueError`.
+- **Static keys or JWKS:** Supply at least one of `public_keys` (mapping `kid`
+  to PEM string/bytes or a JWK dict) or `jwks_url` (or both; static keys take
+  precedence for matching `kid`). The default JWKS fetcher bypasses environment
+  proxies (`ProxyHandler({})`), enforces `jwks_timeout_secs` (default `5.0s`),
+  and caps responses at 256 KiB.
+- **Organization binding:** Set either a fixed `organization_id` or an
+  `organization_claim` (optionally restricted with `allowed_organizations`).
+  Configuration fails closed if neither is provided.
+- **Key rotation & outage resilience:** Publish the new key in the JWKS (or
+  `public_keys`) before signing with it, and keep the previous key active until
+  outstanding tokens expire. Cached JWKS refreshes every `jwks_refresh_secs`
+  (default `300s`), and an unknown `kid` triggers at most one refetch per
+  `jwks_min_refetch_interval_secs` (default `10s`). If the JWKS endpoint is
+  unreachable, the last good keyset continues serving until
+  `jwks_max_age_secs` (default `3600s`) elapses from the last successful fetch,
+  after which verification fails closed with `token_jwks_unavailable`.
+
 ## Provider setup
 
 Install only the extras for enabled providers. Configure provider credentials
@@ -451,7 +504,7 @@ uses a monotonic `change_seq` column backed by a composite index:
   single-row `sandbox_change_seq` counter table, backfills existing rows using
   `rowid`, and creates `idx_sandboxes_org_change_seq ON sandboxes(organization_id, change_seq, id)`.
 - **SQLite hosted jobs (`hosted_jobs_schema_migrations` v6):** adds `change_seq`
-  to `hosted_jobs`, creates the single-row `hosted_job_change_seq` counter table,
+  and `updated_at` to `hosted_jobs`, creates the single-row `hosted_job_change_seq` counter table,
   backfills existing rows using `rowid`, and creates
   `idx_hosted_jobs_org_change_seq ON hosted_jobs(organization_id, change_seq, id)`.
 - **PostgreSQL sandboxes (`sandbox_schema_migrations` v4):** adds `change_seq`
@@ -460,7 +513,7 @@ uses a monotonic `change_seq` column backed by a composite index:
   `row_number()`, advances the sequence past the max, and creates
   `idx_sandboxes_org_change_seq`.
 - **PostgreSQL hosted jobs (`hosted_jobs_schema_migrations` v5):** adds
-  `change_seq` (`BIGINT`), creates sequence `hosted_job_change_seq`, backfills
+  `change_seq` (`BIGINT`) and `updated_at` (`DOUBLE PRECISION`), creates sequence `hosted_job_change_seq`, backfills
   existing rows in `(created_at, id)` order, advances the sequence past the max,
   and creates `idx_hosted_jobs_org_change_seq`.
 

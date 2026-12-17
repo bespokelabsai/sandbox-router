@@ -10,7 +10,7 @@ import shlex
 import threading
 import time
 import typing
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
 from typing import Any, TypeVar, overload
 
@@ -544,7 +544,13 @@ class Sandbox:
         self._session.download_file(remote_path, local_path)
 
     def upload_dir(
-        self, local_dir: str | Path, remote_dir: str, *, method: str = "auto"
+        self,
+        local_dir: str | Path,
+        remote_dir: str,
+        *,
+        method: str = "auto",
+        exclude: Iterable[str] = (),
+        deterministic: bool = False,
     ) -> int:
         """Upload a local directory tree into the sandbox; return the file count.
 
@@ -560,6 +566,17 @@ class Sandbox:
         file-by-file :meth:`upload_file` loop (re-applying executable bits
         afterward) when ``tar`` is unavailable in the sandbox.  Pass
         ``method="tar"`` or ``method="per_file"`` to force one strategy.
+
+        Pass *exclude* as an iterable of glob patterns (trailing slashes
+        stripped) matched case-sensitively with :func:`fnmatch.fnmatchcase`
+        against both the full POSIX relative path (e.g. ``"sub/secret.txt"``)
+        and each path segment / basename (e.g. ``".env"``, ``"*.pyc"``,
+        ``"__pycache__"``, ``".git"``, ``"node_modules"``).  Excluded
+        directories are pruned during traversal.  Pass ``deterministic=True``
+        to emit byte-identical tar archives across runs with identical file
+        contents (sorted entries, normalized POSIX modes ``0o644``/``0o755``,
+        zeroed uid/gid/uname/gname/mtime, cleared PAX headers, and gzip
+        ``mtime=0``).  Files or directories that vanish mid-walk are skipped.
 
         A relative *remote_dir* resolves under the working directory on
         the local backend and under the home directory on cloud backends.
@@ -579,10 +596,24 @@ class Sandbox:
                 backend=self.backend_name,
                 op="upload_dir",
             )
-        return _transfer.upload_dir(self, local_dir, remote_dir, method=method)
+        return _transfer.upload_dir(
+            self,
+            local_dir,
+            remote_dir,
+            method=method,
+            exclude=exclude,
+            deterministic=deterministic,
+        )
 
     def download_dir(
-        self, remote_dir: str, local_dir: str | Path, *, method: str = "auto"
+        self,
+        remote_dir: str,
+        local_dir: str | Path,
+        *,
+        method: str = "auto",
+        allow_links: bool = False,
+        max_entries: int | None = None,
+        max_bytes: int | None = None,
     ) -> int:
         """Download a directory tree from the sandbox to a local path; return the file count.
 
@@ -591,6 +622,16 @@ class Sandbox:
         Like :meth:`upload_dir` it defaults to a single ``.tar.gz``
         transfer (preserving layout and executable bits) and falls back
         to a per-file loop when ``tar`` is unavailable.
+
+        By default (``allow_links=False``), symlink and hardlink members in
+        downloaded archives are refused with :class:`WorkspaceError`.  Set
+        ``allow_links=True`` to permit in-tree links (validated via PEP 706
+        ``tarfile.data_filter`` so links cannot escape *local_dir*; on older
+        interpreters without the filter, links remain rejected).  Optional
+        *max_entries* (positive ``int``) caps the total archive entry count
+        (including directories, or file count in per-file mode), and
+        *max_bytes* (non-negative ``int``) caps total extracted bytes
+        (checked against both archive headers and streamed file data).
         """
         self._check_alive()
         if (
@@ -604,7 +645,13 @@ class Sandbox:
                 op="download_dir",
             )
         return _transfer.download_dir(
-            self, remote_dir, local_dir, method=method
+            self,
+            remote_dir,
+            local_dir,
+            method=method,
+            allow_links=allow_links,
+            max_entries=max_entries,
+            max_bytes=max_bytes,
         )
 
     # -- Ports -------------------------------------------------------------

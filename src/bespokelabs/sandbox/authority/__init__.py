@@ -13,8 +13,18 @@ from .errors import (
 )
 from .interfaces import AuthorityStore, SeedableAuthorityStore
 from .models import IssuedAPIKey, Principal
+from .tokens import (
+    ALLOWED_TOKEN_ALGORITHMS,
+    TOKEN_ERROR_CODES,
+    TokenVerificationError,
+    TokenVerifier,
+    TrustedIssuerConfig,
+    VerifiedTokenClaims,
+    looks_like_jwt,
+)
 
 __all__ = [
+    "ALLOWED_TOKEN_ALGORITHMS",
     "AuthenticationError",
     "AuthorizationError",
     "AuthorityStore",
@@ -26,6 +36,12 @@ __all__ = [
     "PolicyDeniedError",
     "Principal",
     "SeedableAuthorityStore",
+    "TOKEN_ERROR_CODES",
+    "TokenVerificationError",
+    "TokenVerifier",
+    "TrustedIssuerConfig",
+    "VerifiedTokenClaims",
     "api_key_digest",
+    "looks_like_jwt",
     "provider_error_payload",
 ]

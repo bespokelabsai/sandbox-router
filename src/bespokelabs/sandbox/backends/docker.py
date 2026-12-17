@@ -10,6 +10,7 @@ import threading
 from typing import Any
 
 from bespokelabs.sandbox.exceptions import (
+    _FILE_OPS,
     BackendNotInstalledError,
     SandboxAuthenticationError,
     SandboxCapacityError,
@@ -19,9 +20,11 @@ from bespokelabs.sandbox.exceptions import (
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
+    _is_missing_sandbox_message,
 )
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
@@ -58,7 +61,15 @@ def _classify_docker_error(
         or "authentication required" in lower
     ):
         return SandboxAuthenticationError(default_msg, **common)
+    if op in _FILE_OPS and isinstance(exc, FileNotFoundError):
+        return SandboxPathNotFoundError(default_msg, **common)
     if name in {"NotFound", "ImageNotFound"} or status_code == 404:
+        if (
+            op in _FILE_OPS
+            and name != "ImageNotFound"
+            and not _is_missing_sandbox_message(lower)
+        ):
+            return SandboxPathNotFoundError(default_msg, **common)
         return SandboxNotFoundError(default_msg, **common)
     if (
         status_code == 429
@@ -389,6 +400,13 @@ class DockerSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
+        except (OSError, ValueError) as exc:
+            raise SandboxExecutionError(
+                f"Docker upload_file failed reading local path: {exc}",
+                backend="docker",
+                op="upload_file",
+            ) from exc
+        try:
             self._put_file(remote_path, data)
         except Exception as exc:
             raise _classify_docker_error(
@@ -400,14 +418,21 @@ class DockerSession:
     def download_file(self, remote_path: str, local_path: str) -> None:
         try:
             content = self.read_file(remote_path)
-            pathlib.Path(local_path).write_bytes(content)
-        except SandboxExecutionError:
+        except SandboxError:
             raise
         except Exception as exc:
             raise _classify_docker_error(
                 exc,
                 op="download_file",
                 default_msg=f"Docker download_file failed: {exc}",
+            ) from exc
+        try:
+            pathlib.Path(local_path).write_bytes(content)
+        except (OSError, ValueError) as exc:
+            raise SandboxExecutionError(
+                f"Docker download_file failed writing local path: {exc}",
+                backend="docker",
+                op="download_file",
             ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:

@@ -97,6 +97,8 @@ _MIGRATIONS = (
         (
             "ALTER TABLE hosted_jobs "
             "ADD COLUMN IF NOT EXISTS change_seq BIGINT NOT NULL DEFAULT 0",
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS updated_at DOUBLE PRECISION",
             "CREATE SEQUENCE IF NOT EXISTS hosted_job_change_seq",
             """WITH ranked AS (
                 SELECT id, row_number() OVER (ORDER BY created_at, id) AS seq
@@ -272,12 +274,13 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             # transaction ends, then inserts nothing; the read below runs in a
             # new statement snapshot and so sees the winner's committed row.
             change_seq = self._next_change_seq(cursor, organization_id)
+            now_ts = time.time()
             cursor.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name,
-                 ownership_marker, phase, created_at, change_seq)
-                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s)
+                 ownership_marker, phase, created_at, updated_at, change_seq)
+                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s)
                 ON CONFLICT (organization_id, operation, key_digest)
                 DO NOTHING""",
                 (
@@ -290,7 +293,8 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     binding.account,
                     resource_name,
                     marker,
-                    time.time(),
+                    now_ts,
+                    now_ts,
                     change_seq,
                 ),
             )
@@ -342,6 +346,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 updated_changes["change_seq"] = self._next_change_seq(
                     cursor, record.organization_id
                 )
+                updated_changes["updated_at"] = time.time()
             assignments = sql.SQL(", ").join(
                 sql.SQL("{}=%s").format(sql.Identifier(key))
                 for key in updated_changes

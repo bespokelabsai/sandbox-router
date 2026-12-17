@@ -242,8 +242,14 @@ def _sandbox_usage_item(
     config = record.config if isinstance(record.config, dict) else {}
     raw_cpu = config.get("cpu")
     raw_memory = config.get("memory_mb")
+    raw_placement = config.get("placement")
+    placement_cfg = raw_placement if isinstance(raw_placement, dict) else {}
     raw_gpu = config.get("gpu")
+    if raw_gpu is None:
+        raw_gpu = placement_cfg.get("gpu_class")
     raw_gpu_count = config.get("gpu_count")
+    if raw_gpu_count is None:
+        raw_gpu_count = placement_cfg.get("gpu_count")
     raw_region = config.get("region")
     shape = MachineShape(
         cpu=float(raw_cpu)
@@ -265,6 +271,7 @@ def _sandbox_usage_item(
             record.running_at,
             record.provisioning_at,
             record.last_provider_observed_at,
+            cost.get("updated_at") if cost is not None else None,
             record.created_at,
         )
         if ts is not None
@@ -712,6 +719,21 @@ class ControlPlane:
         env_vars = persisted_config.pop("env_vars", None)
         if env_vars:
             persisted_config["env_var_names"] = sorted(env_vars)
+        if isinstance(placement, dict):
+            p_gpu_count = placement.get("gpu_count")
+            if (
+                "gpu_count" not in persisted_config
+                and type(p_gpu_count) is int
+                and p_gpu_count > 0
+            ):
+                persisted_config["gpu_count"] = p_gpu_count
+            p_gpu_class = placement.get("gpu_class")
+            if (
+                "gpu" not in persisted_config
+                and isinstance(p_gpu_class, str)
+                and p_gpu_class.strip()
+            ):
+                persisted_config["gpu"] = p_gpu_class.strip()
 
         request_payload: dict[str, Any] = {
             "backend": normalized_backend,
@@ -719,7 +741,7 @@ class ControlPlane:
             **({"labels": labels} if labels else {}),
             **({"placement": placement} if auto_route and placement else {}),
         }
-        if auto_route and idempotency_key is not None:
+        if idempotency_key is not None:
             existing = self.store.find_idempotent_sandbox(
                 principal.organization_id, idempotency_key, request_payload
             )

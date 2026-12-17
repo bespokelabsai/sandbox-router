@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 DEFAULT_USAGE_LIMIT = 100
 MAX_USAGE_LIMIT = 500
+MAX_CHANGE_SEQ = (1 << 63) - 1
 _CURSOR_TOKEN_RE = re.compile(r"[A-Za-z0-9_-]{1,256}")
 _CURSOR_ID_RE = re.compile(r"[A-Za-z0-9_.:-]{1,255}")
 
@@ -47,7 +48,7 @@ def decode_usage_cursor(cursor: str) -> tuple[int, str]:
             not isinstance(payload, dict)
             or set(payload.keys()) != {"seq", "id"}
             or type(payload["seq"]) is not int
-            or payload["seq"] < 0
+            or not 0 <= payload["seq"] <= MAX_CHANGE_SEQ
             or not isinstance(payload["id"], str)
             or not _CURSOR_ID_RE.fullmatch(payload["id"])
         ):
@@ -78,7 +79,7 @@ def validate_usage_list_args(
         not isinstance(cursor, tuple)
         or len(cursor) != 2
         or type(cursor[0]) is not int
-        or cursor[0] < 0
+        or not 0 <= cursor[0] <= MAX_CHANGE_SEQ
         or not isinstance(cursor[1], str)
         or not 1 <= len(cursor[1]) <= 255
     ):

@@ -18,6 +18,7 @@ from fastapi.testclient import TestClient
 
 from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.common.usage import (
+    MAX_CHANGE_SEQ,
     MAX_USAGE_LIMIT,
     decode_usage_cursor,
     encode_usage_cursor,
@@ -162,12 +163,19 @@ def _auth(secret: str) -> dict[str, str]:
 def test_cursor_roundtrip_and_rejection():
     encoded = encode_usage_cursor(42, "sbx_abc123")
     assert decode_usage_cursor(encoded) == (42, "sbx_abc123")
+    max_encoded = encode_usage_cursor(MAX_CHANGE_SEQ, "sbx_max")
+    assert decode_usage_cursor(max_encoded) == (MAX_CHANGE_SEQ, "sbx_max")
 
     for bad in (
         "",
         "not-base64!!!",
         base64.urlsafe_b64encode(b"{}").decode().rstrip("="),
         base64.urlsafe_b64encode(b'{"seq":-1,"id":"a"}').decode().rstrip("="),
+        base64.urlsafe_b64encode(
+            f'{{"seq":{MAX_CHANGE_SEQ + 1},"id":"a"}}'.encode()
+        )
+        .decode()
+        .rstrip("="),
         base64.urlsafe_b64encode(b'{"seq":true,"id":"a"}').decode().rstrip("="),
         base64.urlsafe_b64encode(b'{"seq":1.5,"id":"a"}').decode().rstrip("="),
         base64.urlsafe_b64encode(b'{"seq":1,"id":""}').decode().rstrip("="),
@@ -515,41 +523,50 @@ def test_concurrent_writers_and_polling_reader_sandboxes_and_jobs(tmp_path):
 
     seen_sbx: list[tuple[int, str, str]] = []
     seen_jobs: list[tuple[int, str, str]] = []
+    poll_errors: list[BaseException] = []
 
     def poll_sandboxes() -> None:
-        cursor = None
-        while True:
-            items, cursor, has_more = store.list_sandbox_changes(
-                org_a, limit=7, cursor=cursor
-            )
-            for item in items:
-                seen_sbx.append((item.change_seq, item.id, item.status))
-            if not has_more and stop_event.is_set():
-                # One final drain after writers finish
-                items, cursor, _ = store.list_sandbox_changes(
-                    org_a, limit=500, cursor=cursor
+        try:
+            cursor = None
+            while True:
+                items, cursor, has_more = store.list_sandbox_changes(
+                    org_a, limit=7, cursor=cursor
                 )
                 for item in items:
                     seen_sbx.append((item.change_seq, item.id, item.status))
-                break
+                if not has_more and stop_event.is_set():
+                    # One final drain after writers finish
+                    items, cursor, _ = store.list_sandbox_changes(
+                        org_a, limit=500, cursor=cursor
+                    )
+                    for item in items:
+                        seen_sbx.append((item.change_seq, item.id, item.status))
+                    break
+        except BaseException as exc:
+            poll_errors.append(exc)
 
     def poll_jobs() -> None:
-        cursor = None
-        while True:
-            items, cursor, has_more = job_repo.list_changes(
-                org_a, limit=7, cursor=cursor
-            )
-            for item in items:
-                seen_jobs.append((item.change_seq, item.id, item.phase.value))
-            if not has_more and stop_event.is_set():
-                items, cursor, _ = job_repo.list_changes(
-                    org_a, limit=500, cursor=cursor
+        try:
+            cursor = None
+            while True:
+                items, cursor, has_more = job_repo.list_changes(
+                    org_a, limit=7, cursor=cursor
                 )
                 for item in items:
                     seen_jobs.append(
                         (item.change_seq, item.id, item.phase.value)
                     )
-                break
+                if not has_more and stop_event.is_set():
+                    items, cursor, _ = job_repo.list_changes(
+                        org_a, limit=500, cursor=cursor
+                    )
+                    for item in items:
+                        seen_jobs.append(
+                            (item.change_seq, item.id, item.phase.value)
+                        )
+                    break
+        except BaseException as exc:
+            poll_errors.append(exc)
 
     t_sbx = threading.Thread(target=poll_sandboxes)
     t_job = threading.Thread(target=poll_jobs)
@@ -564,6 +581,8 @@ def test_concurrent_writers_and_polling_reader_sandboxes_and_jobs(tmp_path):
     stop_event.set()
     t_sbx.join(30)
     t_job.join(30)
+    if poll_errors:
+        raise poll_errors[0]
 
     assert len(expected_sbx_ids) == num_threads * items_per_thread
     assert len(expected_job_ids) == num_threads * items_per_thread
@@ -628,6 +647,7 @@ def test_migration_backfills_existing_rows_and_advances_sequence(tmp_path):
         conn.execute("DROP INDEX idx_hosted_jobs_org_change_seq")
         conn.execute("DROP TABLE hosted_job_change_seq")
         conn.execute("ALTER TABLE hosted_jobs DROP COLUMN change_seq")
+        conn.execute("ALTER TABLE hosted_jobs DROP COLUMN updated_at")
         conn.execute(
             "DELETE FROM hosted_jobs_schema_migrations WHERE version = 6"
         )
@@ -737,3 +757,221 @@ def test_sqlite_index_plan_and_10k_row_latency(tmp_path):
     # Generous upper bound for CI; typically < 5 ms.
     assert sbx_ms < 250.0, f"sandbox 10k query took {sbx_ms:.2f} ms"
     assert job_ms < 250.0, f"job 10k query took {job_ms:.2f} ms"
+
+
+def test_int64_overflow_cursor_returns_422_and_store_raises(tmp_path):
+    h = _make_harness(tmp_path)
+    overflow_cursor = (
+        base64.urlsafe_b64encode(
+            f'{{"seq":{MAX_CHANGE_SEQ + 1},"id":"sbx_1"}}'.encode()
+        )
+        .decode()
+        .rstrip("=")
+    )
+    for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
+        r = h["client"].get(
+            path,
+            params={"cursor": overflow_cursor},
+            headers=_auth(h["key_a_usage"]),
+        )
+        assert r.status_code == 422
+    with pytest.raises(ValueError, match="Invalid pagination cursor"):
+        h["store"].list_sandbox_changes(
+            h["org_a"], cursor=(MAX_CHANGE_SEQ + 1, "sbx_1")
+        )
+    with pytest.raises(ValueError, match="Invalid pagination cursor"):
+        h["job_repo"].list_changes(
+            h["org_a"], cursor=(MAX_CHANGE_SEQ + 1, "hjob_1")
+        )
+
+
+def test_placement_gpu_fields_and_cost_updated_at_and_noop_cost(tmp_path):
+    h = _make_harness(tmp_path)
+    store: SQLiteStore = h["store"]
+    org_a = h["org_a"]
+
+    sbx, _ = store.claim_sandbox_creation(
+        org_a,
+        "local",
+        {"cpu": 2, "gpu": "H100", "gpu_count": 4},
+        timestamp=_at(0),
+    )
+    store.complete_sandbox_creation(sbx.id, status="running", timestamp=_at(5))
+    store.record_lifecycle_cost(
+        organization_id=org_a,
+        sandbox_id=sbx.id,
+        observation_id="obs-a",
+        billable_seconds=Decimal("10"),
+        estimated_cost_usd=Decimal("1.00"),
+        provider_reported_cost_usd=None,
+        customer_markup=Decimal("1"),
+        currency="USD",
+        pricing_source="bundled",
+        timestamp=_at(500),
+    )
+    seq_after_cost = store.get_sandbox(org_a, sbx.id).change_seq
+    # Identical cost values with a new observation_id must not bump change_seq.
+    store.record_lifecycle_cost(
+        organization_id=org_a,
+        sandbox_id=sbx.id,
+        observation_id="obs-b",
+        billable_seconds=Decimal("10"),
+        estimated_cost_usd=Decimal("1.00"),
+        provider_reported_cost_usd=None,
+        customer_markup=Decimal("1"),
+        currency="USD",
+        pricing_source="bundled",
+        timestamp=_at(600),
+    )
+    assert store.get_sandbox(org_a, sbx.id).change_seq == seq_after_cost
+
+    # Placement fallback when nested in config dict
+    sbx_p, _ = store.claim_sandbox_creation(
+        org_a,
+        "local",
+        {"placement": {"gpu_class": "A100", "gpu_count": 2}},
+        timestamp=_at(1),
+    )
+    resp = h["client"].get(
+        "/v1/usage/sandboxes", headers=_auth(h["key_a_usage"])
+    )
+    assert resp.status_code == 200
+    by_id = {item["id"]: item for item in resp.json()["items"]}
+    assert by_id[sbx.id]["machine_shape"]["gpu"] == "H100"
+    assert by_id[sbx.id]["machine_shape"]["gpu_count"] == 4
+    assert by_id[sbx.id]["updated_at"] >= _at(500)
+    assert by_id[sbx_p.id]["machine_shape"]["gpu"] == "A100"
+    assert by_id[sbx_p.id]["machine_shape"]["gpu_count"] == 2
+
+    # Placement passed to ControlPlane.create_sandbox persists gpu/gpu_count
+    from tests.test_control_plane import FakeFactory
+
+    cp = ControlPlane(
+        store=store,
+        allowed_backends={"local"},
+        sandbox_factory=FakeFactory(),
+    )
+    root_key = store.issue_api_key(org_a, name="root-placement", scopes=("*",))
+    root_principal = store.authenticate(root_key.secret)
+    created = cp.create_sandbox(
+        root_principal,
+        "local",
+        {"cpu": 2},
+        placement={"gpu_class": "L40S", "gpu_count": 3},
+    )
+    assert created.config["gpu"] == "L40S"
+    assert created.config["gpu_count"] == 3
+    cp.close()
+
+
+def test_job_updated_at_advances_on_cancel_not_lease_and_reads_are_audited(
+    tmp_path,
+):
+    h = _make_harness(tmp_path)
+    job_repo: HostedJobRepository = h["job_repo"]
+    org_a = h["org_a"]
+
+    # Reserved job cancelled before dispatch advances updated_at
+    job = job_repo.reserve(
+        org_a, "cancel-k", "fp-c", h["binding"], "res-c", "m"
+    )
+    assert job.updated_at is not None
+    initial_updated = job.updated_at
+    time.sleep(0.01)
+    cancelled = job_repo.request_cancel(org_a, job.id)
+    assert cancelled.updated_at is not None
+    assert cancelled.updated_at > initial_updated
+    assert cancelled.change_seq > job.change_seq
+
+    # Lease-only claim/release does not advance updated_at or change_seq
+    job2 = job_repo.reserve(
+        org_a, "lease-k", "fp-l", h["binding"], "res-l", "m"
+    )
+    assert job_repo.start_dispatch(job2, now=100.0, duration=60.0)
+    dispatched = job_repo.get(org_a, job2.id)
+    claimed = job_repo.claim_observation(dispatched, now=110.0, duration=30.0)
+    assert claimed is not None
+    assert claimed.updated_at == dispatched.updated_at
+    assert claimed.change_seq == dispatched.change_seq
+    assert job_repo.release_observation(claimed)
+    released = job_repo.get(org_a, job2.id)
+    assert released.updated_at == dispatched.updated_at
+    assert released.change_seq == dispatched.change_seq
+
+    # Successful usage reads are audited
+    assert (
+        h["client"]
+        .get("/v1/usage/sandboxes", headers=_auth(h["key_a_usage"]))
+        .status_code
+        == 200
+    )
+    assert (
+        h["client"]
+        .get("/v1/usage/jobs", headers=_auth(h["key_a_usage"]))
+        .status_code
+        == 200
+    )
+    audit_rows, _ = h["store"].list_audit(org_a, offset=0, limit=50)
+    actions = {row["action"] for row in audit_rows}
+    assert "usage.list_sandboxes" in actions
+    assert "usage.list_jobs" in actions
+
+
+def test_signed_token_rejected_with_403_when_token_verifier_configured(
+    tmp_path,
+):
+    from datetime import timedelta as td
+
+    from bespokelabs.sandbox.authority.tokens import (
+        TokenVerifier,
+        TrustedIssuerConfig,
+    )
+
+    try:
+        import jwt
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError:
+        pytest.skip("PyJWT/cryptography not installed")
+
+    h = _make_harness(tmp_path)
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_pem = priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    now = datetime.now(timezone.utc)
+    token = jwt.encode(
+        {
+            "iss": "https://issuer.example.test",
+            "aud": "sandbox-api",
+            "sub": "user-1",
+            "jti": "tok-123",
+            "iat": int(now.timestamp()),
+            "exp": int((now + td(minutes=5)).timestamp()),
+        },
+        priv,
+        algorithm="ES256",
+        headers={"kid": "k1"},
+    )
+    verifier = TokenVerifier(
+        [
+            TrustedIssuerConfig(
+                issuer="https://issuer.example.test",
+                audience="sandbox-api",
+                algorithms=("ES256",),
+                public_keys={"k1": pub_pem},
+                organization_id=h["org_a"],
+            )
+        ]
+    )
+    app = create_app(
+        ControlPlane(store=h["store"]),
+        hosted_job_configuration=h["job_config"],
+        job_repository=h["job_repo"],
+        token_verifier=verifier,
+    )
+    client = TestClient(app)
+    for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
+        resp = client.get(path, headers={"Authorization": f"Bearer {token}"})
+        assert resp.status_code == 403

@@ -3232,6 +3232,17 @@ class PostgresStore(
         currency: str,
         pricing_source: str,
     ) -> None:
+        tx.execute(
+            """SELECT billable_seconds, estimated_cost_usd,
+                      provider_reported_cost_usd, effective_cost_usd,
+                      customer_cost_usd, currency, pricing_source, cost_state
+               FROM lifecycle_costs WHERE sandbox_id=%s""",
+            (sandbox_id,),
+        )
+        previous = tx.fetchone()
+        cost_changed = previous is None or tuple(previous.values()) != tuple(
+            cost[:8]
+        )
         for entry in entries:
             tx.execute(
                 """INSERT INTO lifecycle_ledger_entries(
@@ -3260,12 +3271,19 @@ class PostgresStore(
                    updated_at=excluded.updated_at""",
             (sandbox_id, organization_id, *cost),
         )
-        change_seq = self._next_sandbox_change_seq(tx, organization_id)
-        tx.execute(
-            "UPDATE sandboxes SET cost_state=%s, currency=%s, "
-            "pricing_source=%s, change_seq=%s WHERE id=%s",
-            (state, currency, pricing_source, change_seq, sandbox_id),
-        )
+        if cost_changed:
+            change_seq = self._next_sandbox_change_seq(tx, organization_id)
+            tx.execute(
+                "UPDATE sandboxes SET cost_state=%s, currency=%s, "
+                "pricing_source=%s, change_seq=%s WHERE id=%s",
+                (state, currency, pricing_source, change_seq, sandbox_id),
+            )
+        else:
+            tx.execute(
+                "UPDATE sandboxes SET cost_state=%s, currency=%s, "
+                "pricing_source=%s WHERE id=%s",
+                (state, currency, pricing_source, sandbox_id),
+            )
 
     def sandbox_lifecycle_costs(
         self, organization_id: str, sandbox_ids: Iterable[str]
@@ -3278,7 +3296,7 @@ class PostgresStore(
             cursor.execute(
                 """
                 SELECT sandbox_id, billable_seconds, estimated_cost_usd,
-                       effective_cost_usd
+                       effective_cost_usd, updated_at
                 FROM lifecycle_costs
                 WHERE organization_id = %s
                   AND sandbox_id = ANY(%s)
@@ -3291,6 +3309,7 @@ class PostgresStore(
                 "billable_seconds": row["billable_seconds"],
                 "estimated_cost_usd": row["estimated_cost_usd"],
                 "effective_cost_usd": row["effective_cost_usd"],
+                "updated_at": row["updated_at"],
             }
             for row in rows
         }

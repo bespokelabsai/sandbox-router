@@ -756,8 +756,9 @@ per GPU, not exact allocations. Ray reserves CPU scheduling resources without
 requesting GPU or memory limits. Tensorlake's create call takes no
 environment, so `env_vars` are passed to every `execute_code` and
 `execute_command` instead of being set on the sandbox: a process started by a
-custom entrypoint does not see them, and they travel in `session_state()` so
-a resumed session keeps them. Tensorlake `gpu=` is a GPU model, optionally
+custom entrypoint does not see them, and `env_vars` are omitted from
+`session_state()` so persisted session handles do not store secret values (a
+resumed session does not retain them). Tensorlake `gpu=` is a GPU model, optionally
 followed by a count (`"A10"`, `"H100:2"`); the model names are the Tensorlake
 SDK's. There is no entrypoint keyword: pass
 `backend_options={"entrypoint": [...]}`. Tensorlake `expose_port` URLs require
