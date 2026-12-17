@@ -534,6 +534,75 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
                     "bad-disk", image="python:3.12-slim", disk_mb=-1024
                 )
 
+    def test_create_snapshot_if_exists_return_and_wait_daytona_409(
+        self,
+    ) -> None:
+        modules, _ = _install_fake_daytona()
+        with mock.patch.dict(sys.modules, modules):
+            client, api = self._make_client()
+            api.items_by_id["py312-existing"] = _FakeSnapshotItem(
+                name="py312-existing",
+                state=_FakeSnapshotState.BUILDING,
+            )
+
+            original_get = api.get
+            polls = 0
+            events: list[tuple[str, Any]] = []
+
+            def advancing_get(snapshot_id: str) -> _FakeSnapshotItem:
+                nonlocal polls
+                polls += 1
+                events.append(("get", snapshot_id))
+                item = original_get(snapshot_id)
+                if polls >= 2:
+                    item.state = _FakeSnapshotState.ACTIVE
+                return item
+
+            api.get = advancing_get  # type: ignore[method-assign]
+            with mock.patch(
+                "bespokelabs.sandbox.sandbox.time.sleep",
+                side_effect=lambda delay: events.append(("sleep", delay)),
+            ):
+                result = client.create_snapshot(
+                    "py312-existing",
+                    image="python:3.12-slim",
+                    if_exists="return",
+                    wait=True,
+                    timeout_secs=30.0,
+                    poll_interval_secs=0.5,
+                )
+            self.assertEqual(result.snapshot_id, "py312-existing")
+            self.assertEqual(result.state, "active")
+            self.assertEqual(len(api.create_calls), 1)
+            self.assertEqual(
+                events,
+                [
+                    ("get", "py312-existing"),
+                    ("sleep", 0.5),
+                    ("get", "py312-existing"),
+                ],
+            )
+
+    def test_create_snapshot_preflights_daytona_snapshot_get(self) -> None:
+        modules, instances = _install_fake_daytona()
+        with mock.patch.dict(sys.modules, modules):
+            client, api = self._make_client()
+            create_only_api = types.SimpleNamespace(create=api.create)
+            instances[-1].snapshot = create_only_api
+            with self.assertRaises(FeatureNotSupportedError):
+                client.create_snapshot(
+                    "py312-noget",
+                    image="python:3.12-slim",
+                    if_exists="return",
+                )
+            with self.assertRaises(FeatureNotSupportedError):
+                client.create_snapshot(
+                    "py312-noget",
+                    image="python:3.12-slim",
+                    wait=True,
+                )
+            self.assertEqual(api.create_calls, [])
+
     def test_delete_snapshot_success_idempotent_not_found_and_auth_error(
         self,
     ) -> None:

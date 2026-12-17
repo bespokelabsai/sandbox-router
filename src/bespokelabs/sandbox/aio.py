@@ -28,7 +28,7 @@ import logging
 import threading
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar, overload
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
 from bespokelabs.sandbox import _jobs
 from bespokelabs.sandbox._callbacks import CallbackScope
@@ -42,6 +42,7 @@ from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    SandboxConflictError,
 )
 from bespokelabs.sandbox.presets import SandboxPreset
 from bespokelabs.sandbox.protocols import (
@@ -51,7 +52,11 @@ from bespokelabs.sandbox.protocols import (
 from bespokelabs.sandbox.sandbox import (
     Sandbox,
     _instantiate_backend_client,
+    _snapshot_clock,
+    _snapshot_timeout_error,
+    _snapshot_wait_delay,
     _validate_backend_config,
+    _validate_create_snapshot_options,
 )
 from bespokelabs.sandbox.types import (
     AgentRunResult,
@@ -684,6 +689,10 @@ class AsyncSandboxClient:
         disk_mb: int | None = None,
         entrypoint: list[str] | None = None,
         backend_options: dict[str, Any] | None = None,
+        if_exists: Literal["raise", "return"] = "raise",
+        wait: bool = False,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 2.0,
     ) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.create_snapshot`."""
         if not isinstance(name, str) or not name.strip():
@@ -692,21 +701,100 @@ class AsyncSandboxClient:
                 backend=self._backend_name,
                 op="create_snapshot",
             )
+        effective_timeout, poll_interval = _validate_create_snapshot_options(
+            if_exists=if_exists,
+            wait=wait,
+            timeout_secs=timeout_secs,
+            poll_interval_secs=poll_interval_secs,
+        )
         creator = await self._get_backend_method(
             "create_snapshot",
             "create_snapshot",
             f"The '{self._backend_name}' backend cannot create snapshots",
         )
-        return await asyncio.to_thread(
-            creator,
-            name,
-            image=image,
-            cpu=cpu,
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
-            entrypoint=entrypoint,
-            backend_options=backend_options,
-        )
+        getter: Callable[[str], SnapshotInfo] | None = None
+        if if_exists == "return" or wait:
+            getter = await self._get_backend_method(
+                "get_snapshot",
+                "create_snapshot",
+                f"The '{self._backend_name}' backend cannot get snapshots",
+            )
+            backend_client = await self._get_backend_client()
+            preflight = getattr(
+                type(backend_client),
+                "check_get_snapshot_supported",
+                None,
+            )
+            if callable(preflight):
+                await asyncio.to_thread(
+                    backend_client.check_get_snapshot_supported
+                )
+        try:
+            snapshot = await asyncio.to_thread(
+                creator,
+                name,
+                image=image,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                entrypoint=entrypoint,
+                backend_options=backend_options,
+            )
+        except SandboxConflictError:
+            if if_exists != "return":
+                raise
+            assert getter is not None
+            snapshot = await asyncio.to_thread(getter, name)
+
+        if not wait:
+            return snapshot
+
+        assert getter is not None
+        assert effective_timeout is not None
+        target_id = snapshot.snapshot_id or name
+        deadline = _snapshot_clock() + effective_timeout
+        polled = False
+        while True:
+            delay = _snapshot_wait_delay(
+                snapshot,
+                backend=self._backend_name,
+                target_id=target_id,
+                deadline=deadline,
+                timeout_secs=effective_timeout,
+                poll_interval_secs=poll_interval,
+                polled=polled,
+            )
+            if delay is None:
+                return snapshot
+            await asyncio.sleep(delay)
+            remaining = deadline - _snapshot_clock()
+            if remaining <= 0:
+                raise _snapshot_timeout_error(
+                    backend=self._backend_name,
+                    target_id=target_id,
+                    timeout_secs=effective_timeout,
+                    state=snapshot.state,
+                )
+            task = asyncio.create_task(asyncio.to_thread(getter, target_id))
+            try:
+                done, _ = await asyncio.wait({task}, timeout=remaining)
+                if not done:
+                    raise _snapshot_timeout_error(
+                        backend=self._backend_name,
+                        target_id=target_id,
+                        timeout_secs=effective_timeout,
+                        state=snapshot.state,
+                    )
+                snapshot = task.result()
+            finally:
+                if not task.done():
+                    task.cancel()
+                    task.add_done_callback(
+                        lambda t: None if t.cancelled() else t.exception()
+                    )
+                elif not task.cancelled():
+                    task.exception()
+            polled = True
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.get_snapshot`."""

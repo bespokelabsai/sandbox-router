@@ -5,6 +5,13 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added additive `if_exists` (`"raise"` or `"return"`, default `"raise"`),
+  `wait` (default `False`), `timeout_secs` (defaults to `1800.0` when
+  `wait=True` and omitted or `None`), and `poll_interval_secs` (default `2.0`)
+  options to `SandboxClient.create_snapshot()` and
+  `AsyncSandboxClient.create_snapshot()` for get-or-create and wait-until-ready
+  semantics across any backend implementing `create_snapshot` and
+  `get_snapshot`.
 - Added indexed, cursor-based monotonic usage change listings
   (`GET /v1/usage/sandboxes` and `GET /v1/usage/jobs`, scope `usage:read`,
   `limit` 1–500, opaque base64url JSON `{"seq", "id"}` cursor, rejecting
