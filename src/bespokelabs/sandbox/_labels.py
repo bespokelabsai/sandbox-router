@@ -27,7 +27,9 @@ _EDGE_PUNCT = "-_."
 
 
 def _short_hash(value: str, length: int) -> str:
-    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:length]
+    return hashlib.sha256(
+        value.encode("utf-8", errors="surrogatepass")
+    ).hexdigest()[:length]
 
 
 def _is_ascii_alnum(ch: str) -> bool:

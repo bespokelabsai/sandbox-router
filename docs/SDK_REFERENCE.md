@@ -781,8 +781,9 @@ for found in client.list_sandboxes({"team": "research", "run": "42"}):
     client.resume(found.session_state).destroy()
 ```
 
-At least one non-empty label is required, so an unfiltered listing is
-refused. A provider failure raises; a partial list is never returned. Daytona
+At least one label with a non-empty key is required, so an unfiltered listing is
+refused (empty string label values `""` are allowed on backends that support
+them; Tensorlake still requires a non-empty `name`). A provider failure raises; a partial list is never returned. Daytona
 lists sandboxes in any state (a stopped one's session can be destroyed, not run
 in, until it is started); Kubernetes lists sandbox pods in any phase; Modal
 lists running ones only. On a Modal SDK that

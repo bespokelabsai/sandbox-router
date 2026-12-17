@@ -33,7 +33,10 @@ from bespokelabs.sandbox.backends.daytona import (
 )
 from bespokelabs.sandbox.backends.kubernetes import KubernetesClient
 from bespokelabs.sandbox.backends.modal import ModalClient
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
 from bespokelabs.sandbox.types import SandboxConfig
 
 
@@ -164,6 +167,10 @@ class NormalizeHelperTests(unittest.TestCase):
         non_empty = normalize_provider_value(
             "", max_length=63, allow_empty=False
         )
+        non_empty_again = normalize_provider_value(
+            "", max_length=63, allow_empty=False
+        )
+        self.assertEqual(non_empty, non_empty_again)
         self.assertEqual(len(non_empty), 8)
         self.assertRegex(non_empty, r"^[0-9a-f]{8}$")
 
@@ -177,12 +184,20 @@ class NormalizeHelperTests(unittest.TestCase):
         self.assertTrue(slash.startswith("foo-bar-"))
 
     def test_all_punctuation_or_unicode_produces_valid_hash(self) -> None:
-        for raw in ("   ", "///", "café"):
+        for raw in ("   ", "///", "café", "\ud800"):
             out = normalize_provider_value(
                 raw, max_length=63, require_alnum_edges=True, allow_empty=False
             )
             self.assertRegex(out, ALNUM_EDGE_LABEL_VALUE_PATTERN)
             self.assertTrue(out)
+
+    def test_lone_surrogates_are_deterministic_and_distinct(self) -> None:
+        a = normalize_provider_value("\ud800", max_length=63)
+        a_again = normalize_provider_value("\ud800", max_length=63)
+        b = normalize_provider_value("\ud801", max_length=63)
+        self.assertEqual(a, a_again)
+        self.assertNotEqual(a, b)
+        self.assertRegex(a, r"^[0-9a-f]{8}$")
 
     def test_normalization_is_idempotent(self) -> None:
         samples = [
@@ -377,6 +392,25 @@ class ModalPortableLabelsAndNamesTests(unittest.TestCase):
         _, kwargs_override = modal.Sandbox.create.call_args
         self.assertEqual(kwargs_override["name"], "override.name")
 
+    def test_old_modal_sdk_without_name_raises_feature_not_supported(
+        self,
+    ) -> None:
+        modal = mock.MagicMock()
+
+        def _legacy_create(*, app, timeout, cpu, memory):
+            del app, timeout, cpu, memory
+            raise AssertionError("should not be called")
+
+        modal.Sandbox.create = _legacy_create
+        client = object.__new__(ModalClient)
+        client._modal = modal
+
+        with self.assertRaises(FeatureNotSupportedError) as ctx:
+            client.create(SandboxConfig(backend="modal", name="my-sandbox"))
+        self.assertIn("name", str(ctx.exception))
+        self.assertIn("1.1.1", str(ctx.exception))
+        modal.App.lookup.assert_not_called()
+
 
 class PublicApiAndCapabilitiesTests(unittest.TestCase):
     """Tests for name= threading, async listing, and BackendCapabilities."""
@@ -434,6 +468,55 @@ class PublicApiAndCapabilitiesTests(unittest.TestCase):
                 with self.assertRaises(SandboxConfigurationError):
                     Sandbox("local", name=bad)  # type: ignore[arg-type]
 
+    def test_async_invalid_name_rejected_before_backend_client_init(
+        self,
+    ) -> None:
+        async def _run() -> None:
+            client = AsyncSandboxClient("daytona")
+            with mock.patch.object(
+                client,
+                "_get_backend_client",
+                new=mock.AsyncMock(
+                    side_effect=AssertionError("must not init backend")
+                ),
+            ) as getter:
+                for bad in ("", "   ", 123):
+                    with self.assertRaises(SandboxConfigurationError):
+                        await client.create(name=bad)  # type: ignore[arg-type]
+                getter.assert_not_called()
+
+            with mock.patch.object(
+                AsyncSandboxClient,
+                "_get_backend_client",
+                new=mock.AsyncMock(
+                    side_effect=AssertionError("must not init backend")
+                ),
+            ) as cls_getter:
+                with self.assertRaises(SandboxConfigurationError):
+                    await AsyncSandbox.create("daytona", name="   ")
+                cls_getter.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_create_and_list_with_empty_label_value(self) -> None:
+        modal_client, _, _ = _make_modal_client()
+        modal_client.create(SandboxConfig(backend="modal", labels={"flag": ""}))
+
+        sync_client = object.__new__(SandboxClient)
+        sync_client._backend_name = "modal"
+        sync_client._backend_client = modal_client
+        (found_sync,) = sync_client.list_sandboxes({"flag": ""})
+        self.assertEqual(found_sync.provider_resource_id, "md-1")
+        self.assertEqual(found_sync.labels, {"flag": ""})
+
+        async def _run() -> list[object]:
+            async_client = AsyncSandboxClient("modal")
+            async_client._backend_client = modal_client
+            return await async_client.list_sandboxes({"flag": ""})
+
+        (found_async,) = asyncio.run(_run())
+        self.assertEqual(found_async.provider_resource_id, "md-1")  # type: ignore[attr-defined]
+
     def test_async_list_sandboxes_finds_normalized_label(self) -> None:
         raw = "async query with spaces " + "z" * 180
         modal_client, _, _ = _make_modal_client()
@@ -468,9 +551,30 @@ class PublicApiAndCapabilitiesTests(unittest.TestCase):
         self.assertIsNone(default_caps.label_value_pattern)
         self.assertIsNone(BACKENDS["local"].capabilities.max_labels)
         self.assertIsNone(BACKENDS["local"].capabilities.label_value_pattern)
-        # Patterns compile cleanly as valid regexes.
-        re.compile(ModalClient.capabilities.label_value_pattern)
-        re.compile(DaytonaClient.capabilities.label_value_pattern)
+        # Verify patterns against independent valid and invalid examples.
+        assert ModalClient.capabilities.label_value_pattern is not None
+        assert DaytonaClient.capabilities.label_value_pattern is not None
+        modal_re = re.compile(ModalClient.capabilities.label_value_pattern)
+        daytona_re = re.compile(DaytonaClient.capabilities.label_value_pattern)
+
+        for valid in ("", "a", "ok-1.2_3", "-edge_ok.1", "a" * 63):
+            self.assertIsNotNone(modal_re.fullmatch(valid), valid)
+        for invalid in ("has space", "a/b", "a" * 64, "café", "\ud800"):
+            self.assertIsNone(modal_re.fullmatch(invalid), invalid)
+
+        for valid in ("", "a", "ok-1.2_3", "A_B.C-9", "a" * 63):
+            self.assertIsNotNone(daytona_re.fullmatch(valid), valid)
+        for invalid in (
+            "-bad",
+            "bad-",
+            ".bad",
+            "_bad",
+            "has space",
+            "a/b",
+            "a" * 64,
+            "café",
+        ):
+            self.assertIsNone(daytona_re.fullmatch(invalid), invalid)
 
 
 if __name__ == "__main__":

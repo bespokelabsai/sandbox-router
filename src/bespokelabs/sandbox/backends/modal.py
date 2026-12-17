@@ -522,6 +522,14 @@ class ModalClient:
                 )
             if merged_tags is not None:
                 merged_tags = _normalize_labels(merged_tags)
+            if config.name is not None:
+                _require_create_kwargs(
+                    modal,
+                    {"name": config.name},
+                    reason=(
+                        "so named sandboxes require modal>=1.1.1; upgrade modal"
+                    ),
+                )
             resolved_image = self._resolve_create_image(
                 config, remaining_options
             )
@@ -1508,12 +1516,17 @@ def _image_from_dockerfile(modal: object, config: SandboxConfig) -> object:
     return from_dockerfile(config.dockerfile, context_dir=config.context_dir)
 
 
-def _require_create_kwargs(modal: object, kwargs: dict) -> None:
-    """Refuse a network policy this Modal SDK's ``Sandbox.create`` can't take.
+def _require_create_kwargs(
+    modal: object,
+    kwargs: dict,
+    *,
+    reason: str | None = None,
+) -> None:
+    """Refuse create kwargs this Modal SDK's ``Sandbox.create`` can't take.
 
-    The outbound allowlist arguments are newer than the ``modal>=0.60``
-    floor; an older SDK would reject them with a TypeError, so fail as
-    unsupported instead.
+    Newer arguments (such as outbound allowlists and ``name``) post-date the
+    ``modal>=0.60`` floor; an older SDK would reject them with a TypeError, so
+    fail as unsupported instead.
     """
     try:
         params = inspect.signature(
@@ -1525,10 +1538,14 @@ def _require_create_kwargs(modal: object, kwargs: dict) -> None:
         return
     missing = sorted(k for k in kwargs if k not in params)
     if missing:
+        detail = (
+            reason
+            if reason is not None
+            else "so it cannot enforce this network policy; upgrade modal"
+        )
         raise FeatureNotSupportedError(
             "This Modal SDK's Sandbox.create does not accept "
-            f"{', '.join(missing)}, so it cannot enforce this network "
-            "policy; upgrade modal",
+            f"{', '.join(missing)}, {detail}",
             backend="modal",
             op="create",
         )
