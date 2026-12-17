@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
-from bespokelabs.sandbox import _metrics
+from bespokelabs.sandbox import _jobs, _metrics
 from bespokelabs.sandbox._labels import (
     ALNUM_EDGE_LABEL_VALUE_PATTERN,
     DAYTONA_MAX_LABEL_VALUE_LENGTH,
@@ -52,6 +52,8 @@ from bespokelabs.sandbox.types import (
     BackendCapabilities,
     ExposedPort,
     FileInfo,
+    JobSpec,
+    JobStatus,
     NetworkPolicy,
     SandboxConfig,
     SandboxEnd,
@@ -488,6 +490,40 @@ class DaytonaClient:
     def async_control(self) -> AsyncDaytonaControl:
         """Return an asynchronous bounded control client for Daytona."""
         return AsyncDaytonaControl(self)
+
+    def submit_job(self, spec: JobSpec) -> str:
+        """Start a detached command inside a Daytona sandbox."""
+        return _jobs.sandbox_submit_job(self, spec, backend="daytona")
+
+    def job_status(self, job_id: str) -> JobStatus:
+        """Probe the state of a detached job running in a Daytona sandbox."""
+        return _jobs.sandbox_job_status(
+            self.control(), job_id, backend="daytona"
+        )
+
+    def job_logs(self, job_id: str, tail: int | None = None) -> str:
+        """Read combined stdout/stderr for a detached Daytona job."""
+        return _jobs.sandbox_job_logs(
+            self.control(), job_id, tail, backend="daytona"
+        )
+
+    def cancel_job(self, job_id: str) -> JobStatus:
+        """Terminate a detached Daytona job's sandbox (idempotent)."""
+        return _jobs.sandbox_cancel_job(
+            self.control(), job_id, backend="daytona"
+        )
+
+    def job_read_file(self, job_id: str, path: str) -> bytes:
+        """Read a file from a detached Daytona job's sandbox."""
+        return _jobs.sandbox_job_read_file(
+            self.control(), job_id, path, backend="daytona"
+        )
+
+    def list_jobs(
+        self, labels: Mapping[str, str] | None = None
+    ) -> list[SandboxListing]:
+        """List Daytona sandboxes carrying the detached-job marker label."""
+        return _jobs.sandbox_list_jobs(self, labels=labels, backend="daytona")
 
     def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
         """Every sandbox, in any state, that carries all of *labels*.

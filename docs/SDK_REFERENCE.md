@@ -1152,13 +1152,15 @@ with a name that is in use (HTTP 409).
 ### Detached jobs (Google Cloud Batch)
 
 A job runs one command to completion without the submitting process staying
-attached, like an AWS Batch job. Jobs run on the `gcp_batch` backend, as
-Google Cloud Batch jobs on GCP VMs, and on the `kubernetes` backend, as
-`batch/v1` Jobs on your own cluster; every other backend raises
-`FeatureNotSupportedError` ("does not support jobs") from the job methods.
-This section describes the shared API and Cloud Batch; the Kubernetes field
-mapping, options, states and reasons are in
-[Detached jobs on Kubernetes](BACKENDS.md#detached-jobs-on-kubernetes).
+attached, like an AWS Batch job. Jobs run on `gcp_batch` (Google Cloud Batch
+jobs on GCP VMs), `kubernetes` (`batch/v1` Jobs on your own cluster), and
+`daytona` / `modal` (detached processes inside a sandbox, returning the sandbox
+id); every other backend raises `FeatureNotSupportedError` ("does not support
+jobs") from the job methods. This section describes the shared API and Cloud
+Batch; the Kubernetes field mapping, options, states and reasons are in
+[Detached jobs on Kubernetes](BACKENDS.md#detached-jobs-on-kubernetes), and
+Daytona/Modal details are in
+[Detached jobs on Daytona and Modal](BACKENDS.md#detached-jobs-on-daytona-and-modal).
 Submit returns a job id at once; the job keeps running if your process exits,
 and any process holding the id can check on it, wait for it, read its logs,
 or cancel it. This is the reattach path for a worker that restarts mid-job.
@@ -1190,8 +1192,10 @@ client.cancel_job(job_id)                    # stop it
 |---|---|
 | `submit_job(spec: JobSpec)` | job id (`str`) |
 | `job_status(job_id)` | `JobStatus` |
-| `wait_job(job_id, timeout_secs=None, poll_secs=10.0, *, on_poll=None)` | terminal `JobStatus`; `SandboxTimeoutError` if `timeout_secs` passes first |
+| `wait_job(job_id, timeout_secs=None, poll_secs=10.0, *, on_poll=None, poll_max_secs=None, poll_fast_secs=None, stop=None)` | terminal `JobStatus`; `SandboxTimeoutError` if `timeout_secs` passes first or `stop` is set (`context["stopped"] = True`) |
 | `job_logs(job_id, tail=None)` | combined stdout/stderr (`str`), or its last `tail` lines |
+| `job_read_file(job_id, path)` | raw file bytes (`bytes`) from a job's sandbox (`daytona`, `modal`) |
+| `list_jobs(labels=None)` | `list[SandboxListing]` matching `bespokelabs.job=true` plus optional `labels` (`daytona`, `modal`) |
 | `cancel_job(job_id)` | `JobStatus` after the cancel request |
 
 `AsyncSandboxClient` has the same methods as coroutines; its `wait_job` sleeps
@@ -1206,7 +1210,12 @@ reasons when Batch names the cause: `"quota_exceeded"` (the project's quota
 does not cover the VMs) and `"capacity_unavailable"` (the zone has no such
 VMs to give right now, a stock-out). See "Capacity failures" below.
 `unknown` is terminal and means the outcome can no longer be established: the
-Batch job is gone (`reason="job_not_found"`). It is never reported as success.
+Batch job or sandbox is gone (`reason="job_not_found"`), or on `daytona` /
+`modal` the launcher never started (`reason="not_started"`) or the process
+exited without writing an exit code such as after `SIGKILL`
+(`reason="process_lost"`). On `daytona` / `modal`, when a missing sandbox
+carries a `SandboxEnd` payload, `details["end"]` and `details["oom_suspected"]`
+are included. It is never reported as success.
 `JobStatus.done` is true for every terminal state; `started_at` /
 `finished_at` are UTC datetimes when known, and `details` carries provider
 facts such as the raw Batch state (`details["batch_state"]`) and, on
@@ -1215,8 +1224,33 @@ caller can check a job is one it started before it cancels it.
 
 `wait_job` rides out provider hiccups: before the job has been seen, four
 consecutive failed reads are retried and the fifth raises; once it has been
-seen, failed reads are retried with backoff (capped at 60s) until the deadline. Configuration,
-authentication and not-installed errors raise at once.
+seen, failed reads are retried with backoff (capped at 60s) until the deadline.
+Retryable rate-limit and capacity errors (`SandboxRateLimitError`,
+`SandboxCapacityError`, or retryable `SandboxError` with HTTP status 429/503)
+back off with jitter and never count toward the five-failure budget before the
+job is seen. Passing `poll_fast_secs` and `poll_max_secs` starts polling at
+`poll_fast_secs` and doubles the interval after each non-terminal poll up to
+`poll_max_secs`. Passing a `threading.Event` via `stop` interrupts sleeping
+between polls and raises `SandboxTimeoutError` with `context["stopped"] = True`
+if set before a terminal status is reached. Configuration, authentication and
+not-installed errors raise at once.
+
+`JobSpec` also accepts three optional fields used by `daytona` and `modal`
+(defaulting to `None` / `False` for full backward compatibility):
+
+- `snapshot_id`: saved snapshot or image ID to start the job sandbox from
+  (mutually exclusive with `image` on `daytona` and `modal`).
+- `files`: mapping of sandbox destination paths to `bytes`, staged before the
+  detached command starts (parent directories are created automatically; empty
+  paths, NUL bytes, `..` path-traversal segments, and paths targeting the
+  reserved `/tmp/.bespokelabs-job` state directory are rejected).
+- `keep_after_exit`: when `True`, keeps the sandbox alive after the job reaches
+  a terminal state so outputs can be read with `job_read_file` or `job_logs`.
+  When `False` (default), `job_status` terminates the sandbox once a terminal
+  state (`succeeded`, `failed`, or `process_lost`) is observed.
+
+`RemoteJobClient.submit` omits these fields when left at their defaults and
+raises `ValueError` if any of them is set (hosted jobs do not support them).
 
 **How a Batch job runs.** `SandboxClient("gcp_batch")` runs each job as a Batch
 job with one task (or `task_count` tasks), a container by default; interactive `Sandbox("gcp_batch")` raises
