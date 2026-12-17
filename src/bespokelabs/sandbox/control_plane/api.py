@@ -7,6 +7,8 @@ import csv
 import dataclasses
 import io
 import secrets
+import time
+from collections import defaultdict
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
@@ -46,6 +48,7 @@ from bespokelabs.sandbox.common.http import (
     bearer,
     install_exception_handlers,
     job_route_action,
+    matched_route_template,
     path_job_mutation_action,
     reject_per_resource_token,
     token_scopes_for_request,
@@ -60,12 +63,14 @@ from bespokelabs.sandbox.common.usage import (
 from bespokelabs.sandbox.control_plane.errors import (
     AuthenticationError,
     FileTooLargeError,
+    ImageBuildError,
 )
 from bespokelabs.sandbox.control_plane.labels import (
     MAX_LABELS,
     parse_label_selector,
     validate_labels,
 )
+from bespokelabs.sandbox.control_plane.metrics import PROMETHEUS_CONTENT_TYPE
 from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
 from bespokelabs.sandbox.control_plane.policy import MAX_POLICY_COUNT
 from bespokelabs.sandbox.control_plane.router import (
@@ -76,7 +81,10 @@ from bespokelabs.sandbox.control_plane.security import (
     decode_cursor,
     encode_cursor,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
+from bespokelabs.sandbox.control_plane.service import (
+    MAX_KEY_ROTATION_OVERLAP_SECS,
+    ControlPlane,
+)
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import NetworkPolicy
 
@@ -125,6 +133,15 @@ class APIKeyCreate(BaseModel):
     expires_at: datetime | None = None
 
 
+class APIKeyRotateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    overlap_secs: int = Field(
+        default=3600, ge=0, le=MAX_KEY_ROTATION_OVERLAP_SECS
+    )
+    name: str | None = Field(default=None, min_length=1, max_length=200)
+
+
 class NetworkPolicyRequest(BaseModel):
     """Validated JSON representation of the SDK egress policy."""
 
@@ -167,6 +184,12 @@ class SandboxCreate(BaseModel):
     snapshot_id: str | None = None
     workdir: str | None = None
     docker: bool | None = None
+    nested_containers: bool | None = None
+    allowed_hosts: list[str] | None = None
+    volumes: list[dict[str, Any]] | None = None
+    build_context_url: str | None = None
+    dockerfile_path: str | None = None
+    context_sha256: str | None = None
     git_repo: str | None = None
     git_ref: str | None = None
     labels: dict[str, str] | None = None
@@ -175,6 +198,31 @@ class SandboxCreate(BaseModel):
     def validate_sandbox_labels(self) -> SandboxCreate:
         validate_labels(self.labels)
         return self
+
+
+class SandboxCopyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    labels: dict[str, str] | None = None
+    timeout_secs: int | None = Field(default=None, gt=0)
+    idle_timeout_secs: int | None = Field(default=None, ge=60)
+    kind: Literal["filesystem", "memory"] | None = None
+
+    @model_validator(mode="after")
+    def validate_copy_labels(self) -> SandboxCopyRequest:
+        validate_labels(self.labels)
+        return self
+
+
+class ImageBuildRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    backend: str = Field(min_length=1, max_length=100)
+    build_context_url: str = Field(min_length=1, max_length=2048)
+    dockerfile_path: str = Field(
+        default="Dockerfile", min_length=1, max_length=512
+    )
+    context_sha256: str | None = None
 
 
 class LabelSelector(BaseModel):
@@ -324,6 +372,7 @@ def create_app(
     admin_token: str | None = None,
     session_cookie_secure: bool = True,
     enable_local_dashboard_login: bool = False,
+    enable_metrics_endpoint: bool = False,
     session_ttl_seconds: int = 8 * 60 * 60,
     hosted_job_configuration: HostedJobConfiguration | None = None,
     job_repository: JobRepository | None = None,
@@ -419,7 +468,17 @@ def create_app(
             ("POST", "/v1/sandboxes"): "sandbox.create",
             ("DELETE", "/v1/sandboxes/{sandbox_id}"): "sandbox.terminate",
             ("POST", "/v1/sandboxes/terminate"): "sandbox.terminate_by_labels",
+            (
+                "POST",
+                "/v1/sandboxes/bulk-terminate",
+            ): "sandbox.bulk_terminate",
+            ("POST", "/v1/sandboxes/{sandbox_id}/copy"): "sandbox.copy",
             ("POST", "/v1/sandboxes/{sandbox_id}/execute"): "sandbox.execute",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel",
+            ): "sandbox.cancel_execution",
+            ("POST", "/v1/images/build"): "image.build",
             (
                 "POST",
                 "/v1/sandboxes/{sandbox_id}/heartbeat",
@@ -452,6 +511,7 @@ def create_app(
             ): "provider.health_check",
             ("POST", "/v1/reconciliation/{backend}"): "provider.reconcile",
             ("POST", "/v1/api-keys"): "api_key.create",
+            ("POST", "/v1/api-keys/{key_id}/rotate"): "api_key.rotate",
             ("DELETE", "/v1/api-keys/{key_id}"): "api_key.revoke",
             ("PUT", "/v1/alerts/configuration"): "alerts.configure",
             ("PUT", "/v1/retention/current"): "retention.configure",
@@ -465,6 +525,7 @@ def create_app(
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
+        started = time.monotonic()
         state: dict = {"request": request}
         context_token = request_auth.set(state)
         try:
@@ -550,6 +611,13 @@ def create_app(
                     resource_id=resource_id,
                     details={"status_code": response.status_code},
                 )
+            route_label = matched_route_template(request) or "unmatched"
+            control_plane.metrics.record_http_request(
+                method=request.method,
+                route=route_label,
+                status_code=response.status_code,
+                duration_secs=time.monotonic() - started,
+            )
             return add_security_headers(response)
         finally:
             request_auth.reset(context_token)
@@ -565,6 +633,12 @@ def create_app(
     @app.exception_handler(NoEligibleBackendError)
     async def no_eligible_backend_error(
         _: Request, exc: NoEligibleBackendError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=422, content={"detail": exc.payload()})
+
+    @app.exception_handler(ImageBuildError)
+    async def image_build_error(
+        _: Request, exc: ImageBuildError
     ) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": exc.payload()})
 
@@ -593,7 +667,9 @@ def create_app(
                 )
                 state["principal"] = principal
                 return principal
-            principal = control_plane.store.authenticate(credential)
+            principal = control_plane.store.authenticate(
+                credential, timestamp=control_plane._now().isoformat()
+            )
             state["principal"] = principal
             return principal
         principal = state.get("principal")
@@ -627,14 +703,21 @@ def create_app(
             ):
                 mode = pinned_approval_mode(principal.organization_id)
                 if mode in {"accepted", "required"}:
+                    request_obj = state.get("request")
+                    granted_scopes = (
+                        frozenset({"sandboxes:create", "sandboxes:snapshot"})
+                        if scope == "sandboxes:create"
+                        and matched_route_template(request_obj)
+                        == "/v1/sandboxes/{sandbox_id}/copy"
+                        else frozenset({scope})
+                    )
                     principal = Principal(
                         organization_id=principal.organization_id,
                         api_key_id=principal.api_key_id,
-                        scopes=frozenset({scope}),
+                        scopes=granted_scopes,
                     )
                     state["principal"] = principal
                     state["bearer_approval_claims"] = token_claims
-                    request_obj = state.get("request")
                     if request_obj is not None:
                         request_obj.state.bearer_approval_claims = token_claims
                     return principal
@@ -681,6 +764,44 @@ def create_app(
     @app.get("/healthz")
     def health() -> dict[str, str]:
         return {"status": "ok"}
+
+    @app.get("/metrics", include_in_schema=False)
+    def prometheus_metrics(
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> Response:
+        if not enable_metrics_endpoint:
+            raise HTTPException(404, "metrics endpoint is disabled")
+        principal = current_principal(authorization)
+        reject_per_resource_token(request, principal)
+        control_plane.require(principal, "metrics:read")
+        sandbox_counts = (
+            control_plane.store.count_sandboxes_by_backend_and_status()
+        )
+        job_counts: list[tuple[str, str, int]] = []
+        if job_repository is not None:
+            agg: dict[tuple[str, str], int] = defaultdict(int)
+            for org_id in control_plane.store.list_organization_ids():
+                cursor = None
+                while True:
+                    page, cursor = job_repository.list(
+                        org_id, limit=200, cursor=cursor
+                    )
+                    for item in page:
+                        backend = getattr(item, "backend", "unknown")
+                        job_state = getattr(item, "state", "unknown")
+                        agg[(str(backend), str(job_state))] += 1
+                    if cursor is None:
+                        break
+            job_counts = [(b, s, c) for (b, s), c in agg.items()]
+        payload = control_plane.metrics.render(
+            sandbox_counts=sandbox_counts, job_counts=job_counts
+        )
+        return Response(
+            content=payload,
+            media_type=PROMETHEUS_CONTENT_TYPE,
+            headers={"Cache-Control": "no-store"},
+        )
 
     check_ready = readiness_check or control_plane.store.ping
     probe: list[asyncio.Future] = []
@@ -1099,6 +1220,100 @@ def create_app(
         control_plane.store.revoke_api_key(principal.organization_id, key_id)
         return Response(status_code=204)
 
+    @app.post(
+        "/v1/api-keys/{key_id}/rotate", status_code=status.HTTP_201_CREATED
+    )
+    def rotate_api_key(
+        key_id: str,
+        body: APIKeyRotateRequest | None = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "keys:write")
+        req = body if body is not None else APIKeyRotateRequest()
+        issued, old_expires_at = control_plane.rotate_api_key(
+            principal,
+            key_id,
+            overlap_secs=req.overlap_secs,
+            name=req.name,
+        )
+        return {
+            "id": issued.id,
+            "name": issued.name,
+            "prefix": issued.prefix,
+            "scopes": issued.scopes,
+            "secret": issued.secret,
+            "created_at": issued.created_at,
+            "previous_key_id": key_id,
+            "previous_key_expires_at": old_expires_at,
+        }
+
+    @app.post("/v1/images/build")
+    def build_image(
+        body: ImageBuildRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:create")
+        return control_plane.build_image_from_context(
+            principal,
+            backend=body.backend,
+            build_context_url=body.build_context_url,
+            dockerfile_path=body.dockerfile_path,
+            context_sha256=body.context_sha256,
+        )
+
+    def resolve_create_approval(
+        principal: Principal,
+        *,
+        x_create_approval: str | None,
+        resource_label: str,
+    ) -> CreateApproval | None:
+        mode = pinned_approval_mode(principal.organization_id)
+        if mode not in {"accepted", "required"}:
+            return None
+        bearer_claims = request_auth.get({}).get("bearer_approval_claims")
+        if bearer_claims is not None:
+            if x_create_approval is not None:
+                raise ApprovalLimitError(
+                    "approval_invalid",
+                    "Provide a create approval in either Authorization or "
+                    "X-Create-Approval, not both.",
+                    limit="create_approval",
+                )
+            return parse_create_approval(bearer_claims)
+        if x_create_approval is not None:
+            raw_token = x_create_approval.strip()
+            if not raw_token:
+                raise ApprovalLimitError(
+                    "approval_invalid",
+                    "X-Create-Approval header must not be empty.",
+                    limit="create_approval",
+                )
+            if token_verifier is None:
+                raise ApprovalLimitError(
+                    "approval_invalid",
+                    "Signed create approval verification is not configured.",
+                    limit="create_approval",
+                )
+            return parse_create_approval(token_verifier.verify(raw_token))
+        if mode == "required":
+            if APPROVAL_BYPASS_SCOPE in principal.scopes:
+                record_request_audit(
+                    principal,
+                    action="approval.bypass",
+                    outcome="success",
+                    session_id=request_auth.get({}).get("session_id"),
+                    resource_type="sandbox",
+                    resource_id=resource_label,
+                    details={"resource_kind": "sandbox", "mode": mode},
+                )
+                return None
+            raise ApprovalLimitError(
+                "approval_required",
+                "A signed create approval is required for this organization.",
+                limit="create_approval",
+            )
+        return None
+
     @app.post("/v1/sandboxes", status_code=status.HTTP_201_CREATED)
     async def create_sandbox(
         body: SandboxCreate,
@@ -1109,53 +1324,11 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:create")
         raw_body = await request.body()
-        mode = pinned_approval_mode(principal.organization_id)
-        approval: CreateApproval | None = None
-        if mode in {"accepted", "required"}:
-            bearer_claims = request_auth.get({}).get("bearer_approval_claims")
-            if bearer_claims is not None:
-                if x_create_approval is not None:
-                    raise ApprovalLimitError(
-                        "approval_invalid",
-                        "Provide a create approval in either Authorization or "
-                        "X-Create-Approval, not both.",
-                        limit="create_approval",
-                    )
-                approval = parse_create_approval(bearer_claims)
-            elif x_create_approval is not None:
-                raw_token = x_create_approval.strip()
-                if not raw_token:
-                    raise ApprovalLimitError(
-                        "approval_invalid",
-                        "X-Create-Approval header must not be empty.",
-                        limit="create_approval",
-                    )
-                if token_verifier is None:
-                    raise ApprovalLimitError(
-                        "approval_invalid",
-                        "Signed create approval verification is not configured.",
-                        limit="create_approval",
-                    )
-                approval = parse_create_approval(
-                    token_verifier.verify(raw_token)
-                )
-            elif mode == "required":
-                if APPROVAL_BYPASS_SCOPE in principal.scopes:
-                    record_request_audit(
-                        principal,
-                        action="approval.bypass",
-                        outcome="success",
-                        session_id=request_auth.get({}).get("session_id"),
-                        resource_type="sandbox",
-                        resource_id=body.backend or "auto",
-                        details={"resource_kind": "sandbox", "mode": mode},
-                    )
-                else:
-                    raise ApprovalLimitError(
-                        "approval_required",
-                        "A signed create approval is required for this organization.",
-                        limit="create_approval",
-                    )
+        approval = resolve_create_approval(
+            principal,
+            x_create_approval=x_create_approval,
+            resource_label=body.backend or "auto",
+        )
         values = body.model_dump(
             exclude={"backend", "labels", "placement"}, exclude_none=True
         )
@@ -1198,6 +1371,58 @@ def create_app(
                 principal, body.labels
             )
         }
+
+    @app.post("/v1/sandboxes/bulk-terminate")
+    def bulk_terminate_sandboxes(
+        request: Request,
+        body: LabelSelector,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = current_principal(authorization)
+        reject_per_resource_token(request, principal)
+        control_plane.require(principal, "sandboxes:terminate")
+        outcomes = control_plane.terminate_sandboxes_by_labels(
+            principal, body.labels
+        )
+        terminated = [
+            item["id"] for item in outcomes if item["outcome"] == "terminated"
+        ]
+        failed = [item for item in outcomes if item["outcome"] != "terminated"]
+        return {"terminated": terminated, "failed": failed}
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/copy", status_code=status.HTTP_201_CREATED
+    )
+    async def copy_sandbox(
+        sandbox_id: str,
+        request: Request,
+        body: SandboxCopyRequest | None = None,
+        authorization: Annotated[str | None, Header()] = None,
+        idempotency_key: Annotated[str | None, Header()] = None,
+        x_create_approval: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:create")
+        control_plane.require(principal, "sandboxes:snapshot")
+        raw_body = await request.body()
+        approval = resolve_create_approval(
+            principal,
+            x_create_approval=x_create_approval,
+            resource_label=f"copy:{sandbox_id}",
+        )
+        req = body if body is not None else SandboxCopyRequest()
+        record = await run_in_threadpool(
+            control_plane.copy_sandbox,
+            principal,
+            sandbox_id,
+            labels=req.labels,
+            timeout_secs=req.timeout_secs,
+            idle_timeout_secs=req.idle_timeout_secs,
+            kind=req.kind,
+            idempotency_key=idempotency_key,
+            approval=approval,
+            raw_body=raw_body,
+        )
+        return _sandbox_response(record)
 
     @app.get("/v1/sandboxes/{sandbox_id}")
     def get_sandbox(
@@ -1288,6 +1513,34 @@ def create_app(
             args=body.args,
             request_id=idempotency_key,
         )
+
+    @app.get("/v1/sandboxes/{sandbox_id}/executions/{exec_id}")
+    def get_execution(
+        sandbox_id: str,
+        exec_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+        offset: Annotated[int, Query(ge=0)] = 0,
+        stderr_offset: Annotated[int, Query(ge=0)] = 0,
+        cursor: str | None = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return control_plane.get_execution_output(
+            principal,
+            sandbox_id,
+            exec_id,
+            offset=offset,
+            cursor=cursor,
+            stderr_offset=stderr_offset,
+        )
+
+    @app.post("/v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel")
+    def cancel_execution(
+        sandbox_id: str,
+        exec_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return control_plane.cancel_execution(principal, sandbox_id, exec_id)
 
     def file_too_large() -> HTTPException:
         return HTTPException(

@@ -201,6 +201,12 @@ class SandboxRecordStore(Protocol):
         """List a tenant's sandboxes, optionally only those with all *labels*."""
         ...
 
+    def count_sandboxes_by_backend_and_status(
+        self,
+    ) -> list[tuple[str, str, int]]:
+        """Return ``(backend, status, count)`` aggregates without tenant data."""
+        ...
+
     def list_sandbox_changes(
         self,
         organization_id: str,
@@ -458,10 +464,24 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
     ) -> IssuedAPIKey:
         ...
 
-    def authenticate(self, secret: str) -> Principal:
+    def authenticate(
+        self, secret: str, *, timestamp: str | None = None
+    ) -> Principal:
         ...
 
     def revoke_api_key(self, organization_id: str, key_id: str) -> None:
+        ...
+
+    def rotate_api_key(
+        self,
+        organization_id: str,
+        key_id: str,
+        *,
+        overlap_secs: int = 3600,
+        name: str | None = None,
+        timestamp: str | None = None,
+    ) -> tuple[IssuedAPIKey, str]:
+        """Issue a replacement API key and schedule expiration of the old key."""
         ...
 
     def list_api_keys(self, organization_id: str) -> list[dict]:
@@ -801,6 +821,18 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
     def fail_execution(
         self, execution_id: str, error: str, *, agent_usage: dict | None = None
     ) -> None:
+        ...
+
+    def get_execution(
+        self, organization_id: str, sandbox_id: str, execution_id: str
+    ) -> dict:
+        """Return a stored execution record for a tenant-owned sandbox."""
+        ...
+
+    def cancel_execution(
+        self, organization_id: str, sandbox_id: str, execution_id: str
+    ) -> dict:
+        """Mark a running execution as cancelled; idempotent if already done."""
         ...
 
     def cached_execution(
