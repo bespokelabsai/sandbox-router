@@ -8,16 +8,35 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 - Made `Sandbox.destroy()` and `AsyncSandbox.destroy()` bounded, idempotent,
   and retrying (`timeout_secs: float | None = 30.0`, `retries: int = 3`),
   returning a new frozen `DestroyResult(gone, outcome)` dataclass (exported from
-  `bespokelabs.sandbox`) and adding `ErrorOutcome.SUCCEEDED`. Confirmed
-  `SandboxNotFoundError` responses and repeat calls return `gone=True`; hung
-  providers (bounded via a daemon thread) and `SandboxTimeoutError` with
+  `bespokelabs.sandbox`) and adding `ErrorOutcome.SUCCEEDED` (rejected on
+  `SandboxError` construction). Confirmed `SandboxNotFoundError` responses and
+  repeat calls return `gone=True`; hung providers (bounded via a single reused
+  daemon worker per sandbox) and `SandboxTimeoutError` with
   `outcome=ErrorOutcome.UNKNOWN` return `DestroyResult(gone=False,
   outcome=ErrorOutcome.UNKNOWN)` without retrying; retryable `SandboxError`
   failures retry with exponential backoff and jitter within the remaining budget
   while non-retryable and exhausted failures continue to raise. `DaytonaSession.destroy()`
-  now forwards `timeout` to the SDK `delete()` method when accepted, and
-  `ControlPlane` treats `DestroyResult(gone=False, ...)` as a failed termination.
-
+  now forwards `timeout` (`0` when `None`) to the SDK `delete()` method when
+  accepted, and `ControlPlane` treats `DestroyResult(gone=False, ...)` as a
+  failed termination.
+- Added optional offline signed-token (JWT) verification from configured trusted
+  issuers in `bespokelabs.sandbox.authority.tokens` (`TrustedIssuerConfig`,
+  `VerifiedTokenClaims`, `TokenVerificationError`, `TokenVerifier`,
+  `looks_like_jwt`, `ALLOWED_TOKEN_ALGORITHMS`), supporting asymmetric
+  algorithms only (`RS*`, `PS*`, `ES*`, `EdDSA`), static keys and cached JWKS
+  with rate-limited unknown-`kid` refetch and stale-while-error fail-closed
+  bounds, and lazy `PyJWT[crypto]>=2.8.0` loading (added to the `[server]`
+  extra and `bespokelabs-sandbox-server` so the core SDK remains
+  Pydantic-only). Wired `token_verifier` into `create_app(...)`,
+  `create_postgres_app(...)`, and `create_job_app(...)` with empty default
+  scopes (`frozenset()`), `request.state.token_claims` attachment, and
+  structured `401` responses with stable error codes.
+- Added directory transfer safety options to `upload_dir` (`exclude` glob
+  filtering with directory pruning, `deterministic=True` byte-identical tar.gz
+  output, and graceful skipping of files vanishing mid-walk) and `download_dir`
+  (`allow_links=False` default rejecting symlinks/hardlinks, plus `max_entries`
+  and `max_bytes` extraction limits with streaming byte checks), forwarded on
+  both `Sandbox` and `AsyncSandbox`.
 - Omitted `env_vars` from Tensorlake `session_state()` so serialized session
   handles do not persist secret values; `resume()` remains backward-compatible
   whether `env_vars` is absent or present in legacy payloads.
