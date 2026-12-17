@@ -803,8 +803,8 @@ class JobSpec:
     """A command to run to completion, detached from the submitting process.
 
     Resource fields mean what they mean on :class:`SandboxConfig`.  Jobs
-    run on ``gcp_batch`` and ``kubernetes``; the docs map each field onto
-    Cloud Batch and onto a Kubernetes Job.
+    run on ``gcp_batch``, ``kubernetes``, ``daytona``, and ``modal``; the
+    docs map each field onto each backend.
 
       - command: an argv list (run without a shell) or a shell string (run
         with ``sh -c``).
@@ -813,12 +813,23 @@ class JobSpec:
       - env_vars: literal values exported for the command only.  Names must
         be valid shell identifiers.
       - timeout_secs: the command's own run-time limit (on Kubernetes the
-        Job's deadline, which also counts time spent waiting to start).
+        Job's deadline, which also counts time spent waiting to start; on
+        Daytona/Modal the sandbox lifetime).
       - labels: provider labels (Cloud Batch job and VM labels; Kubernetes
-        Job and pod labels).
+        Job and pod labels; Daytona labels; Modal tags).
       - workdir: the command's working directory.
-      - backend_options: provider settings; see the docs for the
-        ``gcp_batch`` and ``kubernetes`` keys.
+      - backend_options: provider settings; see the docs for each backend's
+        supported keys.
+      - snapshot_id: saved snapshot or image ID to start from (supported on
+        ``daytona`` and ``modal``).
+      - files: mapping of destination sandbox paths to raw bytes staged
+        before the detached command starts (supported on ``daytona`` and
+        ``modal``).  Parent directories are created automatically.
+      - keep_after_exit: when ``True``, leave the sandbox alive after the
+        job exits so outputs can still be read with ``job_read_file`` or
+        ``job_logs`` (supported on ``daytona`` and ``modal``).  When
+        ``False`` (default), the sandbox is destroyed once a terminal status
+        is observed.
     """
 
     command: str | list[str]
@@ -833,6 +844,9 @@ class JobSpec:
     labels: dict[str, str] = field(default_factory=dict)
     workdir: str | None = None
     backend_options: dict = field(default_factory=dict)
+    snapshot_id: str | None = None
+    files: dict[str, bytes] | None = None
+    keep_after_exit: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.command, str):
@@ -894,6 +908,41 @@ class JobSpec:
                 raise SandboxConfigurationError(
                     "JobSpec.labels keys and values must be strings"
                 )
+        if self.snapshot_id is not None and (
+            not isinstance(self.snapshot_id, str)
+            or not self.snapshot_id.strip()
+        ):
+            raise SandboxConfigurationError(
+                "JobSpec.snapshot_id must be a non-empty string"
+            )
+        if self.files is not None:
+            if not isinstance(self.files, Mapping):
+                raise SandboxConfigurationError(
+                    "JobSpec.files must be a mapping of path strings to bytes"
+                )
+            normalized_files: dict[str, bytes] = {}
+            for path, data in self.files.items():
+                if (
+                    not isinstance(path, str)
+                    or not path.strip()
+                    or "\x00" in path
+                    or path.endswith("/")
+                    or path in (".", "..")
+                    or ".." in path.split("/")
+                ):
+                    raise SandboxConfigurationError(
+                        f"JobSpec.files path {path!r} is invalid"
+                    )
+                if not isinstance(data, bytes):
+                    raise SandboxConfigurationError(
+                        f"JobSpec.files[{path!r}] must be bytes"
+                    )
+                normalized_files[path] = data
+            self.files = normalized_files
+        if not isinstance(self.keep_after_exit, bool):
+            raise SandboxConfigurationError(
+                "JobSpec.keep_after_exit must be a bool"
+            )
 
 
 @dataclass

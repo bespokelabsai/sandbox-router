@@ -5,6 +5,27 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added detached job support (`SandboxJobBackend`) on `daytona` and `modal`
+  using a shared launcher/probe helper in `bespokelabs.sandbox._jobs`:
+  - Extended `JobSpec` with optional `snapshot_id`, `files` (staged before
+    launch with parent directory creation and path-traversal validation), and
+    `keep_after_exit` (default `False`; terminates the sandbox on terminal
+    poll when `False`, or leaves it alive for `job_read_file` when `True`).
+  - Implemented `submit_job`, `job_status`, `job_logs`, `cancel_job`,
+    `job_read_file`, and `list_jobs` on `DaytonaClient` and `ModalClient`,
+    using POSIX `sh` launcher state under `/tmp/.bespokelabs-job` with atomic
+    `exit_code` recording, double-checked `kill -0` probing, bounded
+    `control()` calls, cleanup on staging/launch failure, `SandboxEnd` /
+    `oom_suspected` propagation on `job_not_found`, idempotent `cancel_job`,
+    and the `bespokelabs.job=true` label/tag for `list_jobs`.
+  - Exposed `job_read_file` and `list_jobs` on `SandboxClient` and
+    `AsyncSandboxClient`.
+  - Enhanced `wait_job` (sync and async) with optional `poll_fast_secs`,
+    `poll_max_secs`, and `stop: threading.Event` (raising
+    `SandboxTimeoutError` with `context["stopped"] = True` when triggered), and
+    jittered backoff for retryable rate-limit/capacity errors (HTTP 429/503)
+    that does not count toward the 5-failure budget before the job is seen.
+
 - Added portable lifecycle/resource options, capability limits, and readiness
   waiting:
   - Added optional, validated `idle_timeout_secs`, `delete_on_stop`,

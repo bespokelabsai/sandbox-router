@@ -19,6 +19,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime
 from typing import Any, TypeVar
 
+from bespokelabs.sandbox import _jobs
 from bespokelabs.sandbox.exceptions import (
     _FILE_OPS,
     BackendNotInstalledError,
@@ -50,6 +51,8 @@ from bespokelabs.sandbox.types import (
     ImageBuildSpec,
     ImageInfo,
     ImagePullSecret,
+    JobSpec,
+    JobStatus,
     NetworkPolicy,
     SandboxConfig,
     SandboxEnd,
@@ -1124,6 +1127,36 @@ class ModalClient:
     def async_control(self) -> AsyncModalControl:
         """Return an asynchronous leak-free bounded control client for Modal."""
         return AsyncModalControl(self)
+
+    def submit_job(self, spec: JobSpec) -> str:
+        """Start a detached command inside a Modal sandbox."""
+        return _jobs.sandbox_submit_job(self, spec, backend="modal")
+
+    def job_status(self, job_id: str) -> JobStatus:
+        """Probe the state of a detached job running in a Modal sandbox."""
+        return _jobs.sandbox_job_status(self.control(), job_id, backend="modal")
+
+    def job_logs(self, job_id: str, tail: int | None = None) -> str:
+        """Read combined stdout/stderr for a detached Modal job."""
+        return _jobs.sandbox_job_logs(
+            self.control(), job_id, tail, backend="modal"
+        )
+
+    def cancel_job(self, job_id: str) -> JobStatus:
+        """Terminate a detached Modal job's sandbox (idempotent)."""
+        return _jobs.sandbox_cancel_job(self.control(), job_id, backend="modal")
+
+    def job_read_file(self, job_id: str, path: str) -> bytes:
+        """Read a file from a detached Modal job's sandbox."""
+        return _jobs.sandbox_job_read_file(
+            self.control(), job_id, path, backend="modal"
+        )
+
+    def list_jobs(
+        self, labels: Mapping[str, str] | None = None
+    ) -> list[SandboxListing]:
+        """List Modal sandboxes carrying the detached-job marker tag."""
+        return _jobs.sandbox_list_jobs(self, labels=labels, backend="modal")
 
     def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
         """Every running sandbox whose tags include all of *labels*.
