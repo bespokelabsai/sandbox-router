@@ -26,6 +26,12 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     `RuntimeError` / `Exception` wrappers (avoiding false positives such as
     treating `"Permission denied for volume x"` as authentication failure or
     `"Config key foo not found"` as `SandboxNotFoundError`).
+- Added directory transfer safety options to `upload_dir` (`exclude` glob
+  filtering with directory pruning, `deterministic=True` byte-identical tar.gz
+  output, and graceful skipping of files vanishing mid-walk) and `download_dir`
+  (`allow_links=False` default rejecting symlinks/hardlinks, plus `max_entries`
+  and `max_bytes` extraction limits with streaming byte checks), forwarded on
+  both `Sandbox` and `AsyncSandbox`.
 - Omitted `env_vars` from Tensorlake `session_state()` so serialized session
   handles do not persist secret values; `resume()` remains backward-compatible
   whether `env_vars` is absent or present in legacy payloads.
