@@ -627,8 +627,9 @@ directories without buffering them through the control-plane process:
 
 Requests are refused at admission with HTTP `422` when no `ObjectStore` is
 configured, when the backend lacks `BackendCapabilities.signed_url_transfer`,
-or when the sandbox disables outbound network (`allow_internet=false` or
-`network.mode="none"`). Expired transfers, missing uploads, or sandboxes
+when the sandbox disables outbound network (`allow_internet=false` or
+`network.mode="none"`), or when `network.mode="allowlist"` does not permit the
+object-store host (fail-closed when the host cannot be determined). Expired transfers, missing uploads, or sandboxes
 terminated mid-transfer return `409` (or `404` when deleted or owned by another
 organization).
 

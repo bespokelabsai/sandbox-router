@@ -227,6 +227,8 @@ class BoxdClient:
     """
 
     capabilities = BackendCapabilities(
+        # Gated at runtime by ControlPlane against ObjectStore config and
+        # sandbox egress policy (including allowlist host checks).
         signed_url_transfer=True,
         dockerfile=False,
         network_modes=frozenset({"public", "none", "allowlist"}),

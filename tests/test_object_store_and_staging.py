@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -12,6 +13,7 @@ import unittest
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,6 +22,7 @@ fastapi = pytest.importorskip("fastapi")
 from fastapi.testclient import TestClient  # noqa: E402
 
 from bespokelabs.sandbox.common.filesets import (  # noqa: E402
+    FILE_SETS_ENV_VAR,
     FileSetLimits,
     FileSetRepository,
     FileSetService,
@@ -29,6 +32,7 @@ from bespokelabs.sandbox.common.object_store import (  # noqa: E402
     InMemoryObjectStore,
     ObjectExistsError,
     ObjectStore,
+    ObjectStoreError,
     SignedUrlExpiredError,
     SignedUrlMismatchError,
     org_key,
@@ -41,10 +45,17 @@ from bespokelabs.sandbox.control_plane.service import (  # noqa: E402
     ControlPlane,
 )
 from bespokelabs.sandbox.control_plane.store import SQLiteStore  # noqa: E402
+from bespokelabs.sandbox.jobs.adapters.kubernetes import (  # noqa: E402
+    KubernetesHostedJobAdapter,
+)
 from bespokelabs.sandbox.jobs.api import (  # noqa: E402
     HostedJobConfiguration,
 )
 from bespokelabs.sandbox.jobs.app import create_job_app  # noqa: E402
+from bespokelabs.sandbox.jobs.models import (  # noqa: E402
+    ConfiguredJobBinding,
+    JobBinding,
+)
 from bespokelabs.sandbox.types import (  # noqa: E402
     BackendCapabilities,
     NetworkPolicy,
@@ -233,29 +244,38 @@ class ObjectStoreContractTest(unittest.TestCase):
         with self.assertRaises(SignedUrlMismatchError):
             store.fulfill_upload(upload.url, b"HELLO WORLD")
 
-        # Expired rejected.
+        # Expired rejected and pruned on subsequent access.
         with self.assertRaises(SignedUrlExpiredError):
             store.fulfill_upload(upload.url, data, now=1061.0)
+        self.assertEqual(len(store._uploads), 0)
 
-        # Valid upload succeeds.
+        # Re-issue and fulfill valid upload; consumed grant is removed.
+        upload = store.sign_upload_url(
+            key, content_length=len(data), sha256_hex=digest, expires_in_secs=60
+        )
         stat = store.fulfill_upload(upload.url, data)
         self.assertEqual(stat.size_bytes, len(data))
         self.assertEqual(stat.sha256, digest)
+        self.assertEqual(len(store._uploads), 0)
 
-        # Create-only rejects reuse and overwrite.
-        with self.assertRaises(ObjectExistsError):
+        # Consumed URL cannot be reused; fresh URL for existing key raises ObjectExistsError.
+        with self.assertRaises(ObjectStoreError):
             store.fulfill_upload(upload.url, data)
         upload2 = store.sign_upload_url(
             key, content_length=len(data), sha256_hex=digest, expires_in_secs=60
         )
         with self.assertRaises(ObjectExistsError):
             store.fulfill_upload(upload2.url, data)
+        self.assertEqual(len(store._uploads), 0)
 
-        # Download URL & expiry.
+        # Download URL consumed on use and expired grant pruned.
         dl = store.sign_download_url(key, expires_in_secs=30)
         self.assertEqual(store.fulfill_download(dl), data)
+        self.assertEqual(len(store._downloads), 0)
+        dl2 = store.sign_download_url(key, expires_in_secs=30)
         with self.assertRaises(SignedUrlExpiredError):
-            store.fulfill_download(dl, now=1031.0)
+            store.fulfill_download(dl2, now=1031.0)
+        self.assertEqual(len(store._downloads), 0)
 
         # List prefix & delete.
         listed = store.list_prefix(org_prefix("org_a", "data"))
@@ -727,6 +747,201 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
         )
         self.assertEqual(big.status_code, 403)
 
+    def test_file_set_staged_before_dispatch_gcp_and_k8s(self) -> None:
+        fs_id = self._create_and_seal(
+            self.key_a.secret, {"data/in.txt": b"staged-bytes"}
+        )
+
+        # Rejected when allow_internet=False or reserved env var is supplied.
+        self.assertEqual(
+            self.client.post(
+                "/v1/jobs",
+                headers=self._hdr(self.key_a.secret, "stage-nonet"),
+                json={
+                    "binding_id": self.harness.binding.id,
+                    "spec": {
+                        "command": "cat data/in.txt",
+                        "allow_internet": False,
+                    },
+                    "file_set_ids": [fs_id],
+                },
+            ).status_code,
+            422,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/v1/jobs",
+                headers=self._hdr(self.key_a.secret, "stage-env-clash"),
+                json={
+                    "binding_id": self.harness.binding.id,
+                    "spec": {
+                        "command": "cat data/in.txt",
+                        "env_vars": {FILE_SETS_ENV_VAR: "[]"},
+                    },
+                    "file_set_ids": [fs_id],
+                },
+            ).status_code,
+            422,
+        )
+
+        # GCP Batch adapter receives wrapped command and staging manifest.
+        submitted_specs = []
+        orig_submit = self.harness.backend.submit_job
+
+        def capture_submit(spec):
+            submitted_specs.append(spec)
+            return orig_submit(spec)
+
+        with patch.object(
+            self.harness.backend, "submit_job", side_effect=capture_submit
+        ):
+            r = self.client.post(
+                "/v1/jobs",
+                headers=self._hdr(self.key_a.secret, "stage-gcp"),
+                json={
+                    "binding_id": self.harness.binding.id,
+                    "spec": {"command": ["cat", "data/in.txt"]},
+                    "file_set_ids": [fs_id],
+                },
+            )
+        self.assertEqual(r.status_code, 202, r.text)
+        self.assertEqual(len(submitted_specs), 1)
+        dispatched = submitted_specs[0]
+        self.assertIn(FILE_SETS_ENV_VAR, dispatched.env_vars)
+        manifest = json.loads(dispatched.env_vars[FILE_SETS_ENV_VAR])
+        self.assertEqual(len(manifest), 1)
+        self.assertEqual(manifest[0]["path"], "data/in.txt")
+        self.assertEqual(manifest[0]["sha256"], _sha256(b"staged-bytes"))
+        self.assertIsInstance(dispatched.command, list)
+        self.assertEqual(dispatched.command[:2], ["python3", "-c"])
+
+        # Execute the bootstrap script in a temp dir and verify file download & exec.
+        exec_calls: list[tuple[str, list[str]]] = []
+        stage_dir = tempfile.mkdtemp(dir=self.tmpdir.name)
+        old_cwd = os.getcwd()
+        old_argv = sys.argv
+        try:
+            os.chdir(stage_dir)
+            sys.argv = ["python3", dispatched.command[3]]
+            with (
+                patch.dict(
+                    os.environ,
+                    {FILE_SETS_ENV_VAR: dispatched.env_vars[FILE_SETS_ENV_VAR]},
+                ),
+                patch.object(
+                    urllib.request,
+                    "urlopen",
+                    side_effect=lambda req, timeout=300: _FakeHTTPResponse(
+                        self.object_store.fulfill_download(req.full_url)
+                    ),
+                ),
+                patch.object(
+                    os,
+                    "execvp",
+                    side_effect=lambda prog, argv: exec_calls.append(
+                        (prog, argv)
+                    ),
+                ),
+            ):
+                exec(
+                    compile(dispatched.command[2], "<stage>", "exec"),
+                    {"__name__": "__main__"},
+                )
+                self.assertNotIn(FILE_SETS_ENV_VAR, os.environ)
+        finally:
+            os.chdir(old_cwd)
+            sys.argv = old_argv
+        self.assertEqual(
+            Path(stage_dir, "data", "in.txt").read_bytes(), b"staged-bytes"
+        )
+        self.assertEqual(exec_calls, [("cat", ["cat", "data/in.txt"])])
+
+        # Kubernetes adapter also accepts and forwards the staged spec.
+        k8s_binding = JobBinding(
+            "k8s",
+            1,
+            "kubernetes",
+            "k8s-acct",
+            cluster="c1",
+            namespace="default",
+        )
+        k8s_specs = []
+        k8s_client = MagicMock()
+        k8s_client.submit_job.side_effect = (
+            lambda spec: k8s_specs.append(spec)
+            or f"default/{spec.backend_options['job_id']}"
+        )
+        k8s_client.job_status.side_effect = lambda jid: SimpleNamespace(
+            job_id=jid, state=None, details={}
+        )
+        k8s_cfg = ConfiguredJobBinding(
+            k8s_binding,
+            frozenset({self.org_a}),
+            lambda: KubernetesHostedJobAdapter(k8s_binding, lambda: k8s_client),
+        )
+        # Also test adapter with supports_file_sets=False is rejected with 422.
+        no_fs_binding = JobBinding(
+            "nofs",
+            1,
+            "gcp_batch",
+            "worker-account",
+            "example-project",
+            "us-central1",
+        )
+
+        class _NoFsAdapter:
+            supports_file_sets = False
+            reserved_options = frozenset()
+
+            def resource_name(self, binding, token):
+                return f"projects/{binding.project}/locations/{binding.region}/jobs/{token}"
+
+            def validate(self, spec, binding):
+                pass
+
+            def submit(self, record, spec):
+                raise AssertionError("Should not be called")
+
+        no_fs_cfg = ConfiguredJobBinding(
+            no_fs_binding, frozenset({self.org_a}), _NoFsAdapter
+        )
+        app2 = create_job_app(
+            authority=self.store,
+            repository=self.harness.repository,
+            configuration=HostedJobConfiguration(
+                bindings=(k8s_cfg, no_fs_cfg),
+                submit_bindings={"k8s": 1, "nofs": 1},
+                hmac_secret=self.harness.pepper,
+                admit=lambda p, b, s: True,
+            ),
+            object_store=self.object_store,
+            file_set_service=self.fs_service,
+        )
+        c2 = TestClient(app2)
+        rk = c2.post(
+            "/v1/jobs",
+            headers=self._hdr(self.key_a.secret, "stage-k8s"),
+            json={
+                "binding_id": "k8s",
+                "spec": {"command": "echo ok", "image": "python:3.12-slim"},
+                "file_set_ids": [fs_id],
+            },
+        )
+        self.assertEqual(rk.status_code, 202, rk.text)
+        self.assertEqual(len(k8s_specs), 1)
+        self.assertIn(FILE_SETS_ENV_VAR, k8s_specs[0].env_vars)
+
+        rn = c2.post(
+            "/v1/jobs",
+            headers=self._hdr(self.key_a.secret, "stage-nofs"),
+            json={
+                "binding_id": "nofs",
+                "spec": {"command": "echo ok"},
+                "file_set_ids": [fs_id],
+            },
+        )
+        self.assertEqual(rn.status_code, 422)
+
 
 class SandboxSignedUrlTransferTest(unittest.TestCase):
     """Tests for sandbox export/import by signed URL and admission checks."""
@@ -768,7 +983,7 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
         self.cp = ControlPlane(
             self.store,
             sandbox_factory=factory,
-            allowed_backends={"local", "monty"},
+            allowed_backends={"local", "monty", "boxd"},
             object_store=self.object_store,
             max_transfer_bytes=1024 * 1024,
             now=lambda: self.now[0],
@@ -953,6 +1168,7 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             headers=self._hdr(self.key_a.secret),
         )
         self.assertEqual(res_evil.status_code, 409)
+        self.assertFalse(os.path.exists(os.path.join(rt.workdir, "escape.txt")))
 
     def test_capability_network_and_missing_store_refusal(self) -> None:
         # allow_internet=False refused at admission.
@@ -964,6 +1180,31 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
         )
         self.assertEqual(r.status_code, 422)
         self.assertIn("network", r.json()["detail"].lower())
+
+        # network=allowlist containing only pypi.org blocks object-store host.
+        sb_allow_pypi, _ = self._create_sandbox(
+            backend="boxd",
+            network={"mode": "allowlist", "domains": ["pypi.org"]},
+        )
+        r_allow = self.client.post(
+            f"/v1/sandboxes/{sb_allow_pypi}/files/export",
+            headers=self._hdr(self.key_a.secret),
+            json={"path": "/a.txt"},
+        )
+        self.assertEqual(r_allow.status_code, 422)
+        self.assertIn("allowlist", r_allow.json()["detail"].lower())
+        self.assertFalse(
+            self.cp.effective_capabilities(
+                "boxd",
+                network=NetworkPolicy(mode="allowlist", domains=("pypi.org",)),
+            ).signed_url_transfer
+        )
+        self.assertTrue(
+            self.cp.effective_capabilities(
+                "boxd",
+                network=NetworkPolicy(mode="allowlist", domains=("objects",)),
+            ).signed_url_transfer
+        )
 
         # Backend without signed_url_transfer refused.
         self.next_caps = BackendCapabilities(signed_url_transfer=False)
@@ -1054,3 +1295,36 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             json={"path": "/mid.txt"},
         )
         self.assertEqual(r.status_code, 409)
+
+    def test_export_deletes_object_when_stat_fails(self) -> None:
+        sb_id, rt = self._create_sandbox()
+        rt.write_file("/statfail.txt", b"hello")
+        deleted_keys: list[str] = []
+        orig_delete = self.object_store.delete
+
+        def track_delete(key: str) -> bool:
+            deleted_keys.append(key)
+            return orig_delete(key)
+
+        no_raise_client = TestClient(self.app, raise_server_exceptions=False)
+        with (
+            patch.object(
+                self.object_store,
+                "stat",
+                side_effect=RuntimeError("transient stat failure"),
+            ),
+            patch.object(self.object_store, "delete", side_effect=track_delete),
+        ):
+            r = no_raise_client.post(
+                f"/v1/sandboxes/{sb_id}/files/export",
+                headers=self._hdr(self.key_a.secret),
+                json={"path": "/statfail.txt"},
+            )
+        self.assertEqual(r.status_code, 500)
+        self.assertEqual(len(deleted_keys), 1)
+        self.assertEqual(
+            self.object_store.list_prefix(
+                org_prefix(self.org_a, "sandboxes", sb_id, "exports")
+            ),
+            [],
+        )

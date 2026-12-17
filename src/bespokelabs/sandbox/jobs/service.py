@@ -14,7 +14,15 @@ import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Callable, Collection, Iterable, Iterator
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 
 from bespokelabs.sandbox import pricing
 from bespokelabs.sandbox.authority.approvals import parse_gpu_spec
@@ -24,8 +32,16 @@ from bespokelabs.sandbox.authority.errors import (
     ControlPlaneError,
 )
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.common.filesets import (
+    FILE_SETS_ENV_VAR,
+    wrap_command_with_file_set_staging,
+)
 from bespokelabs.sandbox.common.usage import DEFAULT_USAGE_LIMIT
-from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxError
+from bespokelabs.sandbox.exceptions import (
+    ErrorOutcome,
+    FeatureNotSupportedError,
+    SandboxError,
+)
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -311,6 +327,7 @@ class HostedJobService:
         labels: dict[str, str] | None = None,
         max_lifetime_secs: int | None = None,
         file_set_digests: Iterable[tuple[str, str]] | None = None,
+        staged_files: Sequence[Mapping[str, Any]] | None = None,
     ) -> HostedJob:
         self._authorize(principal, "submit")
         if (
@@ -359,6 +376,22 @@ class HostedJobService:
         ):
             raise ValueError("Hosted resource routing is server-controlled")
         adapter.validate(runtime_spec, configured.binding)
+        if staged_files:
+            if FILE_SETS_ENV_VAR in runtime_spec.env_vars:
+                raise ValueError(
+                    f"Environment variable {FILE_SETS_ENV_VAR} is reserved "
+                    "for staged file sets"
+                )
+            if runtime_spec.allow_internet is False:
+                raise ValueError(
+                    "Cannot stage file sets when allow_internet is False"
+                )
+            if getattr(adapter, "supports_file_sets", True) is False:
+                raise FeatureNotSupportedError(
+                    "Hosted-job adapter does not support staged file sets",
+                    backend=configured.binding.backend,
+                    op="submit_job",
+                )
         caps: JobCapLimits | None = None
         if self._get_policy is not None:
             policy = self._get_policy(principal.organization_id)
@@ -488,8 +521,23 @@ class HostedJobService:
             # process death even immediately before this RPC requires observation,
             # not a second attempt. A pre-dispatch reservation needs client replay.
             record = self.repository.get(principal.organization_id, record.id)
+            dispatch_spec = runtime_spec
+            if staged_files:
+                dispatch_spec = replace(
+                    runtime_spec,
+                    command=wrap_command_with_file_set_staging(
+                        runtime_spec.command
+                    ),
+                    env_vars={
+                        **runtime_spec.env_vars,
+                        FILE_SETS_ENV_VAR: json.dumps(
+                            [dict(item) for item in staged_files],
+                            separators=(",", ":"),
+                        ),
+                    },
+                )
             try:
-                accepted = adapter.submit(record, runtime_spec)
+                accepted = adapter.submit(record, dispatch_spec)
                 if accepted != record.resource_name:
                     raise OwnershipConflict()
             except Exception as exc:

@@ -7,6 +7,7 @@ bumping their schema versions.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import sqlite3
@@ -111,6 +112,7 @@ DEFAULT_MAX_FILES_PER_SET = 1000
 DEFAULT_MAX_FILES_PER_ORG = 10000
 DEFAULT_MAX_FILE_SETS_PER_ORG = 1000
 DEFAULT_MAX_TOTAL_BYTES_PER_ORG = 50 * 1024 * 1024 * 1024
+FILE_SETS_ENV_VAR = "BESPOKE_FILE_SETS_JSON"
 
 
 def _iso_utc(epoch: float | None) -> str | None:
@@ -826,6 +828,47 @@ class FileSetService:
         resolved.sort(key=lambda pair: pair[0])
         return resolved
 
+    def build_job_staging_manifest(
+        self,
+        organization_id: str,
+        file_set_ids: list[str],
+        *,
+        expires_in_secs: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build a signed-URL download manifest for validated job file sets."""
+        org = validate_org_id(organization_id)
+        if not file_set_ids:
+            return []
+        ttl = (
+            self.limits.download_url_ttl_secs
+            if expires_in_secs is None
+            else expires_in_secs
+        )
+        manifest: list[dict[str, Any]] = []
+        seen_paths: set[str] = set()
+        for fs_id in sorted(dict.fromkeys(file_set_ids)):
+            record = self.repository.get(org, fs_id, include_files=True)
+            for entry in sorted(record.files, key=lambda item: item.path):
+                if entry.path in seen_paths:
+                    raise ValueError(
+                        f"Duplicate staged file path across file sets: "
+                        f"{entry.path}"
+                    )
+                seen_paths.add(entry.path)
+                url = self.object_store.sign_download_url(
+                    entry.object_key, expires_in_secs=ttl
+                )
+                manifest.append(
+                    {
+                        "file_set_id": record.id,
+                        "path": entry.path,
+                        "size_bytes": entry.size_bytes,
+                        "sha256": entry.sha256,
+                        "download_url": url,
+                    }
+                )
+        return manifest
+
     def list_job_output_files(
         self, organization_id: str, job_id: str
     ) -> list[dict[str, Any]]:
@@ -1038,6 +1081,63 @@ def install_fileset_routes(
         svc = require_service()
         svc.delete(principal.organization_id, file_set_id)
         return {"deleted": True, "id": file_set_id}
+
+
+def wrap_command_with_file_set_staging(
+    command: str | list[str],
+) -> list[str]:
+    """Wrap *command* so staged file sets are downloaded and verified first."""
+    encoded = base64.b64encode(
+        json.dumps(command, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    return ["python3", "-c", STAGE_AND_EXEC_SCRIPT, encoded]
+
+
+STAGE_AND_EXEC_SCRIPT = """
+import base64, hashlib, json, os, sys, urllib.request
+raw = os.environ.pop("BESPOKE_FILE_SETS_JSON", "[]")
+manifest = json.loads(raw)
+root = os.path.realpath(os.getcwd())
+for item in manifest:
+    rel = item["path"]
+    if (
+        not isinstance(rel, str)
+        or not rel
+        or rel.startswith("/")
+        or ".." in rel.split("/")
+    ):
+        raise SystemExit(f"Invalid staged file path: {rel!r}")
+    dest = os.path.realpath(os.path.join(root, rel))
+    if dest != root and not dest.startswith(root + os.sep):
+        raise SystemExit(f"Staged file escapes workdir: {rel!r}")
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    expected_size = int(item["size_bytes"])
+    expected_sha = str(item["sha256"]).lower()
+    h = hashlib.sha256()
+    total = 0
+    req = urllib.request.Request(item["download_url"], method="GET")
+    with urllib.request.urlopen(req, timeout=300) as resp, open(dest, "wb") as f:
+        while True:
+            chunk = resp.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > expected_size:
+                raise SystemExit(f"Staged file size mismatch: {rel}")
+            h.update(chunk)
+            f.write(chunk)
+    if total != expected_size:
+        raise SystemExit(f"Staged file size mismatch: {rel}")
+    if h.hexdigest() != expected_sha:
+        raise SystemExit(f"Staged file SHA-256 mismatch: {rel}")
+cmd = json.loads(base64.b64decode(sys.argv[1]).decode("utf-8"))
+if isinstance(cmd, list):
+    os.execvp(cmd[0], cmd)
+else:
+    os.execvp("sh", ["sh", "-c", str(cmd)])
+""".strip()
 
 
 EXPORT_PREPARE_SCRIPT = """

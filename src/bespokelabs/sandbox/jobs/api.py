@@ -68,7 +68,10 @@ from bespokelabs.sandbox.common.usage import (
     decode_usage_cursor,
     encode_usage_cursor,
 )
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -540,7 +543,11 @@ def install_job_routes(
             raise HTTPException(
                 409, "Hosted-job operation conflicts with current state"
             ) from None
-        except (ValueError, SandboxConfigurationError):
+        except (
+            ValueError,
+            SandboxConfigurationError,
+            FeatureNotSupportedError,
+        ):
             raise HTTPException(422, "Invalid hosted-job request") from None
         except Exception:
             raise HTTPException(
@@ -762,6 +769,7 @@ def install_job_routes(
             if allowed is not True:
                 raise AuthorizationError()
             file_set_digests: list[tuple[str, str]] | None = None
+            staged_files: list[dict] | None = None
             if body.file_set_ids:
                 if file_set_service is None:
                     raise HTTPException(
@@ -771,6 +779,12 @@ def install_job_routes(
                 try:
                     file_set_digests = file_set_service.resolve_for_job(
                         principal.organization_id, body.file_set_ids
+                    )
+                    stage_ttl = min(max(spec.timeout_secs + 600, 3600), 604800)
+                    staged_files = file_set_service.build_job_staging_manifest(
+                        principal.organization_id,
+                        body.file_set_ids,
+                        expires_in_secs=stage_ttl,
                     )
                 except NotFoundError as exc:
                     raise HTTPException(404, str(exc)) from None
@@ -793,6 +807,7 @@ def install_job_routes(
                         approval.limits.max_lifetime_secs if approval else None
                     ),
                     file_set_digests=file_set_digests,
+                    staged_files=staged_files,
                 ),
             )
 

@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import inspect
+import ipaddress
 import json
 import logging
 import posixpath
@@ -19,7 +20,7 @@ from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Protocol
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 from weakref import WeakValueDictionary
 
 from bespokelabs.sandbox import pricing
@@ -2399,8 +2400,51 @@ class ControlPlane:
             ):
                 self._memory_transfers[transfer_id] = replace(rec, state=state)
 
+    @staticmethod
+    def _allowlist_permits_host(
+        network: dict[str, Any], host: str | None
+    ) -> bool:
+        if not host:
+            return False
+        target = host.lower().rstrip(".")
+        for raw_domain in network.get("domains") or ():
+            if not isinstance(raw_domain, str) or not raw_domain.strip():
+                continue
+            domain = raw_domain.strip().lower().rstrip(".")
+            if domain == target:
+                return True
+            if domain.startswith("*.") and target.endswith(domain[1:]):
+                return True
+            if domain.startswith(".") and target.endswith(domain):
+                return True
+        try:
+            addr = ipaddress.ip_address(target)
+        except ValueError:
+            return False
+        for raw_cidr in network.get("cidrs") or ():
+            if not isinstance(raw_cidr, str):
+                continue
+            try:
+                if addr in ipaddress.ip_network(raw_cidr, strict=False):
+                    return True
+            except ValueError:
+                continue
+        return False
+
+    def _object_store_host(self, url: str | None = None) -> str | None:
+        if url is not None:
+            parsed = urlsplit(url).hostname
+            if parsed:
+                return parsed
+        host = getattr(self.object_store, "endpoint_host", None)
+        return host if isinstance(host, str) and host else None
+
     def can_signed_url_transfer(
-        self, record: SandboxRecord, runtime: Any | None = None
+        self,
+        record: SandboxRecord,
+        runtime: Any | None = None,
+        *,
+        target_url: str | None = None,
     ) -> tuple[bool, str | None]:
         """Return ``(allowed, reason)`` for signed-URL transfer on *record*."""
         if self.object_store is None:
@@ -2418,23 +2462,54 @@ class ControlPlane:
         if record.config.get("allow_internet") is False:
             return (False, "Sandbox does not allow outbound network access.")
         network = record.config.get("network")
-        if isinstance(network, dict) and network.get("mode") == "none":
-            return (False, "Sandbox does not allow outbound network access.")
+        if isinstance(network, dict):
+            mode = network.get("mode")
+            if mode == "none":
+                return (
+                    False,
+                    "Sandbox does not allow outbound network access.",
+                )
+            if mode == "allowlist":
+                host = self._object_store_host(target_url)
+                if not self._allowlist_permits_host(network, host):
+                    return (
+                        False,
+                        "Sandbox network allowlist does not permit access to "
+                        "the object-store host.",
+                    )
         return (True, None)
 
     def effective_capabilities(
-        self, backend: str, *, allow_internet: bool = True
+        self,
+        backend: str,
+        *,
+        allow_internet: bool = True,
+        network: NetworkPolicy | dict[str, Any] | None = None,
     ) -> Any:
         """Return ``BackendCapabilities`` adjusted for object store & network."""
         backend_cls = BACKENDS.get(backend)
         if backend_cls is None:
             raise ValueError(f"Unknown backend: {backend}")
         caps = backend_cls.capabilities
+        egress_ok = allow_internet
+        if egress_ok and network is not None:
+            net_dict = (
+                asdict(network)
+                if isinstance(network, NetworkPolicy)
+                else network
+            )
+            mode = net_dict.get("mode")
+            if mode == "none":
+                egress_ok = False
+            elif mode == "allowlist":
+                egress_ok = self._allowlist_permits_host(
+                    net_dict, self._object_store_host()
+                )
         supported = bool(
             self.object_store is not None
             and caps.commands
             and caps.signed_url_transfer
-            and allow_internet
+            and egress_ok
         )
         return replace(caps, signed_url_transfer=supported)
 
@@ -2575,6 +2650,17 @@ class ControlPlane:
             expires_in_secs=min(expires_in_secs, 900),
             content_type=content_type,
         )
+        with self._lifecycle_lock(sandbox_id):
+            runtime = self._runtimes.get(sandbox_id)
+        allowed, reason = self.can_signed_url_transfer(
+            record, runtime, target_url=signed_upload.url
+        )
+        if not allowed:
+            raise FeatureNotSupportedError(
+                reason or "Signed-URL file transfer is not supported.",
+                backend=record.backend,
+                op="export_file",
+            )
         upload_cfg = base64.b64encode(
             json.dumps(
                 {
@@ -2619,7 +2705,14 @@ class ControlPlane:
                 backend=record.backend,
                 op="export_file",
             )
-        stat = self.object_store.stat(object_key)
+        try:
+            stat = self.object_store.stat(object_key)
+        except Exception:
+            try:
+                self.object_store.delete(object_key)
+            except Exception:
+                pass
+            raise
         if (
             stat is None
             or stat.size_bytes != size_bytes
@@ -2735,6 +2828,17 @@ class ControlPlane:
         download_url = self.object_store.sign_download_url(
             transfer.object_key, expires_in_secs=300
         )
+        with self._lifecycle_lock(sandbox_id):
+            runtime = self._runtimes.get(sandbox_id)
+        allowed, reason = self.can_signed_url_transfer(
+            record, runtime, target_url=download_url
+        )
+        if not allowed:
+            raise FeatureNotSupportedError(
+                reason or "Signed-URL file transfer is not supported.",
+                backend=record.backend,
+                op="import_file",
+            )
         cfg = base64.b64encode(
             json.dumps(
                 {

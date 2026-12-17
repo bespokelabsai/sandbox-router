@@ -16,7 +16,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 _ORG_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}\Z")
@@ -260,6 +260,23 @@ class InMemoryObjectStore:
         self._uploads: dict[str, _UploadGrant] = {}
         self._downloads: dict[str, _DownloadGrant] = {}
 
+    @property
+    def endpoint_host(self) -> str | None:
+        """Hostname targeted by signed URLs from this store, if any."""
+        return urlsplit(self._base_url).hostname
+
+    def _prune_expired_locked(self, now: float) -> None:
+        expired_uploads = [
+            tok for tok, g in self._uploads.items() if now > g.expires_at
+        ]
+        for tok in expired_uploads:
+            self._uploads.pop(tok, None)
+        expired_downloads = [
+            tok for tok, g in self._downloads.items() if now > g.expires_at
+        ]
+        for tok in expired_downloads:
+            self._downloads.pop(tok, None)
+
     def sign_upload_url(
         self,
         key: str,
@@ -284,6 +301,7 @@ class InMemoryObjectStore:
         expires_at = now + ttl
         token = uuid.uuid4().hex
         with self._lock:
+            self._prune_expired_locked(now)
             self._uploads[token] = _UploadGrant(
                 key=key,
                 content_length=content_length,
@@ -307,9 +325,11 @@ class InMemoryObjectStore:
     def sign_download_url(self, key: str, *, expires_in_secs: int) -> str:
         validate_object_key(key)
         ttl = _validate_ttl(expires_in_secs)
-        expires_at = self._clock() + ttl
+        now = self._clock()
+        expires_at = now + ttl
         token = uuid.uuid4().hex
         with self._lock:
+            self._prune_expired_locked(now)
             self._downloads[token] = _DownloadGrant(
                 key=key, expires_at=expires_at
             )
@@ -336,10 +356,14 @@ class InMemoryObjectStore:
         with self._lock:
             grant = self._uploads.get(token)
             if grant is None:
+                self._prune_expired_locked(ts)
                 raise ObjectStoreError("Unknown signed upload URL.")
             if ts > grant.expires_at:
+                self._uploads.pop(token, None)
+                self._prune_expired_locked(ts)
                 raise SignedUrlExpiredError("Signed upload URL has expired.")
             if grant.used or grant.key in self._objects:
+                self._uploads.pop(token, None)
                 raise ObjectExistsError(
                     "Object already exists (create-only upload)."
                 )
@@ -360,7 +384,8 @@ class InMemoryObjectStore:
                 content_type=grant.content_type,
             )
             self._objects[grant.key] = stored
-            grant.used = True
+            self._uploads.pop(token, None)
+            self._prune_expired_locked(ts)
             return ObjectStat(
                 key=grant.key,
                 size_bytes=len(stored.data),
@@ -376,12 +401,17 @@ class InMemoryObjectStore:
         with self._lock:
             grant = self._downloads.get(token)
             if grant is None:
+                self._prune_expired_locked(ts)
                 raise ObjectStoreError("Unknown signed download URL.")
             if ts > grant.expires_at:
+                self._downloads.pop(token, None)
+                self._prune_expired_locked(ts)
                 raise SignedUrlExpiredError("Signed download URL has expired.")
             stored = self._objects.get(grant.key)
             if stored is None:
                 raise FileNotFoundError(grant.key)
+            self._downloads.pop(token, None)
+            self._prune_expired_locked(ts)
             return stored.data
 
     def put(
@@ -487,6 +517,11 @@ class GCSObjectStore:
         self._service_account_email = service_account_email
         self._access_token = access_token
         self._clock = clock
+
+    @property
+    def endpoint_host(self) -> str:
+        """Hostname targeted by GCS V4 signed URLs."""
+        return "storage.googleapis.com"
 
     def _get_bucket(self) -> Any:
         if self._bucket is not None:
