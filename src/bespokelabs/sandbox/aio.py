@@ -1011,9 +1011,9 @@ class AsyncSandboxClient:
     ) -> JobStatus:
         """Async version of :meth:`SandboxClient.wait_job`.
 
-        Sleeps on the event loop between polls (or waits on *stop* in a
-        worker thread when provided).  ``on_poll`` may be a plain function
-        or a coroutine function.
+        Sleeps on the event loop between polls (using short non-blocking slices
+        when *stop* is provided).  ``on_poll`` may be a plain function or a
+        coroutine function.
         """
         runner = await self._jobs("wait_job")
         return await _jobs.wait_async(

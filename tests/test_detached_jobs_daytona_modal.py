@@ -120,9 +120,13 @@ class _FakeSandbox:
         rewritten = self._rewrite_paths(script)
         env = dict(os.environ)
         env.update(self.config.env_vars)
+        cwd = self.root
+        if self.config.workdir and not self.config.workdir.startswith("/"):
+            cwd = self.root / self.config.workdir
+            cwd.mkdir(parents=True, exist_ok=True)
         proc = subprocess.run(
             ["sh", "-c", rewritten],
-            cwd=str(self.root),
+            cwd=str(cwd),
             env=env,
             capture_output=True,
             text=True,
@@ -731,6 +735,107 @@ class DetachedJobsDaytonaModalTests(unittest.TestCase):
         with self.assertRaises(FeatureNotSupportedError):
             client.list_jobs()
 
+    def test_rejects_files_targeting_reserved_state_dir(self) -> None:
+        cases: list[tuple[str | None, str]] = [
+            (None, "/tmp/.bespokelabs-job"),
+            (None, "/tmp/.bespokelabs-job/exit_code"),
+            (None, "/tmp/.bespokelabs-job/run.sh"),
+            (None, "/tmp//.bespokelabs-job/pid"),
+            (None, "//tmp/.bespokelabs-job/launched"),
+            (None, "/tmp/./.bespokelabs-job/keep_after_exit"),
+            ("/tmp", ".bespokelabs-job/exit_code"),
+        ]
+        for backend in self.BACKENDS:
+            for workdir, bad_path in cases:
+                with (
+                    self.subTest(
+                        backend=backend, workdir=workdir, path=bad_path
+                    ),
+                    tempfile.TemporaryDirectory() as td,
+                ):
+                    store = _FakeStore(backend, Path(td))
+                    client = _make_sandbox_client(backend, store)
+                    with self.assertRaisesRegex(
+                        SandboxConfigurationError, "reserved launcher state"
+                    ):
+                        client.submit_job(
+                            JobSpec(
+                                command="true",
+                                workdir=workdir,
+                                files={bad_path: b"0\n"},
+                            )
+                        )
+                    self.assertEqual(store.sandboxes, {})
+
+    def test_rejects_simultaneous_image_and_snapshot_id(self) -> None:
+        for backend in self.BACKENDS:
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                store = _FakeStore(backend, Path(td))
+                client = _make_sandbox_client(backend, store)
+                with self.assertRaisesRegex(
+                    SandboxConfigurationError, "mutually exclusive"
+                ):
+                    client.submit_job(
+                        JobSpec(
+                            command="true",
+                            image="python:3.12-slim",
+                            snapshot_id="snap-1",
+                        )
+                    )
+                self.assertEqual(store.sandboxes, {})
+
+    def test_relative_workdir_is_not_cd_twice(self) -> None:
+        rel_script = _jobs._build_run_script(
+            "pwd", workdir="project", state_dir=_jobs.DEFAULT_JOB_STATE_DIR
+        ).decode("utf-8")
+        self.assertNotIn("cd project", rel_script)
+        self.assertNotIn("cd 'project'", rel_script)
+
+        abs_script = _jobs._build_run_script(
+            "pwd", workdir="/workspace", state_dir=_jobs.DEFAULT_JOB_STATE_DIR
+        ).decode("utf-8")
+        self.assertIn("cd /workspace", abs_script)
+
+        for backend in self.BACKENDS:
+            with (
+                self.subTest(backend=backend),
+                tempfile.TemporaryDirectory() as td,
+            ):
+                store = _FakeStore(backend, Path(td))
+                try:
+                    client = _make_sandbox_client(backend, store)
+                    job_id = client.submit_job(
+                        JobSpec(
+                            command="pwd",
+                            workdir="project",
+                            keep_after_exit=True,
+                        )
+                    )
+                    st = client.wait_job(job_id, timeout_secs=5, poll_secs=0.1)
+                    self.assertEqual(st.state, JobState.SUCCEEDED)
+                    self.assertEqual(
+                        client.job_logs(job_id).strip(),
+                        str(store.sandboxes[job_id].root / "project"),
+                    )
+                finally:
+                    store.cleanup_all()
+
+    def test_remote_job_client_rejects_sandbox_only_spec_fields(self) -> None:
+        from bespokelabs.sandbox.remote_jobs import RemoteJobClient
+
+        client = RemoteJobClient("https://jobs.example.com", api_key="k")
+        for spec, field_name in (
+            (JobSpec("true", snapshot_id="snap-1"), "snapshot_id"),
+            (JobSpec("true", files={"/tmp/a": b"1"}), "files"),
+            (JobSpec("true", keep_after_exit=True), "keep_after_exit"),
+        ):
+            with self.subTest(field=field_name):
+                with self.assertRaisesRegex(ValueError, field_name):
+                    client.submit(spec, binding_id="b", idempotency_key="k1")
+
 
 class WaitJobThrottleAndStopTests(unittest.TestCase):
 
@@ -777,7 +882,11 @@ class WaitJobThrottleAndStopTests(unittest.TestCase):
             *[SandboxConnectionError("502")] * 5,
         ]
 
+        calls = 0
+
         def status_fn(job_id: str) -> JobStatus:
+            nonlocal calls
+            calls += 1
             raise queue.pop(0)  # type: ignore[misc]
 
         with mock.patch.object(_jobs.time, "sleep"):
@@ -789,6 +898,7 @@ class WaitJobThrottleAndStopTests(unittest.TestCase):
                     poll_secs=1.0,
                     on_poll=None,
                 )
+        self.assertEqual(calls, 11)
 
     def test_wait_job_adaptive_poll_interval(self) -> None:
         waiter = _jobs._Waiter(
@@ -896,6 +1006,36 @@ class AsyncDetachedJobsTests(unittest.IsolatedAsyncioTestCase):
                     self.assertTrue(ctx.exception.context["stopped"])
                 finally:
                     store.cleanup_all()
+
+    async def test_wait_async_cancel_with_stop_does_not_use_worker_thread(
+        self,
+    ) -> None:
+        stop = threading.Event()
+        to_thread_calls = 0
+        real_to_thread = asyncio.to_thread
+
+        async def spy_to_thread(func: Any, *args: Any, **kwargs: Any) -> Any:
+            nonlocal to_thread_calls
+            if func == stop.wait:
+                to_thread_calls += 1
+            return await real_to_thread(func, *args, **kwargs)
+
+        with mock.patch.object(asyncio, "to_thread", side_effect=spy_to_thread):
+            task = asyncio.create_task(
+                _jobs.wait_async(
+                    lambda jid: JobStatus(job_id=jid, state=JobState.RUNNING),
+                    "j-cancel",
+                    timeout_secs=60.0,
+                    poll_secs=30.0,
+                    on_poll=None,
+                    stop=stop,
+                )
+            )
+            await asyncio.sleep(0.08)
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+        self.assertEqual(to_thread_calls, 0)
 
 
 if __name__ == "__main__":

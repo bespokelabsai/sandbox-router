@@ -262,14 +262,22 @@ def _sleep_sync(delay: float, stop: threading.Event | None) -> bool:
     return stop.wait(timeout=delay)
 
 
+_ASYNC_STOP_SLICE_SECS = 0.05
+
+
 async def _sleep_async(delay: float, stop: threading.Event | None) -> bool:
     """Async sleep for *delay* seconds; return True if interrupted by *stop*."""
     if stop is None:
         await asyncio.sleep(delay)
         return False
-    if stop.is_set():
-        return True
-    return await asyncio.to_thread(stop.wait, delay)
+    deadline = time.monotonic() + delay
+    while True:
+        if stop.is_set():
+            return True
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        await asyncio.sleep(min(remaining, _ASYNC_STOP_SLICE_SECS))
 
 
 def wait_sync(
@@ -369,7 +377,10 @@ def _build_run_script(
         '_record() { printf "%s\\n" "$1" > "$_d/exit_code.tmp.$$" '
         '&& mv -f "$_d/exit_code.tmp.$$" "$_d/exit_code"; }',
     ]
-    if workdir:
+    # Relative workdirs are already applied by the sandbox backend (Daytona's
+    # cwd=self._workdir, Modal's Sandbox.create(workdir=...)); only emit cd for
+    # absolute paths so we never cd into a relative workdir twice.
+    if workdir and posixpath.isabs(workdir):
         lines.append(
             f'cd {shlex.quote(workdir)} || {{ rc=$?; _record "$rc"; '
             'exit "$rc"; }'
@@ -505,6 +516,13 @@ def _build_sandbox_config(backend: str, spec: JobSpec) -> SandboxConfig:
     )
 
 
+def _normalize_posix_path(path: str) -> str:
+    norm = posixpath.normpath(path)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    return norm
+
+
 def sandbox_submit_job(
     client: Any,
     spec: JobSpec,
@@ -513,6 +531,37 @@ def sandbox_submit_job(
     state_dir: str = DEFAULT_JOB_STATE_DIR,
 ) -> str:
     """Create a sandbox, stage ``spec.files``, and launch ``spec.command``."""
+    if spec.image is not None and spec.snapshot_id is not None:
+        raise SandboxConfigurationError(
+            "JobSpec.image and JobSpec.snapshot_id are mutually exclusive",
+            backend=backend,
+            op="submit_job",
+        )
+    norm_state_dir = _normalize_posix_path(state_dir)
+    state_prefix = norm_state_dir.rstrip("/") + "/"
+    dirs = {state_dir}
+    staged: list[tuple[str, bytes]] = []
+    for path, data in (spec.files or {}).items():
+        target = (
+            posixpath.join(spec.workdir, path)
+            if spec.workdir and not path.startswith("/")
+            else path
+        )
+        norm_target = _normalize_posix_path(target)
+        if norm_target == norm_state_dir or norm_target.startswith(
+            state_prefix
+        ):
+            raise SandboxConfigurationError(
+                f"JobSpec.files path {path!r} targets reserved launcher state "
+                f"directory {state_dir!r}",
+                backend=backend,
+                op="submit_job",
+            )
+        parent = posixpath.dirname(target)
+        if parent and parent not in ("/", "."):
+            dirs.add(parent)
+        staged.append((target, data))
+
     config = _build_sandbox_config(backend, spec)
     session = client.create(config)
     try:
@@ -523,18 +572,6 @@ def sandbox_submit_job(
                 backend=backend,
                 op="submit_job",
             )
-        dirs = {state_dir}
-        staged: list[tuple[str, bytes]] = []
-        for path, data in (spec.files or {}).items():
-            target = (
-                posixpath.join(spec.workdir, path)
-                if spec.workdir and not path.startswith("/")
-                else path
-            )
-            parent = posixpath.dirname(target)
-            if parent and parent not in ("/", "."):
-                dirs.add(parent)
-            staged.append((target, data))
 
         mkdir_cmd = "mkdir -p " + " ".join(shlex.quote(d) for d in sorted(dirs))
         mkdir_res = session.execute_command("sh", ["-c", mkdir_cmd])

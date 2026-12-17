@@ -1238,14 +1238,19 @@ not-installed errors raise at once.
 `JobSpec` also accepts three optional fields used by `daytona` and `modal`
 (defaulting to `None` / `False` for full backward compatibility):
 
-- `snapshot_id`: saved snapshot or image ID to start the job sandbox from.
+- `snapshot_id`: saved snapshot or image ID to start the job sandbox from
+  (mutually exclusive with `image` on `daytona` and `modal`).
 - `files`: mapping of sandbox destination paths to `bytes`, staged before the
   detached command starts (parent directories are created automatically; empty
-  paths, NUL bytes, and `..` path-traversal segments are rejected).
+  paths, NUL bytes, `..` path-traversal segments, and paths targeting the
+  reserved `/tmp/.bespokelabs-job` state directory are rejected).
 - `keep_after_exit`: when `True`, keeps the sandbox alive after the job reaches
   a terminal state so outputs can be read with `job_read_file` or `job_logs`.
   When `False` (default), `job_status` terminates the sandbox once a terminal
   state (`succeeded`, `failed`, or `process_lost`) is observed.
+
+`RemoteJobClient.submit` omits these fields when left at their defaults and
+raises `ValueError` if any of them is set (hosted jobs do not support them).
 
 **How a Batch job runs.** `SandboxClient("gcp_batch")` runs each job as a Batch
 job with one task (or `task_count` tasks), a container by default; interactive `Sandbox("gcp_batch")` raises
