@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import ipaddress
 import logging
 import math
@@ -1643,7 +1644,7 @@ class DaytonaSession:
             state[_METRIC_TAG_LABELS_OPTION] = dict(self._metric_tag_labels)
         return state
 
-    def destroy(self) -> None:
+    def destroy(self, *, timeout: float | None = None) -> None:
         max_gap: float | None = None
         if self._sandbox is not None:
             with self._activity_lock:
@@ -1659,7 +1660,13 @@ class DaytonaSession:
                     max_gap = self._max_gap
         try:
             if self._sandbox and self._client:
-                self._client.delete(self._sandbox)
+                if _accepts_timeout(self._client.delete):
+                    self._client.delete(
+                        self._sandbox,
+                        timeout=0 if timeout is None else timeout,
+                    )
+                else:
+                    self._client.delete(self._sandbox)
         except Exception as exc:
             raise _classify_daytona_error(exc, op="destroy") from exc
         finally:
@@ -2180,3 +2187,16 @@ class AsyncDaytonaControl:
             op="is_scheduled",
             timeout=timeout,
         )
+
+
+def _accepts_timeout(fn: Any) -> bool:
+    """Return True if *fn* declares an explicit keyword-capable ``timeout`` parameter."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("timeout")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )

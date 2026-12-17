@@ -35,12 +35,15 @@ class ErrorCode(str, Enum):
 
 
 class ErrorOutcome(str, Enum):
-    """Whether an operation is known to have failed without side effects.
+    """Whether an operation is known to have succeeded or failed without side effects.
 
     ``UNKNOWN`` is deliberately conservative: callers must not retry a create
-    whose provider-side outcome could not be established.
+    whose provider-side outcome could not be established.  Exceptions carry
+    ``FAILED`` or ``UNKNOWN``; result types such as :class:`DestroyResult` also
+    use ``SUCCEEDED`` when termination is confirmed.
     """
 
+    SUCCEEDED = "succeeded"
     FAILED = "failed"
     UNKNOWN = "unknown"
 
@@ -89,7 +92,12 @@ class SandboxError(Exception):
             self.code = code
         if retryable is not None:
             self.retryable = retryable
-        self.outcome = ErrorOutcome(outcome)
+        resolved_outcome = ErrorOutcome(outcome)
+        if resolved_outcome is ErrorOutcome.SUCCEEDED:
+            raise ValueError(
+                "SandboxError outcome cannot be ErrorOutcome.SUCCEEDED"
+            )
+        self.outcome = resolved_outcome
         self.provider_message = provider_message
 
     def __str__(self) -> str:

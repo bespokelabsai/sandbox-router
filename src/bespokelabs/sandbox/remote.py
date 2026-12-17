@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
@@ -24,6 +26,29 @@ from bespokelabs.sandbox.types import (
     SnapshotInfo,
     SnapshotKind,
 )
+
+_API_PREFIX_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]{1,255}")
+_MAX_API_PREFIX_CHARS = 1024
+_MAX_API_PREFIX_SEGMENTS = 32
+_MAX_EXTRA_HEADERS = 32
+_MAX_HEADER_NAME_CHARS = 256
+_MAX_HEADER_VALUE_CHARS = 8192
+# Headers remote clients or urllib transport set; a caller cannot replace them.
+_PROTECTED_HEADERS = frozenset(
+    {
+        "authorization",
+        "accept",
+        "content-type",
+        "idempotency-key",
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "user-agent",
+    }
+)
+
+ExtraHeaders = Mapping[str, str] | Callable[[], Mapping[str, str]]
 
 
 class RemoteSandboxError(Exception):
@@ -67,23 +92,159 @@ class RemoteAgentRunResult(RemoteSandboxResult):
     agent_usage: dict[str, Any] = field(default_factory=dict)
 
 
+def _normalize_api_prefix(value: str) -> str:
+    """Validate and normalize a route prefix (e.g. '/v1/' -> '/v1')."""
+    if not isinstance(value, str):
+        raise ValueError("Invalid api_prefix")
+    if value == "":
+        return ""
+    if (
+        len(value) > _MAX_API_PREFIX_CHARS
+        or not re.fullmatch(r"[\x21-\x7e]+", value)
+        or "//" in value
+        or any(ch in value for ch in ("?", "#", "\\", "%"))
+    ):
+        raise ValueError("Invalid api_prefix")
+    stripped = value.strip("/")
+    if not stripped:
+        return ""
+    segments = stripped.split("/")
+    if len(segments) > _MAX_API_PREFIX_SEGMENTS or any(
+        seg in {".", ".."} or not _API_PREFIX_SEGMENT_RE.fullmatch(seg)
+        for seg in segments
+    ):
+        raise ValueError("Invalid api_prefix")
+    return "/" + "/".join(segments)
+
+
+def _validate_extra_headers(
+    value: object,
+    *,
+    error_cls: type[RemoteSandboxError] = RemoteSandboxError,
+) -> dict[str, str]:
+    """Validate caller headers; errors never reflect caller input."""
+    if not isinstance(value, Mapping):
+        raise error_cls(
+            "extra_headers must be a mapping or a callable returning one",
+            code="extra_headers",
+            op="extra_headers",
+        )
+    if len(value) > _MAX_EXTRA_HEADERS:
+        raise error_cls(
+            f"extra_headers accepts at most {_MAX_EXTRA_HEADERS} headers",
+            code="extra_headers",
+            op="extra_headers",
+        )
+    headers: dict[str, str] = {}
+    seen: set[str] = set()
+    for name, item in value.items():
+        # An HTTP token; excludes CR, LF, spaces and separators.
+        if not isinstance(name, str) or not re.fullmatch(
+            rf"[!#$%&'*+.^_`|~0-9A-Za-z-]{{1,{_MAX_HEADER_NAME_CHARS}}}", name
+        ):
+            raise error_cls(
+                "extra_headers names must be HTTP tokens of 1 to"
+                f" {_MAX_HEADER_NAME_CHARS} characters",
+                code="extra_headers",
+                op="extra_headers",
+            )
+        folded = name.lower()
+        if folded in _PROTECTED_HEADERS:
+            raise error_cls(
+                f"extra_headers cannot set the client-owned header {folded!r}",
+                code="extra_headers",
+                op="extra_headers",
+            )
+        if folded in seen:
+            raise error_cls(
+                "extra_headers names must be unique ignoring case",
+                code="extra_headers",
+                op="extra_headers",
+            )
+        seen.add(folded)
+        if not isinstance(item, str) or not re.fullmatch(
+            rf"[\t\x20-\x7e]{{1,{_MAX_HEADER_VALUE_CHARS}}}", item
+        ):
+            raise error_cls(
+                "extra_headers values must be 1 to"
+                f" {_MAX_HEADER_VALUE_CHARS} printable ASCII characters"
+                " without line breaks",
+                code="extra_headers",
+                op="extra_headers",
+            )
+        headers[name] = item
+    return headers
+
+
+def _resolve_extra_headers(
+    extra: dict[str, str] | Callable[[], Mapping[str, str]] | None,
+    *,
+    error_cls: type[RemoteSandboxError] = RemoteSandboxError,
+) -> dict[str, str]:
+    """Return validated caller headers for one request."""
+    if extra is None:
+        return {}
+    if not callable(extra):
+        return dict(extra)
+    try:
+        produced = extra()
+    except Exception as exc:
+        # The message may hold a credential; report only the type.
+        raise error_cls(
+            "extra_headers callable raised "
+            f"{type(exc).__name__}; no request was sent",
+            code="extra_headers",
+            op="extra_headers",
+        ) from None
+    return _validate_extra_headers(produced, error_cls=error_cls)
+
+
 class RemoteSandboxClient:
     """Client for the hosted, multi-provider sandbox control plane.
 
     The one API key authenticates every sandbox created through this client;
     provider credentials stay in the control-plane deployment.
+
+    ``api_prefix`` defaults to ``"/v1"`` and is prepended to every route path
+    after ``base_url`` (pass ``""`` or ``"/"`` when routing through a gateway
+    that mounts the routes directly under ``base_url``). ``extra_headers``
+    optionally adds caller-supplied headers as a mapping (copied once) or a
+    zero-argument callable returning a mapping (evaluated per request); it
+    cannot override client-owned headers. ``trust_env`` defaults to ``True``
+    (honoring urllib's environment proxy settings); set ``False`` to bypass
+    environment proxies.
     """
 
     def __init__(
-        self, base_url: str, api_key: str, *, timeout_secs: float = 60
+        self,
+        base_url: str,
+        api_key: str,
+        *,
+        timeout_secs: float = 60,
+        api_prefix: str = "/v1",
+        extra_headers: ExtraHeaders | None = None,
+        trust_env: bool = True,
     ) -> None:
         if not base_url.startswith(("http://", "https://")):
             raise ValueError("base_url must start with http:// or https://")
         if not api_key:
             raise ValueError("api_key must not be empty")
+        if type(trust_env) is not bool:
+            raise ValueError("trust_env must be a boolean")
         self._base_url = base_url.rstrip("/")
+        self._api_prefix = _normalize_api_prefix(api_prefix)
         self._api_key = api_key
         self._timeout_secs = timeout_secs
+        self._extra_headers: (
+            dict[str, str] | Callable[[], Mapping[str, str]] | None
+        ) = extra_headers
+        if extra_headers is not None and not callable(extra_headers):
+            self._extra_headers = _validate_extra_headers(extra_headers)
+        self._opener = (
+            None
+            if trust_env
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        )
 
     def create(
         self,
@@ -110,14 +271,14 @@ class RemoteSandboxClient:
             payload["network"] = asdict(network)
         record = self._request(
             "POST",
-            "/v1/sandboxes",
+            "/sandboxes",
             payload,
             idempotency_key=idempotency_key,
         )
         return RemoteSandbox(self, record["id"], record["backend"])
 
     def get(self, sandbox_id: str) -> dict:
-        return self._request("GET", f"/v1/sandboxes/{sandbox_id}")
+        return self._request("GET", f"/sandboxes/{sandbox_id}")
 
     def attach(self, sandbox_id: str) -> RemoteSandbox:
         """Return a handle to an existing sandbox of this organization.
@@ -127,7 +288,7 @@ class RemoteSandboxClient:
         attachment raise ``RemoteSandboxError`` (``feature_not_supported``).
         Leaving a ``with`` block destroys the sandbox, as for ``create``.
         """
-        record = self._request("POST", f"/v1/sandboxes/{sandbox_id}/attach")
+        record = self._request("POST", f"/sandboxes/{sandbox_id}/attach")
         return RemoteSandbox(self, record["id"], record["backend"])
 
     def list(self, *, labels: dict[str, str] | None = None) -> list[dict]:
@@ -139,7 +300,7 @@ class RemoteSandboxClient:
             ]
         )
         return self._request(
-            "GET", f"/v1/sandboxes?{query}" if query else "/v1/sandboxes"
+            "GET", f"/sandboxes?{query}" if query else "/sandboxes"
         )
 
     def terminate_by_labels(self, labels: dict[str, str]) -> list[dict]:
@@ -153,7 +314,7 @@ class RemoteSandboxClient:
         if not labels:
             raise ValueError("labels must name at least one label")
         return self._request(
-            "POST", "/v1/sandboxes/terminate", {"labels": dict(labels)}
+            "POST", "/sandboxes/terminate", {"labels": dict(labels)}
         )["items"]
 
     def list_snapshots(self) -> list[dict]:
@@ -161,7 +322,7 @@ class RemoteSandboxClient:
 
         Only these can be passed as ``snapshot_id`` to :meth:`create`.
         """
-        return self._request("GET", "/v1/snapshots")["items"]
+        return self._request("GET", "/snapshots")["items"]
 
     def costs(
         self,
@@ -175,17 +336,15 @@ class RemoteSandboxClient:
             query["start"] = start
         if end:
             query["end"] = end
-        return self._request(
-            "GET", f"/v1/costs?{urllib.parse.urlencode(query)}"
-        )
+        return self._request("GET", f"/costs?{urllib.parse.urlencode(query)}")
 
     def reconciliation(self) -> dict:
         """Return tenant-scoped provider reconciliation health."""
-        return self._request("GET", "/v1/reconciliation")
+        return self._request("GET", "/reconciliation")
 
     def reconcile(self, backend: str) -> dict:
         """Run a configured provider reconciler for this tenant."""
-        return self._request("POST", f"/v1/reconciliation/{backend}")
+        return self._request("POST", f"/reconciliation/{backend}")
 
     def _request(
         self,
@@ -198,30 +357,39 @@ class RemoteSandboxClient:
         raw_response: bool = False,
     ) -> Any:
         """Send one request; *data* is a raw body, sent instead of *payload*."""
+        if idempotency_key is not None and not (
+            1 <= len(idempotency_key) <= 255
+        ):
+            raise ValueError("idempotency key must contain 1 to 255 characters")
         body = json.dumps(payload).encode() if payload is not None else data
-        headers = {
-            "Authorization": f"Bearer {self._api_key}",
-            "Accept": "application/json",
-        }
+        headers = _resolve_extra_headers(self._extra_headers)
+        headers.update(
+            {
+                "Authorization": f"Bearer {self._api_key}",
+                "Accept": "application/json",
+            }
+        )
         if body is not None:
             headers["Content-Type"] = (
                 "application/json"
                 if payload is not None
                 else "application/octet-stream"
             )
-        if idempotency_key is not None and not (
-            1 <= len(idempotency_key) <= 255
-        ):
-            raise ValueError("idempotency key must contain 1 to 255 characters")
         if idempotency_key is not None:
             headers["Idempotency-Key"] = idempotency_key
         request = urllib.request.Request(
-            self._base_url + path, data=body, headers=headers, method=method
+            self._base_url + self._api_prefix + path,
+            data=body,
+            headers=headers,
+            method=method,
         )
         try:
-            with urllib.request.urlopen(
-                request, timeout=self._timeout_secs
-            ) as response:
+            response_ctx = (
+                urllib.request.urlopen(request, timeout=self._timeout_secs)
+                if self._opener is None
+                else self._opener.open(request, timeout=self._timeout_secs)
+            )
+            with response_ctx as response:
                 raw = response.read()
         except urllib.error.HTTPError as exc:
             raw = exc.read()
@@ -323,7 +491,7 @@ class RemoteSandbox:
             raise RemoteSandboxError("sandbox has been destroyed")
         result = self._client._request(
             "POST",
-            f"/v1/sandboxes/{self.id}/agent",
+            f"/sandboxes/{self.id}/agent",
             {
                 "prompt": prompt,
                 "harness": harness,
@@ -361,7 +529,7 @@ class RemoteSandbox:
                 op="set_network",
             )
         self._client._request(
-            "PUT", f"/v1/sandboxes/{self.id}/network", asdict(policy)
+            "PUT", f"/sandboxes/{self.id}/network", asdict(policy)
         )
 
     def list_files(self, path: str = "/") -> list[FileInfo]:
@@ -427,12 +595,12 @@ class RemoteSandbox:
         if self._destroyed:
             raise RemoteSandboxError("sandbox has been destroyed")
         return self._client._request(
-            method, f"/v1/sandboxes/{self.id}/{suffix}", *args, **kwargs
+            method, f"/sandboxes/{self.id}/{suffix}", *args, **kwargs
         )
 
     def destroy(self) -> None:
         if not self._destroyed:
-            self._client._request("DELETE", f"/v1/sandboxes/{self.id}")
+            self._client._request("DELETE", f"/sandboxes/{self.id}")
             self._destroyed = True
 
     @property
@@ -457,7 +625,7 @@ class RemoteSandbox:
         )
         result = self._client._request(
             "POST",
-            f"/v1/sandboxes/{self.id}/execute",
+            f"/sandboxes/{self.id}/execute",
             payload,
             idempotency_key=request_id,
         )

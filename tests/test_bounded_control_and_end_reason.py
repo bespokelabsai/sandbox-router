@@ -755,7 +755,9 @@ class DaytonaControlTests(unittest.TestCase):
 
     def test_nullable_exit_code_in_preset_setup_and_parse_result(self) -> None:
         preset = SandboxPreset(
-            name="test-preset", setup_commands=["echo setup"]
+            name="test-preset",
+            description="test preset",
+            setup_commands=["echo setup"],
         )
         sb_none = Sandbox._from_session(
             "daytona",

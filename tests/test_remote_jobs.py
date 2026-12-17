@@ -897,3 +897,103 @@ def test_multi_task_result_is_typed(transport):
         (f.index, f.exit_code, f.reason) for f in result.tasks.failures
     ] == [(1, 7, "exit_code"), (3, None, "capacity_unavailable")]
     assert client.status("hjob_synthetic").result == result
+
+
+@pytest.mark.parametrize(
+    ("prefix", "expected_url"),
+    [
+        ("/v1", "https://gw.example/x/v1/jobs"),
+        ("/v1/", "https://gw.example/x/v1/jobs"),
+        ("", "https://gw.example/x/jobs"),
+        ("/", "https://gw.example/x/jobs"),
+        ("v2", "https://gw.example/x/v2/jobs"),
+        ("/custom/v2", "https://gw.example/x/custom/v2/jobs"),
+        ("custom/v2/", "https://gw.example/x/custom/v2/jobs"),
+    ],
+)
+def test_api_prefix_normalization(transport, prefix, expected_url):
+    _, calls, queued = transport
+    client = RemoteJobClient(
+        "https://gw.example/x", "test-key", api_prefix=prefix
+    )
+    queued.append((202, status()))
+    client.submit(JobSpec("true"), binding_id="batch", idempotency_key="key-1")
+    assert calls[-1][0].method == "POST"
+    assert calls[-1][0].full_url == expected_url
+
+
+def test_api_prefix_applies_to_all_job_routes(monkeypatch):
+    calls = []
+    queued = [
+        (202, status(), "application/json"),
+        (200, {"items": [], "next_cursor": None}, "application/json"),
+        (200, status(), "application/json"),
+        (200, status(), "application/json"),
+        (200, {"result": None}, "application/json"),
+        (200, {"logs": ""}, "application/json"),
+        (200, b"event: done\ndata: {}\n\n", "text/event-stream"),
+        (200, status(phase="terminal"), "application/json"),
+        (200, status(cancel_requested=True), "application/json"),
+    ]
+
+    def open_request(request, *, timeout):
+        calls.append(request)
+        code, value, content_type = queued.pop(0)
+        response = Response(
+            value if isinstance(value, bytes) else json.dumps(value).encode()
+        )
+        response.status = code
+        response.headers = {"Content-Type": content_type}
+        return response
+
+    opener = SimpleNamespace(open=open_request)
+    monkeypatch.setattr(
+        remote_jobs.urllib.request, "build_opener", lambda *args: opener
+    )
+    client = RemoteJobClient("https://gw.example/x", "test-key", api_prefix="")
+    client.submit(JobSpec("true"), binding_id="batch", idempotency_key="k1")
+    client.list()
+    client.find("k1")
+    client.status("hjob_1")
+    client.result("hjob_1")
+    client.logs("hjob_1")
+    assert list(client.stream_logs("hjob_1")) == []
+    client.wait("hjob_1", timeout_secs=0)
+    client.cancel("hjob_1")
+
+    base = "https://gw.example/x"
+    assert [r.full_url for r in calls] == [
+        f"{base}/jobs",
+        f"{base}/jobs?limit=50",
+        f"{base}/jobs",
+        f"{base}/jobs/hjob_1",
+        f"{base}/jobs/hjob_1/result",
+        f"{base}/jobs/hjob_1/logs?tail=1000",
+        f"{base}/jobs/hjob_1/logs/stream?tail=1000&follow=false",
+        f"{base}/jobs/hjob_1/wait?timeout_secs=0&poll_interval_secs=1",
+        f"{base}/jobs/hjob_1/cancel",
+    ]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "..",
+        "/../v1",
+        "/v1/..",
+        "/./v1",
+        " /v1",
+        "/v1\n",
+        "/v1?x=1",
+        "/v1#frag",
+        "/v1%2f..",
+        "/v1\\a",
+        "//evil",
+        "/v1//v2",
+        None,
+        123,
+    ],
+)
+def test_invalid_api_prefix(value):
+    with pytest.raises(ValueError, match="Invalid api_prefix"):
+        RemoteJobClient("https://gw.example", "test-key", api_prefix=value)

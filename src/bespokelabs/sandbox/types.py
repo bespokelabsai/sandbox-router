@@ -13,7 +13,10 @@ from datetime import datetime
 from enum import Enum
 from typing import Any, Literal, TypeAlias
 
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.exceptions import (
+    ErrorOutcome,
+    SandboxConfigurationError,
+)
 
 # Synchronous callbacks; arguments and results use Monty-supported values.
 ExternalFunctions: TypeAlias = Mapping[str, Callable[..., Any]]
@@ -646,6 +649,22 @@ class AppStopResult:
     def not_found(self) -> bool:
         """Whether the provider has no running app by this name."""
         return self.reason == "not_found"
+
+
+@dataclass(frozen=True)
+class DestroyResult:
+    """Outcome of a bounded :meth:`Sandbox.destroy` or :meth:`AsyncSandbox.destroy` call.
+
+    ``gone`` is ``True`` when the sandbox is confirmed terminated (including
+    when it was already destroyed on this handle or the provider reported it
+    missing with a confirmed :class:`SandboxNotFoundError`), in which case
+    ``outcome`` is :attr:`ErrorOutcome.SUCCEEDED`.  When destruction times out
+    or the provider returns an uncertain timeout, ``gone`` is ``False`` and
+    ``outcome`` is :attr:`ErrorOutcome.UNKNOWN`.
+    """
+
+    gone: bool
+    outcome: ErrorOutcome
 
 
 # -- Jobs ----------------------------------------------------------------------
