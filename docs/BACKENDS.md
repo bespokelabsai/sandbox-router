@@ -768,7 +768,8 @@ Novita's reattachment limitations are covered in the
 | `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes | Yes (NetworkPolicy) |
 | `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) | public, none, allowlist (CIDRs only) |
 | `docker=True` (Docker-in-sandbox) | Rejected | Rejected | Rejected | Rejected | Yes (Sysbox) | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Yes (`privileged` pod) |
-| `labels=` (portable metadata) | Ignored | Ignored | Ignored | Ignored | `labels` | Ignored | `tags` (max 10) | Ignored | `metadata` | Ignored | Ignored | Ignored | `labels` |
+| `labels=` (portable metadata) | Ignored | Ignored | Ignored | Ignored | `labels` (normalized) | Ignored | `tags` (max 10, normalized) | Ignored | `metadata` | Ignored | Ignored | Ignored | `labels` |
+| `name=` (portable sandbox name) | Ignored | Ignored | Ignored | Ignored | `name` (normalized) | Ignored | `name` (normalized) | Ignored | Ignored | Ignored | Ignored | Ignored | Ignored |
 | `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata | Labels |
 | `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No |
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes | No |
@@ -786,7 +787,13 @@ and lifecycle options are omitted, Daytona defaults to
 `auto_stop_interval=240`, `auto_delete_interval=60`, and `ttl_minutes=1440`
 (see [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)).
 Modal enforces a limit of 10 tags per sandbox (validated across merged `labels`
-and `backend_options["tags"]` before creation). RunPod CPU/RAM values are minimums
+and `backend_options["tags"]` before creation). Both Daytona and Modal
+deterministically normalize label values (up to 63 characters) and `name=` (up
+to 63 characters; lowercase `[a-z0-9-]` on Daytona, `[A-Za-z0-9._-]` on Modal)
+by appending `-<8-hex-sha256>` when sanitizing or shortening while leaving
+already-valid short values unchanged. `list_sandboxes(labels)` applies the same
+normalization to its filter, and `SandboxListing.labels` returns the normalized
+values stored by the provider. RunPod CPU/RAM values are minimums
 per GPU, not exact allocations. Ray reserves CPU scheduling resources without
 requesting GPU or memory limits. Tensorlake's create call takes no
 environment, so `env_vars` are passed to every `execute_code` and

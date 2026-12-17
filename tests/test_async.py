@@ -437,7 +437,9 @@ class AsyncApiParityTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(SandboxConfigurationError):
                 await client.list_sandboxes({})
             with self.assertRaises(SandboxConfigurationError):
-                await client.list_sandboxes({"env": ""})
+                await client.list_sandboxes({"": "x"})
+            with self.assertRaises(SandboxConfigurationError):
+                await client.list_sandboxes({"env": None})  # type: ignore[dict-item]
 
         with self.assertRaises(FeatureNotSupportedError):
             await AsyncSandboxClient("local").list_sandboxes({"env": "test"})

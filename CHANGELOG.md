@@ -6,24 +6,55 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 ## [Unreleased]
 
 - Added per-organization hosted-job caps (`max_concurrent_jobs`,
-  `max_concurrent_job_gpus`, `max_job_spend_hourly_usd`,
-  `max_job_spend_daily_usd`) on `OrganizationPolicy`, editable live via
-  `GET/PUT /v1/policies/current` (omitted fields are preserved; explicit `null`
-  clears a cap). Reservations are checked and recorded atomically inside
-  `reserve()` (`BEGIN IMMEDIATE` on SQLite, per-organization
-  `pg_advisory_xact_lock` on PostgreSQL) after idempotent replay lookup, so
-  replays never consume a second slot and concurrent submits cannot both pass a
-  limit of 1. Active reservations are released idempotently on terminal
-  transitions, pre-dispatch cancellation, and missing-provider observations
-  (including submit failures), with reserved spend reconciled to actual runtime
-  × hourly rate (clamped to `[0, reserved]`). Added `JobCapExceededError`
-  mapped to HTTP `429` (`job_concurrency_limit_exceeded`,
-  `job_gpu_limit_exceeded`, `job_hourly_spend_limit_exceeded`,
-  `job_daily_spend_limit_exceeded`) and fail-closed HTTP `422`
-  (`job_shape_unpriced`) when a spend cap is enabled for an unpriced shape,
-  optional `estimate_hourly_rate` on `HostedJobConfiguration` /
-  `HostedJobService`, and SQLite/PostgreSQL migrations (SQLite control plane
-  v19 / hosted_jobs v8; PostgreSQL control_plane v7 / hosted_jobs v7).
+  `max_concurrent_job_gpus`, bounded to `0`–`2147483647`, plus
+  `max_job_spend_hourly_usd` and `max_job_spend_daily_usd`) on
+  `OrganizationPolicy`, editable live via `GET/PUT /v1/policies/current`
+  (omitted fields are preserved; explicit `null` clears a cap). Reservations
+  are checked and recorded atomically inside `reserve()` (`BEGIN IMMEDIATE` on
+  SQLite, per-organization `pg_advisory_xact_lock` on PostgreSQL) after
+  idempotent replay lookup, so replays never consume a second slot and
+  concurrent submits cannot both pass a limit of 1. Active reservations are
+  released idempotently on confirmed terminal transitions, pre-dispatch
+  cancellation, and proven non-creation (`ErrorOutcome.FAILED`), while
+  transient/ambiguous `ProviderMissing` observations retain reservations until
+  terminal confirmation; reserved spend is reconciled to actual runtime ×
+  hourly rate (clamped to `[0, reserved]`). Added `JobCapExceededError` mapped
+  directly in `install_job_routes` and `common/http.py` to HTTP `429`
+  (`job_concurrency_limit_exceeded`, `job_gpu_limit_exceeded`,
+  `job_hourly_spend_limit_exceeded`, `job_daily_spend_limit_exceeded`) and
+  fail-closed HTTP `422` (`job_shape_unpriced`) when a spend cap is enabled for
+  an unpriced shape (including zero bundled placeholder rates for externally
+  billed backends such as `kubernetes` and `ray`), optional
+  `estimate_hourly_rate` on `HostedJobConfiguration` / `HostedJobService`, and
+  SQLite/PostgreSQL migrations (SQLite control plane v19 / hosted_jobs v8;
+  PostgreSQL control_plane v7 / hosted_jobs v7; pre-migration active rows leave
+  `reserved_gpus` as `NULL` and conservatively count as `1` GPU until terminal).
+- Added portable label-value normalization and `name=` support for Daytona and
+  Modal, plus label capability metadata:
+  - Added `SandboxConfig.name` and keyword-only `name: str | None = None` on
+    `Sandbox`, `SandboxClient.create`, `AsyncSandbox.create`, and
+    `AsyncSandboxClient.create` (rejecting empty or whitespace-only strings
+    with `SandboxConfigurationError`, before initializing the backend client on
+    async callers, and raising `FeatureNotSupportedError` on Modal SDKs older
+    than `1.1.1` whose `Sandbox.create` does not accept `name`).
+  - Added deterministic normalization in `bespokelabs.sandbox._labels` for
+    Daytona and Modal label values and sandbox names: already-valid short values
+    are kept unchanged, while values that exceed provider length limits or
+    contain disallowed characters are sanitized and suffixed with
+    `-<8-hex-sha256>` of the raw value (encoded with `utf-8` / `surrogatepass`)
+    so distinct inputs sharing a prefix never collide.
+  - Updated `DaytonaClient.list_sandboxes` and `ModalClient.list_sandboxes` to
+    apply the same label-value normalization to query filters so callers can
+    look up sandboxes by their original raw values (`SandboxListing.labels`
+    returns the provider-stored normalized values, as neither provider exposes
+    a separate unbounded annotation map). `SandboxClient.list_sandboxes` and
+    `AsyncSandboxClient.list_sandboxes` now accept empty string label values
+    (`""`) while still rejecting empty selectors, empty keys, and `None` values.
+  - Added `BackendCapabilities.max_labels` and
+    `BackendCapabilities.label_value_pattern` (defaulting to `None`), populated
+    for Modal (`max_labels=10`, `^[A-Za-z0-9._-]{0,63}$`), Daytona
+    (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`), and Kubernetes
+    (`^([A-Za-z0-9]([A-Za-z0-9._-]{0,61}[A-Za-z0-9])?)?$`).
 - Added single-use signed create approvals with limit enforcement and per-org
   modes (`"ignored"`, `"accepted"`, `"required"`) in
   `bespokelabs.sandbox.authority.approvals` (`CreateApproval`,
