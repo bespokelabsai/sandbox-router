@@ -174,7 +174,7 @@ def test_postgres_store_imports_without_the_driver():
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT * FROM sandbox_schema_migrations"
     applied = pg.rows(journal)
-    assert [row[0] for row in applied] == [1, 2, 3, 4, 5]
+    assert [row[0] for row in applied] == [1, 2, 3, 4, 5, 6]
     record = pg.create()
     pg.store()
     assert pg.rows(journal) == applied

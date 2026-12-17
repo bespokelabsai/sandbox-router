@@ -365,6 +365,7 @@ _SANDBOX_SUBROUTE_ACTIONS: Mapping[tuple[str, str], str] = MappingProxyType(
         ("POST", "snapshots"): "snapshot",
         ("POST", "suspend"): "suspend",
         ("POST", "wake"): "wake",
+        ("POST", "resume"): "wake",
         ("POST", "ports"): "ports",
     }
 )
