@@ -963,6 +963,7 @@ class BackendRouter:
 
         if accounts is not None and len(accounts) > 0:
             candidate_entries: list[tuple[str, BackendCandidate]] = []
+            accounted_backends = {acct.backend for acct in accounts}
             for acct in sorted(accounts, key=lambda a: a.name):
                 base = self._profiles.get(acct.backend)
                 if base is None:
@@ -983,6 +984,9 @@ class BackendRouter:
                         ),
                     )
                 )
+            for name in sorted(self._profiles):
+                if name not in accounted_backends and name in allowed:
+                    candidate_entries.append((name, self._profiles[name]))
         else:
             candidate_entries = [
                 (name, self._profiles[name]) for name in sorted(self._profiles)

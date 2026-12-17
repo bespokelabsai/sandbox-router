@@ -884,19 +884,19 @@ def test_gcp_versioned_ref_not_swept_and_in_flight_protected(
     assert len(vstore.list_secrets("test-job-sec-")) == 1
 
     # Simulate an in-flight create_secret before hosted_job_secrets is committed:
-    # phase='submitting' with unexpired submit_deadline protects it.
-    import time as _time
-
+    # phase='submitting' with cap_released=0 protects it even past submit_deadline
+    # and even when sweep_orphan_secrets is given a broader prefix override.
     with sqlite3.connect(db) as conn:
         conn.execute(
             "DELETE FROM hosted_job_secrets WHERE job_id = ?", (job_id,)
         )
         conn.execute(
             "UPDATE hosted_jobs SET phase = 'submitting', cap_released = 0, "
-            "submit_deadline = ? WHERE id = ?",
-            (_time.time() + 60.0, job_id),
+            "submit_deadline = 1.0 WHERE id = ?",
+            (job_id,),
         )
     assert svc.sweep_orphan_secrets("test-job-sec-") == 0
+    assert svc.sweep_orphan_secrets("test-") == 0
     assert len(vstore.list_secrets("test-job-sec-")) == 1
 
     # Once a partial-create fails (uncertain + cap_released=1, no secret_ref),
@@ -938,7 +938,7 @@ def test_create_secret_failure_releases_cap_without_502(tmp_path: Path) -> None:
             raise RuntimeError("secret manager unavailable")
 
     fstore = _FailingStore()
-    client, headers, adapter, _, _ = _make_jobs_app(
+    client, headers, adapter, _, db = _make_jobs_app(
         tmp_path, secret_store=fstore
     )
     resp = client.post(
@@ -953,6 +953,14 @@ def test_create_secret_failure_releases_cap_without_502(tmp_path: Path) -> None:
     # Handled as unconfirmed/proven-not-created rather than 502; adapter not called.
     assert resp.status_code == 202
     assert adapter.submitted_specs == []
+    with sqlite3.connect(db) as conn:
+        row = conn.execute(
+            "SELECT phase, cap_released FROM hosted_jobs WHERE id = ?",
+            (resp.json()["id"],),
+        ).fetchone()
+    assert row is not None
+    assert row[0] != "submitting"
+    assert row[1] == 1
 
 
 def test_gcp_batch_adapter_delivers_ephemeral_secret_ref() -> None:
@@ -1107,3 +1115,29 @@ def test_gcp_secret_manager_store_cleans_up_on_iam_failure() -> None:
     assert fake_del_fail.deleted == [
         "projects/my-proj/secrets/hosted-job-secret-iam2"
     ]
+
+
+def test_unconfigured_backend_remains_eligible_alongside_accounts(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "mixed.db"
+    accounts = [
+        AccountCandidate(
+            name="modal-prod-1", backend="modal", max_concurrent_sandboxes=1
+        ),
+    ]
+    cp, _ = _make_cp(
+        db, accounts=accounts, allowed_backends=("modal", "tensorlake")
+    )
+    _, key = cp.bootstrap_organization("org-a")
+    headers = {"Authorization": f"Bearer {key.secret}"}
+    with TestClient(create_app(cp)) as client:
+        # Request a TensorLake capability (suspend_wake) when only Modal has an account.
+        resp = client.post(
+            "/v1/sandboxes",
+            headers=headers,
+            json={"placement": {"requires_suspend_wake": True}},
+        )
+        assert resp.status_code == 201, resp.text
+        assert resp.json()["backend"] == "tensorlake"
+        assert "account" not in resp.json()

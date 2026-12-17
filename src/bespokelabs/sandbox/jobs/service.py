@@ -344,10 +344,10 @@ class HostedJobService:
         with self._secret_refs_lock:
             return set(self._secret_refs.values())
 
-    def _in_flight_secret_job_ids(self, now: float) -> set[str]:
+    def _in_flight_secret_job_ids(self) -> set[str]:
         lister = getattr(self.repository, "list_in_flight_secret_job_ids", None)
         if callable(lister):
-            return set(lister(now))
+            return set(lister())
         return set()
 
     def _cleanup_job_secret(self, job_id: str) -> None:
@@ -382,10 +382,16 @@ class HostedJobService:
         active_normalized = {
             normalize_secret_ref(ref) for ref in self._active_secret_refs()
         }
+        in_flight_ids = self._in_flight_secret_job_ids()
         in_flight_names = {
-            secret_name_for_job(effective_prefix, job_id)
-            for job_id in self._in_flight_secret_job_ids(self._clock())
+            secret_name_for_job(self._secret_prefix, job_id)
+            for job_id in in_flight_ids
         }
+        if effective_prefix != self._secret_prefix:
+            in_flight_names.update(
+                secret_name_for_job(effective_prefix, job_id)
+                for job_id in in_flight_ids
+            )
         deleted = 0
         for ref in refs:
             normalized = normalize_secret_ref(ref)

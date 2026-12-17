@@ -559,14 +559,12 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             for row in rows
         }
 
-    def list_in_flight_secret_job_ids(self, now: float) -> set[str]:
-        """Return IDs of jobs still within their active ``submitting`` window."""
+    def list_in_flight_secret_job_ids(self) -> set[str]:
+        """Return IDs of jobs still in ``submitting`` whose cap is unreleased."""
         with transaction(self._connections) as cursor:
             cursor.execute(
                 "SELECT id FROM hosted_jobs "
-                "WHERE phase = 'submitting' AND cap_released = 0 "
-                "AND (submit_deadline IS NULL OR submit_deadline > %s)",
-                (now,),
+                "WHERE phase = 'submitting' AND cap_released = 0"
             )
             rows = cursor.fetchall()
         return {
