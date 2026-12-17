@@ -373,6 +373,15 @@ class ObjectStoreContractTest(unittest.TestCase):
             kwargs["service_account_email"],
             "sa@example.iam.gserviceaccount.com",
         )
+        self.assertEqual(
+            kwargs["headers"],
+            {
+                "Content-Type": "text/plain",
+                "x-goog-content-length-range": "5,5",
+                "x-goog-if-generation-match": "0",
+                "x-goog-meta-sha256": digest,
+            },
+        )
 
         # Download URL.
         dl = gcs.sign_download_url(key, expires_in_secs=120)
@@ -502,7 +511,7 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
         return h
 
     def _create_and_seal(
-        self, secret: str, files: dict[str, bytes], ttl_secs: int = 3600
+        self, secret: str, files: dict[str, bytes], ttl_secs: int = 86400
     ) -> str:
         r = self.client.post(
             "/v1/file-sets",
@@ -997,6 +1006,22 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
             },
         )
         self.assertEqual(rn.status_code, 422)
+
+        # File set expiring before the job staging window completes is rejected (422).
+        fs_expiring = self._create_and_seal(
+            self.key_a.secret, {"soon.txt": b"x"}, ttl_secs=120
+        )
+        r_exp = self.client.post(
+            "/v1/jobs",
+            headers=self._hdr(self.key_a.secret, "stage-expiring-soon"),
+            json={
+                "binding_id": self.harness.binding.id,
+                "spec": {"command": "echo ok", "timeout_secs": 3600},
+                "file_set_ids": [fs_expiring],
+            },
+        )
+        self.assertEqual(r_exp.status_code, 422)
+        self.assertIn("file_set_expiring_soon", r_exp.json()["detail"])
 
     def test_ancestor_descendant_paths_and_script_job_and_output_scope(
         self,
@@ -1536,6 +1561,37 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
         self.assertEqual(
             os.listdir(os.path.join(rt.workdir, "existing_dir")), []
         )
+
+        # 1b. Symlinked archive target and symlinked parent dir -> 409, nothing written.
+        outside_dir = tempfile.mkdtemp(dir=self.tmpdir.name)
+        os.symlink(outside_dir, os.path.join(rt.workdir, "link_target"))
+        os.symlink(outside_dir, os.path.join(rt.workdir, "link_parent"))
+        arc_buf = io.BytesIO()
+        with tarfile.open(fileobj=arc_buf, mode="w:gz") as tf:
+            info = tarfile.TarInfo(name="pwn.txt")
+            info.size = 3
+            tf.addfile(info, io.BytesIO(b"bad"))
+        arc_bytes = arc_buf.getvalue()
+        for sym_path in ("/link_target", "/link_parent/nested"):
+            imp_sym = self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import",
+                headers=self._hdr(self.key_a.secret),
+                json={
+                    "path": sym_path,
+                    "size_bytes": len(arc_bytes),
+                    "sha256": _sha256(arc_bytes),
+                    "is_archive": True,
+                },
+            )
+            self.object_store.fulfill_upload(
+                imp_sym.json()["upload_url"], arc_bytes
+            )
+            res_sym = self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import/{imp_sym.json()['transfer_id']}/apply",
+                headers=self._hdr(self.key_a.secret),
+            )
+            self.assertEqual(res_sym.status_code, 409, sym_path)
+            self.assertEqual(os.listdir(outside_dir), [], sym_path)
 
         # 2. Missing python3 (exit code 127) -> 422.
         with patch.object(

@@ -876,10 +876,16 @@ class FileSetService:
             if expires_in_secs is None
             else expires_in_secs
         )
+        now = self._clock()
         manifest: list[dict[str, Any]] = []
         all_paths: list[str] = []
         for fs_id in sorted(dict.fromkeys(file_set_ids)):
             record = self.repository.get(org, fs_id, include_files=True)
+            if record.expires_at < now + ttl:
+                raise ValueError(
+                    f"file_set_expiring_soon: file set {record.id} expires "
+                    "before job staging window completes."
+                )
             for entry in sorted(record.files, key=lambda item: item.path):
                 all_paths.append(entry.path)
                 url = self.object_store.sign_download_url(
@@ -1398,6 +1404,16 @@ try:
     if h.hexdigest() != expected_sha:
         print(json.dumps({"error": "sha256_mismatch"}))
         sys.exit(0)
+    norm_target = os.path.normpath(os.path.abspath(target))
+    cur = norm_target
+    while True:
+        if os.path.islink(cur):
+            print(json.dumps({"error": "target_is_symlink"}))
+            sys.exit(0)
+        parent_dir = os.path.dirname(cur)
+        if parent_dir == cur:
+            break
+        cur = parent_dir
     if is_archive:
         os.makedirs(target, exist_ok=True)
         real_target = os.path.realpath(target)
