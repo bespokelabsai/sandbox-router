@@ -109,15 +109,31 @@ from bespokelabs.sandbox.exceptions import (
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxTimeoutError,
 )
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    DestroyResult,
     NetworkPolicy,
     SandboxResult,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _destroy_runtime(runtime: Any, *, backend: str | None = None) -> None:
+    """Destroy a runtime and raise if a bounded ``DestroyResult`` is not gone."""
+    result = runtime.destroy()
+    if isinstance(result, DestroyResult) and not result.gone:
+        raise SandboxTimeoutError(
+            "Sandbox destruction did not confirm termination.",
+            backend=backend or getattr(runtime, "backend_name", None),
+            op="destroy",
+            retryable=False,
+            outcome=result.outcome,
+        )
+
 
 _SANDBOX_CONFIG_FIELDS = {
     "preset",
@@ -1729,7 +1745,7 @@ class ControlPlane:
             )
         try:
             if runtime is not None:
-                runtime.destroy()
+                _destroy_runtime(runtime, backend=record.backend)
             else:
                 assert terminator is not None
                 assert record.provider_resource_id is not None
@@ -3038,7 +3054,7 @@ class ControlPlane:
                     # runtimes during best-effort process shutdown.
                     pass
                 try:
-                    runtime.destroy()
+                    _destroy_runtime(runtime)
                 except Exception:
                     status = "failed"
                     reason = None
@@ -3879,7 +3895,7 @@ class ControlPlane:
         retained = False
         try:
             if runtime is not None:
-                runtime.destroy()
+                _destroy_runtime(runtime, backend=record.backend)
             elif (
                 record.provider_resource_id
                 and record.backend in self._provider_terminators

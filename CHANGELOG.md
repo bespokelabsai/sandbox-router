@@ -21,6 +21,20 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   default `5.0`s, using `stop_event` on `HostedJobService.stream_logs`),
   emitting `event: token_expired` before closing without cancelling the
   underlying job.
+- Made `Sandbox.destroy()` and `AsyncSandbox.destroy()` bounded, idempotent,
+  and retrying (`timeout_secs: float | None = 30.0`, `retries: int = 3`),
+  returning a new frozen `DestroyResult(gone, outcome)` dataclass (exported from
+  `bespokelabs.sandbox`) and adding `ErrorOutcome.SUCCEEDED` (rejected on
+  `SandboxError` construction). Confirmed `SandboxNotFoundError` responses and
+  repeat calls return `gone=True`; hung providers (bounded via a single reused
+  daemon worker per sandbox) and `SandboxTimeoutError` with
+  `outcome=ErrorOutcome.UNKNOWN` return `DestroyResult(gone=False,
+  outcome=ErrorOutcome.UNKNOWN)` without retrying; retryable `SandboxError`
+  failures retry with exponential backoff and jitter within the remaining budget
+  while non-retryable and exhausted failures continue to raise. `DaytonaSession.destroy()`
+  now forwards `timeout` (`0` when `None`) to the SDK `delete()` method when
+  accepted, and `ControlPlane` treats `DestroyResult(gone=False, ...)` as a
+  failed termination.
 - Added configurable `api_prefix` (default `"/v1"`) on `RemoteSandboxClient`
   and `RemoteJobClient` (`JobClient`), plus `extra_headers` (mapping or
   zero-argument callable with client-owned header protection) and `trust_env`
