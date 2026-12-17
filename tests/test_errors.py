@@ -668,6 +668,103 @@ class BackendErrorClassificationTests(unittest.TestCase):
             SandboxNotFoundError,
         )
 
+    def test_generic_filename_task_or_sandbox_not_misclassified_as_missing_sandbox(
+        self,
+    ) -> None:
+        from bespokelabs.sandbox.backends.modal import _classify_modal_error
+
+        NotFoundError = type("NotFoundError", (Exception,), {})
+        for msg in (
+            "file task not found",
+            "task not found",
+            "file sandbox not found",
+            "path container not found",
+            "sandbox.txt not found",
+            "'pod' not found",
+            "file /task/data.txt not found",
+        ):
+            with self.subTest(msg=msg):
+                err = _classify_modal_error(
+                    NotFoundError(msg), op="read_file", default_msg=msg
+                )
+                self.assertIsInstance(err, SandboxPathNotFoundError)
+                self.assertEqual(err.context["resource"], "path")
+
+        # Explicit task/sandbox IDs still classify as SandboxNotFoundError.
+        for msg in (
+            "Modal task ta-12345 not found",
+            "Sandbox sb-99999 terminated",
+            "Container abc123 not found",
+        ):
+            with self.subTest(msg=msg):
+                err = _classify_modal_error(
+                    NotFoundError(msg), op="read_file", default_msg=msg
+                )
+                self.assertIsInstance(err, SandboxNotFoundError)
+                self.assertEqual(err.context["resource"], "sandbox")
+
+    def test_host_local_file_errors_are_not_sandbox_path_not_found(
+        self,
+    ) -> None:
+        import io
+        import tarfile
+        import tempfile
+        from unittest import mock
+
+        from bespokelabs.sandbox.backends.daytona import DaytonaSession
+        from bespokelabs.sandbox.backends.docker import DockerSession
+        from bespokelabs.sandbox.backends.e2b import E2BSession
+        from bespokelabs.sandbox.backends.modal import ModalSession
+
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tar:
+            info = tarfile.TarInfo("a.txt")
+            info.size = 2
+            tar.addfile(info, io.BytesIO(b"hi"))
+        tar_bytes = buf.getvalue()
+
+        docker_container = mock.MagicMock()
+        docker_container.get_archive.return_value = ([tar_bytes], {})
+        daytona_sb = mock.MagicMock()
+        daytona_sb.fs.download_file.return_value = b"hi"
+        e2b_sb = mock.MagicMock()
+        e2b_sb.files.read.return_value = b"hi"
+        modal_handle = mock.MagicMock()
+        modal_handle.__enter__.return_value.read.return_value = b"hi"
+        modal_sb = mock.MagicMock()
+        modal_sb.open.return_value = modal_handle
+
+        sessions = [
+            DockerSession(container=docker_container, timeout=10),
+            DaytonaSession(client=mock.MagicMock(), sandbox=daytona_sb),
+            E2BSession(sandbox=e2b_sb),
+            ModalSession(sandbox=modal_sb),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            missing_local = f"{tmpdir}/does_not_exist.txt"
+            missing_parent = f"{tmpdir}/no_such_dir/out.txt"
+            for session in sessions:
+                name = type(session).__name__
+                with self.subTest(session=name, op="upload_file"):
+                    with self.assertRaises(SandboxExecutionError) as ctx:
+                        session.upload_file(missing_local, "/remote.txt")
+                    self.assertNotIsInstance(
+                        ctx.exception, SandboxPathNotFoundError
+                    )
+                    self.assertIsInstance(
+                        ctx.exception.__cause__, FileNotFoundError
+                    )
+                with self.subTest(session=name, op="download_file"):
+                    with self.assertRaises(SandboxExecutionError) as ctx:
+                        session.download_file("/remote.txt", missing_parent)
+                    self.assertNotIsInstance(
+                        ctx.exception, SandboxPathNotFoundError
+                    )
+                    self.assertIsInstance(
+                        ctx.exception.__cause__, FileNotFoundError
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

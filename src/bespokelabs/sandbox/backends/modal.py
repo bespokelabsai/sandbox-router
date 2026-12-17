@@ -1629,6 +1629,13 @@ class ModalSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"Modal upload_file failed reading local path: {exc}",
+                backend="modal",
+                op="upload_file",
+            ) from exc
+        try:
             with self._sandbox.open(remote_path, "wb") as f:
                 f.write(data)
         except Exception as exc:
@@ -1642,12 +1649,19 @@ class ModalSession:
         try:
             with self._sandbox.open(remote_path, "rb") as f:
                 data = f.read()
-            pathlib.Path(local_path).write_bytes(data)
         except Exception as exc:
             raise _classify_modal_error(
                 exc,
                 op="download_file",
                 default_msg=f"Modal download_file failed: {exc}",
+            ) from exc
+        try:
+            pathlib.Path(local_path).write_bytes(data)
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"Modal download_file failed writing local path: {exc}",
+                backend="modal",
+                op="download_file",
             ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:

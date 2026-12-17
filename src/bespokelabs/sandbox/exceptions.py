@@ -314,13 +314,16 @@ _FILE_OPS: frozenset[str] = frozenset(
 )
 
 _MISSING_SANDBOX_RE = re.compile(
-    r"(?<!/)\b(sandbox|container|pod|task)\b.{0,40}\b"
-    r"(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
+    r"(?<![/'\"`\\])(?<!file )(?<!path )(?<!directory )(?<!dir )"
+    r"(?<!open )(?<!stat )"
+    r"\b(sandbox|container|pod)\b(?![./'\"`\\])"
+    r".{0,40}\b(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
     r"|\b(no such|cannot find|could not find|unknown)\s+"
-    r"(sandbox|container|pod|task)\b"
-    r"|\b(object_id|from_id)\b"
-    r"|\bsb-[a-z0-9]+\b.{0,30}\b"
-    r"(not found|terminated|deleted|gone|expired)\b"
+    r"(sandbox|container|pod)\b(?![./'\"`\\])"
+    r"|\b(object_id|from_id)\b.{0,40}\b"
+    r"(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
+    r"|\b(sb|ta)-[a-z0-9]{4,}\b.{0,30}\b"
+    r"(not found|does not exist|missing|terminated|deleted|gone|stopped|expired)\b"
 )
 
 

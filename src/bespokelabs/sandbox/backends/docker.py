@@ -400,6 +400,13 @@ class DockerSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"Docker upload_file failed reading local path: {exc}",
+                backend="docker",
+                op="upload_file",
+            ) from exc
+        try:
             self._put_file(remote_path, data)
         except Exception as exc:
             raise _classify_docker_error(
@@ -411,14 +418,21 @@ class DockerSession:
     def download_file(self, remote_path: str, local_path: str) -> None:
         try:
             content = self.read_file(remote_path)
-            pathlib.Path(local_path).write_bytes(content)
-        except SandboxExecutionError:
+        except SandboxError:
             raise
         except Exception as exc:
             raise _classify_docker_error(
                 exc,
                 op="download_file",
                 default_msg=f"Docker download_file failed: {exc}",
+            ) from exc
+        try:
+            pathlib.Path(local_path).write_bytes(content)
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"Docker download_file failed writing local path: {exc}",
+                backend="docker",
+                op="download_file",
             ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:

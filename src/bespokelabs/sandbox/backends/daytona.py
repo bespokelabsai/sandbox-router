@@ -1541,6 +1541,13 @@ class DaytonaSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"Daytona upload_file failed reading local path: {exc}",
+                backend="daytona",
+                op="upload_file",
+            ) from exc
+        try:
             self._toolbox(
                 "upload_file",
                 lambda: self._sandbox.fs.upload_file(data, remote_path),
@@ -1555,9 +1562,16 @@ class DaytonaSession:
                 lambda: self._sandbox.fs.download_file(remote_path),
             )
             content = data if isinstance(data, bytes) else data.encode()
-            pathlib.Path(local_path).write_bytes(content)
         except Exception as exc:
             raise _classify_daytona_error(exc, op="download_file") from exc
+        try:
+            pathlib.Path(local_path).write_bytes(content)
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"Daytona download_file failed writing local path: {exc}",
+                backend="daytona",
+                op="download_file",
+            ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:
         """Return the port's preview link; the sandbox stays private.

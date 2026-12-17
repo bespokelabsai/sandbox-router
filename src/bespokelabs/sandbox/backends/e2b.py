@@ -306,6 +306,13 @@ class E2BSession:
     def upload_file(self, local_path: str, remote_path: str) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"E2B upload_file failed reading local path: {exc}",
+                backend="e2b",
+                op="upload_file",
+            ) from exc
+        try:
             self._sandbox.files.write(remote_path, data)
         except Exception as exc:
             raise _classify_e2b_error(
@@ -318,12 +325,19 @@ class E2BSession:
         try:
             content = self._sandbox.files.read(remote_path)
             data = content if isinstance(content, bytes) else content.encode()
-            pathlib.Path(local_path).write_bytes(data)
         except Exception as exc:
             raise _classify_e2b_error(
                 exc,
                 op="download_file",
                 default_msg=f"E2B download_file failed: {exc}",
+            ) from exc
+        try:
+            pathlib.Path(local_path).write_bytes(data)
+        except OSError as exc:
+            raise SandboxExecutionError(
+                f"E2B download_file failed writing local path: {exc}",
+                backend="e2b",
+                op="download_file",
             ) from exc
 
     def expose_port(self, port: int) -> ExposedPort:
