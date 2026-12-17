@@ -342,7 +342,7 @@ class AsyncCancellationAndAexitTests(unittest.IsolatedAsyncioTestCase):
         allow_destroy_finish = threading.Event()
         destroy_finished = threading.Event()
 
-        def _slow_destroy() -> None:
+        def _slow_destroy(**_kwargs: object) -> None:
             destroy_started.set()
             allow_destroy_finish.wait(timeout=5.0)
             destroy_finished.set()
