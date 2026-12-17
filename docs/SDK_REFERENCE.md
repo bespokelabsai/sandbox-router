@@ -1443,16 +1443,43 @@ Tensorlake refuses to suspend an unnamed sandbox. Other backends raise
 with Sandbox("local") as sb:
     sb.execute_code("print('hi')")
 
-# Manual cleanup
+# Manual cleanup (bounded, idempotent, retrying)
 sb = Sandbox("docker")
 sb.execute_code("print('hi')")
-sb.destroy()
+result = sb.destroy(timeout_secs=30.0, retries=3)
+# DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)
 
 # Check state
 sb.is_alive       # True/False
 sb.backend_name   # "docker"
 sb.provider_resource_id  # provider ID, or None for local-style backends
 ```
+
+`Sandbox.destroy(*, timeout_secs=30.0, retries=3)` (and `AsyncSandbox.destroy`
+with the same keyword arguments) returns a frozen `DestroyResult(gone, outcome)`
+exported from `bespokelabs.sandbox`:
+
+- **Idempotent & already-gone:** Calling `destroy()` on an already-destroyed
+  handle or when the provider raises a confirmed `SandboxNotFoundError` marks
+  the handle destroyed and returns
+  `DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)`.
+- **Bounded wall-clock wait:** Each backend `destroy()` attempt runs on a daemon
+  thread bounded by `timeout_secs` (pass `timeout_secs=None` for an unbounded
+  call). If the provider hangs past `timeout_secs` or raises
+  `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`, `destroy()` returns
+  promptly with `DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)`
+  without retrying and leaves `is_alive` as `True`. When a backend session
+  accepts a `timeout` keyword argument (such as Daytona), the remaining budget
+  is also forwarded to the provider call.
+- **Retries & errors:** Retryable `SandboxError` failures whose `outcome` is not
+  `ErrorOutcome.UNKNOWN` (for example `SandboxRateLimitError`) are retried up to
+  `retries` times with exponential backoff and jitter inside the remaining
+  `timeout_secs` budget. Non-retryable failures (such as
+  `SandboxAuthenticationError`) and retryable failures that exhaust `retries`
+  are re-raised with `is_alive` remaining `True`. Invalid `timeout_secs` or
+  `retries` values raise `SandboxConfigurationError`. Context-manager exit
+  (`__exit__` / `__aexit__`) remains best-effort so cleanup failures do not mask
+  exceptions raised inside the block.
 
 `is_alive` tracks whether this wrapper has been destroyed; it does not poll the
 provider or detect external termination. Cleanup behavior varies by adapter:

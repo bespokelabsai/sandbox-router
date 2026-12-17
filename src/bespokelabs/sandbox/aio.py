@@ -62,6 +62,7 @@ from bespokelabs.sandbox.types import (
     AgentRunResult,
     AppListing,
     AppStopResult,
+    DestroyResult,
     ExposedPort,
     ExternalFunctions,
     FileInfo,
@@ -422,9 +423,18 @@ class AsyncSandbox:
         """
         return self._sandbox.session_state()
 
-    async def destroy(self) -> None:
-        """Terminate and clean up the sandbox."""
-        await asyncio.to_thread(self._sandbox.destroy)
+    async def destroy(
+        self,
+        *,
+        timeout_secs: float | None = 30.0,
+        retries: int = 3,
+    ) -> DestroyResult:
+        """Async version of :meth:`Sandbox.destroy`."""
+        return await asyncio.to_thread(
+            self._sandbox.destroy,
+            timeout_secs=timeout_secs,
+            retries=retries,
+        )
 
     # -- Context manager ---------------------------------------------------
 
