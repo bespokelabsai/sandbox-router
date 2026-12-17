@@ -258,6 +258,7 @@ class MaritimeClient:
         network_modes=frozenset({"public", "none", "allowlist"}),
         network_option_keys=frozenset({"network"}),
         expose_port=True,
+        disk=True,
     )
 
     def __init__(self) -> None:

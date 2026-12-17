@@ -40,6 +40,7 @@ from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxConflictError,
+    SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
@@ -132,6 +133,12 @@ class Sandbox:
         disk_mb: int | None = None,
         gpu: str | None = None,
         timeout_secs: int | None = None,
+        cpu_limit: int | float | None = None,
+        memory_limit_mb: int | None = None,
+        gpu_exact: bool = True,
+        idle_timeout_secs: int | float | None = None,
+        delete_on_stop: bool | None = None,
+        ready_timeout_secs: float | None = None,
         image: str | None = None,
         dockerfile: str | Path | None = None,
         context_dir: str | Path | None = None,
@@ -211,6 +218,17 @@ class Sandbox:
                 backend=backend,
                 op="create",
             )
+        if ready_timeout_secs is not None and (
+            isinstance(ready_timeout_secs, bool)
+            or not isinstance(ready_timeout_secs, (int, float))
+            or not math.isfinite(ready_timeout_secs)
+            or ready_timeout_secs <= 0
+        ):
+            raise SandboxConfigurationError(
+                "ready_timeout_secs must be a finite number greater than 0",
+                backend=backend,
+                op="create",
+            )
         normalized_labels: dict[str, str] = {}
         if labels is not None:
             if not isinstance(labels, Mapping) or not all(
@@ -275,6 +293,11 @@ class Sandbox:
             backend_options=backend_options or {},
             docker=docker,
             labels=normalized_labels,
+            idle_timeout_secs=idle_timeout_secs,
+            delete_on_stop=delete_on_stop,
+            cpu_limit=cpu_limit,
+            memory_limit_mb=memory_limit_mb,
+            gpu_exact=gpu_exact,
         )
         self._preset = resolved_preset
         # Capabilities are class attributes, so check them before the
@@ -328,6 +351,10 @@ class Sandbox:
         # runs after materialization, so it can rely on workspace files.
         # Any failure destroys the sandbox.
         try:
+            if ready_timeout_secs is not None:
+                self._wait_ready(
+                    backend_client, timeout=float(ready_timeout_secs)
+                )
             needs_setup = resolved_preset is not None and not using_preset_image
             with telemetry.span(
                 telemetry.OP_SETUP, backend, preset=preset_name
@@ -348,6 +375,99 @@ class Sandbox:
             raise
 
     # -- Core operations ---------------------------------------------------
+
+    def _wait_ready(
+        self, backend_client: SandboxBackendClient, *, timeout: float
+    ) -> None:
+        """Wait until the newly created sandbox accepts commands."""
+        sandbox_id = self.provider_resource_id
+        control_factory = getattr(backend_client, "control", None)
+        if sandbox_id is not None and callable(control_factory):
+            try:
+                control = control_factory()
+            except FeatureNotSupportedError:
+                control = None
+            wait_fn = (
+                getattr(control, "wait_ready", None)
+                if control is not None
+                else None
+            )
+            if callable(wait_fn):
+                wait_fn(
+                    sandbox_id,
+                    timeout=timeout,
+                    requested_gpu=self._config.gpu,
+                )
+                return
+
+        if not self._capabilities.commands:
+            return
+
+        deadline = time.monotonic() + timeout
+        delay = 0.25
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            result = self._run_ready_probe(remaining)
+            if result is not None and result.exit_code == 0:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(delay, remaining))
+            delay = min(delay * 2.0, 2.0)
+
+        raise SandboxCreationError(
+            f"Sandbox on '{self._config.backend}' did not become ready within "
+            f"{timeout:g}s",
+            backend=self._config.backend,
+            op="create",
+            outcome=ErrorOutcome.UNKNOWN,
+            retryable=True,
+        )
+
+    def _run_ready_probe(self, timeout: float) -> SandboxResult | None:
+        """Run one no-op readiness probe in a daemon thread bounded by *timeout*."""
+        done = threading.Event()
+        outcome: list[SandboxResult] = []
+        caught: list[BaseException] = []
+
+        def _probe() -> None:
+            try:
+                outcome.append(self._session.execute_command("true", None))
+            except BaseException as exc:
+                caught.append(exc)
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=_probe, daemon=True)
+        try:
+            worker.start()
+        except RuntimeError as exc:
+            raise SandboxCreationError(
+                "Failed to start readiness probe thread for "
+                f"'{self._config.backend}': {exc}",
+                backend=self._config.backend,
+                op="create",
+                outcome=ErrorOutcome.UNKNOWN,
+                retryable=True,
+            ) from exc
+        if not done.wait(timeout=timeout):
+            return None
+        if caught:
+            exc = caught[0]
+            if isinstance(
+                exc,
+                (
+                    SandboxTimeoutError,
+                    SandboxConnectionError,
+                    SandboxExecutionError,
+                ),
+            ):
+                return None
+            raise exc
+        return outcome[0] if outcome else None
 
     def resource_usage(self) -> dict:
         """Read sandbox-scoped counters without adding a billable execution.
@@ -1406,6 +1526,12 @@ class SandboxClient:
         disk_mb: int | None = None,
         gpu: str | None = None,
         timeout_secs: int | None = None,
+        cpu_limit: int | float | None = None,
+        memory_limit_mb: int | None = None,
+        gpu_exact: bool = True,
+        idle_timeout_secs: int | float | None = None,
+        delete_on_stop: bool | None = None,
+        ready_timeout_secs: float | None = None,
         image: str | None = None,
         dockerfile: str | Path | None = None,
         context_dir: str | Path | None = None,
@@ -1436,6 +1562,12 @@ class SandboxClient:
             disk_mb=disk_mb,
             gpu=gpu,
             timeout_secs=timeout_secs,
+            cpu_limit=cpu_limit,
+            memory_limit_mb=memory_limit_mb,
+            gpu_exact=gpu_exact,
+            idle_timeout_secs=idle_timeout_secs,
+            delete_on_stop=delete_on_stop,
+            ready_timeout_secs=ready_timeout_secs,
             image=image,
             dockerfile=dockerfile,
             context_dir=context_dir,

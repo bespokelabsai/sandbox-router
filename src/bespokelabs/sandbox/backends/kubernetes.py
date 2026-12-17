@@ -231,6 +231,7 @@ class KubernetesClient:
         expose_port=True,
         image_based=True,
         docker=True,
+        disk=True,
     )
 
     def __init__(self) -> None:

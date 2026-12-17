@@ -53,6 +53,8 @@ class BackendCapabilities:
     resource_usage: bool = False
     image_based: bool = False
     docker: bool = False
+    max_timeout_secs: int | None = None
+    disk: bool | None = None
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):
@@ -146,9 +148,10 @@ class SandboxConfig:
         sandbox's lifetime (without it Daytona gets a 24-hour TTL backstop
         instead).
       - workdir: Local, Safehouse (host directory used as the sandbox root),
-                 Tensorlake, Daytona, RunPod, boxd (command working directory;
-                 Tensorlake defaults to /tmp, RunPod to /workspace, boxd to
-                 /home/boxd); Monty uses an absolute in-memory virtual path.
+                 Tensorlake, Daytona, Modal, RunPod, boxd (command working
+                 directory; Tensorlake defaults to /tmp, RunPod to /workspace,
+                 boxd to /home/boxd); Monty uses an absolute in-memory virtual
+                 path.
       - docker: request Docker-in-sandbox support. Supported on Daytona
         (Sysbox) and Kubernetes (sets ``privileged=True`` unless explicitly
         overridden in ``backend_options``); rejected on backends without
@@ -157,6 +160,21 @@ class SandboxConfig:
         metadata on Daytona (``labels``), Modal (``tags``), Kubernetes
         (``labels``), and E2B (``metadata``). Explicit ``backend_options``
         entries merge on top of ``labels``.
+      - idle_timeout_secs: portable idle-stop timeout in seconds. Mapped to
+        ``auto_stop_interval`` (rounded up to whole minutes, minimum 1) on
+        Daytona and ``idle_timeout`` on Modal.
+      - delete_on_stop: whether the sandbox should be deleted automatically
+        when stopped. Mapped to ``ephemeral`` on Daytona.
+      - cpu_limit: upper CPU burst/limit when larger than ``cpu`` (must be
+        ``>= cpu``). On Modal, passed as ``(cpu, cpu_limit)``; when strictly
+        greater than ``cpu``, common numerical thread env vars default to
+        ``str(int(cpu_limit))`` unless already supplied by the caller.
+      - memory_limit_mb: upper memory limit in MiB (must be ``>= memory_mb``).
+        On Modal, passed as ``(memory_mb, memory_limit_mb)``.
+      - gpu_exact: when ``True`` (default), pin ambiguous GPU specs to exact
+        cards on backends that support auto-upgrade (on Modal: ``"H100"`` ->
+        ``"H100!"``, ``"H100:2"`` -> ``"H100!:2"``, ``"A100"`` ->
+        ``"A100-40GB"``). Set ``False`` to leave ``gpu`` unpinned.
       - backend_options: provider-specific escape hatch, merged last into the
         backend's underlying create call (Docker containers.run, Modal
         Sandbox.create, E2B Sandbox.create, Novita code_interpreter.create,
@@ -193,6 +211,75 @@ class SandboxConfig:
     network: NetworkPolicy | None = None
     docker: bool = False
     labels: dict[str, str] = field(default_factory=dict)
+    idle_timeout_secs: int | float | None = None
+    delete_on_stop: bool | None = None
+    cpu_limit: int | float | None = None
+    memory_limit_mb: int | None = None
+    gpu_exact: bool = True
+
+    def __post_init__(self) -> None:
+        if self.idle_timeout_secs is not None:
+            if (
+                isinstance(self.idle_timeout_secs, bool)
+                or not isinstance(self.idle_timeout_secs, (int, float))
+                or not _is_finite(self.idle_timeout_secs)
+                or self.idle_timeout_secs <= 0
+            ):
+                raise SandboxConfigurationError(
+                    "SandboxConfig.idle_timeout_secs must be a finite number "
+                    f"greater than 0, got {self.idle_timeout_secs!r}"
+                )
+        if self.delete_on_stop is not None and not isinstance(
+            self.delete_on_stop, bool
+        ):
+            raise SandboxConfigurationError(
+                "SandboxConfig.delete_on_stop must be a bool or None, "
+                f"got {self.delete_on_stop!r}"
+            )
+        if self.cpu_limit is not None:
+            if (
+                isinstance(self.cpu_limit, bool)
+                or not isinstance(self.cpu_limit, (int, float))
+                or not _is_finite(self.cpu_limit)
+                or self.cpu_limit <= 0
+            ):
+                raise SandboxConfigurationError(
+                    "SandboxConfig.cpu_limit must be a finite number greater "
+                    f"than 0, got {self.cpu_limit!r}"
+                )
+            if (
+                isinstance(self.cpu, (int, float))
+                and not isinstance(self.cpu, bool)
+                and self.cpu_limit < self.cpu
+            ):
+                raise SandboxConfigurationError(
+                    f"SandboxConfig.cpu_limit ({self.cpu_limit}) must be >= "
+                    f"cpu ({self.cpu})"
+                )
+        if self.memory_limit_mb is not None:
+            if (
+                isinstance(self.memory_limit_mb, bool)
+                or not isinstance(self.memory_limit_mb, int)
+                or self.memory_limit_mb <= 0
+            ):
+                raise SandboxConfigurationError(
+                    "SandboxConfig.memory_limit_mb must be a positive integer, "
+                    f"got {self.memory_limit_mb!r}"
+                )
+            if (
+                isinstance(self.memory_mb, (int, float))
+                and not isinstance(self.memory_mb, bool)
+                and self.memory_limit_mb < self.memory_mb
+            ):
+                raise SandboxConfigurationError(
+                    f"SandboxConfig.memory_limit_mb ({self.memory_limit_mb}) "
+                    f"must be >= memory_mb ({self.memory_mb})"
+                )
+        if not isinstance(self.gpu_exact, bool):
+            raise SandboxConfigurationError(
+                "SandboxConfig.gpu_exact must be a bool, "
+                f"got {self.gpu_exact!r}"
+            )
 
 
 @dataclass
