@@ -806,6 +806,8 @@ Novita's reattachment limitations are covered in the
 | `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | Client-level | Yes | No | No | No | No | No | No | No |
 | `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | No | No | No |
 | `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | In-cluster BuildKit build |
+| `image_import` (control plane) | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
+| `image_prepare` (control plane) | No | No | Direct no-op | No | Direct no-op | Yes | Direct no-op | No | No | No | No | No | Direct no-op |
 | `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
 | Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
 | `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes | Yes (NetworkPolicy) |

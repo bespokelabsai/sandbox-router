@@ -254,6 +254,16 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/sandboxes/{sandbox_id}/copy` | denied | — | — | — |
 | `GET` | `/v1/snapshots` | denied | — | — | — |
 | `DELETE` | `/v1/snapshots/{snapshot_id}` | denied | — | — | — |
+| `POST` | `/v1/registry-credentials` | denied | — | — | — |
+| `GET` | `/v1/registry-credentials` | denied | — | — | — |
+| `DELETE` | `/v1/registry-credentials/{cred_id}` | denied | — | — | — |
+| `POST` | `/v1/images/import` | denied | — | — | — |
+| `POST` | `/v1/images/reconcile` | denied | — | — | — |
+| `GET` | `/v1/images` | denied | — | — | — |
+| `GET` | `/v1/images/{image_id}` | denied | — | — | — |
+| `DELETE` | `/v1/images/{image_id}` | denied | — | — | — |
+| `POST` | `/v1/images/{image_id}/prepare` | denied | — | — | — |
+| `GET` | `/v1/images/{image_id}/artifacts` | denied | — | — | — |
 | `GET` | `/v1/sandboxes/{sandbox_id}` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/detail` | `read_status` | `sandbox` | `sandbox_id` | `sandboxes:read` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/resources` | `read_resources` | `sandbox` | `sandbox_id` | `sandboxes:read`, `usage:read` |
@@ -894,6 +904,74 @@ Retention accepts `operational_days` and `audit_days`, each from 1 to 3650.
 Applying it deletes only aged alerts, policy denials, provider observations,
 and audit events in the authenticated tenant. The response reports one deletion
 count per dataset.
+
+## Registry credentials and managed images
+
+Per-organization container registry credentials and managed images are gated by
+the `images:read` and `images:write` API-key scopes (and refused for
+per-resource signed tokens).
+
+### Registry credentials
+
+- `POST /v1/registry-credentials` (`201`, scope `images:write`): body
+  `{"name", "registry", "username", "secret"}`. Stores the secret encrypted at
+  rest whenever an encryption key or `SecretCipher` is configured (`bespokelabs-sandbox-api`
+  always configures one via `BESPOKE_IMAGE_CREDENTIAL_KEY` or a key derived from
+  `BESPOKE_API_KEY_PEPPER`, and an embedded `ControlPlane` derives one from
+  `provenance_key`; when neither a key nor a cipher is supplied in an embedded
+  deployment, `SQLiteImageStore` defaults to `PlaintextSecretCipher`, which only
+  base64-encodes secrets and must not be used in production). Returns credential
+  metadata without `secret`.
+- `GET /v1/registry-credentials` (`200`, scope `images:read`): returns
+  `{"items": [...]}` for the authenticated organization (never returns raw
+  secrets).
+- `DELETE /v1/registry-credentials/{cred_id}` (`204`, scope `images:write`):
+  deletes an organization-owned credential.
+
+During import, only the requesting organization's credential is placed into an
+isolated environment mapping passed to the importer or subprocess
+(`REGISTRY_HOST`, `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`,
+`REGISTRY_CREDENTIAL_ID`). `os.environ` is never mutated.
+
+### Image import, inventory, and reconciliation
+
+- `POST /v1/images/import` (`202`, scope `images:write`): body
+  `{"source_ref", "backend"?, "digest"?, "credential_id"?, "shared"?}`.
+  Defaults `backend` to `tensorlake`. Unsupported backends return `501`
+  (`feature_not_supported`). Enforces the organization's source registry
+  allow-list (returning `403` with `policy: "allowed_registries"` when
+  disallowed). Idempotent on `(organization_id, source_ref, digest)`.
+- `GET /v1/images` (`200`, scope `images:read`): lists the organization's
+  images; pass `include_shared=true` to include shared images and optional
+  `backend` to filter.
+- `GET /v1/images/{image_id}` (`200`, scope `images:read`): returns status and
+  metadata for an owned or shared image (`404` otherwise).
+- `DELETE /v1/images/{image_id}` (`204`, scope `images:write`): deletes an
+  owned image record, cascades to its prepared artifacts, and performs
+  best-effort cleanup on the provider.
+- `POST /v1/images/reconcile` (`200`, scope `images:write`): optional body
+  `{"backend"?}`. Compares stored images against provider inventory, marks
+  absent records as `missing`, and returns `{"backend", "checked", "missing",
+  "unknown"}`. Unknown provider images are never deleted.
+
+### Per-backend image prepare and sandbox resolution
+
+- `POST /v1/images/{image_id}/prepare` (`202`, scope `images:write`): body
+  `{"backend", "gpu_variant"?, "options"?}`. Asynchronously prepares an image
+  for the target backend, tracking `state` (`pending`, `running`, `ready`,
+  `failed`), `artifact_id`, and `logs`. Idempotent on
+  `(image_id, image_digest, backend, gpu_variant, canonical_options)`.
+  Backends that boot container images directly (such as `docker`, `kubernetes`,
+  `modal`, and `daytona`) return an immediate no-op artifact with
+  `state="ready"` and `artifact_id=source_ref`.
+- `GET /v1/images/{image_id}/artifacts` (`200`, scope `images:read`): lists
+  prepared artifacts for an owned or shared image.
+- `POST /v1/sandboxes` accepts optional `image_id` (mutually exclusive with
+  `image` and `template`). Creating a sandbox with another organization's
+  non-shared `image_id` is refused with `403`. When accepted, the control plane
+  resolves the ready prepared artifact for the selected backend and GPU variant
+  (or `source_ref` for direct-container backends) and returns `409` if no ready
+  artifact exists yet.
 
 ## Sandbox copy, bulk terminate, and build contexts
 

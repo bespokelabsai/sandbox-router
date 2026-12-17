@@ -197,6 +197,17 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
         ("POST", "/v1/sandboxes/{sandbox_id}/copy"): _DENIED,
         ("GET", "/v1/snapshots"): _DENIED,
         ("DELETE", "/v1/snapshots/{snapshot_id}"): _DENIED,
+        # Registry credentials and managed images (refused for per-resource tokens)
+        ("POST", "/v1/registry-credentials"): _DENIED,
+        ("GET", "/v1/registry-credentials"): _DENIED,
+        ("DELETE", "/v1/registry-credentials/{cred_id}"): _DENIED,
+        ("POST", "/v1/images/import"): _DENIED,
+        ("POST", "/v1/images/reconcile"): _DENIED,
+        ("GET", "/v1/images"): _DENIED,
+        ("GET", "/v1/images/{image_id}"): _DENIED,
+        ("DELETE", "/v1/images/{image_id}"): _DENIED,
+        ("POST", "/v1/images/{image_id}/prepare"): _DENIED,
+        ("GET", "/v1/images/{image_id}/artifacts"): _DENIED,
         # Per-sandbox routes
         ("GET", "/v1/sandboxes/{sandbox_id}"): RouteAction(
             action="read_status",

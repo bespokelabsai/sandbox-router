@@ -63,6 +63,8 @@ class BackendCapabilities:
     network_egress_rules: bool | None = None
     persistent_volumes: bool = False
     exec_stream_reconnect: bool = False
+    image_import: bool = False
+    image_prepare: bool = False
     # New fields go last so positional construction keeps working.
     filesystem_snapshot: bool = False
     memory_snapshot: bool = False
