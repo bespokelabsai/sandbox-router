@@ -25,6 +25,8 @@ from bespokelabs.sandbox.authority.models import (
 from .models import (
     HostedJob,
     JobBinding,
+    JobCapLimits,
+    JobCapReservation,
     JobPhase,
     JobPlacement,
     ObservationConfidence,
@@ -88,6 +90,9 @@ class JobRepository(Protocol):
         owner_ref: str | None = None,
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
+        caps: JobCapLimits | None = None,
+        reservation: JobCapReservation | None = None,
+        now: float | None = None,
     ) -> HostedJob:
         """Return the one job for this key, or conflict on another request."""
         ...
@@ -111,7 +116,9 @@ class JobRepository(Protocol):
     ) -> HostedJob | None:
         ...
 
-    def dispatch_unconfirmed(self, organization_id: str, job_id: str) -> None:
+    def dispatch_unconfirmed(
+        self, organization_id: str, job_id: str, *, release_cap: bool = False
+    ) -> None:
         ...
 
     def complete_observation(

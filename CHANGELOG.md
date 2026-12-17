@@ -5,6 +5,30 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added per-organization hosted-job caps (`max_concurrent_jobs`,
+  `max_concurrent_job_gpus`, bounded to `0`–`2147483647`, plus
+  `max_job_spend_hourly_usd` and `max_job_spend_daily_usd`) on
+  `OrganizationPolicy`, editable live via `GET/PUT /v1/policies/current`
+  (omitted fields are preserved; explicit `null` clears a cap). Reservations
+  are checked and recorded atomically inside `reserve()` (`BEGIN IMMEDIATE` on
+  SQLite, per-organization `pg_advisory_xact_lock` on PostgreSQL) after
+  idempotent replay lookup, so replays never consume a second slot and
+  concurrent submits cannot both pass a limit of 1. Active reservations are
+  released idempotently on confirmed terminal transitions, pre-dispatch
+  cancellation, and proven non-creation (`ErrorOutcome.FAILED`), while
+  transient/ambiguous `ProviderMissing` observations retain reservations until
+  terminal confirmation; reserved spend is reconciled to actual runtime ×
+  hourly rate (clamped to `[0, reserved]`). Added `JobCapExceededError` mapped
+  directly in `install_job_routes` and `common/http.py` to HTTP `429`
+  (`job_concurrency_limit_exceeded`, `job_gpu_limit_exceeded`,
+  `job_hourly_spend_limit_exceeded`, `job_daily_spend_limit_exceeded`) and
+  fail-closed HTTP `422` (`job_shape_unpriced`) when a spend cap is enabled for
+  an unpriced shape (including zero bundled placeholder rates for externally
+  billed backends such as `kubernetes` and `ray`), optional
+  `estimate_hourly_rate` on `HostedJobConfiguration` / `HostedJobService`, and
+  SQLite/PostgreSQL migrations (SQLite control plane v19 / hosted_jobs v8;
+  PostgreSQL control_plane v7 / hosted_jobs v7; pre-migration active rows leave
+  `reserved_gpus` as `NULL` and conservatively count as `1` GPU until terminal).
 - Added detached job support (`SandboxJobBackend`) on `daytona` and `modal`
   using a shared launcher/probe helper in `bespokelabs.sandbox._jobs`:
   - Extended `JobSpec` with optional `snapshot_id`, `files` (staged before

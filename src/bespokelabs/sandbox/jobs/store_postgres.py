@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import time
 import uuid
+from decimal import Decimal
 from typing import Any, Callable
 
 from bespokelabs.sandbox.authority.errors import (
@@ -28,13 +29,21 @@ from bespokelabs.sandbox.common.usage import (
     validate_usage_list_args,
 )
 
-from .models import DEFAULT_LIST_LIMIT, HostedJob, JobBinding, JobPhase
+from .models import (
+    DEFAULT_LIST_LIMIT,
+    HostedJob,
+    JobBinding,
+    JobCapLimits,
+    JobCapReservation,
+    JobPhase,
+)
 from .store import (
     _LEASE_ONLY_COLUMNS,
     STALE_JOB,
     HostedJobRepositoryBase,
     canonical,
     check_column_names,
+    check_job_cap_violation,
     validate_list_args,
 )
 
@@ -122,6 +131,24 @@ _MIGRATIONS = (
             "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS owner_ref TEXT",
             "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS approval_id TEXT",
             "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS labels_json TEXT",
+        ),
+    ),
+    (
+        7,
+        (
+            # Leave reserved_gpus NULL on pre-migration rows (hosted_jobs never
+            # persists raw specs) so active_gpus conservatively counts them as 1.
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS reserved_gpus INTEGER",
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS reserved_spend_usd TEXT",
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS hourly_rate_usd TEXT",
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS cap_released INTEGER NOT NULL DEFAULT 0",
+            "CREATE INDEX IF NOT EXISTS hosted_jobs_org_active_caps "
+            "ON hosted_jobs(organization_id) "
+            "WHERE phase != 'terminal' AND cap_released = 0",
         ),
     ),
 )
@@ -248,9 +275,9 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         return items, next_cursor, has_more
 
     @staticmethod
-    def _next_change_seq(cursor: Any, organization_id: str) -> int:
-        # Serialize sequence assignment per organization so concurrent
-        # transactions commit in the same order as their assigned change_seq.
+    def _lock_org(cursor: Any, organization_id: str) -> None:
+        # Serialize sequence assignment and cap reservations per organization
+        # so concurrent transactions commit in order and never both pass a cap.
         key = hashlib.sha256(
             f"hosted-job-change-seq\0{organization_id}".encode()
         ).digest()[:8]
@@ -258,6 +285,10 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             "SELECT pg_advisory_xact_lock(%s)",
             (int.from_bytes(key, "big", signed=True),),
         )
+
+    @classmethod
+    def _next_change_seq(cls, cursor: Any, organization_id: str) -> int:
+        cls._lock_org(cursor, organization_id)
         cursor.execute("SELECT nextval('hosted_job_change_seq') AS seq")
         return int(cursor.fetchone()["seq"])
 
@@ -273,9 +304,13 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         owner_ref: str | None = None,
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
+        caps: JobCapLimits | None = None,
+        reservation: JobCapReservation | None = None,
+        now: float | None = None,
     ) -> HostedJob:
         key_digest = self.digest("submit-key", key)
         binding_json = canonical(binding.to_dict())
+        effective_res = reservation or JobCapReservation()
         with transaction(self._connections) as cursor:
             cursor.execute(
                 "SELECT 1 FROM organizations WHERE id=%s", (organization_id,)
@@ -283,17 +318,82 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
             if cursor.fetchone() is None:
                 raise NotFoundError("Organization not found")
             # A concurrent reservation of this key blocks here until the other
-            # transaction ends, then inserts nothing; the read below runs in a
-            # new statement snapshot and so sees the winner's committed row.
+            # transaction ends; with caps configured we also serialize reads
+            # against active rows and check idempotent replay before enforcing.
+            if caps is not None and caps.is_configured:
+                self._lock_org(cursor, organization_id)
+            cursor.execute(
+                "SELECT * FROM hosted_jobs WHERE organization_id=%s "
+                "AND operation='submit' AND key_digest=%s",
+                (organization_id, key_digest),
+            )
+            existing = cursor.fetchone()
+            if existing is not None:
+                if (
+                    existing["fingerprint"] != fingerprint
+                    or existing["binding_json"] != binding_json
+                ):
+                    raise ConflictError(
+                        "Idempotency key has a different request"
+                    )
+                return self._decode(existing)
+            now_ts = now if now is not None else time.time()
+            if caps is not None and caps.is_configured:
+
+                def _active_jobs() -> int:
+                    cursor.execute(
+                        "SELECT COUNT(*) AS cnt FROM hosted_jobs "
+                        "WHERE organization_id=%s AND phase != 'terminal' "
+                        "AND cap_released = 0",
+                        (organization_id,),
+                    )
+                    return int(cursor.fetchone()["cnt"])
+
+                def _active_gpus() -> int:
+                    cursor.execute(
+                        "SELECT COALESCE(SUM(COALESCE(reserved_gpus, 1)), 0) AS total "
+                        "FROM hosted_jobs "
+                        "WHERE organization_id=%s AND phase != 'terminal' "
+                        "AND cap_released = 0",
+                        (organization_id,),
+                    )
+                    return int(cursor.fetchone()["total"])
+
+                def _spend_since(start_ts: float) -> Decimal:
+                    cursor.execute(
+                        "SELECT reserved_spend_usd FROM hosted_jobs "
+                        "WHERE organization_id=%s AND created_at >= %s "
+                        "AND created_at <= %s "
+                        "AND reserved_spend_usd IS NOT NULL",
+                        (organization_id, start_ts, now_ts),
+                    )
+                    return sum(
+                        (
+                            Decimal(r["reserved_spend_usd"])
+                            for r in cursor.fetchall()
+                        ),
+                        Decimal("0"),
+                    )
+
+                violation = check_job_cap_violation(
+                    caps,
+                    effective_res,
+                    now_ts=now_ts,
+                    active_jobs=_active_jobs,
+                    active_gpus=_active_gpus,
+                    spend_since=_spend_since,
+                )
+                if violation is not None:
+                    raise violation
             change_seq = self._next_change_seq(cursor, organization_id)
-            now_ts = time.time()
             cursor.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name,
                  ownership_marker, phase, created_at, updated_at, change_seq,
-                 owner_ref, approval_id, labels_json)
-                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s, %s)
+                 owner_ref, approval_id, labels_json, reserved_gpus,
+                 reserved_spend_usd, hourly_rate_usd, cap_released)
+                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
                 ON CONFLICT (organization_id, operation, key_digest)
                 DO NOTHING""",
                 (
@@ -312,6 +412,9 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     owner_ref,
                     approval_id,
                     canonical(dict(labels)) if labels else None,
+                    effective_res.gpus,
+                    effective_res.estimated_spend_usd,
+                    effective_res.hourly_rate_usd,
                 ),
             )
             cursor.execute(

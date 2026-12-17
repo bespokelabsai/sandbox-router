@@ -638,9 +638,14 @@ def test_migration_backfills_existing_rows_and_advances_sequence(tmp_path):
     # Simulate pre-v17 / pre-v6 tables
     with sqlite3.connect(path) as conn:
         conn.execute("DROP INDEX sandboxes_approval_idx")
-        conn.execute(
-            "ALTER TABLE organization_policies DROP COLUMN create_approval_mode"
-        )
+        for col in (
+            "create_approval_mode",
+            "max_concurrent_jobs",
+            "max_concurrent_job_gpus",
+            "max_job_spend_hourly_usd",
+            "max_job_spend_daily_usd",
+        ):
+            conn.execute(f"ALTER TABLE organization_policies DROP COLUMN {col}")
         conn.execute("DROP INDEX idx_sandboxes_org_change_seq")
         conn.execute("DROP TABLE sandbox_change_seq")
         conn.execute("ALTER TABLE sandboxes DROP COLUMN change_seq")

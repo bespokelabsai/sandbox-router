@@ -517,6 +517,20 @@ uses a monotonic `change_seq` column backed by a composite index:
   existing rows in `(created_at, id)` order, advances the sequence past the max,
   and creates `idx_hosted_jobs_org_change_seq`.
 
+Per-organization hosted-job caps add:
+
+- **SQLite control plane (`schema_migrations` v19):** adds nullable
+  `max_concurrent_jobs`, `max_concurrent_job_gpus`, `max_job_spend_hourly_usd`,
+  and `max_job_spend_daily_usd` columns to `organization_policies`.
+- **PostgreSQL control plane (`control_plane_schema_migrations` v7):** adds the
+  same four nullable columns to `organization_policies`.
+- **SQLite hosted jobs (`hosted_jobs_schema_migrations` v8) and PostgreSQL
+  hosted jobs (`hosted_jobs_schema_migrations` v7):** add `reserved_gpus`
+  (nullable for pre-migration rows because `hosted_jobs` does not persist raw
+  job specs; counted conservatively as `1` GPU while active until terminal),
+  `reserved_spend_usd`, `hourly_rate_usd`, and `cap_released` to `hosted_jobs`,
+  plus partial index `hosted_jobs_org_active_caps ON hosted_jobs(organization_id) WHERE phase != 'terminal' AND cap_released = 0`.
+
 **Concurrency and commit-order visibility:** In SQLite, `BEGIN IMMEDIATE`
 serializes writers so `change_seq` assignment and commit order always match. In
 PostgreSQL under `READ COMMITTED`, a raw `nextval()` from two concurrent

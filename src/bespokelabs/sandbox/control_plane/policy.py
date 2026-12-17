@@ -16,9 +16,13 @@ from typing import Any
 from .errors import PolicyDeniedError
 from .models import OrganizationPolicy
 
+#: Maximum value for signed 32-bit INTEGER policy count columns (PostgreSQL).
+MAX_POLICY_COUNT = 2_147_483_647
+
 
 def policy_from_row(row: Mapping[str, Any]) -> OrganizationPolicy:
     """Build a policy from an ``organization_policies`` row of any store."""
+    keys = set(row.keys())
     return OrganizationPolicy(
         organization_id=row["organization_id"],
         max_concurrent_sandboxes=row["max_concurrent_sandboxes"],
@@ -37,12 +41,32 @@ def policy_from_row(row: Mapping[str, Any]) -> OrganizationPolicy:
         max_sandbox_lifetime_secs=row["max_sandbox_lifetime_secs"],
         create_approval_mode=(
             row["create_approval_mode"]
-            if "create_approval_mode" in row.keys()
+            if "create_approval_mode" in keys
             else "ignored"
         ),
         version=row["version"],
         updated_at=row["updated_at"],
         updated_by_api_key_id=row["updated_by_api_key_id"],
+        max_concurrent_jobs=(
+            row["max_concurrent_jobs"]
+            if "max_concurrent_jobs" in keys
+            else None
+        ),
+        max_concurrent_job_gpus=(
+            row["max_concurrent_job_gpus"]
+            if "max_concurrent_job_gpus" in keys
+            else None
+        ),
+        max_job_spend_hourly_usd=(
+            row["max_job_spend_hourly_usd"]
+            if "max_job_spend_hourly_usd" in keys
+            else None
+        ),
+        max_job_spend_daily_usd=(
+            row["max_job_spend_daily_usd"]
+            if "max_job_spend_daily_usd" in keys
+            else None
+        ),
     )
 
 

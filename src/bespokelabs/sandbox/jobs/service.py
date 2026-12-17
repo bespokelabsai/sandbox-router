@@ -13,8 +13,11 @@ import time
 import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
-from typing import Callable, Collection, Iterable, Iterator
+from decimal import Decimal
+from typing import Any, Callable, Collection, Iterable, Iterator
 
+from bespokelabs.sandbox import pricing
+from bespokelabs.sandbox.authority.approvals import parse_gpu_spec
 from bespokelabs.sandbox.authority.errors import (
     AuthorizationError,
     ConflictError,
@@ -22,6 +25,7 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.common.usage import DEFAULT_USAGE_LIMIT
+from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxError
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -37,6 +41,9 @@ from .models import (
     ConfiguredJobBinding,
     HostedJob,
     HostedJobAdapter,
+    JobBinding,
+    JobCapLimits,
+    JobCapReservation,
     JobObservation,
     JobPhase,
     JobPlacement,
@@ -60,19 +67,70 @@ _MAX_CONCURRENT_LOG_STREAMS = 64
 _LOG_STREAM_SLOTS = threading.BoundedSemaphore(_MAX_CONCURRENT_LOG_STREAMS)
 
 
-def _accepts_stop_event(streamer: object) -> bool:
-    """Return True if *streamer* accepts a ``stop_event`` keyword argument."""
+def _accepts_kwarg(target: object, name: str) -> bool:
+    """Return True if *target* accepts a keyword argument named *name*."""
     try:
-        params = inspect.signature(streamer).parameters  # type: ignore[arg-type]
+        params = inspect.signature(target).parameters  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return False
-    stop_param = params.get("stop_event")
-    if stop_param is not None and stop_param.kind in (
+    param = params.get(name)
+    if param is not None and param.kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     ):
         return True
     return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
+def _accepts_stop_event(streamer: object) -> bool:
+    """Return True if *streamer* accepts a ``stop_event`` keyword argument."""
+    return _accepts_kwarg(streamer, "stop_event")
+
+
+def _job_task_count(spec: JobSpec) -> int:
+    raw = spec.backend_options.get("task_count")
+    if type(raw) is int and raw > 0:
+        return raw
+    return 1
+
+
+_EXTERNAL_COST_BACKENDS = frozenset({"kubernetes", "ray"})
+
+
+def default_job_hourly_rate(
+    binding: JobBinding, spec: JobSpec
+) -> Decimal | None:
+    """Estimate per-task hourly USD rate from bundled pricing, or ``None``.
+
+    Returns ``None`` when the backend is absent from bundled pricing, when the
+    backend's bundled rates are zero placeholder entries for externally billed
+    clusters (such as ``kubernetes`` or ``ray``), or when GPUs are requested
+    without a configured GPU hourly rate, so spend-capped submissions fail
+    closed instead of being treated as free.
+    """
+    info = pricing.get_backend_pricing(binding.backend)
+    if info is None:
+        return None
+    gpu_type, gpus_per_task = parse_gpu_spec(spec.gpu)
+    if gpus_per_task > 0:
+        gpu_rates = info.get("gpu_per_hour_usd")
+        if not isinstance(gpu_rates, dict) or gpu_type not in gpu_rates:
+            return None
+        gpu_rate = Decimal(str(gpu_rates[gpu_type])) * Decimal(gpus_per_task)
+    else:
+        gpu_rate = Decimal("0")
+    raw_vcpu = Decimal(str(info.get("vcpu_per_hour_usd", 0)))
+    raw_ram = Decimal(str(info.get("ram_gib_per_hour_usd", 0)))
+    if (
+        binding.backend in _EXTERNAL_COST_BACKENDS
+        and raw_vcpu == 0
+        and raw_ram == 0
+        and gpu_rate == 0
+    ):
+        return None
+    vcpu_rate = raw_vcpu * Decimal(str(spec.cpu))
+    ram_rate = raw_ram * (Decimal(str(spec.memory_mb)) / Decimal("1024"))
+    return vcpu_rate + ram_rate + gpu_rate
 
 
 def _chunk_log_text(
@@ -107,6 +165,10 @@ class HostedJobService:
         submit_timeout_secs: float = 60,
         audit: Callable[..., object] | None = None,
         job_lifetime: Callable[[JobSpec], float | None] | None = None,
+        get_policy: Callable[[str], object] | None = None,
+        estimate_hourly_rate: (
+            Callable[[JobBinding, JobSpec], Decimal | None] | None
+        ) = None,
     ) -> None:
         if not 0 < observation_lease_secs < float("inf"):
             raise ValueError("Observation lease must be positive and finite")
@@ -135,6 +197,9 @@ class HostedJobService:
         # Seconds after dispatch by which a job with this spec must be over,
         # or None for no deadline. Enforced only by the sweeper.
         self._job_lifetime = job_lifetime
+        self._get_policy = get_policy
+        self._estimate_hourly_rate = estimate_hourly_rate
+        self._reserve_supports_caps = _accepts_kwarg(repository.reserve, "caps")
         self._sweeper: threading.Thread | None = None
         self._sweeper_stop = threading.Event()
         self._sweeper_lock = threading.Lock()
@@ -287,6 +352,72 @@ class HostedJobService:
         ):
             raise ValueError("Hosted resource routing is server-controlled")
         adapter.validate(runtime_spec, configured.binding)
+        caps: JobCapLimits | None = None
+        if self._get_policy is not None:
+            policy = self._get_policy(principal.organization_id)
+            if policy is not None:
+                candidate = JobCapLimits(
+                    max_concurrent_jobs=getattr(
+                        policy, "max_concurrent_jobs", None
+                    ),
+                    max_concurrent_job_gpus=getattr(
+                        policy, "max_concurrent_job_gpus", None
+                    ),
+                    max_job_spend_hourly_usd=getattr(
+                        policy, "max_job_spend_hourly_usd", None
+                    ),
+                    max_job_spend_daily_usd=getattr(
+                        policy, "max_job_spend_daily_usd", None
+                    ),
+                )
+                if candidate.is_configured:
+                    caps = candidate
+        reserve_kwargs: dict[str, Any] = {}
+        task_count = _job_task_count(runtime_spec)
+        _, gpus_per_task = parse_gpu_spec(runtime_spec.gpu)
+        total_gpus = gpus_per_task * task_count
+        if caps is not None:
+            has_spend_cap = (
+                caps.max_job_spend_hourly_usd is not None
+                or caps.max_job_spend_daily_usd is not None
+            )
+            estimated_spend_str: str | None = None
+            hourly_rate_str: str | None = None
+            if has_spend_cap:
+                estimator = (
+                    self._estimate_hourly_rate or default_job_hourly_rate
+                )
+                unit_rate = estimator(configured.binding, runtime_spec)
+                if unit_rate is not None:
+                    if not isinstance(unit_rate, Decimal):
+                        unit_rate = Decimal(str(unit_rate))
+                    if not unit_rate.is_finite() or unit_rate < 0:
+                        raise ValueError(
+                            "Estimated job hourly rate must be finite and non-negative"
+                        )
+                    total_hourly_rate = unit_rate * Decimal(task_count)
+                    max_secs = runtime_spec.timeout_secs
+                    if (
+                        max_lifetime_secs is not None
+                        and not isinstance(max_lifetime_secs, bool)
+                        and isinstance(max_lifetime_secs, int)
+                        and max_lifetime_secs > 0
+                    ):
+                        max_secs = min(max_secs, max_lifetime_secs)
+                    estimated_spend = (
+                        total_hourly_rate * Decimal(max_secs)
+                    ) / Decimal("3600")
+                    hourly_rate_str = str(total_hourly_rate)
+                    estimated_spend_str = str(estimated_spend)
+            reserve_kwargs["caps"] = caps
+            reserve_kwargs["reservation"] = JobCapReservation(
+                gpus=total_gpus,
+                estimated_spend_usd=estimated_spend_str,
+                hourly_rate_usd=hourly_rate_str,
+            )
+            reserve_kwargs["now"] = self._clock()
+        elif total_gpus > 0 and self._reserve_supports_caps:
+            reserve_kwargs["reservation"] = JobCapReservation(gpus=total_gpus)
         record = self.repository.reserve(
             principal.organization_id,
             idempotency_key,
@@ -297,6 +428,7 @@ class HostedJobService:
             owner_ref=owner_ref,
             approval_id=approval_id,
             labels=labels,
+            **reserve_kwargs,
         )
         placement = None
         if record.phase is JobPhase.RESERVED and not record.cancel_requested:
@@ -353,10 +485,21 @@ class HostedJobService:
                 accepted = adapter.submit(record, runtime_spec)
                 if accepted != record.resource_name:
                     raise OwnershipConflict()
-            except Exception:
-                self.repository.dispatch_unconfirmed(
-                    principal.organization_id, record.id
+            except Exception as exc:
+                proven_not_created = (
+                    isinstance(exc, SandboxError)
+                    and exc.outcome is ErrorOutcome.FAILED
                 )
+                if proven_not_created and _accepts_kwarg(
+                    self.repository.dispatch_unconfirmed, "release_cap"
+                ):
+                    self.repository.dispatch_unconfirmed(
+                        principal.organization_id, record.id, release_cap=True
+                    )
+                else:
+                    self.repository.dispatch_unconfirmed(
+                        principal.organization_id, record.id
+                    )
         return self._refresh(
             principal, self.repository.get(principal.organization_id, record.id)
         )

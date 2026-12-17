@@ -17,6 +17,7 @@ from bespokelabs.sandbox.authority.errors import (
     AuthenticationError,
     AuthorizationError,
     ConflictError,
+    JobCapExceededError,
     NotFoundError,
     PolicyDeniedError,
     provider_error_payload,
@@ -232,6 +233,14 @@ def install_exception_handlers(app: FastAPI) -> None:
         _: Request, exc: PolicyDeniedError
     ) -> JSONResponse:
         return JSONResponse(status_code=403, content={"detail": exc.payload()})
+
+    @app.exception_handler(JobCapExceededError)
+    async def job_cap_exceeded_error(
+        _: Request, exc: JobCapExceededError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=exc.status_code, content={"detail": exc.payload()}
+        )
 
     @app.exception_handler(ValueError)
     async def invalid_request(_: Request, exc: ValueError) -> JSONResponse:

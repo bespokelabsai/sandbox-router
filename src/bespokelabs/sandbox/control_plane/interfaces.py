@@ -527,6 +527,14 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         max_sandbox_lifetime_secs: int | None,
         create_approval_mode: str = "ignored",
         update_create_approval_mode: bool = False,
+        max_concurrent_jobs: int | None = None,
+        update_max_concurrent_jobs: bool = False,
+        max_concurrent_job_gpus: int | None = None,
+        update_max_concurrent_job_gpus: bool = False,
+        max_job_spend_hourly_usd: Decimal | None = None,
+        update_max_job_spend_hourly_usd: bool = False,
+        max_job_spend_daily_usd: Decimal | None = None,
+        update_max_job_spend_daily_usd: bool = False,
         timestamp: str | None = None,
     ) -> OrganizationPolicy:
         ...

@@ -17,10 +17,13 @@ import time
 import uuid
 from collections.abc import Mapping
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from typing import Any, Callable, Iterator
 
 from bespokelabs.sandbox.authority.errors import (
     ConflictError,
+    JobCapExceededError,
     NotFoundError,
 )
 from bespokelabs.sandbox.common.usage import (
@@ -33,6 +36,8 @@ from .models import (
     MAX_LIST_LIMIT,
     HostedJob,
     JobBinding,
+    JobCapLimits,
+    JobCapReservation,
     JobPhase,
     JobPlacement,
     ObservationConfidence,
@@ -76,6 +81,10 @@ _SCHEMA = (
         owner_ref TEXT,
         approval_id TEXT,
         labels_json TEXT,
+        reserved_gpus INTEGER NOT NULL DEFAULT 0,
+        reserved_spend_usd TEXT,
+        hourly_rate_usd TEXT,
+        cap_released INTEGER NOT NULL DEFAULT 0,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
     )""",
@@ -93,6 +102,11 @@ _LIST_INDEX = (
 _CHANGE_SEQ_INDEX = (
     "CREATE INDEX IF NOT EXISTS idx_hosted_jobs_org_change_seq "
     "ON hosted_jobs(organization_id, change_seq, id)"
+)
+_ACTIVE_CAPS_INDEX = (
+    "CREATE INDEX IF NOT EXISTS hosted_jobs_org_active_caps "
+    "ON hosted_jobs(organization_id) "
+    "WHERE phase != 'terminal' AND cap_released = 0"
 )
 _LEASE_ONLY_COLUMNS = frozenset({"lease_token", "lease_until", "checked_at"})
 # One due job, oldest check first. Parameters: now, stale_before, now.
@@ -123,6 +137,140 @@ def check_column_names(changes: dict) -> None:
     for key in changes:
         if not _COLUMN_NAME.fullmatch(key):
             raise ValueError(f"not a hosted_jobs column name: {key!r}")
+
+
+def reconcile_job_spend(
+    *,
+    reserved_spend_usd: str,
+    hourly_rate_usd: str | None,
+    result: dict | None,
+) -> str:
+    """Reconcile a job's reserved spend to actual runtime * hourly_rate.
+
+    Clamps to ``[0, reserved_spend_usd]``. Returns ``"0"`` when cancelled
+    before dispatch. Keeps the reserved estimate when actual timestamps or rate
+    are unavailable.
+    """
+    estimated = max(Decimal("0"), Decimal(reserved_spend_usd))
+    if isinstance(result, dict):
+        if result.get("reason") == "cancelled_before_dispatch":
+            return "0"
+        started_raw = result.get("started_at")
+        finished_raw = result.get("finished_at")
+        if (
+            isinstance(started_raw, str)
+            and isinstance(finished_raw, str)
+            and hourly_rate_usd is not None
+        ):
+            try:
+                started = datetime.fromisoformat(started_raw)
+                finished = datetime.fromisoformat(finished_raw)
+                if started.tzinfo is None:
+                    started = started.replace(tzinfo=timezone.utc)
+                if finished.tzinfo is None:
+                    finished = finished.replace(tzinfo=timezone.utc)
+                elapsed_secs = max(
+                    Decimal("0"),
+                    Decimal(str((finished - started).total_seconds())),
+                )
+                rate = max(Decimal("0"), Decimal(hourly_rate_usd))
+                actual = (elapsed_secs * rate) / Decimal("3600")
+                return str(min(actual, estimated))
+            except (ValueError, ArithmeticError):
+                pass
+    return str(estimated)
+
+
+def check_job_cap_violation(
+    caps: JobCapLimits,
+    reservation: JobCapReservation,
+    *,
+    now_ts: float,
+    active_jobs: Callable[[], int],
+    active_gpus: Callable[[], int],
+    spend_since: Callable[[float], Decimal],
+) -> JobCapExceededError | None:
+    """Return a cap-exceeded error for a new reservation, or ``None``."""
+    if caps.max_concurrent_jobs is not None:
+        current_jobs = active_jobs()
+        if current_jobs + 1 > caps.max_concurrent_jobs:
+            return JobCapExceededError(
+                "Concurrent hosted-job limit has been reached.",
+                code="job_concurrency_limit_exceeded",
+                policy="max_concurrent_jobs",
+                current=current_jobs,
+                limit=caps.max_concurrent_jobs,
+                requested=1,
+            )
+    if caps.max_concurrent_job_gpus is not None and reservation.gpus > 0:
+        current_gpus = active_gpus()
+        if current_gpus + reservation.gpus > caps.max_concurrent_job_gpus:
+            return JobCapExceededError(
+                "Concurrent hosted-job GPU limit has been reached.",
+                code="job_gpu_limit_exceeded",
+                policy="max_concurrent_job_gpus",
+                current=current_gpus,
+                limit=caps.max_concurrent_job_gpus,
+                requested=reservation.gpus,
+            )
+    has_spend_cap = (
+        caps.max_job_spend_hourly_usd is not None
+        or caps.max_job_spend_daily_usd is not None
+    )
+    if has_spend_cap:
+        if reservation.estimated_spend_usd is None:
+            policy_name = (
+                "max_job_spend_hourly_usd"
+                if caps.max_job_spend_hourly_usd is not None
+                else "max_job_spend_daily_usd"
+            )
+            return JobCapExceededError(
+                "Hosted-job shape has no configured price and cannot be "
+                "admitted while a job spend cap is enabled.",
+                code="job_shape_unpriced",
+                policy=policy_name,
+                retryable=False,
+                status_code=422,
+            )
+        requested_spend = max(
+            Decimal("0"), Decimal(reservation.estimated_spend_usd)
+        )
+        when = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+        hour_start = (when - timedelta(hours=1)).timestamp()
+        day_start = when.replace(
+            hour=0, minute=0, second=0, microsecond=0
+        ).timestamp()
+        windows = (
+            (
+                "job_hourly_spend_limit_exceeded",
+                "max_job_spend_hourly_usd",
+                "Hourly hosted-job spend limit has been reached.",
+                caps.max_job_spend_hourly_usd,
+                hour_start,
+            ),
+            (
+                "job_daily_spend_limit_exceeded",
+                "max_job_spend_daily_usd",
+                "Daily hosted-job spend limit has been reached.",
+                caps.max_job_spend_daily_usd,
+                day_start,
+            ),
+        )
+        for code, policy_name, message, limit_str, start_ts in windows:
+            if limit_str is None:
+                continue
+            limit_val = Decimal(limit_str)
+            current_spend = spend_since(start_ts)
+            if current_spend + requested_spend > limit_val:
+                return JobCapExceededError(
+                    message,
+                    code=code,
+                    policy=policy_name,
+                    current=str(current_spend),
+                    limit=limit_str,
+                    requested=str(requested_spend),
+                )
+    return None
 
 
 def validate_list_args(
@@ -237,6 +385,18 @@ class HostedJobRepositoryBase:
             owner_ref=row["owner_ref"] if "owner_ref" in keys else None,
             approval_id=row["approval_id"] if "approval_id" in keys else None,
             labels=json.loads(raw_labels) if raw_labels else {},
+            reserved_gpus=int(row["reserved_gpus"])
+            if "reserved_gpus" in keys and row["reserved_gpus"] is not None
+            else 0,
+            reserved_spend_usd=row["reserved_spend_usd"]
+            if "reserved_spend_usd" in keys
+            else None,
+            hourly_rate_usd=row["hourly_rate_usd"]
+            if "hourly_rate_usd" in keys
+            else None,
+            cap_released=bool(row["cap_released"])
+            if "cap_released" in keys
+            else False,
         )
 
     def start_dispatch(
@@ -284,6 +444,10 @@ class HostedJobRepositoryBase:
                         }
                     ),
                 )
+                if not record.cap_released:
+                    changes["cap_released"] = 1
+                    if record.reserved_spend_usd is not None:
+                        changes["reserved_spend_usd"] = "0"
             if self._update(record, changes):
                 return self.get(organization_id, job_id)
 
@@ -307,19 +471,23 @@ class HostedJobRepositoryBase:
         claimed = self.get(record.organization_id, record.id)
         return claimed if claimed.lease_token == token else None
 
-    def dispatch_unconfirmed(self, organization_id: str, job_id: str) -> None:
+    def dispatch_unconfirmed(
+        self, organization_id: str, job_id: str, *, release_cap: bool = False
+    ) -> None:
         while True:
             record = self.get(organization_id, job_id)
             if record.phase is not JobPhase.SUBMITTING:
                 return
-            if self._update(
-                record,
-                {
-                    "phase": JobPhase.UNCERTAIN.value,
-                    "confidence": ObservationConfidence.UNAVAILABLE.value,
-                    "error_code": "submit_unconfirmed",
-                },
-            ):
+            changes: dict[str, Any] = {
+                "phase": JobPhase.UNCERTAIN.value,
+                "confidence": ObservationConfidence.UNAVAILABLE.value,
+                "error_code": "submit_unconfirmed",
+            }
+            if release_cap and not record.cap_released:
+                changes["cap_released"] = 1
+                if record.reserved_spend_usd is not None:
+                    changes["reserved_spend_usd"] = "0"
+            if self._update(record, changes):
                 return
 
     def complete_observation(
@@ -350,33 +518,39 @@ class HostedJobRepositoryBase:
                 ObservationConfidence.UNAVAILABLE,
             }
         )
-        return self._update(
-            record,
-            {
-                "phase": (
-                    JobPhase.SUBMITTING.value
-                    if pending_submit
-                    else JobPhase.TERMINAL.value
-                    if result is not None
-                    else JobPhase.ACTIVE.value
-                    if confidence is ObservationConfidence.VERIFIED
-                    else JobPhase.UNCERTAIN.value
-                ),
-                "uid": uid or record.uid,
-                "state": state or record.state,
-                "terminal_result": canonical(result)
-                if result is not None
-                else None,
-                "confidence": record.confidence.value
-                if pending_submit
-                else confidence.value,
-                "error_code": record.error_code
-                if pending_submit
-                else error_code,
-                "lease_token": None,
-                "lease_until": None,
-            },
+        next_phase = (
+            JobPhase.SUBMITTING.value
+            if pending_submit
+            else JobPhase.TERMINAL.value
+            if result is not None
+            else JobPhase.ACTIVE.value
+            if confidence is ObservationConfidence.VERIFIED
+            else JobPhase.UNCERTAIN.value
         )
+        next_uid = uid or record.uid
+        changes: dict[str, Any] = {
+            "phase": next_phase,
+            "uid": next_uid,
+            "state": state or record.state,
+            "terminal_result": canonical(result)
+            if result is not None
+            else None,
+            "confidence": record.confidence.value
+            if pending_submit
+            else confidence.value,
+            "error_code": record.error_code if pending_submit else error_code,
+            "lease_token": None,
+            "lease_until": None,
+        }
+        if next_phase == JobPhase.TERMINAL.value and not record.cap_released:
+            changes["cap_released"] = 1
+            if record.reserved_spend_usd is not None:
+                changes["reserved_spend_usd"] = reconcile_job_spend(
+                    reserved_spend_usd=record.reserved_spend_usd,
+                    hourly_rate_usd=record.hourly_rate_usd,
+                    result=result,
+                )
+        return self._update(record, changes)
 
     def release_observation(self, record: HostedJob) -> bool:
         return self._update(record, {"lease_token": None, "lease_until": None})
@@ -484,6 +658,22 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     )
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (7, CURRENT_TIMESTAMP)"
+            )
+            # Leave reserved_gpus NULL on pre-migration rows (hosted_jobs never
+            # persists raw specs) so active_gpus conservatively counts them as 1.
+            for column, col_type in (
+                ("reserved_gpus", "INTEGER"),
+                ("reserved_spend_usd", "TEXT"),
+                ("hourly_rate_usd", "TEXT"),
+                ("cap_released", "INTEGER NOT NULL DEFAULT 0"),
+            ):
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE hosted_jobs ADD COLUMN {column} {col_type}"
+                    )
+            connection.execute(_ACTIVE_CAPS_INDEX)
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (8, CURRENT_TIMESTAMP)"
             )
 
     @contextmanager
@@ -623,6 +813,9 @@ class HostedJobRepository(HostedJobRepositoryBase):
         owner_ref: str | None = None,
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
+        caps: JobCapLimits | None = None,
+        reservation: JobCapReservation | None = None,
+        now: float | None = None,
     ) -> HostedJob:
         key_digest = self.digest("submit-key", key)
         with self._transaction() as connection:
@@ -642,16 +835,56 @@ class HostedJobRepository(HostedJobRepositoryBase):
                         "Idempotency key has a different request"
                     )
                 return self._decode(row)
+            now_ts = now if now is not None else time.time()
+            effective_res = reservation or JobCapReservation()
+            if caps is not None and caps.is_configured:
+                violation = check_job_cap_violation(
+                    caps,
+                    effective_res,
+                    now_ts=now_ts,
+                    active_jobs=lambda: int(
+                        connection.execute(
+                            "SELECT COUNT(*) FROM hosted_jobs "
+                            "WHERE organization_id=? AND phase != 'terminal' "
+                            "AND cap_released = 0",
+                            (organization_id,),
+                        ).fetchone()[0]
+                    ),
+                    active_gpus=lambda: int(
+                        connection.execute(
+                            "SELECT COALESCE(SUM(COALESCE(reserved_gpus, 1)), 0) "
+                            "FROM hosted_jobs "
+                            "WHERE organization_id=? AND phase != 'terminal' "
+                            "AND cap_released = 0",
+                            (organization_id,),
+                        ).fetchone()[0]
+                    ),
+                    spend_since=lambda start_ts: sum(
+                        (
+                            Decimal(r[0])
+                            for r in connection.execute(
+                                "SELECT reserved_spend_usd FROM hosted_jobs "
+                                "WHERE organization_id=? AND created_at >= ? "
+                                "AND created_at <= ? "
+                                "AND reserved_spend_usd IS NOT NULL",
+                                (organization_id, start_ts, now_ts),
+                            ).fetchall()
+                        ),
+                        Decimal("0"),
+                    ),
+                )
+                if violation is not None:
+                    raise violation
             job_id = "hjob_" + uuid.uuid4().hex
             change_seq = self._next_change_seq(connection)
-            now_ts = time.time()
             connection.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name, ownership_marker,
                  phase, created_at, updated_at, change_seq, owner_ref,
-                 approval_id, labels_json)
-                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?)""",
+                 approval_id, labels_json, reserved_gpus, reserved_spend_usd,
+                 hourly_rate_usd, cap_released)
+                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
                 (
                     job_id,
                     organization_id,
@@ -668,6 +901,9 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     owner_ref,
                     approval_id,
                     canonical(dict(labels)) if labels else None,
+                    effective_res.gpus,
+                    effective_res.estimated_spend_usd,
+                    effective_res.hourly_rate_usd,
                 ),
             )
             row = connection.execute(
