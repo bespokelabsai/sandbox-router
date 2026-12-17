@@ -77,6 +77,7 @@ from .store import (
     _LIFECYCLE_ISSUE_TYPES,
     SQLiteStore,
     _classify_lifecycle_issues,
+    _elapsed_suspended_secs,
     _id,
     _lifecycle_issue_item,
     _normalize_expiration,
@@ -782,6 +783,14 @@ _SANDBOX_MIGRATIONS = (
             "CREATE INDEX IF NOT EXISTS sandboxes_approval_idx "
             "ON sandboxes(organization_id, approval_id) "
             "WHERE approval_id IS NOT NULL",
+        ),
+    ),
+    (
+        6,
+        (
+            'ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS suspended_at TEXT COLLATE "C"',
+            "ALTER TABLE sandboxes ADD COLUMN IF NOT EXISTS suspended_secs "
+            "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
         ),
     ),
 )
@@ -1522,8 +1531,8 @@ class PostgresSandboxRecordStore:
         """Atomically move a sandbox to stopping with optional revision check."""
         with transaction(self._connections) as cursor:
             cursor.execute(
-                "SELECT status, version, resource_hold FROM sandboxes "
-                "WHERE id=%s AND organization_id=%s FOR UPDATE",
+                "SELECT status, version, resource_hold, suspended_at, suspended_secs "
+                "FROM sandboxes WHERE id=%s AND organization_id=%s FOR UPDATE",
                 (sandbox_id, organization_id),
             )
             row = cursor.fetchone()
@@ -1544,13 +1553,84 @@ class PostgresSandboxRecordStore:
                 raise ConflictError(
                     "sandbox termination is already in progress"
                 )
+            total_suspended = (
+                _elapsed_suspended_secs(
+                    row["suspended_at"], timestamp, row["suspended_secs"]
+                )
+                if row["status"] == "suspended"
+                else float(row["suspended_secs"] or 0.0)
+            )
             change_seq = self._next_sandbox_change_seq(cursor, organization_id)
             cursor.execute(
                 "UPDATE sandboxes SET status='stopping', desired_state='terminated', "
-                "stopping_at=%s, change_seq=%s, version=version+1 WHERE id=%s AND organization_id=%s",
-                (timestamp, change_seq, sandbox_id, organization_id),
+                "stopping_at=%s, suspended_at=NULL, suspended_secs=%s, "
+                "change_seq=%s, version=version+1 WHERE id=%s AND organization_id=%s",
+                (
+                    timestamp,
+                    total_suspended,
+                    change_seq,
+                    sandbox_id,
+                    organization_id,
+                ),
             )
             self._invalidate_attachment(cursor, sandbox_id)
+            return self._load(cursor, sandbox_id, organization_id)
+
+    def mark_sandbox_suspended(
+        self, organization_id: str, sandbox_id: str, *, timestamp: str
+    ) -> SandboxRecord:
+        """Atomically transition a running sandbox to suspended."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT status FROM sandboxes "
+                "WHERE id=%s AND organization_id=%s FOR UPDATE",
+                (sandbox_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] != "running":
+                raise ConflictError(f"sandbox is {row['status']}")
+            change_seq = self._next_sandbox_change_seq(cursor, organization_id)
+            cursor.execute(
+                "UPDATE sandboxes SET status='suspended', desired_state='suspended', "
+                "suspended_at=%s, change_seq=%s, version=version+1 "
+                "WHERE id=%s AND organization_id=%s",
+                (timestamp, change_seq, sandbox_id, organization_id),
+            )
+            return self._load(cursor, sandbox_id, organization_id)
+
+    def mark_sandbox_resumed(
+        self, organization_id: str, sandbox_id: str, *, timestamp: str
+    ) -> SandboxRecord:
+        """Atomically transition a suspended sandbox back to running."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT status, suspended_at, suspended_secs FROM sandboxes "
+                "WHERE id=%s AND organization_id=%s FOR UPDATE",
+                (sandbox_id, organization_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] != "suspended":
+                raise ConflictError(f"sandbox is {row['status']}")
+            total_suspended = _elapsed_suspended_secs(
+                row["suspended_at"], timestamp, row["suspended_secs"]
+            )
+            change_seq = self._next_sandbox_change_seq(cursor, organization_id)
+            cursor.execute(
+                "UPDATE sandboxes SET status='running', desired_state='running', "
+                "suspended_at=NULL, suspended_secs=%s, last_activity_at=%s, "
+                "change_seq=%s, version=version+1 WHERE id=%s AND organization_id=%s",
+                (
+                    total_suspended,
+                    timestamp,
+                    change_seq,
+                    sandbox_id,
+                    organization_id,
+                ),
+            )
             return self._load(cursor, sandbox_id, organization_id)
 
     def fail_termination(
@@ -1616,7 +1696,8 @@ class PostgresSandboxRecordStore:
         destroyed = status == "destroyed"
         with transaction(self._connections) as cursor:
             cursor.execute(
-                "SELECT status, resource_hold, organization_id FROM sandboxes "
+                "SELECT status, resource_hold, organization_id, "
+                "suspended_at, suspended_secs FROM sandboxes "
                 "WHERE id=%s FOR UPDATE",
                 (sandbox_id,),
             )
@@ -1626,12 +1707,22 @@ class PostgresSandboxRecordStore:
                 and not current["resource_hold"]
             ):
                 return
+            total_suspended = (
+                _elapsed_suspended_secs(
+                    current["suspended_at"],
+                    timestamp,
+                    current["suspended_secs"],
+                )
+                if current["status"] == "suspended"
+                else float(current["suspended_secs"] or 0.0)
+            )
             change_seq = self._next_sandbox_change_seq(
                 cursor, current["organization_id"]
             )
             cursor.execute(
                 sql.SQL(
                     """UPDATE sandboxes SET status=%s, {}=%s,
+                       suspended_at=NULL, suspended_secs=%s,
                        desired_state=CASE WHEN %s THEN 'terminated' ELSE desired_state END,
                        resource_hold=CASE WHEN %s THEN 0 ELSE resource_hold END,
                        terminated_by_api_key_id=CASE WHEN %s
@@ -1644,6 +1735,7 @@ class PostgresSandboxRecordStore:
                 (
                     status,
                     timestamp,
+                    total_suspended,
                     stopping_or_destroyed,
                     terminal,
                     destroyed,
@@ -1676,12 +1768,19 @@ class PostgresSandboxRecordStore:
     ) -> list[SandboxRecord]:
         """Mark rows this transaction has locked as claimed by *owner*."""
         cursor.execute(
-            "SELECT id, organization_id FROM sandboxes "
-            "WHERE id = ANY(%s) ORDER BY organization_id, id",
+            "SELECT id, organization_id, status, suspended_at, suspended_secs "
+            "FROM sandboxes WHERE id = ANY(%s) ORDER BY organization_id, id",
             (sandbox_ids,),
         )
         # Sorted by organization_id so per-org advisory locks never cycle.
         for row in cursor.fetchall():
+            total_suspended = (
+                _elapsed_suspended_secs(
+                    row["suspended_at"], timestamp, row["suspended_secs"]
+                )
+                if row["status"] == "suspended"
+                else float(row["suspended_secs"] or 0.0)
+            )
             change_seq = self._next_sandbox_change_seq(
                 cursor, row["organization_id"]
             )
@@ -1689,10 +1788,19 @@ class PostgresSandboxRecordStore:
                 """UPDATE sandboxes SET status='stopping',
                    desired_state='terminated',
                    stopping_at=COALESCE(stopping_at, %s),
+                   suspended_at=NULL, suspended_secs=%s,
                    supervision_owner=%s, supervision_claimed_at=%s,
                    supervision_reason=%s, change_seq=%s, version=version+1
                    WHERE id = %s""",
-                (timestamp, owner, timestamp, reason, change_seq, row["id"]),
+                (
+                    timestamp,
+                    total_suspended,
+                    owner,
+                    timestamp,
+                    reason,
+                    change_seq,
+                    row["id"],
+                ),
             )
         # Sorted, so two transactions never take these locks in a cycle.
         for sandbox_id in sorted(sandbox_ids):
@@ -1716,7 +1824,7 @@ class PostgresSandboxRecordStore:
             cursor.execute(
                 """SELECT id FROM sandboxes
                    WHERE expires_at IS NOT NULL AND expires_at <= %s
-                   AND ((status IN ('creating', 'running')
+                   AND ((status IN ('creating', 'running', 'suspended')
                          AND (supervision_claimed_at IS NULL
                               OR supervision_claimed_at < %s))
                         OR (status='stopping'
@@ -1856,6 +1964,103 @@ class PostgresSandboxRecordStore:
                 snapshot_from_row(row, organization_id)
                 for row in cursor.fetchall()
             ]
+
+    def get_snapshot(
+        self,
+        organization_id: str,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict | None:
+        """Return one tenant-owned snapshot record, or ``None`` if absent."""
+        with transaction(self._connections) as cursor:
+            if backend is not None:
+                cursor.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=%s AND snapshot_id=%s AND backend=%s""",
+                    (organization_id, snapshot_id, backend),
+                )
+            else:
+                cursor.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=%s AND snapshot_id=%s
+                       ORDER BY created_at DESC LIMIT 1""",
+                    (organization_id, snapshot_id),
+                )
+            row = cursor.fetchone()
+        return snapshot_from_row(row, organization_id) if row else None
+
+    def delete_snapshot(
+        self,
+        organization_id: str,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict | None:
+        """Delete one tenant-owned snapshot record and return it, or ``None``."""
+        with transaction(self._connections) as cursor:
+            if backend is not None:
+                cursor.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=%s AND snapshot_id=%s AND backend=%s
+                       FOR UPDATE""",
+                    (organization_id, snapshot_id, backend),
+                )
+            else:
+                cursor.execute(
+                    """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                              kind, created_at
+                       FROM sandbox_snapshots
+                       WHERE organization_id=%s AND snapshot_id=%s
+                       ORDER BY created_at DESC LIMIT 1 FOR UPDATE""",
+                    (organization_id, snapshot_id),
+                )
+            row = cursor.fetchone()
+            if row is None:
+                return None
+            record = snapshot_from_row(row, organization_id)
+            cursor.execute(
+                """DELETE FROM sandbox_snapshots
+                   WHERE organization_id=%s AND backend=%s AND snapshot_id=%s""",
+                (organization_id, row["backend"], snapshot_id),
+            )
+        return record
+
+    def list_all_snapshots(self) -> list[dict]:
+        """List all recorded snapshots across organizations."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT snapshot_id, backend, organization_id, sandbox_id,
+                          kind, created_at
+                   FROM sandbox_snapshots
+                   ORDER BY created_at ASC, snapshot_id"""
+            )
+            return [dict(row) for row in cursor.fetchall()]
+
+    def referenced_snapshot_ids(self) -> set[tuple[str, str]]:
+        """Return ``(backend, snapshot_id)`` pairs referenced by non-terminal sandboxes."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """SELECT backend, config_json FROM sandboxes
+                   WHERE status IN ('creating', 'running', 'suspended', 'stopping')"""
+            )
+            rows = cursor.fetchall()
+        referenced: set[tuple[str, str]] = set()
+        for row in rows:
+            try:
+                cfg = json.loads(row["config_json"])
+            except (TypeError, ValueError):
+                continue
+            snap_id = cfg.get("snapshot_id") if isinstance(cfg, dict) else None
+            if isinstance(snap_id, str) and snap_id:
+                referenced.add((str(row["backend"]), snap_id))
+        return referenced
 
     def list_organization_ids(self) -> list[str]:
         with transaction(self._connections) as cursor:
@@ -2528,6 +2733,14 @@ _CONTROL_PLANE_MIGRATIONS = (
             "ADD COLUMN IF NOT EXISTS max_job_spend_hourly_usd TEXT",
             "ALTER TABLE organization_policies "
             "ADD COLUMN IF NOT EXISTS max_job_spend_daily_usd TEXT",
+        ),
+    ),
+    (
+        8,
+        (
+            "ALTER TABLE retention_policies "
+            "ADD COLUMN IF NOT EXISTS snapshot_retention_days INTEGER "
+            "CHECK(snapshot_retention_days IS NULL OR snapshot_retention_days >= 1)",
         ),
     ),
 )
@@ -4411,6 +4624,7 @@ class PostgresStore(
             organization_id=row["organization_id"],
             operational_days=row["operational_days"],
             audit_days=row["audit_days"],
+            snapshot_retention_days=row.get("snapshot_retention_days"),
             version=row["version"],
             updated_at=row["updated_at"],
             updated_by_api_key_id=row["updated_by_api_key_id"],
@@ -4423,17 +4637,24 @@ class PostgresStore(
         actor_api_key_id: str,
         operational_days: int,
         audit_days: int,
+        snapshot_retention_days: int | None = None,
+        update_snapshot_retention: bool = True,
         timestamp: str | None = None,
     ) -> RetentionPolicy:
         with transaction(self._connections) as cursor:
             cursor.execute(
                 """INSERT INTO retention_policies AS r (
-                       organization_id, operational_days, audit_days, version,
-                       updated_at, updated_by_api_key_id
-                   ) VALUES (%s, %s, %s, 1, %s, %s)
+                       organization_id, operational_days, audit_days,
+                       snapshot_retention_days, version, updated_at,
+                       updated_by_api_key_id
+                   ) VALUES (%s, %s, %s, %s, 1, %s, %s)
                    ON CONFLICT (organization_id) DO UPDATE SET
                        operational_days=excluded.operational_days,
                        audit_days=excluded.audit_days,
+                       snapshot_retention_days=CASE
+                           WHEN %s THEN excluded.snapshot_retention_days
+                           ELSE r.snapshot_retention_days
+                       END,
                        version=r.version+1,
                        updated_at=excluded.updated_at,
                        updated_by_api_key_id=excluded.updated_by_api_key_id""",
@@ -4441,8 +4662,12 @@ class PostgresStore(
                     organization_id,
                     operational_days,
                     audit_days,
+                    snapshot_retention_days
+                    if update_snapshot_retention
+                    else None,
                     timestamp or _now(),
                     actor_api_key_id,
+                    bool(update_snapshot_retention),
                 ),
             )
         return self.get_retention_policy(organization_id)

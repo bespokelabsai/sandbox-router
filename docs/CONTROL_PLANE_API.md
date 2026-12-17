@@ -253,6 +253,7 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/sandboxes/bulk-terminate` | denied | — | — | — |
 | `POST` | `/v1/sandboxes/{sandbox_id}/copy` | denied | — | — | — |
 | `GET` | `/v1/snapshots` | denied | — | — | — |
+| `DELETE` | `/v1/snapshots/{snapshot_id}` | denied | — | — | — |
 | `POST` | `/v1/registry-credentials` | denied | — | — | — |
 | `GET` | `/v1/registry-credentials` | denied | — | — | — |
 | `DELETE` | `/v1/registry-credentials/{cred_id}` | denied | — | — | — |
@@ -278,6 +279,7 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/sandboxes/{sandbox_id}/snapshots` | `snapshot` | `sandbox` | `sandbox_id` | `sandboxes:snapshot` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/suspend` | `suspend` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/wake` | `wake` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/resume` | `wake` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/ports` | `ports` | `sandbox` | `sandbox_id` | `sandboxes:network` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/agent` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `DELETE` | `/v1/sandboxes/{sandbox_id}` | `delete` | `sandbox` | `sandbox_id` | `sandboxes:terminate` |
@@ -353,10 +355,12 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/sandboxes/{id}/files?path=` | `sandboxes:execute` | List a directory (default `/`) |
 | `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |
 | `PUT /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Write the raw request body to one file |
-| `POST /v1/sandboxes/{id}/snapshots` | `sandboxes:snapshot` | Save the sandbox's state; optional `kind` |
+| `POST /v1/sandboxes/{id}/snapshots` | `sandboxes:snapshot` | Save the sandbox's state; optional `kind` (`filesystem`\|`memory`) or `memory` bool |
 | `GET /v1/snapshots` | `sandboxes:read` | Snapshots the organization took through this API |
-| `POST /v1/sandboxes/{id}/suspend` | `sandboxes:execute` | Pause the sandbox; returns the lifecycle record |
-| `POST /v1/sandboxes/{id}/wake` | `sandboxes:execute` | Start a suspended sandbox again |
+| `DELETE /v1/snapshots/{snapshot_id}` | `sandboxes:snapshot` | Delete an organization-owned snapshot (optional `backend` query param) |
+| `POST /v1/sandboxes/{id}/suspend` | `sandboxes:execute` | Pause the sandbox (`status: "suspended"`); returns the lifecycle record |
+| `POST /v1/sandboxes/{id}/wake` | `sandboxes:execute` | Start a suspended sandbox again (`status: "running"`) |
+| `POST /v1/sandboxes/{id}/resume` | `sandboxes:execute` | Resume a suspended sandbox (alias of `wake`) |
 | `POST /v1/sandboxes/{id}/ports` | `sandboxes:network` | Expose a port; returns its URL and request headers |
 | `DELETE /v1/sandboxes/{id}` | `sandboxes:terminate` | Idempotent termination; optional revision `If-Match` |
 | `GET /v1/usage/sandboxes` | `usage:read` | Cursor-paginated sandbox changes ordered by `(change_seq ASC, id ASC)` |
@@ -377,7 +381,7 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/webhooks` | `alerts:read` | List active tenant webhook subscriptions |
 | `DELETE /v1/webhooks/{webhook_id}` | `alerts:write` | Delete a tenant webhook subscription |
 | `GET /v1/audit` | `audit:read` | Cursor-paginated append-only history |
-| `GET/PUT /v1/retention/current` | retention scope | Operational/audit days |
+| `GET/PUT /v1/retention/current` | retention scope | Operational, audit, and optional `snapshot_retention_days` (1–3650; omitted preserves existing value, explicit `null` clears) |
 | `POST /v1/retention/apply` | `retention:write` | Apply tenant purge and return counts |
 | `GET /v1/exports/{kind}.csv` | `exports:read` | `usage`, `costs`, or `ledger` page |
 
@@ -636,48 +640,78 @@ bound on the service's memory. Move larger data in
 pieces, or have the sandbox fetch or push it itself.
 
 **Snapshots.** The optional body is `{"kind": "filesystem"}` or
-`{"kind": "memory"}`; without it the backend takes its one kind or its default.
-A kind the backend cannot take on request is `feature_not_supported`, never a
-different kind of snapshot. The `201` response is the SDK's `SnapshotInfo`:
-`snapshot_id`, `backend`, `created_at`, `kind`, `state` and provider `details`
-(values under secret-looking keys are redacted). Create a sandbox from it by
-passing `snapshot_id` to `POST /v1/sandboxes` on the same backend.
+`{"kind": "memory"}` (or shorthand `{"memory": true|false}`); without it the
+backend takes its one kind or its default. Requests for a snapshot capability a
+backend does not support (`filesystem_snapshot` or `memory_snapshot`) are
+rejected at admission with HTTP `501` and
+`detail.code = "capability_not_supported"` (never part-way through, and never
+substituted with a different snapshot kind). The `201` response is the SDK's
+`SnapshotInfo`: `snapshot_id`, `backend`, `created_at`, `kind`, `state` and
+provider `details` (values under secret-looking keys are redacted). Create a
+sandbox from it by passing `snapshot_id` (and optional `memory_snapshot: true`
+for memory snapshots) to `POST /v1/sandboxes` on the same backend; restoring a
+memory snapshot on a backend lacking `memory_snapshot` also returns HTTP `501`
+(`capability_not_supported`) at admission.
 
 The service records each snapshot taken through this route with its
 organization, backend, source sandbox, kind and time, and
 `GET /v1/snapshots` returns the caller's own, newest first, as
 `{"items": [{"snapshot_id", "backend", "sandbox_id", "kind", "created_at"}]}`.
-`POST /v1/sandboxes` accepts a `snapshot_id` only when the caller's
-organization owns that snapshot on that backend. Another organization's
-snapshot, an ID the service never recorded, and a snapshot of a different
-backend all return `404` with `"snapshot not found"`, so the response does not
-reveal which IDs exist, and no sandbox is recorded or created. Ownership never
-moves: if a provider returns a snapshot ID already recorded for another
-organization, the snapshot request fails with `409`. If the provider made
-the snapshot but the service could not record it, the request fails with `502`
-and the snapshot ID in `detail.context.provider_resource_id`. Where the
-backend can delete snapshots (Tensorlake), the service deletes the unowned
-snapshot first and reports `detail.context.cleanup_status="deleted"` with
-`detail.outcome="failed"`: nothing is left behind and the request can be
-repeated. The service deletes only after confirming that no organization
-owns the snapshot; if the failed write turns out to have been stored, the
-request succeeds normally. Otherwise, or if the deletion fails,
-`cleanup_status` and `outcome` are `"unknown"`: the snapshot may or may not
-still exist. An operator should check the provider first, then record it for
-the organization or delete it.
-Records are kept after the source sandbox is terminated. The service does not
-bill snapshots and deletes none that it recorded.
+`DELETE /v1/snapshots/{snapshot_id}` (scope `sandboxes:snapshot`, optional
+`backend` query parameter) deletes an organization-owned snapshot (calling the
+configured provider snapshot deleter or attached runtime deleter when present)
+and removes its ownership record; another organization's snapshot or an unknown
+ID returns `404` (`"snapshot not found"`). `POST /v1/sandboxes` accepts a
+`snapshot_id` only when the caller's organization owns that snapshot on that
+backend. Another organization's snapshot, an ID the service never recorded, and
+a snapshot of a different backend all return `404` with `"snapshot not found"`,
+so the response does not reveal which IDs exist, and no sandbox is recorded or
+created. Ownership never moves: if a provider returns a snapshot ID already
+recorded for another organization, the snapshot request fails with `409`. If the
+provider made the snapshot but the service could not record it, the request
+fails with `502` and the snapshot ID in `detail.context.provider_resource_id`.
+Where the backend can delete snapshots (Tensorlake), the service deletes the
+unowned snapshot first and reports `detail.context.cleanup_status="deleted"`
+with `detail.outcome="failed"`: nothing is left behind and the request can be
+repeated. The service deletes only after confirming that no organization owns
+the snapshot; if the failed write turns out to have been stored, the request
+succeeds normally. Otherwise, or if the deletion fails, `cleanup_status` and
+`outcome` are `"unknown"`: the snapshot may or may not still exist. An operator
+should check the provider first, then record it for the organization or delete
+it. Records are kept after the source sandbox is terminated until explicitly
+deleted or reaped by `StorageReaper` (see [RESOURCE_REAPER.md](RESOURCE_REAPER.md)).
 
 Snapshot IDs that predate this record, or were made outside the service, are
 refused by default. An operator can either record one for a single
 organization, or accept all unrecorded IDs for every organization; see
 [Snapshot ownership](CONTROL_PLANE_OPERATIONS.md#snapshot-ownership).
 
-**Suspend and wake.** Both return the sandbox record. Its `status` stays
-`running`: the service does not track suspension, so a suspended sandbox still
-counts against concurrency limits, accrues estimated cost at its creation rate,
-and is still destroyed by `timeout_secs` and by the idle timeout. Executing in a
-suspended sandbox fails with the provider's error.
+**Suspend and resume (`wake`).** Both `POST /v1/sandboxes/{id}/suspend` and
+`POST /v1/sandboxes/{id}/resume` (or `/wake`) check
+`BackendCapabilities.suspend_resume` at admission and return HTTP `501`
+(`capability_not_supported`) on backends that do not support it. On success:
+
+- `suspend` transitions a `running` sandbox to `status = "suspended"`, records
+  `suspended_at`, and sets `desired_state = "suspended"`. Listings
+  (`GET /v1/sandboxes`) and single-sandbox reads expose `status: "suspended"`,
+  `suspended_at`, and cumulative `suspended_secs`.
+- `resume` / `wake` transitions a `suspended` sandbox back to
+  `status = "running"`, adds the elapsed pause duration to `suspended_secs`,
+  clears `suspended_at`, and refreshes `last_activity_at` so resumption does not
+  immediately trigger idle reaping.
+- **Idle timeout & reconciliation rule:** A `suspended` sandbox is **never**
+  counted as idle and is **never** reaped as dead or missing by reconciliation
+  while suspended.
+- **Hard lifetime cap rule:** A `suspended` sandbox **is** still reaped when its
+  hard lifetime cap (`expires_at` / `timeout_secs` / `max_sandbox_lifetime_secs`)
+  is reached; final elapsed pause time is flushed into `suspended_secs` when
+  claimed for expiry or terminated.
+- **Usage & storage cost accounting during suspension:** Usage listings
+  (`GET /v1/usage/sandboxes`) report cumulative `suspended_secs` (including the
+  in-progress pause while `status = "suspended"`) and exclude suspended duration
+  from fallback wall-clock `running_secs`. Providers may continue to bill
+  persistent disk/memory snapshot storage while a sandbox is suspended; storage
+  charges are accounted separately from active compute seconds.
 
 **Ports.** The body is `{"port": 1-65535}`, a JSON integer. The response is
 `{"port": int, "url": string, "headers": {...}}` with `Cache-Control: no-store`.

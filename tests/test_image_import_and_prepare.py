@@ -304,9 +304,20 @@ class ImageHelpersTest(unittest.TestCase):
         from bespokelabs.sandbox.types import BackendCapabilities
 
         names = [f.name for f in fields(BackendCapabilities)]
+        self.assertGreater(
+            names.index("image_import"), names.index("exec_stream_reconnect")
+        )
         self.assertEqual(
-            names[-3:],
-            ["image_import", "image_prepare", "ephemeral_job_secret"],
+            names.index("image_prepare"), names.index("image_import") + 1
+        )
+        self.assertEqual(
+            names[-4:],
+            [
+                "filesystem_snapshot",
+                "memory_snapshot",
+                "suspend_resume",
+                "ephemeral_job_secret",
+            ],
         )
 
 

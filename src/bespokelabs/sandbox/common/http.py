@@ -33,7 +33,11 @@ from bespokelabs.sandbox.authority.tokens import (
     TokenVerificationError,
     VerifiedTokenClaims,
 )
-from bespokelabs.sandbox.exceptions import ErrorCode, SandboxError
+from bespokelabs.sandbox.exceptions import (
+    CapabilityNotSupportedError,
+    ErrorCode,
+    SandboxError,
+)
 
 _JOB_ROUTE_ACTIONS = {
     ("POST", "/v1/jobs"): "job.submit",
@@ -248,6 +252,15 @@ def install_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(ValueError)
     async def invalid_request(_: Request, exc: ValueError) -> JSONResponse:
         return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+    @app.exception_handler(CapabilityNotSupportedError)
+    async def capability_not_supported(
+        _: Request, exc: CapabilityNotSupportedError
+    ) -> JSONResponse:
+        payload = provider_error_payload(exc)
+        payload["code"] = "capability_not_supported"
+        payload["capability"] = exc.capability
+        return JSONResponse(status_code=501, content={"detail": payload})
 
     @app.exception_handler(SandboxError)
     async def provider_error(_: Request, exc: SandboxError) -> JSONResponse:

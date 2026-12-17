@@ -60,6 +60,8 @@ class SandboxRecord:
     change_seq: int = 0
     owner_ref: str | None = None
     approval_id: str | None = None
+    suspended_at: str | None = None
+    suspended_secs: float = 0.0
     account: str | None = None
 
 
@@ -112,6 +114,8 @@ class RetentionPolicy:
     version: int = 1
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None
+    # New fields go last so positional construction keeps working.
+    snapshot_retention_days: int | None = None
 
 
 @dataclass(frozen=True)

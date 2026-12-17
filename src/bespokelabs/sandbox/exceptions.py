@@ -310,6 +310,22 @@ class FeatureNotSupportedError(SandboxError):
     code = ErrorCode.FEATURE_NOT_SUPPORTED
 
 
+class CapabilityNotSupportedError(FeatureNotSupportedError):
+    """Raised at admission when a backend lacks a required capability."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        capability: str,
+        backend: str | None = None,
+        op: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self.capability = capability
+        super().__init__(message, backend=backend, op=op, **kwargs)
+
+
 class WorkspaceError(SandboxError):
     """Materializing a workspace manifest or transferring files failed."""
 

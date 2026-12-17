@@ -651,6 +651,11 @@ def test_migration_backfills_existing_rows_and_advances_sequence(tmp_path):
         conn.execute("ALTER TABLE sandboxes DROP COLUMN change_seq")
         conn.execute("ALTER TABLE sandboxes DROP COLUMN owner_ref")
         conn.execute("ALTER TABLE sandboxes DROP COLUMN approval_id")
+        conn.execute("ALTER TABLE sandboxes DROP COLUMN suspended_at")
+        conn.execute("ALTER TABLE sandboxes DROP COLUMN suspended_secs")
+        conn.execute(
+            "ALTER TABLE retention_policies DROP COLUMN snapshot_retention_days"
+        )
         conn.execute("DELETE FROM schema_migrations WHERE version >= 17")
 
         conn.execute("DROP INDEX idx_hosted_jobs_org_change_seq")
