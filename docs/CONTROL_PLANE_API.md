@@ -26,6 +26,53 @@ key held in tab-local `sessionStorage` and is for loopback development only.
 All responses include CSP, clickjacking, MIME-sniffing, referrer, permissions,
 opener, and HSTS protections.
 
+### Signed-token authentication (optional)
+
+Hosts embedding `create_app(...)`, `create_postgres_app(...)`, or
+`create_job_app(...)` may pass a `TokenVerifier` (from
+`bespokelabs.sandbox.authority`) to verify asymmetrically signed Bearer JWTs
+offline against configured trusted issuers. When `token_verifier` is omitted
+(`None`), API-key and dashboard-session authentication are unchanged.
+
+When `token_verifier` is configured and `Authorization: Bearer <token>` has a
+three-segment base64url JWT shape (`looks_like_jwt`, excluding `bsk_live_` API
+keys and `bss_` sessions):
+
+- The token must carry `kid` and `alg` in its header, and `iss`, `aud`, `exp`,
+  and `jti` in its payload (with optional `sub`, `iat`, `nbf`, and `kind` /
+  `token_use`). Only asymmetric algorithms in `ALLOWED_TOKEN_ALGORITHMS`
+  (`RS256`, `RS384`, `RS512`, `PS256`, `PS384`, `PS512`, `ES256`, `ES384`,
+  `ES512`, `EdDSA`) are accepted; symmetric algorithms and `none` are rejected.
+- On success, `VerifiedTokenClaims` is attached to `request.state.token_claims`
+  and the caller receives a `Principal` with `api_key_id="tok:<jti>"` and
+  `scopes=frozenset()` (no wildcard `*` scope is granted; explicit
+  create-approval and per-resource scope enforcement will layer on top of
+  `request.state.token_claims`). `GET /v1/session` reports
+  `"auth_mode": "signed_token"`. Audit entries record `api_key_id=null` along
+  with `token_id`, `key_id`, and `issuer` in `details`.
+- On failure, the server returns HTTP `401` with
+  `WWW-Authenticate: Bearer error="invalid_token"` and
+  `{"detail": {"code": "<error_code>", "message": "..."}}`. Raw token strings
+  are never echoed in responses, exception messages, or logs.
+
+Stable signed-token error codes:
+
+| Code | Meaning |
+|---|---|
+| `token_malformed` | Token cannot be parsed as a three-segment JWT or lacks `alg` |
+| `token_missing_kid` | Header omits `kid` |
+| `token_unknown_issuer` | `iss` is missing or not in configured trusted issuers |
+| `token_unknown_kid` | `kid` is not found in the issuer's static keys or JWKS |
+| `token_algorithm_mismatch` | `alg` is not permitted for the issuer or mismatches the key |
+| `token_invalid_signature` | Signature verification failed |
+| `token_expired` | `exp` is past the allowed clock skew |
+| `token_not_yet_valid` | `nbf` is ahead of the allowed clock skew |
+| `token_invalid_audience` | `aud` does not match the issuer's configured audience |
+| `token_invalid_issuer` | `iss` failed issuer validation |
+| `token_missing_claim` | Required claim (`exp`, `iss`, `aud`, or `jti`) is missing or empty |
+| `token_invalid_organization` | Configured organization claim is missing or not allowlisted |
+| `token_jwks_unavailable` | JWKS fetch failed and no valid cached keyset remains within `jwks_max_age_secs` |
+
 ## Scopes
 
 | Area | Read | Mutate |

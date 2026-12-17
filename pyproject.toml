@@ -38,7 +38,7 @@ boxd = ["boxd>=0.2.20"]
 gcp-batch = ["google-cloud-batch>=0.17.0", "google-cloud-logging>=3.0.0", "google-cloud-compute>=1.14.0"]
 # 26.1.0 is the oldest client the exec and REST paths were tested with.
 kubernetes = ["kubernetes>=26.1.0"]
-server = ["fastapi>=0.115.0", "uvicorn>=0.30.0"]
+server = ["fastapi>=0.115.0", "uvicorn>=0.30.0", "PyJWT[crypto]>=2.8.0"]
 postgres = ["psycopg[binary,pool]>=3.2,<4"]
 all = [
     "daytona>=0.207.0,<1",
