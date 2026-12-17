@@ -13,14 +13,20 @@ from typing import Any
 from unittest import mock
 
 from bespokelabs.sandbox import (
+    AgentRunResult,
     AsyncSandboxClient,
+    CommandFailedError,
     ErrorOutcome,
+    Sandbox,
     SandboxClient,
+    SandboxConfig,
     SandboxConfigurationError,
+    SandboxCreationError,
     SandboxEnd,
     SandboxError,
     SandboxNotFoundError,
     SandboxPathNotFoundError,
+    SandboxPreset,
     SandboxResult,
     SandboxTimeoutError,
 )
@@ -30,6 +36,7 @@ from bespokelabs.sandbox.backends.daytona import (
     DaytonaSession,
 )
 from bespokelabs.sandbox.protocols import AsyncSandboxControl, SandboxControl
+from bespokelabs.sandbox.sandbox import _parse_result
 
 
 class _AsyncMethod:
@@ -374,10 +381,11 @@ class ModalControlFilesystemAndEndTests(unittest.TestCase):
     def test_modal_control_falls_back_to_chunked_open(self) -> None:
         read_chunks = [b"aaa", b"bbb", b""]
         written_chunks: list[bytes] = []
+        open_calls: list[tuple[str, str]] = []
         closed = False
 
         async def _open(path: str, mode: str) -> Any:
-            del path
+            open_calls.append((path, mode))
 
             async def _read(size: int) -> bytes:
                 self.assertGreater(size, 0)
@@ -409,6 +417,9 @@ class ModalControlFilesystemAndEndTests(unittest.TestCase):
                 ctrl.write_file("sb-1", "/tmp/b", big_payload)
                 self.assertEqual(len(written_chunks), 2)
                 self.assertEqual(b"".join(written_chunks), big_payload)
+                self.assertEqual(
+                    open_calls, [("/tmp/a", "rb"), ("/tmp/b", "wb")]
+                )
 
     def test_modal_control_end_oom_terminated_running_and_not_found(
         self,
@@ -549,9 +560,11 @@ class DaytonaControlTests(unittest.TestCase):
                     res = ctrl.execute_command("dy-1", "echo", args=["hi"])
                     self.assertEqual(res.exit_code, 0)
                     self.assertEqual(res.stdout, "ok")
+                    self.assertEqual(sb.exec_calls, ["echo hi"])
 
                     res_none = ctrl.execute_command("dy-none", "echo hi")
                     self.assertIsNone(res_none.exit_code)
+                    self.assertEqual(sb_none.exec_calls, ["echo hi"])
 
                     self.assertIsNone(ctrl.poll("dy-1"))
                     self.assertTrue(ctrl.is_scheduled("dy-1"))
@@ -671,6 +684,118 @@ class DaytonaControlTests(unittest.TestCase):
                 asyncio.run(_run_async())
         finally:
             release.set()
+
+    def test_daytona_transitional_states_not_terminal(self) -> None:
+        sandboxes = {
+            f"dy-{st}": _FakeDaytonaSandbox(f"dy-{st}", state=st)
+            for st in ("stopping", "archiving", "destroying")
+        }
+        modules, _ = _make_daytona_modules(sandboxes)
+        with mock.patch.dict(sys.modules, modules):
+            with SandboxClient(
+                "daytona", backend_config={"api_key": "k"}
+            ) as client:
+                ctrl = client.control()
+                for st in ("stopping", "archiving", "destroying"):
+                    sid = f"dy-{st}"
+                    self.assertIsNone(ctrl.end(sid))
+                    self.assertIsNone(ctrl.poll(sid))
+                    self.assertFalse(ctrl.is_scheduled(sid))
+
+    def test_daytona_is_scheduled_honors_shorter_probe_timeout(self) -> None:
+        modules, _ = _make_daytona_modules(
+            {"dy-slow": _FakeDaytonaSandbox("dy-slow")}, get_delay=5.0
+        )
+        with mock.patch.dict(sys.modules, modules):
+            with SandboxClient(
+                "daytona", backend_config={"api_key": "k"}
+            ) as client:
+                ctrl = client.control()
+                start = time.monotonic()
+                with self.assertRaises(SandboxTimeoutError):
+                    ctrl.is_scheduled(
+                        "dy-slow", timeout=10.0, probe_timeout=0.05
+                    )
+                self.assertLess(time.monotonic() - start, 1.0)
+
+            async def _run_async() -> None:
+                async with AsyncSandboxClient(
+                    "daytona", backend_config={"api_key": "k"}
+                ) as aclient:
+                    actrl = await aclient.control()
+                    start_a = time.monotonic()
+                    with self.assertRaises(SandboxTimeoutError):
+                        await actrl.is_scheduled(
+                            "dy-slow", timeout=10.0, probe_timeout=0.05
+                        )
+                    self.assertLess(time.monotonic() - start_a, 1.0)
+
+            asyncio.run(_run_async())
+
+    def test_async_daytona_execute_command_snapshots_args(self) -> None:
+        sb = _FakeDaytonaSandbox("dy-1", exec_delay=0.05)
+        modules, _ = _make_daytona_modules({"dy-1": sb})
+
+        async def _run() -> None:
+            async with AsyncSandboxClient(
+                "daytona", backend_config={"api_key": "k"}
+            ) as aclient:
+                actrl = await aclient.control()
+                caller_args = ["original"]
+                task = asyncio.create_task(
+                    actrl.execute_command("dy-1", "echo", args=caller_args)
+                )
+                await asyncio.sleep(0)
+                caller_args.append("mutated")
+                await task
+
+        with mock.patch.dict(sys.modules, modules):
+            asyncio.run(_run())
+        self.assertEqual(sb.exec_calls, ["echo original"])
+
+    def test_nullable_exit_code_in_preset_setup_and_parse_result(self) -> None:
+        preset = SandboxPreset(
+            name="test-preset", setup_commands=["echo setup"]
+        )
+        sb_none = Sandbox._from_session(
+            "daytona",
+            DaytonaSession(
+                client=object(),
+                sandbox=_FakeDaytonaSandbox(
+                    exec_response=types.SimpleNamespace(
+                        result="ok", exit_code=None
+                    )
+                ),
+            ),
+            SandboxConfig(backend="daytona"),
+        )
+        # Unknown exit_code (None) must not abort preset setup as nonzero.
+        sb_none._run_preset_setup(preset)
+
+        sb_fail = Sandbox._from_session(
+            "daytona",
+            DaytonaSession(
+                client=object(),
+                sandbox=_FakeDaytonaSandbox(
+                    exec_response=types.SimpleNamespace(
+                        result="boom", exit_code=2
+                    )
+                ),
+            ),
+            SandboxConfig(backend="daytona"),
+        )
+        with self.assertRaises(SandboxCreationError):
+            sb_fail._run_preset_setup(preset)
+
+        parsed = _parse_result(
+            SandboxResult(stdout='{"x": 1}', exit_code=None), dict
+        )
+        self.assertEqual(parsed, {"x": 1})
+        with self.assertRaises(CommandFailedError):
+            _parse_result(SandboxResult(stdout='{"x": 1}', exit_code=1), dict)
+
+        agent_res = AgentRunResult(text="done", exit_code=None)
+        self.assertIsNone(agent_res.exit_code)
 
 
 if __name__ == "__main__":

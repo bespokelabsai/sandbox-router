@@ -963,7 +963,8 @@ management via `close()` / `aclose()` (without closing the parent client).
 
 `end()` returns a frozen `SandboxEnd(status, exit_code, message, oom_suspected)`
 (exported from `bespokelabs.sandbox`) when termination details are available, or
-`None` if the sandbox is still running. `oom_suspected` is `True` only when
+`None` if the sandbox is still running (or transitioning) or the provider does
+not expose enough termination information. `oom_suspected` is `True` only when
 `status == "FAILURE"` (or an OOM status) and `exit_code == 137` or OOM is
 indicated in the status/message; caller-initiated terminations and clean exits
 set `oom_suspected=False`. Timeouts raise `SandboxTimeoutError` with

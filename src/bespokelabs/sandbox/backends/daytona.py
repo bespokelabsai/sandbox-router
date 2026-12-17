@@ -1683,15 +1683,19 @@ _DAYTONA_PENDING_STATES = frozenset(
         "pulling_snapshot",
     }
 )
+_DAYTONA_TRANSITIONAL_STATES = frozenset(
+    {
+        "stopping",
+        "archiving",
+        "destroying",
+    }
+)
 _DAYTONA_FAILURE_STATES = frozenset({"error", "build_failed", "failed"})
 _DAYTONA_TERMINAL_STATES = _DAYTONA_FAILURE_STATES | frozenset(
     {
         "stopped",
-        "stopping",
         "archived",
-        "archiving",
         "destroyed",
-        "destroying",
         "terminated",
         "deleted",
     }
@@ -1780,6 +1784,7 @@ def _extract_daytona_end(sandbox: Any) -> SandboxEnd | None:
     if (
         state_str in _DAYTONA_RUNNING_STATES
         or state_str in _DAYTONA_PENDING_STATES
+        or state_str in _DAYTONA_TRANSITIONAL_STATES
         or state_str == "unknown"
     ):
         return None
@@ -2006,7 +2011,11 @@ class DaytonaControl:
         timeout: float = 40.0,
         probe_timeout: float = 10.0,
     ) -> bool | None:
-        _checked_control_timeout(probe_timeout, op="is_scheduled")
+        timeout_val = _checked_control_timeout(timeout, op="is_scheduled")
+        probe_timeout_val = _checked_control_timeout(
+            probe_timeout, op="is_scheduled"
+        )
+        effective_timeout = min(timeout_val, probe_timeout_val)
 
         def _action(_client: Any, sandbox: Any) -> bool | None:
             state_str = _normalize_daytona_state(
@@ -2016,13 +2025,17 @@ class DaytonaControl:
                 return True
             if (
                 state_str in _DAYTONA_PENDING_STATES
+                or state_str in _DAYTONA_TRANSITIONAL_STATES
                 or state_str in _DAYTONA_TERMINAL_STATES
             ):
                 return False
             return None
 
         return self._with_sandbox(
-            sandbox_id, op="is_scheduled", timeout=timeout, action=_action
+            sandbox_id,
+            op="is_scheduled",
+            timeout=effective_timeout,
+            action=_action,
         )
 
 
@@ -2115,7 +2128,7 @@ class AsyncDaytonaControl:
             self._sync.execute_command,
             sandbox_id,
             command,
-            args=args,
+            args=list(args) if args is not None else None,
             capture_output=capture_output,
             wait=wait,
             op="execute_command",

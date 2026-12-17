@@ -288,7 +288,7 @@ class AgentRunResult:
     usage: Usage = field(default_factory=Usage)
     stdout: str = ""
     stderr: str = ""
-    exit_code: int = 0
+    exit_code: int | None = 0
     raw: dict | None = None
 
 
