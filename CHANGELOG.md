@@ -10,16 +10,44 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   (`TOKEN_ACTIONS`, `ACTION_TO_API_KEY_SCOPE`, `ROUTE_ACTION_MAP`,
   `RouteAction`, `PerResourceScope`, `TokenScopeError`,
   `parse_per_resource_scope`, `authorize_per_resource_token`,
-  `is_per_resource_token`, `api_key_scope_for`), rejecting wildcards (`*`, `?`),
-  create/list/org-wide routes, and unmapped routes with structured `403` error
-  codes while mapping allowed requests onto the single existing API-key scope.
-  Added `POST /v1/sandboxes/{sandbox_id}/heartbeat` (and
+  `is_per_resource_token`, `api_key_scope_for`, `api_key_scopes_for`),
+  rejecting wildcards (`*`, `?`), create/list/org-wide routes, and unmapped
+  routes with structured `403` error codes while mapping allowed requests onto
+  the existing API-key scope(s) (`read_resources` grants both `sandboxes:read`
+  and `usage:read`). Added `POST /v1/sandboxes/{sandbox_id}/heartbeat` (and
   `ControlPlane.heartbeat_sandbox`) to refresh `last_activity_at` on a running
-  sandbox without changing its version, and added mid-stream SSE expiry on
-  `GET /v1/jobs/{job_id}/logs/stream` (`token_stream_grace_secs`, default
-  `5.0`s), emitting `event: token_expired` before closing without cancelling
-  the underlying job.
-
+  sandbox without changing its version, and added cooperative mid-stream SSE
+  expiry on `GET /v1/jobs/{job_id}/logs/stream` (`token_stream_grace_secs`,
+  default `5.0`s, using `stop_event` on `HostedJobService.stream_logs`),
+  emitting `event: token_expired` before closing without cancelling the
+  underlying job.
+- Added configurable `api_prefix` (default `"/v1"`) on `RemoteSandboxClient`
+  and `RemoteJobClient` (`JobClient`), plus `extra_headers` (mapping or
+  zero-argument callable with client-owned header protection) and `trust_env`
+  (default `True`) on `RemoteSandboxClient` to support gateway deployments and
+  proxies without hardcoded `/v1` route prefixes (`docs/CONTROL_PLANE_GUIDE.md`,
+  `docs/CONTROL_PLANE_API.md`, `docs/REMOTE_JOBS.md`).
+- Improved error classification and distinguished missing paths from missing
+  sandboxes:
+  - Added `ErrorCode.PATH_NOT_FOUND` (`"path_not_found"`) and
+    `SandboxPathNotFoundError` (exported from `bespokelabs.sandbox` and
+    `bespokelabs.sandbox.exceptions`), defaulting `context["resource"]` to
+    `"path"` on `SandboxPathNotFoundError` and `"sandbox"` on
+    `SandboxNotFoundError`.
+  - Updated Modal (session and bounded fresh-client control classifiers),
+    Daytona, E2B, and Docker file operations to raise
+    `SandboxPathNotFoundError` for missing files/paths in a live sandbox while
+    preserving `SandboxNotFoundError` when the sandbox itself is missing or
+    terminated.
+  - Added `SandboxError.provider_message` (bounded original provider exception
+    text, also preserved in `str(err)`) and populated `context["provider_status"]`
+    on Modal classified errors when available.
+  - Updated Modal error classification to inspect exception types and
+    structured status codes first, limiting message-text matching to a
+    conservative fallback on the base `modal.exception.Error` and generic
+    `RuntimeError` / `Exception` wrappers (avoiding false positives such as
+    treating `"Permission denied for volume x"` as authentication failure or
+    `"Config key foo not found"` as `SandboxNotFoundError`).
 - Added optional offline signed-token (JWT) verification from configured trusted
   issuers in `bespokelabs.sandbox.authority.tokens` (`TrustedIssuerConfig`,
   `VerifiedTokenClaims`, `TokenVerificationError`, `TokenVerifier`,

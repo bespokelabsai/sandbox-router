@@ -27,6 +27,7 @@ _PUBLIC_MESSAGES = {
     ErrorCode.CREATION_FAILED: "Provider sandbox creation failed.",
     ErrorCode.EXECUTION_FAILED: "Provider execution failed.",
     ErrorCode.NOT_FOUND: "Provider resource was not found.",
+    ErrorCode.PATH_NOT_FOUND: "Requested path was not found in the sandbox.",
     ErrorCode.TIMEOUT: "Provider request timed out.",
 }
 
