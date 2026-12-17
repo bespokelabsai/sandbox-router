@@ -17,7 +17,16 @@ from bespokelabs.sandbox.authority.errors import (
     PolicyDeniedError,
     provider_error_payload,
 )
-from bespokelabs.sandbox.authority.tokens import TokenVerificationError
+from bespokelabs.sandbox.authority.scopes import (
+    ROUTE_ACTION_MAP,
+    TokenScopeError,
+    authorize_per_resource_token,
+    is_per_resource_token,
+)
+from bespokelabs.sandbox.authority.tokens import (
+    TokenVerificationError,
+    VerifiedTokenClaims,
+)
 from bespokelabs.sandbox.exceptions import ErrorCode, SandboxError
 
 _JOB_ROUTE_ACTIONS = {
@@ -28,6 +37,48 @@ _JOB_ROUTE_ACTIONS = {
     ("GET", "/v1/jobs/{job_id}/logs"): "job.logs",
     ("POST", "/v1/jobs/{job_id}/cancel"): "job.cancel",
 }
+
+
+def matched_route_template(request: Request | None) -> str | None:
+    """Return the matched Starlette/FastAPI route template, or ``None``."""
+    if request is None:
+        return None
+    route = request.scope.get("route")
+    template = getattr(route, "path", None)
+    return template if isinstance(template, str) else None
+
+
+def token_scopes_for_request(
+    claims: VerifiedTokenClaims,
+    request: Request | None,
+    *,
+    require_mapped_route: bool = True,
+) -> frozenset[str]:
+    """Resolve the effective API-key scopes for a verified signed token.
+
+    For per-resource tokens, validates scope claims and route/action/resource
+    authorization and returns the single mapped API-key scope. For other signed
+    tokens, fails closed on unmapped routes when ``require_mapped_route`` is
+    True and otherwise returns ``frozenset()`` (no implicit scopes).
+    """
+    template = matched_route_template(request)
+    method = request.method.upper() if request is not None else ""
+    if is_per_resource_token(claims):
+        mapped = authorize_per_resource_token(
+            claims,
+            method=method,
+            route_template=template,
+            path_params=request.path_params if request is not None else {},
+        )
+        return frozenset({mapped})
+    if require_mapped_route and (
+        template is None or (method, template) not in ROUTE_ACTION_MAP
+    ):
+        raise TokenScopeError(
+            "token_route_not_allowed",
+            "This route is not accessible with a signed token.",
+        )
+    return frozenset()
 
 
 def bearer(authorization: str | None) -> str:
@@ -106,6 +157,12 @@ def install_exception_handlers(app: FastAPI) -> None:
         _: Request, exc: AuthenticationError
     ) -> JSONResponse:
         return JSONResponse(status_code=401, content={"detail": str(exc)})
+
+    @app.exception_handler(TokenScopeError)
+    async def token_scope_error(
+        _: Request, exc: TokenScopeError
+    ) -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": exc.payload()})
 
     @app.exception_handler(AuthorizationError)
     async def authorization_error(

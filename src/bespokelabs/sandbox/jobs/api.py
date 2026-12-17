@@ -6,11 +6,13 @@ imported or selected here. Admission is mandatory, server-owned, and fail-closed
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import copy
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import TYPE_CHECKING, Callable, Collection, Iterator, Protocol
@@ -27,6 +29,9 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.interfaces import AuthorityStore
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.authority.scopes import (
+    DEFAULT_TOKEN_STREAM_GRACE_SECS,
+)
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import JobSpec, JobState
 
@@ -309,6 +314,7 @@ def install_job_routes(
     *,
     repository: JobRepository | None = None,
     audit: Callable[..., object] | None = None,
+    token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
 ) -> HostedJobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
 
@@ -325,6 +331,13 @@ def install_job_routes(
     """
     if not isinstance(configuration, HostedJobConfiguration):
         raise ValueError("Explicit hosted-job server configuration is required")
+    if (
+        isinstance(token_stream_grace_secs, bool)
+        or not isinstance(token_stream_grace_secs, (int, float))
+        or not math.isfinite(token_stream_grace_secs)
+        or token_stream_grace_secs < 0
+    ):
+        raise ValueError("token_stream_grace_secs must be non-negative")
     if (store is None) == (repository is None):
         raise ValueError(
             "Exactly one of an authority store or a job repository is required"
@@ -580,11 +593,37 @@ def install_job_routes(
                 principal, job_id, tail=int(raw_tail), follow=follow
             ),
         )
+        token_claims = getattr(request.state, "token_claims", None)
+        deadline: float | None = None
+        if token_claims is not None and token_claims.expires_at is not None:
+            deadline = float(token_claims.expires_at) + float(
+                token_stream_grace_secs
+            )
+        expiry_frame = (
+            "event: token_expired\n"
+            f"data: {json.dumps({'code': 'token_expired', 'message': 'Token has expired; reconnect with a fresh token.'})}\n\n"
+        )
 
         async def event_stream():
             try:
                 while True:
-                    chunk = await run_in_threadpool(_next_stream_chunk, chunks)
+                    if deadline is not None:
+                        remaining = deadline - time.time()
+                        if remaining <= 0:
+                            yield expiry_frame
+                            return
+                        try:
+                            chunk = await asyncio.wait_for(
+                                run_in_threadpool(_next_stream_chunk, chunks),
+                                timeout=remaining,
+                            )
+                        except asyncio.TimeoutError:
+                            yield expiry_frame
+                            return
+                    else:
+                        chunk = await run_in_threadpool(
+                            _next_stream_chunk, chunks
+                        )
                     if chunk is _STREAM_END:
                         yield f"event: done\ndata: {json.dumps({'done': True})}\n\n"
                         return
