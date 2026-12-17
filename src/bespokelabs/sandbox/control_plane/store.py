@@ -3254,11 +3254,17 @@ class SQLiteStore(LifecycleAccounting):
         previous = tx.execute(
             """SELECT billable_seconds, estimated_cost_usd,
                       provider_reported_cost_usd, effective_cost_usd,
-                      customer_cost_usd, currency, pricing_source, cost_state
+                      customer_cost_usd, currency, pricing_source, cost_state,
+                      updated_at
                FROM lifecycle_costs WHERE sandbox_id = ?""",
             (sandbox_id,),
         ).fetchone()
-        cost_changed = previous is None or tuple(previous) != tuple(cost[:8])
+        cost_changed = previous is None or tuple(previous[:8]) != tuple(
+            cost[:8]
+        )
+        persisted_cost = (
+            cost if cost_changed else (*cost[:8], previous["updated_at"])
+        )
         tx.executemany(
             """
                 INSERT INTO lifecycle_ledger_entries(
@@ -3284,7 +3290,7 @@ class SQLiteStore(LifecycleAccounting):
                 currency=excluded.currency, pricing_source=excluded.pricing_source,
                 cost_state=excluded.cost_state, updated_at=excluded.updated_at
             """,
-            (sandbox_id, organization_id, *cost),
+            (sandbox_id, organization_id, *persisted_cost),
         )
         if cost_changed:
             change_seq = self._next_sandbox_change_seq(tx)

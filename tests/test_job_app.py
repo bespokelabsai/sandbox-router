@@ -36,6 +36,7 @@ JOB_ROUTES = {
     ("GET", "/v1/jobs/{job_id}/logs"),
     ("GET", "/v1/jobs/{job_id}/logs/stream"),
     ("POST", "/v1/jobs/{job_id}/cancel"),
+    ("GET", "/v1/usage/jobs"),
 }
 PEPPER = "stable-authority-key"
 

@@ -839,7 +839,7 @@ def test_placement_gpu_fields_and_cost_updated_at_and_noop_cost(tmp_path):
     by_id = {item["id"]: item for item in resp.json()["items"]}
     assert by_id[sbx.id]["machine_shape"]["gpu"] == "H100"
     assert by_id[sbx.id]["machine_shape"]["gpu_count"] == 4
-    assert by_id[sbx.id]["updated_at"] >= _at(500)
+    assert by_id[sbx.id]["updated_at"] == _at(500)
     assert by_id[sbx_p.id]["machine_shape"]["gpu"] == "A100"
     assert by_id[sbx_p.id]["machine_shape"]["gpu_count"] == 2
 

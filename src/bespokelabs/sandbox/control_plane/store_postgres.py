@@ -3235,13 +3235,17 @@ class PostgresStore(
         tx.execute(
             """SELECT billable_seconds, estimated_cost_usd,
                       provider_reported_cost_usd, effective_cost_usd,
-                      customer_cost_usd, currency, pricing_source, cost_state
+                      customer_cost_usd, currency, pricing_source, cost_state,
+                      updated_at
                FROM lifecycle_costs WHERE sandbox_id=%s""",
             (sandbox_id,),
         )
         previous = tx.fetchone()
-        cost_changed = previous is None or tuple(previous.values()) != tuple(
-            cost[:8]
+        cost_changed = previous is None or tuple(previous.values())[:8] != (
+            tuple(cost[:8])
+        )
+        persisted_cost = (
+            cost if cost_changed else (*cost[:8], previous["updated_at"])
         )
         for entry in entries:
             tx.execute(
@@ -3269,7 +3273,7 @@ class PostgresStore(
                    pricing_source=excluded.pricing_source,
                    cost_state=excluded.cost_state,
                    updated_at=excluded.updated_at""",
-            (sandbox_id, organization_id, *cost),
+            (sandbox_id, organization_id, *persisted_cost),
         )
         if cost_changed:
             change_seq = self._next_sandbox_change_seq(tx, organization_id)
