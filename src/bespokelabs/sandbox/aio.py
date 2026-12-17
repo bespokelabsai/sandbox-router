@@ -743,6 +743,7 @@ class AsyncSandboxClient:
         assert effective_timeout is not None
         target_id = snapshot.snapshot_id or name
         deadline = _snapshot_clock() + effective_timeout
+        polled = False
         while True:
             delay = _snapshot_wait_delay(
                 snapshot,
@@ -751,6 +752,7 @@ class AsyncSandboxClient:
                 deadline=deadline,
                 timeout_secs=effective_timeout,
                 poll_interval_secs=poll_interval,
+                polled=polled,
             )
             if delay is None:
                 return snapshot
@@ -763,18 +765,21 @@ class AsyncSandboxClient:
                     timeout_secs=effective_timeout,
                     state=snapshot.state,
                 )
-            try:
-                snapshot = await asyncio.wait_for(
-                    asyncio.to_thread(getter, target_id),
-                    timeout=remaining,
+            task = asyncio.create_task(asyncio.to_thread(getter, target_id))
+            done, _ = await asyncio.wait({task}, timeout=remaining)
+            if not done:
+                task.cancel()
+                task.add_done_callback(
+                    lambda t: None if t.cancelled() else t.exception()
                 )
-            except asyncio.TimeoutError as exc:
                 raise _snapshot_timeout_error(
                     backend=self._backend_name,
                     target_id=target_id,
                     timeout_secs=effective_timeout,
                     state=snapshot.state,
-                ) from exc
+                )
+            snapshot = task.result()
+            polled = True
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.get_snapshot`."""

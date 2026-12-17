@@ -1414,6 +1414,7 @@ class SandboxClient:
         assert effective_timeout is not None
         target_id = snapshot.snapshot_id or name
         deadline = _snapshot_clock() + effective_timeout
+        polled = False
         while True:
             delay = _snapshot_wait_delay(
                 snapshot,
@@ -1422,6 +1423,7 @@ class SandboxClient:
                 deadline=deadline,
                 timeout_secs=effective_timeout,
                 poll_interval_secs=poll_interval,
+                polled=polled,
             )
             if delay is None:
                 return snapshot
@@ -1434,6 +1436,7 @@ class SandboxClient:
                     state=snapshot.state,
                 )
             snapshot = getter(target_id)
+            polled = True
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Fetch metadata for one saved snapshot by id or name.
@@ -1794,6 +1797,7 @@ def _snapshot_wait_delay(
     deadline: float,
     timeout_secs: float,
     poll_interval_secs: float,
+    polled: bool = True,
 ) -> float | None:
     """Return sleep delay before the next poll, ``None`` if ready, or raise."""
     state = (snapshot.state or "").strip().lower()
@@ -1814,6 +1818,8 @@ def _snapshot_wait_delay(
             op="create_snapshot",
             context=context,
         )
+    if not polled and state in _SNAPSHOT_READY_STATES:
+        return None
     remaining = deadline - _snapshot_clock()
     if remaining <= 0:
         raise _snapshot_timeout_error(

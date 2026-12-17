@@ -547,10 +547,12 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
 
             original_get = api.get
             polls = 0
+            events: list[tuple[str, Any]] = []
 
             def advancing_get(snapshot_id: str) -> _FakeSnapshotItem:
                 nonlocal polls
                 polls += 1
+                events.append(("get", snapshot_id))
                 item = original_get(snapshot_id)
                 if polls >= 2:
                     item.state = _FakeSnapshotState.ACTIVE
@@ -558,8 +560,9 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
 
             api.get = advancing_get  # type: ignore[method-assign]
             with mock.patch(
-                "bespokelabs.sandbox.sandbox.time.sleep"
-            ) as sleep_mock:
+                "bespokelabs.sandbox.sandbox.time.sleep",
+                side_effect=lambda delay: events.append(("sleep", delay)),
+            ):
                 result = client.create_snapshot(
                     "py312-existing",
                     image="python:3.12-slim",
@@ -572,9 +575,13 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
             self.assertEqual(result.state, "active")
             self.assertEqual(len(api.create_calls), 1)
             self.assertEqual(
-                api.get_calls, ["py312-existing", "py312-existing"]
+                events,
+                [
+                    ("get", "py312-existing"),
+                    ("sleep", 0.5),
+                    ("get", "py312-existing"),
+                ],
             )
-            sleep_mock.assert_called_once_with(0.5)
 
     def test_create_snapshot_preflights_daytona_snapshot_get(self) -> None:
         modules, instances = _install_fake_daytona()

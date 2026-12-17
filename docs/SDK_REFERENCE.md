@@ -475,28 +475,55 @@ sources, or call `manifest.apply(sb)` on a live sandbox.
 ### Errors
 
 SDK operation errors use `SandboxError` subclasses carrying a machine-readable
-`code`, the `backend` and `op` when supplied, a `retryable` flag, `outcome`, and
-a `context` dict. Branch on these fields instead of parsing message strings:
+`code`, the `backend` and `op` when supplied, a `retryable` flag, `outcome`, a
+`context` dict, and an optional bounded `provider_message` preserving the
+underlying provider SDK's error text (also included in `str(err)` for
+classified Daytona and Modal errors). Branch on these fields instead of parsing
+message strings:
 
 ```python
-from bespokelabs.sandbox import Sandbox, SandboxError
+from bespokelabs.sandbox import (
+    Sandbox,
+    SandboxError,
+    SandboxNotFoundError,
+    SandboxPathNotFoundError,
+)
 
 try:
     with Sandbox("daytona") as sb:
-        sb.execute_command("…")
+        sb.read_file("/workspace/missing.txt")
+except SandboxPathNotFoundError as e:
+    # Missing file or directory inside a live sandbox (context["resource"] == "path").
+    print(e.code, e.context, e.provider_message)
+except SandboxNotFoundError as e:
+    # Missing or terminated sandbox/session/snapshot (context["resource"] == "sandbox").
+    print(e.code, e.context, e.provider_message)
 except SandboxError as e:
     print(e.code, e.backend, e.op, e.retryable, e.outcome, e.context)
     # Decide whether retrying this operation is safe before repeating it.
 ```
 
 Subtypes include `SandboxConfigurationError`, `SandboxCreationError`,
-`CommandFailedError` (with `exit_code` / `stdout` / `stderr`),
-`SandboxTimeoutError` and `SandboxConnectionError` (both `retryable`),
-`SandboxAuthenticationError`, `SandboxNotFoundError`, `WorkspaceError`,
-`BackendNotInstalledError`, and `FeatureNotSupportedError`. Invalid helper
-arguments can still raise standard Python exceptions, such as `KeyError` for
-an unknown preset. `RemoteSandboxError` is a separate HTTP-client exception
-and does not inherit from `SandboxError`.
+`SandboxExecutionError`, `CommandFailedError` (with `exit_code` / `stdout` /
+`stderr`), `SandboxTimeoutError` and `SandboxConnectionError` (both
+`retryable`), `SandboxAuthenticationError`, `SandboxNotFoundError`,
+`SandboxPathNotFoundError`, `SandboxConflictError`, `SandboxQuotaError`,
+`SandboxRateLimitError` (`retryable`), `SandboxCapacityError` (`retryable`),
+`WorkspaceError`, `BackendNotInstalledError`, and `FeatureNotSupportedError`.
+Invalid helper arguments can still raise standard Python exceptions, such as
+`KeyError` for an unknown preset. `RemoteSandboxError` is a separate HTTP-client
+exception and does not inherit from `SandboxError`.
+
+Common `context` keys populated by backend classifiers:
+
+- `resource` — `"path"` on `SandboxPathNotFoundError` (`ErrorCode.PATH_NOT_FOUND`)
+  and `"sandbox"` by default on `SandboxNotFoundError` (`ErrorCode.NOT_FOUND`),
+  so callers can distinguish a missing path from a missing sandbox via either
+  `isinstance(...)` or `err.context.get("resource")`.
+- `provider_status` — HTTP status code (e.g. `404`, `429`) or gRPC/provider
+  status (e.g. `"NOT_FOUND"`) when exposed on the underlying provider exception
+  (populated by Daytona and Modal classifiers, among others).
+- `provider_code` — provider-specific error code string when available.
 
 A retryable transport failure alone does not prove that repeating a create or
 command is safe. Check `outcome` and cleanup state: `"unknown"` can mean the
@@ -941,9 +968,10 @@ credentials (without mutating `os.environ` or registering on Modal's global
 fresh client in an outer `finally` block even if the operation times out. Pass
 `capture_output=False` to `execute_command` when running a wrapper command whose
 background child inherits stdout/stderr pipes, or `wait=False` to launch a
-process and return immediately without awaiting exit or reading output. Timeouts
-raise `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`, and missing
-sandboxes raise `SandboxNotFoundError`.
+process and return immediately without awaiting exit or reading output. Timeouts raise `SandboxTimeoutError` with `outcome=ErrorOutcome.UNKNOWN`,
+missing sandboxes raise `SandboxNotFoundError` (`context["resource"] == "sandbox"`),
+and missing files or directories inside a live sandbox raise
+`SandboxPathNotFoundError` (`context["resource"] == "path"`).
 
 ### Stopping a Modal app
 
@@ -1496,9 +1524,11 @@ rather than at `AsyncSandboxClient(...)` construction, which does no I/O.
 
 ```python
 from bespokelabs.sandbox import (
-    SandboxError,              # Base class for all errors
+    SandboxError,              # Base class for all errors (carries provider_message)
     SandboxCreationError,      # Sandbox failed to start
     SandboxExecutionError,     # Code or command execution failed
+    SandboxNotFoundError,      # Sandbox, session, or snapshot not found
+    SandboxPathNotFoundError,  # File or directory path not found inside a sandbox
     BackendNotInstalledError,  # pip package missing for chosen backend
     FeatureNotSupportedError,  # Backend doesn't support this operation
 )

@@ -12,6 +12,39 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   `AsyncSandboxClient.create_snapshot()` for get-or-create and wait-until-ready
   semantics across any backend implementing `create_snapshot` and
   `get_snapshot`.
+- Improved error classification and distinguished missing paths from missing
+  sandboxes:
+  - Added `ErrorCode.PATH_NOT_FOUND` (`"path_not_found"`) and
+    `SandboxPathNotFoundError` (exported from `bespokelabs.sandbox` and
+    `bespokelabs.sandbox.exceptions`), defaulting `context["resource"]` to
+    `"path"` on `SandboxPathNotFoundError` and `"sandbox"` on
+    `SandboxNotFoundError`.
+  - Updated Modal (session and bounded fresh-client control classifiers),
+    Daytona, E2B, and Docker file operations to raise
+    `SandboxPathNotFoundError` for missing files/paths in a live sandbox while
+    preserving `SandboxNotFoundError` when the sandbox itself is missing or
+    terminated.
+  - Added `SandboxError.provider_message` (bounded original provider exception
+    text, also preserved in `str(err)`) and populated `context["provider_status"]`
+    on Modal classified errors when available.
+  - Updated Modal error classification to inspect exception types and
+    structured status codes first, limiting message-text matching to a
+    conservative fallback on the base `modal.exception.Error` and generic
+    `RuntimeError` / `Exception` wrappers (avoiding false positives such as
+    treating `"Permission denied for volume x"` as authentication failure or
+    `"Config key foo not found"` as `SandboxNotFoundError`).
+- Added optional offline signed-token (JWT) verification from configured trusted
+  issuers in `bespokelabs.sandbox.authority.tokens` (`TrustedIssuerConfig`,
+  `VerifiedTokenClaims`, `TokenVerificationError`, `TokenVerifier`,
+  `looks_like_jwt`, `ALLOWED_TOKEN_ALGORITHMS`), supporting asymmetric
+  algorithms only (`RS*`, `PS*`, `ES*`, `EdDSA`), static keys and cached JWKS
+  with rate-limited unknown-`kid` refetch and stale-while-error fail-closed
+  bounds, and lazy `PyJWT[crypto]>=2.8.0` loading (added to the `[server]`
+  extra and `bespokelabs-sandbox-server` so the core SDK remains
+  Pydantic-only). Wired `token_verifier` into `create_app(...)`,
+  `create_postgres_app(...)`, and `create_job_app(...)` with empty default
+  scopes (`frozenset()`), `request.state.token_claims` attachment, and
+  structured `401` responses with stable error codes.
 - Added directory transfer safety options to `upload_dir` (`exclude` glob
   filtering with directory pruning, `deterministic=True` byte-identical tar.gz
   output, and graceful skipping of files vanishing mid-walk) and `download_dir`

@@ -257,7 +257,12 @@ Key platform capabilities:
 
 Provider credentials stay on your server; applications connect with
 organization-scoped product keys through `RemoteSandboxClient`, `JobClient`
-(`RemoteJobClient`), or HTTP.
+(`RemoteJobClient`), or HTTP. Embedded servers can also opt into offline
+verification of asymmetrically signed Bearer JWTs from configured trusted
+issuers via `TokenVerifier` (see
+[signed-token authentication](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md#signed-token-authentication-optional)
+and
+[issuer & JWKS rotation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md#trusted-signed-token-issuers-and-jwks-rotation)).
 The direct SDK works independently, and its runs are not automatically uploaded.
 
 The dashboard shows resource usage, compute spend, hosted agent token and model
