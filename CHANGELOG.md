@@ -5,6 +5,19 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Made `Sandbox.destroy()` and `AsyncSandbox.destroy()` bounded, idempotent,
+  and retrying (`timeout_secs: float | None = 30.0`, `retries: int = 3`),
+  returning a new frozen `DestroyResult(gone, outcome)` dataclass (exported from
+  `bespokelabs.sandbox`) and adding `ErrorOutcome.SUCCEEDED`. Confirmed
+  `SandboxNotFoundError` responses and repeat calls return `gone=True`; hung
+  providers (bounded via a daemon thread) and `SandboxTimeoutError` with
+  `outcome=ErrorOutcome.UNKNOWN` return `DestroyResult(gone=False,
+  outcome=ErrorOutcome.UNKNOWN)` without retrying; retryable `SandboxError`
+  failures retry with exponential backoff and jitter within the remaining budget
+  while non-retryable and exhausted failures continue to raise. `DaytonaSession.destroy()`
+  now forwards `timeout` to the SDK `delete()` method when accepted, and
+  `ControlPlane` treats `DestroyResult(gone=False, ...)` as a failed termination.
+
 - Omitted `env_vars` from Tensorlake `session_state()` so serialized session
   handles do not persist secret values; `resume()` remains backward-compatible
   whether `env_vars` is absent or present in legacy payloads.

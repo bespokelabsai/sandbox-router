@@ -5,6 +5,8 @@ from __future__ import annotations
 import dataclasses
 import inspect
 import json
+import math
+import random
 import re
 import shlex
 import threading
@@ -34,11 +36,14 @@ from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     CommandFailedError,
+    ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
+    SandboxTimeoutError,
 )
 from bespokelabs.sandbox.presets import (
     PRESETS,
@@ -60,6 +65,7 @@ from bespokelabs.sandbox.types import (
     AppListing,
     AppStopResult,
     BackendCapabilities,
+    DestroyResult,
     ExposedPort,
     ExternalFunctions,
     FileInfo,
@@ -951,10 +957,45 @@ class Sandbox:
         """Reattach to a running sandbox from serialized session state."""
         return SandboxClient(state.backend).resume(state)
 
-    def destroy(self) -> None:
-        """Terminate and clean up the sandbox."""
-        if not self._destroyed:
-            created = getattr(self, "_created_at", None)
+    def destroy(
+        self,
+        *,
+        timeout_secs: float | None = 30.0,
+        retries: int = 3,
+    ) -> DestroyResult:
+        """Terminate and clean up the sandbox.
+
+        Idempotent: calling ``destroy()`` on an already-destroyed handle or a
+        sandbox the provider reports as missing (:class:`SandboxNotFoundError`
+        with a confirmed outcome) returns
+        ``DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)``.
+
+        Each backend call is bounded by a daemon thread so a hung provider
+        returns ``DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)``
+        within *timeout_secs* without retrying.  A backend
+        :class:`SandboxTimeoutError` with ``outcome=ErrorOutcome.UNKNOWN``
+        likewise returns ``DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)``
+        without retrying.  Pass ``timeout_secs=None`` for an unbounded call.
+
+        Retryable :class:`SandboxError` failures (with
+        ``outcome != ErrorOutcome.UNKNOWN``) are retried up to *retries* times
+        with exponential backoff and jitter inside the overall *timeout_secs*
+        budget.  Non-retryable failures and retryable failures that exhaust
+        *retries* are re-raised so callers and control planes do not mistake a
+        failed cleanup for a confirmed deletion (``is_alive`` stays ``True``).
+        """
+        _validate_destroy_args(timeout_secs, retries)
+        if self._destroyed:
+            return DestroyResult(gone=True, outcome=ErrorOutcome.SUCCEEDED)
+
+        created = getattr(self, "_created_at", None)
+        deadline = (
+            time.monotonic() + float(timeout_secs)
+            if timeout_secs is not None
+            else None
+        )
+        timed_out_sentinel: list[bool] = []
+        try:
             with telemetry.span(
                 telemetry.OP_DESTROY,
                 self._config.backend,
@@ -962,8 +1003,82 @@ class Sandbox:
                     time.monotonic() - created if created is not None else None
                 ),
             ):
-                self._session.destroy()
-            self._destroyed = True
+                for attempt in range(retries + 1):
+                    remaining: float | None = None
+                    if deadline is not None:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            timed_out_sentinel.append(True)
+                            raise SandboxTimeoutError(
+                                "Sandbox destruction timed out.",
+                                backend=self._config.backend,
+                                op="destroy",
+                                retryable=False,
+                                outcome=ErrorOutcome.UNKNOWN,
+                            )
+
+                    completed, exc = _invoke_session_destroy(
+                        self._session, remaining
+                    )
+                    if not completed:
+                        timed_out_sentinel.append(True)
+                        raise SandboxTimeoutError(
+                            "Sandbox destruction timed out.",
+                            backend=self._config.backend,
+                            op="destroy",
+                            retryable=False,
+                            outcome=ErrorOutcome.UNKNOWN,
+                        )
+                    if exc is None:
+                        self._destroyed = True
+                        return DestroyResult(
+                            gone=True, outcome=ErrorOutcome.SUCCEEDED
+                        )
+                    if (
+                        isinstance(exc, SandboxNotFoundError)
+                        and exc.outcome is not ErrorOutcome.UNKNOWN
+                    ):
+                        self._destroyed = True
+                        return DestroyResult(
+                            gone=True, outcome=ErrorOutcome.SUCCEEDED
+                        )
+                    if (
+                        isinstance(exc, SandboxTimeoutError)
+                        and exc.outcome is ErrorOutcome.UNKNOWN
+                    ):
+                        timed_out_sentinel.append(True)
+                        raise exc
+                    is_retryable = (
+                        isinstance(exc, SandboxError)
+                        and exc.retryable
+                        and exc.outcome is not ErrorOutcome.UNKNOWN
+                    )
+                    if not is_retryable or attempt >= retries:
+                        raise exc
+
+                    base = min(
+                        _DESTROY_BACKOFF_MAX_SECS,
+                        _DESTROY_BACKOFF_BASE_SECS * (2**attempt),
+                    )
+                    delay = base * (0.5 + random.random() * 0.5)
+                    if deadline is not None:
+                        remaining_after = deadline - time.monotonic()
+                        if remaining_after <= 0:
+                            timed_out_sentinel.append(True)
+                            raise SandboxTimeoutError(
+                                "Sandbox destruction timed out.",
+                                backend=self._config.backend,
+                                op="destroy",
+                                retryable=False,
+                                outcome=ErrorOutcome.UNKNOWN,
+                            )
+                        delay = min(delay, remaining_after)
+                    time.sleep(delay)
+        except SandboxTimeoutError:
+            if timed_out_sentinel:
+                return DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)
+            raise
+        return DestroyResult(gone=False, outcome=ErrorOutcome.UNKNOWN)
 
     # -- Context manager ---------------------------------------------------
 
@@ -1958,3 +2073,80 @@ def json_schema(cls: type) -> str:
         )
 
     return "Return ONLY a JSON object."
+
+
+_DESTROY_BACKOFF_BASE_SECS = 0.25
+_DESTROY_BACKOFF_MAX_SECS = 5.0
+
+
+def _accepts_timeout(fn: Callable[..., Any]) -> bool:
+    """Return True if *fn* declares an explicit keyword-capable ``timeout`` parameter."""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    param = params.get("timeout")
+    return param is not None and param.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
+
+
+def _validate_destroy_args(timeout_secs: float | None, retries: int) -> None:
+    if timeout_secs is not None:
+        if (
+            isinstance(timeout_secs, bool)
+            or not isinstance(timeout_secs, (int, float))
+            or not math.isfinite(timeout_secs)
+            or timeout_secs <= 0
+        ):
+            raise SandboxConfigurationError(
+                "timeout_secs must be a positive finite number or None"
+            )
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+        raise SandboxConfigurationError(
+            "retries must be a non-negative integer"
+        )
+
+
+def _invoke_session_destroy(
+    session: SandboxBackendSession,
+    timeout: float | None,
+) -> tuple[bool, BaseException | None]:
+    """Run ``session.destroy()`` with an optional daemon-thread deadline.
+
+    Returns ``(completed, error)``.  When ``completed`` is ``False``, the
+    background daemon thread is still running after *timeout* seconds elapsed.
+    """
+    destroy_fn = session.destroy
+    pass_timeout = timeout is not None and _accepts_timeout(destroy_fn)
+
+    def _call() -> None:
+        if pass_timeout:
+            destroy_fn(timeout=timeout)  # type: ignore[call-arg]
+        else:
+            destroy_fn()
+
+    if timeout is None:
+        try:
+            _call()
+        except BaseException as exc:
+            return True, exc
+        return True, None
+
+    done = threading.Event()
+    caught: list[BaseException] = []
+
+    def _run() -> None:
+        try:
+            _call()
+        except BaseException as exc:
+            caught.append(exc)
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=_run, daemon=True)
+    thread.start()
+    if not done.wait(timeout):
+        return False, None
+    return True, (caught[0] if caught else None)
