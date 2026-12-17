@@ -224,7 +224,7 @@ def test_job_routes_require_exactly_one_storage_source(tmp_path):
 
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT version FROM hosted_jobs_schema_migrations ORDER BY 1"
-    assert pg.rows(journal) == [(1,), (2,), (3,), (4,), (5,), (6,)]
+    assert pg.rows(journal) == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
     assert pg.rows("SELECT version FROM authority_schema_migrations") == [(1,)]
     applied = pg.rows("SELECT * FROM hosted_jobs_schema_migrations")
     record = pg.submit()
@@ -276,7 +276,7 @@ def test_instances_starting_together_migrate_once(pg):
                 ("authority_schema_migrations", [(1,)]),
                 (
                     "hosted_jobs_schema_migrations",
-                    [(1,), (2,), (3,), (4,), (5,), (6,)],
+                    [(1,), (2,), (3,), (4,), (5,), (6,), (7,)],
                 ),
             ):
                 assert (
@@ -295,6 +295,7 @@ def test_rows_from_before_the_region_column_stay_observable(pg):
     with pg.connect() as connection:
         connection.execute("DROP INDEX hosted_jobs_unfinished")
         connection.execute("DROP INDEX hosted_jobs_org_created")
+        connection.execute("DROP INDEX hosted_jobs_org_active_caps")
         for column in (
             "region",
             "deadline",
@@ -303,6 +304,10 @@ def test_rows_from_before_the_region_column_stay_observable(pg):
             "owner_ref",
             "approval_id",
             "labels_json",
+            "reserved_gpus",
+            "reserved_spend_usd",
+            "hourly_rate_usd",
+            "cap_released",
         ):
             connection.execute(f"ALTER TABLE hosted_jobs DROP COLUMN {column}")
         connection.execute(

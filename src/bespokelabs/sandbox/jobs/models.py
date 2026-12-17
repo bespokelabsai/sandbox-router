@@ -300,6 +300,10 @@ class HostedJob:
     labels: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    reserved_gpus: int = 0
+    reserved_spend_usd: str | None = None
+    hourly_rate_usd: str | None = None
+    cap_released: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.labels, MappingProxyType):
@@ -316,6 +320,37 @@ class HostedJob:
                 for item in fields(self)
             )
         )
+
+
+@dataclass(frozen=True)
+class JobCapLimits:
+    """Per-organization hosted-job limits enforced atomically at reserve."""
+
+    max_concurrent_jobs: int | None = None
+    max_concurrent_job_gpus: int | None = None
+    max_job_spend_hourly_usd: str | None = None
+    max_job_spend_daily_usd: str | None = None
+
+    @property
+    def is_configured(self) -> bool:
+        return any(
+            value is not None
+            for value in (
+                self.max_concurrent_jobs,
+                self.max_concurrent_job_gpus,
+                self.max_job_spend_hourly_usd,
+                self.max_job_spend_daily_usd,
+            )
+        )
+
+
+@dataclass(frozen=True)
+class JobCapReservation:
+    """Resource and estimated-spend footprint reserved for one hosted job."""
+
+    gpus: int = 0
+    estimated_spend_usd: str | None = None
+    hourly_rate_usd: str | None = None
 
 
 @dataclass(frozen=True)

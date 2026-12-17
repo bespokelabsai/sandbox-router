@@ -18,6 +18,9 @@ from bespokelabs.sandbox.authority.errors import (
     FileTooLargeError as FileTooLargeError,
 )
 from bespokelabs.sandbox.authority.errors import (
+    JobCapExceededError as JobCapExceededError,
+)
+from bespokelabs.sandbox.authority.errors import (
     NotFoundError as NotFoundError,
 )
 from bespokelabs.sandbox.authority.errors import (

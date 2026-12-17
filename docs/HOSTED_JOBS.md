@@ -359,17 +359,19 @@ Empty registries/maps/tenant containers grant nothing, never global access.
 The mandatory `admit(principal, binding, spec)` callback must return exactly
 `True`; false/non-boolean results and exceptions deny with 403 before any
 reservation or provider RPC. It receives a copy and cannot rewrite the submitted
-request. The host must enforce allowed images, runtime service accounts,
-resources, deadlines, network policy, provider options, concurrency, rate and
-existing spend/quota controls here. In particular the generic body size and
-resource ceilings are **not budget admission**. Do not supply an always-true
-callback in a deployment. No competing quota mechanism or billing authority is
-created by this plugin. Admission runs again on replays and can deny a replay
-without resetting its prior durable dispatch authorization. The callback must be
-a **pure, replay-safe policy evaluation**: it must not place external quota holds,
-debit balances, or perform other side effects, including on replayed requests.
-Evaluate existing authority without mutating it; repeated evaluation must not
-consume quota or spend again.
+request. The host enforces additional allowed images, runtime service accounts,
+resources, deadlines, network policy, and provider options here. In particular
+the generic body size and resource ceilings are **not budget admission**. Do not
+supply an always-true callback in a deployment. Per-organization hosted-job
+caps (concurrency, GPUs, and hourly/daily spend windows) are enforced
+atomically by the repository at reservation time from `OrganizationPolicy` when
+a policy store is attached (see "Per-organization hosted-job caps" below); this
+plugin is not a replacement billing ledger. Admission runs again on replays and
+can deny a replay without resetting its prior durable dispatch authorization.
+The callback must be a **pure, replay-safe policy evaluation**: it must not
+place external quota holds, debit balances, or perform other side effects,
+including on replayed requests. Evaluate existing authority without mutating it;
+repeated evaluation must not consume quota or spend again.
 
 The registered routes are:
 
@@ -821,9 +823,72 @@ never dispatches. Configure RPC timeouts appropriate to the lease
 window; an overlong RPC loses its ability to publish a stale observation.
 Provider retention, log availability, task retries configured in the native
 spec, and application-level side effects remain provider/application concerns.
-No live resources are needed by the tests. Per-organization job quotas,
-retention/cleanup limits, and rate limiting are not implemented here; this core
-alone is not a production-readiness or quota-enforcement claim.
+No live resources are needed by the tests. Retention/cleanup limits and
+per-IP/request-rate limiting are not implemented here; this core alone is not a
+production-readiness claim.
+
+## Per-organization hosted-job caps
+
+When a policy store is attached (automatic in `create_app`, `create_job_app`
+when `authority` provides `get_policy`, and `install_job_routes` with a
+`store`), organizations can configure optional hosted-job caps on
+`GET/PUT /v1/policies/current` without restarting the server:
+
+- `max_concurrent_jobs` (`int | null`, `0`–`2147483647`): maximum active
+  (non-terminal, unreleased) hosted jobs.
+- `max_concurrent_job_gpus` (`int | null`, `0`–`2147483647`): maximum GPUs
+  across active hosted jobs (counting `gpu` count × `task_count`). A cap of `0`
+  blocks GPU jobs while still allowing CPU-only jobs. Pre-migration active rows
+  (whose specs are not persisted) leave `reserved_gpus` as `NULL` and
+  conservatively count as `1` GPU each until terminal.
+- `max_job_spend_hourly_usd` (`Decimal | null`, `>= 0`): rolling 1-hour
+  estimated/reconciled spend cap in USD.
+- `max_job_spend_daily_usd` (`Decimal | null`, `>= 0`): UTC-day
+  estimated/reconciled spend cap in USD.
+
+Omitting any of these fields on `PUT /v1/policies/current` (or in
+`ControlPlane.set_policy`) preserves the previously stored value; passing an
+explicit `null` clears that cap. When all four fields are `null`, submission
+behavior is unchanged and unpriced shapes are allowed.
+
+**Atomic reservation and release:** On `POST /v1/jobs`, the repository checks
+for an existing idempotent replay first (so replays never take a second
+reservation and succeed even when the organization is currently at its cap).
+For new reservations, the active counts and spend windows are checked and
+reserved atomically inside a transaction (`BEGIN IMMEDIATE` on SQLite;
+per-organization `pg_advisory_xact_lock` on PostgreSQL) so concurrent submits
+cannot both pass a limit of 1. When a job reaches a confirmed terminal state
+(`SUCCEEDED`, `FAILED`, `CANCELLED`), is cancelled before dispatch, or fails
+submission with proven non-creation (`ErrorOutcome.FAILED`), its concurrency
+and GPU reservation is released idempotently and its reserved spend is
+reconciled to actual runtime × hourly rate (clamped to `[0, reserved]`, or `0`
+when cancelled before dispatch or proven not created; preserved when timestamps
+are unavailable). Transient or ambiguous `ProviderMissing` observations keep
+the reservation intact until terminal confirmation so a later `ACTIVE`
+observation cannot exceed the organization's cap.
+
+**Pricing and fail-closed behavior:** Estimated spend is computed as
+`per_task_hourly_rate × task_count × max_duration_secs / 3600`, where
+`max_duration_secs` is `spec.timeout_secs` (clamped by `max_lifetime_secs` when
+set via a create approval). By default, `default_job_hourly_rate` reads bundled
+`pricing.json` (treating backends with zero placeholder rates for externally
+billed clusters, such as `kubernetes` and `ray`, as unpriced); hosts can supply
+`estimate_hourly_rate(binding, spec)` on `HostedJobConfiguration` or
+`HostedJobService` for custom machine/GPU shapes.
+When a spend cap is enabled and the shape has no configured price (returns
+`None`), new submissions are refused with HTTP `422` (`code: "job_shape_unpriced"`).
+
+**HTTP responses:** Exceeding a configured cap returns HTTP `429` (distinct
+from provider capacity errors) with `detail` containing `code`, `policy`,
+`message`, `current`, `limit`, `requested`, and `retryable`:
+
+| Error code | Policy field | Status |
+| --- | --- | --- |
+| `job_concurrency_limit_exceeded` | `max_concurrent_jobs` | `429` |
+| `job_gpu_limit_exceeded` | `max_concurrent_job_gpus` | `429` |
+| `job_hourly_spend_limit_exceeded` | `max_job_spend_hourly_usd` | `429` |
+| `job_daily_spend_limit_exceeded` | `max_job_spend_daily_usd` | `429` |
+| `job_shape_unpriced` | `max_job_spend_hourly_usd` / `max_job_spend_daily_usd` | `422` |
 
 ## Offline verification
 
