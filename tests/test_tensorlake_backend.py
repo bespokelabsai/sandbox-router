@@ -150,23 +150,40 @@ class TensorlakeSessionTests(unittest.TestCase):
             {"sandbox_id": "sbx-test", "workdir": "/tmp/project"},
         )
 
-    def test_env_vars_reach_every_command_and_survive_resume(self) -> None:
+    def test_env_vars_reach_commands_and_are_omitted_from_session_state(
+        self,
+    ) -> None:
         sandbox = _FakeTensorlakeSandbox()
         session = TensorlakeSession(
-            client=object(), sandbox=sandbox, env_vars={"TOKEN": "abc"}
+            client=object(),
+            sandbox=sandbox,
+            env_vars={"SECRET_KEY": "super-secret"},
         )
 
         session.execute_command("env")
         session.execute_code("print(1)")
 
-        self.assertEqual(sandbox.envs, [{"TOKEN": "abc"}] * 2)
+        self.assertEqual(sandbox.envs, [{"SECRET_KEY": "super-secret"}] * 2)
         state = session.session_state()
-        self.assertEqual(state["env_vars"], {"TOKEN": "abc"})
+        self.assertNotIn("env_vars", state)
+        self.assertNotIn("super-secret", repr(state))
 
         sdk = mock.MagicMock()
         sdk.connect.return_value = sandbox
         _client(sdk).resume(state).execute_command("env")
+        self.assertIsNone(sandbox.envs[-1])
+
+    def test_resume_accepts_legacy_session_state_with_env_vars(self) -> None:
+        sandbox = _FakeTensorlakeSandbox()
+        sdk = mock.MagicMock()
+        sdk.connect.return_value = sandbox
+
+        resumed = _client(sdk).resume(
+            {"sandbox_id": "sbx-test", "env_vars": {"TOKEN": "abc"}}
+        )
+        resumed.execute_command("env")
         self.assertEqual(sandbox.envs[-1], {"TOKEN": "abc"})
+        self.assertNotIn("env_vars", resumed.session_state())
 
     def test_no_env_is_sent_without_env_vars(self) -> None:
         sandbox = _FakeTensorlakeSandbox()
@@ -859,7 +876,6 @@ class TensorlakeSuspendTests(unittest.TestCase):
                 "sandbox_id": "sbx-test",
                 "workdir": "/tmp",
                 "snapshot_timeout_secs": 900.0,
-                "env_vars": {"TOKEN": "abc"},
             },
         )
 

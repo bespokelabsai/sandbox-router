@@ -5,6 +5,12 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Omitted `env_vars` from Tensorlake `session_state()` so serialized session
+  handles do not persist secret values; `resume()` remains backward-compatible
+  whether `env_vars` is absent or present in legacy payloads.
+- Raised the `[tensorlake]` (and `[all]`) extra floor in `pyproject.toml` from
+  `tensorlake>=0.1.0` to `tensorlake>=0.5.1`, the first release whose sandbox
+  creation API accepts `disk_mb`.
 - Added Daytona lifecycle defaults (`auto_stop_interval=240`,
   `auto_delete_interval=60`, `ttl_minutes=1440` when omitted or `None`),
   in-flight `refresh_activity()` keepalive heartbeat during blocking
