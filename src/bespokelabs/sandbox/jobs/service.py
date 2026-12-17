@@ -590,11 +590,12 @@ class HostedJobService:
                         produced_bytes += len(piece.encode("utf-8"))
                         q.put((_STREAM_CHUNK, piece))
                 except BaseException as exc:
-                    if not stop.is_set():
+                    while not stop.is_set():
                         try:
-                            q.put_nowait((_STREAM_ERROR, exc))
+                            q.put((_STREAM_ERROR, exc), timeout=0.05)
+                            break
                         except queue.Full:
-                            pass
+                            continue
                 finally:
                     close = getattr(source, "close", None)
                     if callable(close):
@@ -612,14 +613,22 @@ class HostedJobService:
                 producer.start()
                 slot_owned_by_producer = True
                 while not stop.is_set():
-                    remaining = deadline - self._clock()
-                    if remaining <= 0:
+                    if deadline - self._clock() <= 0:
                         break
                     request_next.set()
-                    try:
-                        kind, payload = q.get(timeout=min(remaining, 0.05))
-                    except queue.Empty:
-                        continue
+                    item: tuple[object, object] | None = None
+                    while not stop.is_set():
+                        remaining = deadline - self._clock()
+                        if remaining <= 0:
+                            break
+                        try:
+                            item = q.get(timeout=min(remaining, 0.05))
+                            break
+                        except queue.Empty:
+                            continue
+                    if item is None:
+                        break
+                    kind, payload = item
                     if kind is _STREAM_DONE:
                         break
                     if kind is _STREAM_ERROR:

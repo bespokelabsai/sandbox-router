@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -26,6 +27,8 @@ from bespokelabs.sandbox.authority import (
     TrustedIssuerConfig,
     authorize_per_resource_token,
 )
+from bespokelabs.sandbox.authority.errors import ControlPlaneError
+from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.authority.scopes import TokenScopeError
 from bespokelabs.sandbox.control_plane.api import create_app
 from bespokelabs.sandbox.control_plane.service import ControlPlane
@@ -332,16 +335,18 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         )
         before_version = sbx["version"]
         before_activity = sbx.get("last_activity_at")
-        hb_resp = self.client.post(
-            f"/v1/sandboxes/{sbx_id}/heartbeat", headers=hb_headers
+        self.assertIsNotNone(before_activity)
+        future_now = datetime.fromisoformat(before_activity) + timedelta(
+            seconds=60
         )
+        with patch.object(self.cp, "_now", return_value=future_now):
+            hb_resp = self.client.post(
+                f"/v1/sandboxes/{sbx_id}/heartbeat", headers=hb_headers
+            )
         self.assertEqual(hb_resp.status_code, 200, hb_resp.text)
         self.assertEqual(hb_resp.json()["version"], before_version)
         self.assertIsNotNone(hb_resp.json()["last_activity_at"])
-        if before_activity is not None:
-            self.assertGreaterEqual(
-                hb_resp.json()["last_activity_at"], before_activity
-            )
+        self.assertGreater(hb_resp.json()["last_activity_at"], before_activity)
 
         # API key still works on heartbeat and terminate.
         api_hb = self.client.post(
@@ -674,3 +679,45 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         )
         self.assertEqual(status_resp.status_code, 200)
         self.assertFalse(status_resp.json()["cancel_requested"])
+
+    def test_stream_logs_delayed_first_pull_then_error_not_dropped(
+        self,
+    ) -> None:
+        job_id = self._create_job(self.key_a.secret, "idem-stream-err")["id"]
+        service = self.job_app.state.hosted_jobs
+        principal = Principal(self.org_a, self.key_a.id, frozenset({"*"}))
+        pulls = 0
+        pull_lock = threading.Lock()
+
+        def delayed_then_fail(record: Any, *, tail: int, follow: bool):
+            nonlocal pulls
+            with pull_lock:
+                pulls += 1
+            # Exceed multiple 50ms consumer polling intervals before yielding.
+            time.sleep(0.18)
+            yield "first\n"
+            with pull_lock:
+                pulls += 1
+            raise RuntimeError("backend stream failure")
+
+        adapter = service._adapter(
+            principal, self.job_repo.get(self.org_a, job_id)
+        )
+        with (
+            patch.object(service, "_adapter", return_value=adapter),
+            patch.object(
+                adapter,
+                "stream_logs",
+                side_effect=delayed_then_fail,
+                create=True,
+            ),
+        ):
+            stream = service.stream_logs(
+                principal, job_id, tail=100, follow=True
+            )
+            self.assertEqual(next(stream), "first\n")
+            time.sleep(0.05)
+            with pull_lock:
+                self.assertEqual(pulls, 1)
+            with self.assertRaises(ControlPlaneError):
+                next(stream)
