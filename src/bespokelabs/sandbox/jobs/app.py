@@ -26,6 +26,7 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.interfaces import AuthorityStore
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.authority.tokens import TokenVerifier, looks_like_jwt
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
     audit_outcome,
@@ -52,6 +53,7 @@ def create_job_app(
     sweep_interval_secs: float = 0,
     sweep_stale_after_secs: float = 60,
     sweep_limit: int = 100,
+    token_verifier: TokenVerifier | None = None,
 ) -> FastAPI:
     """Create the hosted-jobs API over caller-owned stores.
 
@@ -111,7 +113,7 @@ def create_job_app(
 
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
-        state: dict = {}
+        state: dict = {"request": request}
         context_token = request_auth.set(state)
         try:
             response = await call_next(request)
@@ -119,18 +121,30 @@ def create_job_app(
                 response.headers["Cache-Control"] = "no-store"
                 principal = state.get("principal")
                 if principal is not None:
+                    token_claims = state.get("token_claims")
+                    audit_details: dict[str, object] = {
+                        "status_code": response.status_code
+                    }
+                    if token_claims is not None:
+                        audit_details["token_id"] = token_claims.token_id
+                        audit_details["key_id"] = token_claims.key_id
+                        audit_details["issuer"] = token_claims.issuer
                     action = path_job_mutation_action(
                         request
                     ) or job_route_action(request)
                     await run_in_threadpool(
                         authority.record_audit,
                         principal.organization_id,
-                        api_key_id=principal.api_key_id,
+                        api_key_id=(
+                            None
+                            if token_claims is not None
+                            else principal.api_key_id
+                        ),
                         action=action,
                         outcome=audit_outcome(response.status_code),
                         resource_type="http_route",
                         resource_id=action,
-                        details={"status_code": response.status_code},
+                        details=audit_details,
                         created_at=datetime.now(timezone.utc).isoformat(),
                     )
             return add_security_headers(response)
@@ -140,8 +154,22 @@ def create_job_app(
     install_exception_handlers(app)
 
     def authenticate(authorization: str | None, scope: str) -> Principal:
-        principal = authority.authenticate(bearer(authorization))
-        request_auth.get({})["principal"] = principal
+        state = request_auth.get({})
+        credential = bearer(authorization)
+        if token_verifier is not None and looks_like_jwt(credential):
+            claims = token_verifier.verify(credential)
+            principal = Principal(
+                organization_id=claims.organization_id,
+                api_key_id=f"tok:{claims.token_id}",
+                scopes=frozenset(),
+            )
+            state["token_claims"] = claims
+            request_obj = state.get("request")
+            if request_obj is not None:
+                request_obj.state.token_claims = claims
+        else:
+            principal = authority.authenticate(credential)
+        state["principal"] = principal
         if not principal.allows(scope):
             raise AuthorizationError(f"API key requires scope: {scope}")
         return principal
