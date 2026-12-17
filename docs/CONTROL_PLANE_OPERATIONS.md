@@ -249,12 +249,17 @@ fence downstream writes against stale leaders.
 
 ### Bounded reconciliation worker and webhook delivery
 
-`ControlPlane` (and `create_postgres_app(..., lease_coordinator=...)`) accepts:
+`ControlPlane` accepts the following keyword arguments (when using
+`create_postgres_app(...)`, pass `lease_coordinator` directly and pass the other
+options inside `control_plane_options={...}` — unrecognized top-level kwargs are
+forwarded to `create_app`):
 
 - `lease_coordinator`, `lease_owner_id`, `lease_ttl_secs` (default `60.0`):
-  when set, `run_watchdog_once()` acquires and renews the
-  `control_plane:watchdog` lease before scanning idle/expired sandboxes, running
-  provider reconciliation, or evaluating alerts.
+  when set, `run_watchdog_once()` acquires the `control_plane:watchdog` lease at
+  the start of the cycle (covering the initial expired/idle cleanup pass), then
+  renews it after cleanup, before each provider reconciliation backend, and
+  before/after alert evaluation (exiting early if the lease cannot be acquired
+  or renewed).
 - `reconciliation_batch_limit` (default `100`),
   `reconciliation_backoff_base_secs` (default `5.0`),
   `reconciliation_backoff_max_secs` (default `300.0`): bound per-cycle

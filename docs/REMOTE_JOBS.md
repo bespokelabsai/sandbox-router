@@ -236,6 +236,7 @@ custody, restart recovery, or operator admission/security/live-provider gates.
 No workers, hosting configuration, or deployment is included.
 This SDK addition is not evidence that a service is production-ready or deployed.
 
-The API currently lacks listing/discovery, version-pinned submission replay,
-streaming logs, and a server-side wait endpoint. Those gaps cannot be solved
-by inventing client routes; adding them requires separately approved server work.
+Listing/discovery, version-pinned replay (`binding_version`), SSE log streaming,
+and server-side wait are supported via the routes and client methods listed
+above. Delete, binding discovery, an async wrapper, and client-side provider
+fallback remain unsupported.

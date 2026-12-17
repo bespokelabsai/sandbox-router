@@ -393,9 +393,9 @@ that binding version):
 {"binding_id": "batch", "spec": {"command": ["python", "worker.py"]}}
 ```
 
-Only the opaque binding ID and generic JobSpec fields are accepted. Unknown
-fields, credential/binding-version/account/project/region fields and reserved
-resource-routing options are rejected rather than forwarded. Ownership-label
+Only the opaque binding ID, optional `binding_version`, and generic JobSpec
+fields are accepted. Unknown fields, credential/account/project/region fields,
+and reserved resource-routing options are rejected rather than forwarded. Ownership-label
 normalization is validated before consuming the key. Requests are streamed with
 a 64 KiB byte cap (413), extra fields are forbidden, numeric values must be
 finite and correctly typed, and CPU/memory/disk/deadline/container lengths have

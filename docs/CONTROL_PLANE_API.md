@@ -212,7 +212,11 @@ by every sandbox response (`{}` when none were given), and forwarded to
 provider-native metadata on label-supporting backends (`daytona` and
 `kubernetes` `labels`, `modal` `tags`, `e2b` `metadata`; no-op on backends
 without portable label maps such as `tensorlake` or `local`). System ownership
-and provenance tags always take precedence over caller labels. Labels are part
+and provenance tags always take precedence over caller labels. Note that Modal
+enforces a hard limit of 10 tags per sandbox **including** system ownership and
+provenance tags (up to 4 slots when provenance signing is configured), so a
+request with more remaining caller labels can fail before provider creation even
+though it is under the 64-label control-plane limit. Labels are part
 of the idempotent creation request and cannot be changed after creation.
 
 Read and terminate label selectors (`GET /v1/sandboxes` and
