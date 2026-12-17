@@ -135,9 +135,14 @@ def test_typed_routes_payload_and_explicit_headers(transport):
         assert request.get_header("Cookie") is None
         assert request.get_header("X-csrf-token") is None
     assert [r.method for r, _ in calls] == ["POST", "GET", "GET", "GET", "POST"]
+    expected_spec = {
+        k: v
+        for k, v in asdict(spec).items()
+        if k not in {"snapshot_id", "files", "keep_after_exit"}
+    }
     assert json.loads(calls[0][0].data) == {
         "binding_id": "batch",
-        "spec": asdict(spec),
+        "spec": expected_spec,
     }
     assert calls[0][0].get_header("Idempotency-key") == "operation-1"
     assert all(r.get_header("Idempotency-key") is None for r, _ in calls[1:])

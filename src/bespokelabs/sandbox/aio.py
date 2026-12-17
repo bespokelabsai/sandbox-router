@@ -1005,11 +1005,15 @@ class AsyncSandboxClient:
         poll_secs: float = 10.0,
         *,
         on_poll: Callable[[JobStatus], Any] | None = None,
+        poll_max_secs: float | None = None,
+        poll_fast_secs: float | None = None,
+        stop: threading.Event | None = None,
     ) -> JobStatus:
         """Async version of :meth:`SandboxClient.wait_job`.
 
-        Sleeps on the event loop between polls.  ``on_poll`` may be a plain
-        function or a coroutine function.
+        Sleeps on the event loop between polls (using short non-blocking slices
+        when *stop* is provided).  ``on_poll`` may be a plain function or a
+        coroutine function.
         """
         runner = await self._jobs("wait_job")
         return await _jobs.wait_async(
@@ -1018,6 +1022,9 @@ class AsyncSandboxClient:
             timeout_secs=timeout_secs,
             poll_secs=poll_secs,
             on_poll=on_poll,
+            poll_max_secs=poll_max_secs,
+            poll_fast_secs=poll_fast_secs,
+            stop=stop,
         )
 
     async def job_logs(self, job_id: str, tail: int | None = None) -> str:
@@ -1026,6 +1033,27 @@ class AsyncSandboxClient:
         if tail is not None and tail < 0:
             raise SandboxConfigurationError("tail must be >= 0")
         return await asyncio.to_thread(runner.job_logs, job_id, tail)
+
+    async def job_read_file(self, job_id: str, path: str) -> bytes:
+        """Async version of :meth:`SandboxClient.job_read_file`."""
+        reader = await self._get_backend_method(
+            "job_read_file",
+            "job_read_file",
+            f"The '{self._backend_name}' backend does not support reading "
+            "files from jobs",
+        )
+        return await asyncio.to_thread(reader, job_id, path)
+
+    async def list_jobs(
+        self, labels: Mapping[str, str] | None = None
+    ) -> list[SandboxListing]:
+        """Async version of :meth:`SandboxClient.list_jobs`."""
+        lister = await self._get_backend_method(
+            "list_jobs",
+            "list_jobs",
+            f"The '{self._backend_name}' backend does not support listing jobs",
+        )
+        return await asyncio.to_thread(lister, labels=labels)
 
     async def cancel_job(self, job_id: str) -> JobStatus:
         """Async version of :meth:`SandboxClient.cancel_job`."""

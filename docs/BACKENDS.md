@@ -739,6 +739,37 @@ Points go to the first configured sink (with no extra dependency), in order:
   (unscheduled) or `SandboxCreationError(outcome=ErrorOutcome.UNKNOWN,
   retryable=True)` (scheduled or unknown).
 
+## Detached jobs on Daytona and Modal
+
+Both `daytona` and `modal` implement `SandboxJobBackend` (`submit_job`,
+`job_status`, `job_logs`, `cancel_job`) plus `job_read_file` and `list_jobs`
+using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
+
+- **Submission & isolation:** `submit_job` creates a sandbox using the existing
+  backend adapter (forwarding `image`, `snapshot_id`, `cpu`, `memory_mb`,
+  `disk_mb`, `gpu`, `env_vars`, `labels`, `workdir`, `timeout_secs`,
+  `allow_internet=False` → `NetworkPolicy(mode="none")`, and `backend_options`),
+  stages `JobSpec.files`, writes a POSIX `sh` wrapper script under
+  `/tmp/.bespokelabs-job`, and starts it detached (`nohup`, with a `trap '' HUP`
+  fallback). The returned `job_id` is the provider sandbox ID. If staging or
+  launching fails after creation, the sandbox is destroyed before raising.
+- **State & cleanup:** The launcher records `pid`, `launched`, `output.log`, an
+  atomically written `exit_code` (`exit_code.tmp.$$` → `mv -f`), and an
+  optional `keep_after_exit` marker file. `job_status` probes via the bounded
+  `control()` client, re-checking `exit_code` after `kill -0` fails to avoid
+  racing with process exit. It returns `running`, `succeeded`, `failed`, or
+  `unknown` with `reason` in `{"job_not_found", "not_started", "process_lost"}`.
+  When `job_not_found` occurs and `SandboxNotFoundError.context["end"]` is
+  present, `details["end"]` and `details["oom_suspected"]` are populated. When
+  `keep_after_exit=False` (default), the sandbox is terminated (best-effort)
+  once a terminal state is read; when `keep_after_exit=True`, the sandbox stays
+  alive for `job_read_file` / `job_logs` until `cancel_job` is called.
+- **Listing & cancellation:** Every job sandbox is tagged with
+  `bespokelabs.job=true` (cannot be overridden by `backend_options`), which
+  `list_jobs(labels=...)` filters on alongside any caller labels. `cancel_job`
+  terminates the sandbox synchronously and returns `cancelled` (or `unknown`
+  with `reason="job_not_found"` if already gone).
+
 ## Feature Support Matrix
 
 This table describes the adapters in this repository, not every feature offered
@@ -771,6 +802,7 @@ Novita's reattachment limitations are covered in the
 | `labels=` (portable metadata) | Ignored | Ignored | Ignored | Ignored | `labels` (normalized) | Ignored | `tags` (max 10, normalized) | Ignored | `metadata` | Ignored | Ignored | Ignored | `labels` |
 | `name=` (portable sandbox name) | Ignored | Ignored | Ignored | Ignored | `name` (normalized) | Ignored | `name` (normalized) | Ignored | Ignored | Ignored | Ignored | Ignored | Ignored |
 | `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata | Labels |
+| Detached jobs (`submit_job` / `wait_job` / `list_jobs`) | No | No | No | No | Yes (sandbox) | No | Yes (sandbox) | No | No | No | No | No | Yes (`batch/v1`, no `list_jobs`) |
 | `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No |
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes | No |
 | Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM | Container (or your `runtime_class`) |

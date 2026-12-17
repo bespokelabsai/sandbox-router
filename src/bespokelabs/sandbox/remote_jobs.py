@@ -319,9 +319,18 @@ class RemoteJobClient:
             raise ValueError("binding_version must be a positive integer")
         if not isinstance(spec, JobSpec):
             raise ValueError("spec must be a JobSpec")
+        spec_payload = asdict(spec)
+        if spec_payload.pop("snapshot_id", None) is not None:
+            raise ValueError("Hosted jobs do not support JobSpec.snapshot_id")
+        if spec_payload.pop("files", None) is not None:
+            raise ValueError("Hosted jobs do not support JobSpec.files")
+        if spec_payload.pop("keep_after_exit", False):
+            raise ValueError(
+                "Hosted jobs do not support JobSpec.keep_after_exit"
+            )
         payload: dict[str, object] = {
             "binding_id": binding_id,
-            "spec": asdict(spec),
+            "spec": spec_payload,
         }
         if binding_version is not None:
             payload["binding_version"] = binding_version
