@@ -308,7 +308,7 @@ def test_ambiguous_creation_resource_hold_persists_across_restart_until_reconcil
             headers={**headers, "Idempotency-Key": "new-after-hold"},
             json={"backend": "local"},
         )
-        assert blocked.status_code == 403
+        assert blocked.status_code == 429
         assert factory_after.calls == 0
 
         # Once reconciled as terminated at the provider, the hold releases.
@@ -420,7 +420,7 @@ def test_failed_termination_resource_hold_persists_across_restart_until_reconcil
             headers={**headers, "Idempotency-Key": "blocked-by-term-hold"},
             json={"backend": "local"},
         )
-        assert blocked.status_code == 403
+        assert blocked.status_code == 429
         assert factory_after.calls == 0
 
         # Reconcile provider confirming resource is terminated -> hold releases.

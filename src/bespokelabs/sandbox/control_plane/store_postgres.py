@@ -925,6 +925,9 @@ class PostgresSandboxRecordStore:
         incarnation_id: str | None = None,
         owner_ref: str | None = None,
         approval_id: str | None = None,
+        account: str | None = None,
+        max_total_concurrent_sandboxes: int | None = None,
+        max_account_concurrent_sandboxes: int | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt.
 
@@ -932,6 +935,15 @@ class PostgresSandboxRecordStore:
         record with ``claimed=False`` and never starts another attempt, also
         when two instances send the same key at once.
         """
+        if (
+            account is not None
+            or max_total_concurrent_sandboxes is not None
+            or max_account_concurrent_sandboxes is not None
+        ):
+            raise NotImplementedError(
+                "Multi-account and service-wide sandbox capacity caps are not "
+                "yet implemented for the PostgreSQL store."
+            )
         if enforce_policy and not self._stores_policies:
             # Also for a replayed key: never claim to have enforced a policy.
             raise NotImplementedError(
@@ -1100,8 +1112,14 @@ class PostgresSandboxRecordStore:
         cleanup_status: str | None = None,
         timestamp: str | None = None,
         next_incarnation_id: str | None = None,
+        next_account: str | None = None,
     ) -> None:
         """Record a failed attempt and switch the sandbox to *next_backend*."""
+        if next_account is not None:
+            raise NotImplementedError(
+                "Multi-account failover is not yet implemented for the "
+                "PostgreSQL store."
+            )
         now = timestamp or _now()
         incarnation_token = next_incarnation_id or _id("inc")
         error_json = json.dumps(error, sort_keys=True) if error else None
