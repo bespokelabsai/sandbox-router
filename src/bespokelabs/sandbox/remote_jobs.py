@@ -26,13 +26,17 @@ from bespokelabs.sandbox.remote import (
     RemoteSandboxError,
     _normalize_api_prefix,
     _resolve_extra_headers,
+    _sanitize_url_for_repr,
     _validate_extra_headers,
 )
 from bespokelabs.sandbox.token_source import (
     DEFAULT_REFRESH_MARGIN_SECS,
     CreateApprovalRequest,
+    Token,
     TokenSource,
+    _normalize_token,
     _TokenManager,
+    extract_jwt_jti,
     is_token_expired_response,
     resolve_job_route_auth,
 )
@@ -45,6 +49,8 @@ _MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # JSON escaping of a 1 MiB log tail.
 _MAX_SSE_LINE_BYTES = 128 * 1024
 _MAX_SSE_FRAME_BYTES = 256 * 1024
 _MAX_ERROR_BYTES = 4096
+_MAX_DEDUP_CHARS = 1024 * 1024
+_MAX_SUFFIX_SCAN_CHARS = 64 * 1024
 _VALID_PHASES = frozenset(
     {"reserved", "submitting", "uncertain", "active", "terminal"}
 )
@@ -214,6 +220,26 @@ def _header(value: str, name: str, maximum: int) -> str:
     return value
 
 
+def _strip_suffix_prefix_overlap(emitted: str, chunk: str) -> str:
+    """Strip the longest suffix of ``emitted`` that matches a prefix of ``chunk``."""
+    tail = emitted[-_MAX_SUFFIX_SCAN_CHARS:]
+    limit = min(len(tail), len(chunk))
+    for size in range(limit, 0, -1):
+        if tail.endswith(chunk[:size]):
+            return chunk[size:]
+    return chunk
+
+
+def _approval_error_context(approval: str | None) -> dict[str, Any] | None:
+    """Return safe idempotency metadata from an unverified JWT approval ``jti``."""
+    if approval is None:
+        return None
+    jti = extract_jwt_jti(approval)
+    if jti is None:
+        return None
+    return {"approval_id": jti, "idempotency_key": f"approval:{jti}"}
+
+
 def _extra_headers(value: object) -> dict[str, str]:
     """Validate caller headers; errors never reflect caller input."""
     return _validate_extra_headers(value, error_cls=RemoteJobError)
@@ -320,8 +346,9 @@ class RemoteJobClient:
         )
 
     def __repr__(self) -> str:
+        safe_url = _sanitize_url_for_repr(self._base_url)
         return (
-            f"RemoteJobClient(base_url={self._base_url!r}, "
+            f"RemoteJobClient(base_url={safe_url!r}, "
             f"api_prefix={self._api_prefix!r})"
         )
 
@@ -340,17 +367,31 @@ class RemoteJobClient:
         binding_id: str,
         idempotency_key: str | None = _MISSING,
         binding_version: int | None = None,
+        approval: str | Token | None = None,
     ) -> RemoteJobStatus:
         """Submit once; caller MUST persist and reuse the key on uncertainty.
 
         The server scopes the key to the authenticated organization and rejects
         changed payloads/bindings with 409. No key is generated automatically.
-        When using a ``token_source``, ``idempotency_key`` may be omitted so the
-        create approval's own identifier (``jti``) acts as the idempotency key.
+        When using a ``token_source`` or explicit ``approval``,
+        ``idempotency_key`` may be omitted so the approval's own identifier
+        (``approval:<jti>``) acts as the idempotency key. On an ambiguous
+        transport or server failure, ``RemoteJobError.context`` includes
+        ``approval_id`` and ``idempotency_key`` (when the approval is a JWT
+        carrying ``jti``); pass the same ``approval`` token (or reuse the same
+        ``idempotency_key`` with a caching ``token_source``) to replay safely.
         Replays still require server admission and the original binding version;
         pass ``binding_version`` to pin a replay across a binding rotation.
         """
-        if self._token_manager is None:
+        explicit_approval: str | None = None
+        if approval is not None:
+            explicit_approval, _ = _normalize_token(
+                approval, kind="create approval", op="submit"
+            )
+        uses_approval = (
+            self._token_manager is not None or explicit_approval is not None
+        )
+        if not uses_approval:
             if idempotency_key is _MISSING:
                 raise TypeError(
                     "RemoteJobClient.submit() missing 1 required keyword-only "
@@ -376,7 +417,7 @@ class RemoteJobClient:
         if binding_version is not None:
             payload["binding_version"] = binding_version
         try:
-            if self._token_manager is not None:
+            if uses_approval:
                 body = json.dumps(
                     payload,
                     allow_nan=False,
@@ -398,7 +439,7 @@ class RemoteJobClient:
                 json_body=payload,
                 idempotency_key=key,
             )
-            if self._token_manager is not None
+            if self._token_manager is not None and explicit_approval is None
             else None
         )
         return self._request(
@@ -409,6 +450,7 @@ class RemoteJobClient:
             key=key,
             expected=202,
             create_approval=approval_req,
+            explicit_approval=explicit_approval,
         )
 
     def list(
@@ -600,19 +642,22 @@ class RemoteJobClient:
             frame_bytes = 0
             frame_event_id: str | None = None
             last_event_id: str | None = None
+            last_event_seq: int | None = None
+            emitted_tail = ""
+            dedup_pending = False
+            dedup_snapshot = ""
+            dedup_pos = 0
             saw_chunk_this_conn = False
             consecutive_empty_expiries = 0
 
-            def dispatch_frame() -> tuple[str, str | None]:
-                nonlocal event_name, data_lines, frame_bytes
-                nonlocal frame_event_id, last_event_id
-                if frame_event_id is not None:
-                    last_event_id = frame_event_id
-                    frame_event_id = None
+            def dispatch_frame() -> tuple[str, str | None, str | None]:
+                nonlocal event_name, data_lines, frame_bytes, frame_event_id
+                current_id = frame_event_id
+                frame_event_id = None
                 if not data_lines:
                     event_name = "message"
                     frame_bytes = 0
-                    return "none", None
+                    return "none", None, current_id
                 name = event_name
                 raw_data = "\n".join(data_lines)
                 event_name = "message"
@@ -633,9 +678,9 @@ class RemoteJobClient:
                         op="stream_logs",
                     )
                 if name == "done":
-                    return "done", None
+                    return "done", None, current_id
                 if name == "token_expired":
-                    return "token_expired", None
+                    return "token_expired", None, current_id
                 if name == "error":
                     raise RemoteJobError(
                         "Hosted-job log stream failed",
@@ -650,17 +695,55 @@ class RemoteJobClient:
                             code="invalid_response",
                             op="stream_logs",
                         )
-                    return "message", chunk
+                    return "message", chunk, current_id
                 raise RemoteJobError(
                     "Invalid hosted-job log stream event",
                     code="invalid_response",
                     op="stream_logs",
                 )
 
+            def _dedup_chunk(chunk: str, current_id: str | None) -> str | None:
+                nonlocal last_event_id, last_event_seq, emitted_tail
+                nonlocal dedup_pending, dedup_pos
+                if current_id is not None:
+                    if re.fullmatch(r"[0-9]{1,18}", current_id):
+                        seq = int(current_id)
+                        if last_event_seq is not None and seq <= last_event_seq:
+                            return None
+                        last_event_seq = seq
+                        last_event_id = current_id
+                    else:
+                        if dedup_pending and current_id == last_event_id:
+                            return None
+                        last_event_id = current_id
+                    dedup_pending = False
+                elif dedup_pending:
+                    remaining = dedup_snapshot[dedup_pos:]
+                    if remaining.startswith(chunk):
+                        dedup_pos += len(chunk)
+                        if dedup_pos == len(dedup_snapshot):
+                            dedup_pending = False
+                        return None
+                    if chunk.startswith(remaining):
+                        chunk = chunk[len(remaining) :]
+                        dedup_pending = False
+                    else:
+                        if dedup_pos == 0:
+                            chunk = _strip_suffix_prefix_overlap(
+                                dedup_snapshot, chunk
+                            )
+                        dedup_pending = False
+                    if not chunk:
+                        return None
+                if chunk:
+                    emitted_tail = (emitted_tail + chunk)[-_MAX_DEDUP_CHARS:]
+                return chunk
+
             def _reconnect() -> None:
                 nonlocal response, current_token, saw_chunk_this_conn
                 nonlocal consecutive_empty_expiries, event_name, data_lines
                 nonlocal frame_bytes, frame_event_id
+                nonlocal dedup_pending, dedup_snapshot, dedup_pos
                 if self._token_manager is None:
                     raise RemoteJobError(
                         "Hosted-job log stream token expired",
@@ -689,6 +772,10 @@ class RemoteJobClient:
                 response, current_token = _open_stream(
                     last_event_id, force_initial_refresh=True
                 )
+                if emitted_tail:
+                    dedup_pending = True
+                    dedup_snapshot = emitted_tail
+                    dedup_pos = 0
                 saw_chunk_this_conn = False
                 event_name = "message"
                 data_lines = []
@@ -711,12 +798,14 @@ class RemoteJobClient:
                             retryable=True,
                         ) from None
                     if not raw_line:
-                        kind, chunk = dispatch_frame()
+                        kind, chunk, current_id = dispatch_frame()
                         if kind == "token_expired":
                             _reconnect()
                             continue
                         if chunk is not None:
-                            yield chunk
+                            out = _dedup_chunk(chunk, current_id)
+                            if out is not None:
+                                yield out
                         return
                     if len(raw_line) > _MAX_SSE_LINE_BYTES:
                         raise RemoteJobError(
@@ -741,13 +830,15 @@ class RemoteJobClient:
                         ) from None
                     stripped = line.rstrip("\r\n")
                     if stripped == "":
-                        kind, chunk = dispatch_frame()
+                        kind, chunk, current_id = dispatch_frame()
                         if kind == "token_expired":
                             _reconnect()
                             continue
                         if chunk is not None:
-                            saw_chunk_this_conn = True
-                            yield chunk
+                            out = _dedup_chunk(chunk, current_id)
+                            if out is not None:
+                                saw_chunk_this_conn = True
+                                yield out
                         if kind == "done":
                             return
                         continue
@@ -852,18 +943,35 @@ class RemoteJobClient:
         create_approval: CreateApprovalRequest | None,
         resource_auth: tuple[str, str, tuple[str, ...]] | None,
         force_refresh: bool,
+        explicit_approval: str | None = None,
     ) -> tuple[dict[str, str], str | None]:
+        if explicit_approval is not None:
+            if self._api_key is None:
+                return (
+                    {"Authorization": f"Bearer {explicit_approval}"},
+                    explicit_approval,
+                )
+            return (
+                {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "X-Create-Approval": explicit_approval,
+                },
+                explicit_approval,
+            )
         if self._token_manager is None:
             assert self._api_key is not None
             return {"Authorization": f"Bearer {self._api_key}"}, None
         if create_approval is not None:
             approval = self._token_manager.get_create_approval(create_approval)
             if self._api_key is None:
-                return {"Authorization": f"Bearer {approval}"}, None
-            return {
-                "Authorization": f"Bearer {self._api_key}",
-                "X-Create-Approval": approval,
-            }, None
+                return {"Authorization": f"Bearer {approval}"}, approval
+            return (
+                {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "X-Create-Approval": approval,
+                },
+                approval,
+            )
         if resource_auth is not None:
             kind, resource_id, actions = resource_auth
             token = self._token_manager.get_resource_token(
@@ -890,14 +998,21 @@ class RemoteJobClient:
         expected: int = 200,
         timeout_secs: float | None = None,
         create_approval: CreateApprovalRequest | None = None,
+        explicit_approval: str | None = None,
     ) -> _ResponseT:
+        is_approval_call = (
+            create_approval is not None or explicit_approval is not None
+        )
         resource_auth = (
             resolve_job_route_auth(method, path)
-            if self._token_manager is not None and create_approval is None
+            if self._token_manager is not None and not is_approval_call
             else None
         )
-        can_refresh = self._token_manager is not None and (
-            resource_auth is not None or create_approval is not None
+        # Never auto-mint a replacement approval when the caller pinned one.
+        can_refresh = (
+            self._token_manager is not None
+            and explicit_approval is None
+            and (resource_auth is not None or create_approval is not None)
         )
         request_timeout = (
             self._timeout_secs if timeout_secs is None else timeout_secs
@@ -914,6 +1029,12 @@ class RemoteJobClient:
                 create_approval=create_approval,
                 resource_auth=resource_auth,
                 force_refresh=attempt > 0,
+                explicit_approval=explicit_approval,
+            )
+            approval_ctx = (
+                _approval_error_context(used_token)
+                if is_approval_call
+                else None
             )
             headers.update(auth_headers)
             headers["Accept"] = "application/json"
@@ -937,6 +1058,7 @@ class RemoteJobClient:
                             status_code=response.status,
                             code="http_status",
                             op="http_request",
+                            context=approval_ctx,
                         )
                     raw = response.read(limit + 1)
                 break
@@ -969,6 +1091,7 @@ class RemoteJobClient:
                     status_code=status,
                     code="http_status",
                     op="http_request",
+                    context=approval_ctx if status >= 500 else None,
                 ) from None
             except (OSError, urllib.error.URLError, http.client.HTTPException):
                 raise RemoteJobError(
@@ -976,6 +1099,7 @@ class RemoteJobClient:
                     code="connection",
                     op="http_request",
                     retryable=True,
+                    context=approval_ctx,
                 ) from None
         try:
             if len(raw) > limit:

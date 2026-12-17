@@ -48,7 +48,7 @@ authoritative; this client does not add policy or discover provider credentials.
 
 | Client method | Route | Required scope | Return |
 | --- | --- | --- | --- |
-| `submit(spec, *, binding_id, idempotency_key, binding_version=None)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202); optional `binding_version` pins replay; `idempotency_key` may be omitted when using `token_source` |
+| `submit(spec, *, binding_id, idempotency_key=..., binding_version=None, approval=None)` | `POST /v1/jobs` | `jobs:submit` | `RemoteJobStatus` (HTTP 202); optional `binding_version` pins replay; `idempotency_key` is required with `api_key` and optional when using `token_source` or explicit `approval` |
 | `job(job_id)` | *(none)* | *(none)* | `RemoteJob` handle bound to this client's auth and token cache |
 | `list(*, phase=None, state=None, backend=None, cursor=None, limit=50)` | `GET /v1/jobs` | `jobs:read` | `RemoteJobList` (`items`, `next_cursor`; `limit` 1–200, newest first) |
 | `status(job_id)` | `GET /v1/jobs/{id}` | `jobs:read` | `RemoteJobStatus` |
@@ -182,7 +182,13 @@ Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
   `token_source.get_create_approval(CreateApprovalRequest(...))`, and sends the
   approval as `Authorization: Bearer <approval>` (or `X-Create-Approval` when
   `api_key` is also passed). `idempotency_key` may be omitted so the approval's
-  `jti` (`approval:<jti>`) acts as the idempotency key.
+  `jti` (`approval:<jti>`) acts as the idempotency key. On an ambiguous
+  transport or 5xx failure, `RemoteJobError.context` includes `approval_id` and
+  `idempotency_key` (`approval:<jti>`) when the approval is a JWT carrying
+  `jti`; pass the same explicit `approval=` token (or reuse the same
+  `idempotency_key` with a caching `token_source`) to replay safely without
+  minting a new approval, or recover with `find(idempotency_key)` when using an
+  API key.
 - Per-job methods (`status`, `wait`, `result`, `logs`, `stream_logs`, `cancel`)
   request cached, short-lived per-resource tokens matching `ROUTE_ACTION_MAP`
   (`read_status`, `read_result`, `read_logs`, `stream_logs`, `cancel`).
@@ -190,10 +196,12 @@ Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
 - On HTTP `401` with `detail.code == "token_expired"`, the client invalidates
   the cached token, fetches one fresh token, and retries once (still never
   reflecting the error body in `RemoteJobError`).
-- In `stream_logs()`, when the service emits `event: token_expired`, the client
-  invalidates the expired token, fetches a fresh `stream_logs` token, and
-  reconnects automatically, sending `Last-Event-ID` when the stream included
-  SSE `id:` fields.
+- In `stream_logs()`, the server emits sequential 1-based SSE `id:` values and
+  honors `Last-Event-ID` on reconnect. When the service emits
+  `event: token_expired`, the client invalidates the expired token, fetches a
+  fresh `stream_logs` token, reconnects with `Last-Event-ID`, and skips any
+  replayed event IDs or overlapping prefix text so already-yielded output is
+  not duplicated.
 - Use `client.job(job_id)` to rebuild a `RemoteJob` handle in any process with
   only a `job_id` and `token_source`. Issuer failures raise `TokenSourceError`
   without exposing raw tokens or exception messages.

@@ -190,6 +190,7 @@ def test_protocols_and_token_redaction() -> None:
 def test_extract_jwt_exp_without_pyjwt() -> None:
     jwt_str = _fake_jwt({"exp": 1_800_000_000})
     assert extract_jwt_exp(jwt_str) == 1_800_000_000.0
+    assert extract_jwt_exp(_fake_jwt({"exp": 10**400})) is None
     assert extract_jwt_exp("bsk_live_not.a.jwt") is None
     assert extract_jwt_exp("opaque-token") is None
     assert extract_jwt_exp("a.b.c") is None
@@ -216,7 +217,7 @@ def test_route_action_map_parity() -> None:
             ), f"Missing mapping for {(method, template)}"
             kind, rid, actions = resolved
             assert kind == descriptor.resource_kind
-            assert rid in {"sbx_42", "hjob_42"}
+            assert rid == ("sbx_42" if kind == "sandbox" else "hjob_42")
             assert actions == (descriptor.action,)
 
 
@@ -253,6 +254,18 @@ def test_plain_api_key_unchanged(urlopen: mock.MagicMock) -> None:
     assert req.get_header("Authorization") == "Bearer bsk_live_plain"
     assert req.get_header("X-create-approval") is None
     assert "bsk_live_plain" not in repr(client)
+
+
+def test_repr_redacts_base_url_userinfo() -> None:
+    client = RemoteSandboxClient(
+        "https://alice:top-secret-pass@sandbox.example:8443/gw",
+        "bsk_live_plain",
+    )
+    rendered = repr(client)
+    assert "alice" not in rendered
+    assert "top-secret-pass" not in rendered
+    assert "bsk_live_plain" not in rendered
+    assert "[REDACTED]@sandbox.example:8443/gw" in rendered
 
 
 # ---------------------------------------------------------------------------
@@ -380,6 +393,47 @@ def test_job_submit_with_api_key_sends_x_create_approval(monkeypatch) -> None:
     assert req.get_header("Authorization") == "Bearer bsk_live_jobs"
     assert req.get_header("X-create-approval") == "appr_job_hdr"
     assert req.get_header("Idempotency-key") == "approval:jti-10"
+
+
+def test_job_submit_ambiguous_error_exposes_jti_and_explicit_approval_replay(
+    monkeypatch,
+) -> None:
+    appr_jwt = _fake_jwt({"jti": "appr-42", "exp": 9_999_999_999})
+    src = _RecordingTokenSource(approval_fn=lambda req: appr_jwt)
+    queued = [
+        urllib.error.URLError("timed out"),
+        _JsonResponse(_job_status("hjob_42", approval_id="appr-42"), 202),
+        _http_error(401, {"detail": {"code": "token_expired"}}),
+    ]
+    calls = _patch_job_opener(monkeypatch, queued)
+    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+
+    with pytest.raises(RemoteJobError) as caught:
+        client.submit(JobSpec(["echo", "hi"]), binding_id="batch")
+    assert caught.value.context == {
+        "approval_id": "appr-42",
+        "idempotency_key": "approval:appr-42",
+    }
+    assert appr_jwt not in str(caught.value)
+    assert appr_jwt not in repr(caught.value)
+    assert len(src.approval_requests) == 1
+
+    # Explicit replay with the same approval does not mint a new one.
+    replayed = client.submit(
+        JobSpec(["echo", "hi"]), binding_id="batch", approval=appr_jwt
+    )
+    assert replayed.id == "hjob_42"
+    assert len(src.approval_requests) == 1
+    assert calls[0][0].data == calls[1][0].data
+    assert calls[1][0].get_header("Authorization") == f"Bearer {appr_jwt}"
+
+    # Pinned approval is NOT auto-replaced on 401 token_expired.
+    with pytest.raises(RemoteJobError) as expired:
+        client.submit(
+            JobSpec(["echo", "hi"]), binding_id="batch", approval=appr_jwt
+        )
+    assert expired.value.status_code == 401
+    assert len(src.approval_requests) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -585,6 +639,97 @@ def test_job_stream_401_on_open_retries_once(monkeypatch) -> None:
     client = RemoteJobClient("https://jobs.example.test", token_source=src)
     assert list(client.stream_logs("hjob_8")) == ["ok"]
     assert len(calls) == 2
+    assert len(src.resource_requests) == 2
+    assert calls[0][0].get_header("Authorization") == "Bearer stok_old"
+    assert calls[1][0].get_header("Authorization") == "Bearer stok_new"
+
+
+def test_job_stream_reconnect_deduplicates_replayed_ids_and_prefix(
+    monkeypatch,
+) -> None:
+    # 1. Numeric SSE IDs: replayed id: 1 is skipped; id: 2 with same text kept.
+    tokens = iter(["stok_1", "stok_2"])
+    src = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens))
+    s1 = (
+        "id: 1\n"
+        'data: {"chunk": "tick\\n"}\n\n'
+        "event: token_expired\n"
+        'data: {"code": "token_expired"}\n\n'
+    )
+    s2 = (
+        "id: 1\n"
+        'data: {"chunk": "tick\\n"}\n\n'
+        "id: 2\n"
+        'data: {"chunk": "tick\\n"}\n\n'
+        "event: done\n"
+        'data: {"done": true}\n\n'
+    )
+    calls = _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2)])
+    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    assert list(client.stream_logs("hjob_11", follow=True)) == [
+        "tick\n",
+        "tick\n",
+    ]
+    assert calls[1][0].get_header("Last-event-id") == "1"
+
+    # 2. Legacy server without SSE IDs: overlapping tail prefix is stripped.
+    tokens2 = iter(["stok_3", "stok_4"])
+    src2 = _RecordingTokenSource(resource_fn=lambda k, r, a: next(tokens2))
+    l1 = (
+        'data: {"chunk": "line1\\n"}\n\n'
+        'data: {"chunk": "line2\\n"}\n\n'
+        "event: token_expired\n"
+        'data: {"code": "token_expired"}\n\n'
+    )
+    l2 = (
+        'data: {"chunk": "line1\\nline2\\nline3\\n"}\n\n'
+        "event: done\n"
+        'data: {"done": true}\n\n'
+    )
+    _patch_job_opener(monkeypatch, [_SseResponse(l1), _SseResponse(l2)])
+    client2 = RemoteJobClient("https://jobs.example.test", token_source=src2)
+    assert "".join(client2.stream_logs("hjob_12", follow=True)) == (
+        "line1\nline2\nline3\n"
+    )
+
+
+def test_server_stream_logs_honors_last_event_id(tmp_path) -> None:
+    pytest.importorskip("fastapi")
+    pytest.importorskip("httpx")
+    from tests.test_hosted_job_api import HTTPHarness
+
+    h = HTTPHarness(tmp_path / "authority.sqlite")
+    try:
+        created = h.client.post(
+            "/v1/jobs",
+            headers={**h.headers, "Idempotency-Key": "sse-resume-1"},
+            json={"binding_id": "batch", "spec": {"command": ["true"]}},
+        )
+        assert created.status_code == 202
+        job_id = created.json()["id"]
+
+        def fake_stream(principal, jid, *, tail=1000, follow=False):
+            yield "first\n"
+            yield "second\n"
+            yield "third\n"
+
+        with mock.patch.object(
+            h.client.app.state.hosted_jobs,
+            "stream_logs",
+            side_effect=fake_stream,
+        ):
+            resp = h.client.get(
+                f"/v1/jobs/{job_id}/logs/stream?tail=10&follow=false",
+                headers={**h.headers, "Last-Event-ID": "1"},
+            )
+        assert resp.status_code == 200
+        assert "first" not in resp.text
+        assert "id: 2\n" in resp.text
+        assert "second" in resp.text
+        assert "id: 3\n" in resp.text
+        assert "third" in resp.text
+    finally:
+        h.client.close()
 
 
 def test_job_stream_repeated_empty_token_expired_stops_looping(

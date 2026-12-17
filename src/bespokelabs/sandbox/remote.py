@@ -101,6 +101,31 @@ class RemoteAgentRunResult(RemoteSandboxResult):
     agent_usage: dict[str, Any] = field(default_factory=dict)
 
 
+def _sanitize_url_for_repr(url: str) -> str:
+    """Redact any embedded userinfo (``user:pass@``) from a URL for ``repr``."""
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return "[REDACTED_URL]"
+    if (
+        parsed.username is None
+        and parsed.password is None
+        and "@" not in parsed.netloc
+    ):
+        return url
+    host = parsed.hostname or ""
+    if ":" in host:
+        host = f"[{host}]"
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    netloc = f"[REDACTED]@{host}" if host else "[REDACTED]"
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+
+
 def _normalize_api_prefix(value: str) -> str:
     """Validate and normalize a route prefix (e.g. '/v1/' -> '/v1')."""
     if not isinstance(value, str):
@@ -265,8 +290,9 @@ class RemoteSandboxClient:
         )
 
     def __repr__(self) -> str:
+        safe_url = _sanitize_url_for_repr(self._base_url)
         return (
-            f"RemoteSandboxClient(base_url={self._base_url!r}, "
+            f"RemoteSandboxClient(base_url={safe_url!r}, "
             f"api_prefix={self._api_prefix!r})"
         )
 

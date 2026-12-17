@@ -156,11 +156,8 @@ def validate_refresh_margin(value: object) -> float:
     return float(value)
 
 
-def extract_jwt_exp(token: str) -> float | None:
-    """Return the unverified ``exp`` claim from a JWT-shaped string, or ``None``.
-
-    Never raises and never verifies signatures.
-    """
+def _decode_unverified_jwt_payload(token: str) -> dict[str, Any] | None:
+    """Decode the unverified JSON payload of a JWT-shaped string, or ``None``."""
     if not isinstance(token, str) or not token:
         return None
     if token.startswith(_NON_JWT_PREFIXES):
@@ -177,14 +174,41 @@ def extract_jwt_exp(token: str) -> float | None:
         return None
     if not isinstance(parsed, dict):
         return None
-    exp = parsed.get("exp")
-    if (
-        isinstance(exp, bool)
-        or not isinstance(exp, (int, float))
-        or not math.isfinite(float(exp))
-    ):
+    return parsed
+
+
+def extract_jwt_exp(token: str) -> float | None:
+    """Return the unverified ``exp`` claim from a JWT-shaped string, or ``None``.
+
+    Never raises and never verifies signatures.
+    """
+    parsed = _decode_unverified_jwt_payload(token)
+    if parsed is None:
         return None
-    return float(exp)
+    exp = parsed.get("exp")
+    if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+        return None
+    try:
+        exp_float = float(exp)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    if not math.isfinite(exp_float):
+        return None
+    return exp_float
+
+
+def extract_jwt_jti(token: str) -> str | None:
+    """Return the unverified ``jti`` claim from a JWT-shaped string, or ``None``.
+
+    Never raises and never verifies signatures.
+    """
+    parsed = _decode_unverified_jwt_payload(token)
+    if parsed is None:
+        return None
+    jti = parsed.get("jti")
+    if not isinstance(jti, str) or not re.fullmatch(r"[\x21-\x7e]{1,255}", jti):
+        return None
+    return jti
 
 
 def is_token_expired_response(status_code: int, raw_body: bytes) -> bool:

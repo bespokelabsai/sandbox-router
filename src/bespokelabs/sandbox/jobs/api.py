@@ -861,9 +861,17 @@ def install_job_routes(
                 with suppress(Exception):
                     close()
 
+        raw_last_event_id = request.headers.get("last-event-id", "").strip()
+        resume_after = (
+            int(raw_last_event_id)
+            if re.fullmatch(r"[0-9]{1,18}", raw_last_event_id)
+            else 0
+        )
+
         async def event_stream():
             pending_task: asyncio.Task[object] | None = None
             iterator_busy = False
+            seq = 0
             try:
                 while True:
                     if deadline is not None and deadline - time.time() <= 0:
@@ -898,7 +906,10 @@ def install_job_routes(
                     if chunk is _STREAM_END:
                         yield f"event: done\ndata: {json.dumps({'done': True})}\n\n"
                         return
-                    yield f"data: {json.dumps({'chunk': chunk})}\n\n"
+                    seq += 1
+                    if seq <= resume_after:
+                        continue
+                    yield f"id: {seq}\ndata: {json.dumps({'chunk': chunk})}\n\n"
             except Exception:
                 yield f"event: error\ndata: {json.dumps({'error': 'logs_unavailable'})}\n\n"
             finally:
