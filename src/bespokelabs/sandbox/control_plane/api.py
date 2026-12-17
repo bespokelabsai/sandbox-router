@@ -162,6 +162,7 @@ class SandboxCreate(BaseModel):
     app_name: str | None = None
     template: str | None = None
     snapshot_id: str | None = None
+    memory_snapshot: bool | None = None
     workdir: str | None = None
     docker: bool | None = None
     git_repo: str | None = None
@@ -226,6 +227,7 @@ class WebhookCreateRequest(BaseModel):
 class RetentionPolicyUpdate(BaseModel):
     operational_days: int = Field(default=90, ge=1, le=3650)
     audit_days: int = Field(default=365, ge=1, le=3650)
+    snapshot_retention_days: int | None = Field(default=None, ge=1, le=3650)
 
 
 class AgentRequest(BaseModel):
@@ -258,6 +260,19 @@ class SnapshotCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     kind: Literal["filesystem", "memory"] | None = None
+    memory: bool | None = None
+
+    @model_validator(mode="after")
+    def validate_snapshot_kind(self) -> SnapshotCreate:
+        if self.memory is not None:
+            resolved: Literal["filesystem", "memory"] = (
+                "memory" if self.memory else "filesystem"
+            )
+            if self.kind is not None and self.kind != resolved:
+                raise ValueError(
+                    "conflicting snapshot options: kind and memory disagree"
+                )
+        return self
 
 
 class PortExpose(BaseModel):
@@ -433,8 +448,10 @@ def create_app(
                 "POST",
                 "/v1/sandboxes/{sandbox_id}/snapshots",
             ): "sandbox.snapshot",
+            ("DELETE", "/v1/snapshots/{snapshot_id}"): "snapshot.delete",
             ("POST", "/v1/sandboxes/{sandbox_id}/suspend"): "sandbox.suspend",
             ("POST", "/v1/sandboxes/{sandbox_id}/wake"): "sandbox.wake",
+            ("POST", "/v1/sandboxes/{sandbox_id}/resume"): "sandbox.resume",
             ("POST", "/v1/sandboxes/{sandbox_id}/ports"): "sandbox.expose_port",
             (
                 "PUT",
@@ -1346,7 +1363,10 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:snapshot")
         return control_plane.snapshot_sandbox(
-            principal, sandbox_id, body.kind if body else None
+            principal,
+            sandbox_id,
+            body.kind if body else None,
+            memory=body.memory if body else None,
         )
 
     @app.get("/v1/snapshots")
@@ -1355,6 +1375,17 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:read")
         return {"items": control_plane.list_snapshots(principal)}
+
+    @app.delete("/v1/snapshots/{snapshot_id}")
+    def delete_snapshot(
+        snapshot_id: str,
+        backend: str | None = None,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:snapshot")
+        return control_plane.delete_snapshot(
+            principal, snapshot_id, backend=backend
+        )
 
     @app.post("/v1/sandboxes/{sandbox_id}/suspend")
     def suspend_sandbox(
@@ -1374,6 +1405,16 @@ def create_app(
         principal = authenticate(authorization, "sandboxes:execute")
         return _sandbox_response(
             control_plane.wake_sandbox(principal, sandbox_id)
+        )
+
+    @app.post("/v1/sandboxes/{sandbox_id}/resume")
+    def resume_sandbox(
+        sandbox_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return _sandbox_response(
+            control_plane.resume_sandbox(principal, sandbox_id)
         )
 
     @app.post("/v1/sandboxes/{sandbox_id}/ports")

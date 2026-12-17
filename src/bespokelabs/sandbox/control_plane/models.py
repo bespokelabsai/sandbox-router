@@ -60,6 +60,8 @@ class SandboxRecord:
     change_seq: int = 0
     owner_ref: str | None = None
     approval_id: str | None = None
+    suspended_at: str | None = None
+    suspended_secs: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,7 @@ class RetentionPolicy:
     organization_id: str
     operational_days: int = 90
     audit_days: int = 365
+    snapshot_retention_days: int | None = None
     version: int = 1
     updated_at: str | None = None
     updated_by_api_key_id: str | None = None

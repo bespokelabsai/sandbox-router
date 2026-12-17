@@ -235,6 +235,18 @@ class SandboxRecordStore(Protocol):
         """Atomically move a sandbox to stopping with optional revision check."""
         ...
 
+    def mark_sandbox_suspended(
+        self, organization_id: str, sandbox_id: str, *, timestamp: str
+    ) -> SandboxRecord:
+        """Atomically transition a running sandbox to suspended."""
+        ...
+
+    def mark_sandbox_resumed(
+        self, organization_id: str, sandbox_id: str, *, timestamp: str
+    ) -> SandboxRecord:
+        """Atomically transition a suspended sandbox back to running."""
+        ...
+
     def fail_termination(
         self,
         sandbox_id: str,
@@ -346,6 +358,34 @@ class SandboxRecordStore(Protocol):
 
     def list_snapshots(self, organization_id: str) -> list[dict]:
         """List a tenant's recorded snapshots, newest first."""
+        ...
+
+    def get_snapshot(
+        self,
+        organization_id: str,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict | None:
+        """Return one tenant-owned snapshot record, or ``None`` if absent."""
+        ...
+
+    def delete_snapshot(
+        self,
+        organization_id: str,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict | None:
+        """Delete one tenant-owned snapshot record and return it, or ``None``."""
+        ...
+
+    def list_all_snapshots(self) -> list[dict]:
+        """List all recorded snapshots across organizations (for storage reaping)."""
+        ...
+
+    def referenced_snapshot_ids(self) -> set[str]:
+        """Return snapshot IDs referenced by any non-terminal sandbox."""
         ...
 
     def find_creation_attempt_by_incarnation(
@@ -706,6 +746,7 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         actor_api_key_id: str,
         operational_days: int,
         audit_days: int,
+        snapshot_retention_days: int | None = None,
         timestamp: str | None = None,
     ) -> RetentionPolicy:
         ...

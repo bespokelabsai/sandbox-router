@@ -18,6 +18,7 @@ from bespokelabs.sandbox.exceptions import (
 )
 from bespokelabs.sandbox.remote import RemoteSandboxClient, RemoteSandboxError
 from bespokelabs.sandbox.types import (
+    BackendCapabilities,
     ExposedPort,
     FileInfo,
     SandboxResult,
@@ -37,6 +38,15 @@ BINARY = bytes(range(256))[:MAX_FILE_BYTES]
 
 class FakeSession:
     """A backend session with every optional operation."""
+
+    capabilities = BackendCapabilities(
+        snapshot_kinds=frozenset({"filesystem", "memory"}),
+        filesystem_snapshot=True,
+        memory_snapshot=True,
+        expose_port=True,
+        suspend_wake=True,
+        suspend_resume=True,
+    )
 
     def __init__(self, backend: str, **config: object) -> None:
         self.backend_name = backend
@@ -648,9 +658,14 @@ def test_backend_without_the_feature_reports_not_supported(
     response = send(
         client, method, f"/v1/sandboxes/{sandbox_id}/{suffix}", body, auth(key)
     )
-    assert response.status_code == 422, response.text
-    detail = response.json()["detail"]
-    assert detail["code"] == "feature_not_supported"
+    if suffix in {"suspend", "wake"}:
+        assert response.status_code == 501, response.text
+        detail = response.json()["detail"]
+        assert detail["code"] == "capability_not_supported"
+    else:
+        assert response.status_code == 422, response.text
+        detail = response.json()["detail"]
+        assert detail["code"] == "feature_not_supported"
     assert detail["backend"] == "docker"
     assert "internal detail" not in response.text
 
@@ -681,6 +696,15 @@ def test_operations_enforce_scope_tenant_and_running_state(
     assert foreign.status_code == 404
     assert runtimes[0].calls == before
 
+    if suffix == "wake":
+        assert (
+            client.post(
+                f"/v1/sandboxes/{sandbox_id}/suspend", headers=auth(key)
+            ).status_code
+            == 200
+        )
+        before = list(runtimes[0].calls)
+
     allowed = send(client, method, url, body, scoped(hosted, scope))
     assert allowed.status_code < 300, allowed.text
 
@@ -695,6 +719,13 @@ def test_operations_count_as_activity_are_metered_and_audited(
 ):
     service, client, key, _ = hosted
     sandbox_id = create(hosted)
+    if suffix == "wake":
+        assert (
+            client.post(
+                f"/v1/sandboxes/{sandbox_id}/suspend", headers=auth(key)
+            ).status_code
+            == 200
+        )
     principal = service.store.authenticate(key.secret)
     later = datetime.now(timezone.utc) + timedelta(hours=1)
     service._now = lambda: later
@@ -709,10 +740,14 @@ def test_operations_count_as_activity_are_metered_and_audited(
     columns, rows, _ = service.store.export_rows(
         principal.organization_id, kind="usage", offset=0, limit=10
     )
-    # One usage event per provider call: a read also lists the directory.
-    assert len(rows) == (
-        2 if "files/content" in suffix and method == "GET" else 1
+    # One usage event per provider call: a read also lists the directory, and
+    # wake runs after the setup suspend call.
+    expected_rows = (
+        2
+        if ("files/content" in suffix and method == "GET") or suffix == "wake"
+        else 1
     )
+    assert len(rows) == expected_rows
     assert {row["sandbox_id"] for row in rows} == {sandbox_id}
     assert {row["metric"] for row in rows} == {"runtime_seconds"}
     audit, _ = service.audit_history(principal, offset=0, limit=10)

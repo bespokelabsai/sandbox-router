@@ -362,6 +362,7 @@ class DaytonaClient:
             {"network_block_all", "network_allow_list", "domain_allow_list"}
         ),
         expose_port=True,
+        filesystem_snapshot=True,
         resource_usage=True,
         image_based=True,
         docker=True,

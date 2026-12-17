@@ -324,6 +324,16 @@ class RemoteSandboxClient:
         """
         return self._request("GET", "/snapshots")["items"]
 
+    def delete_snapshot(
+        self, snapshot_id: str, *, backend: str | None = None
+    ) -> None:
+        """Delete an organization-owned snapshot recorded by the service."""
+        encoded = urllib.parse.quote(snapshot_id, safe="")
+        path = f"/snapshots/{encoded}"
+        if backend:
+            path = f"{path}?{urllib.parse.urlencode({'backend': backend})}"
+        self._request("DELETE", path)
+
     def costs(
         self,
         *,
@@ -560,22 +570,32 @@ class RemoteSandbox:
         """Read a sandbox file into a local path (see :meth:`read_file`)."""
         Path(local_path).write_bytes(self.read_file(remote_path))
 
-    def snapshot(self, kind: SnapshotKind | None = None) -> SnapshotInfo:
+    def snapshot(
+        self, kind: SnapshotKind | None = None, *, memory: bool | None = None
+    ) -> SnapshotInfo:
         """Save the sandbox's state; requires the ``sandboxes:snapshot`` scope.
 
         Create a sandbox from it with ``client.create(backend,
         snapshot_id=...)``.
         """
-        payload = {} if kind is None else {"kind": kind}
+        payload: dict[str, Any] = {}
+        if kind is not None:
+            payload["kind"] = kind
+        if memory is not None:
+            payload["memory"] = memory
         return SnapshotInfo(**self._call("POST", "snapshots", payload))
 
     def suspend(self) -> None:
-        """Pause the sandbox, keeping its memory and disk, until ``wake``."""
+        """Pause the sandbox, keeping its memory and disk, until ``resume``."""
         self._call("POST", "suspend")
 
     def wake(self) -> None:
         """Start a suspended sandbox running again."""
         self._call("POST", "wake")
+
+    def resume(self) -> None:
+        """Start a suspended sandbox running again."""
+        self._call("POST", "resume")
 
     def expose_port(self, port: int) -> ExposedPort:
         """Return a URL reaching *port*; requires the ``sandboxes:network`` scope.

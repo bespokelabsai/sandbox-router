@@ -772,6 +772,17 @@ using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
 
 ## Feature Support Matrix
 
+### Snapshot & Suspend Capabilities (`BackendCapabilities`)
+
+| Backend | `filesystem_snapshot` | `memory_snapshot` | `suspend_resume` | Notes |
+|---|---|---|---|---|
+| `tensorlake` | Yes | Yes | Yes | Supports filesystem & memory snapshots and suspend/wake |
+| `modal` | Yes | SDK-gated | No | `memory_snapshot=True` when Modal SDK exposes `Sandbox.snapshot_memory` or `Sandbox.experimental_snapshot`; restore uses `from_memory_snapshot` / `from_snapshot` / `create(..., snapshot=...)` |
+| `daytona` | Yes | No | No | Filesystem snapshots via `DaytonaClient` snapshot APIs |
+| `docker` | Yes | No | No | Container commit filesystem snapshot |
+| `boxd` | Yes | Yes | No | Captures memory and disk |
+| `e2b`, `kubernetes`, `novita`, `runpod`, `local`, `safehouse`, `ray`, `monty`, `maritime`, `gcp_batch` | No | No | No | — |
+
 This table describes the adapters in this repository, not every feature offered
 by each provider's native SDK. “Interpreter” means an installed binary that
 accepts `-c`; use shell commands for other language runtimes.

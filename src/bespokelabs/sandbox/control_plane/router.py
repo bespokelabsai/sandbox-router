@@ -567,6 +567,9 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             "dockerfile": backend_caps.dockerfile,
             "expose_port": backend_caps.expose_port,
             "suspend_wake": backend_caps.suspend_wake,
+            "suspend_resume": backend_caps.suspend_resume,
+            "filesystem_snapshot": backend_caps.filesystem_snapshot,
+            "memory_snapshot": backend_caps.memory_snapshot,
             "snapshots": bool(backend_caps.snapshot_kinds)
             or bool(static_caps.get("snapshots", False)),
             "docker": backend_caps.docker

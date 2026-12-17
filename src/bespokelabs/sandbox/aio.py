@@ -128,6 +128,7 @@ class AsyncSandbox:
         app_name: str | None = None,
         template: str | None = None,
         snapshot_id: str | None = None,
+        memory_snapshot: bool = False,
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
@@ -161,6 +162,7 @@ class AsyncSandbox:
             app_name=app_name,
             template=template,
             snapshot_id=snapshot_id,
+            memory_snapshot=memory_snapshot,
             workdir=workdir,
             docker=docker,
             labels=labels,
@@ -417,9 +419,13 @@ class AsyncSandbox:
         """Async version of :meth:`Sandbox.set_network`."""
         await asyncio.to_thread(self._sandbox.set_network, policy)
 
-    async def snapshot(self, kind: SnapshotKind | None = None) -> SnapshotInfo:
+    async def snapshot(
+        self, kind: SnapshotKind | None = None, *, memory: bool | None = None
+    ) -> SnapshotInfo:
         """Async version of :meth:`Sandbox.snapshot`."""
-        return await asyncio.to_thread(self._sandbox.snapshot, kind)
+        return await asyncio.to_thread(
+            self._sandbox.snapshot, kind, memory=memory
+        )
 
     async def suspend(self) -> None:
         """Async version of :meth:`Sandbox.suspend`."""
@@ -581,6 +587,7 @@ class AsyncSandboxClient:
         app_name: str | None = None,
         template: str | None = None,
         snapshot_id: str | None = None,
+        memory_snapshot: bool = False,
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
@@ -634,6 +641,7 @@ class AsyncSandboxClient:
                 app_name=app_name,
                 template=template,
                 snapshot_id=snapshot_id,
+                memory_snapshot=memory_snapshot,
                 workdir=workdir,
                 docker=docker,
                 labels=labels,

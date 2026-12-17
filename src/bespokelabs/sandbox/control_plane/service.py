@@ -105,6 +105,10 @@ from bespokelabs.sandbox.control_plane.router import (
     is_retryable_placement_error,
 )
 from bespokelabs.sandbox.control_plane.security import redact_payload
+from bespokelabs.sandbox.control_plane.storage_reaper import (
+    StorageReaper,
+    StorageReapReport,
+)
 from bespokelabs.sandbox.control_plane.webhooks import (
     WEBHOOK_EVENT_TYPES,
     WebhookResolver,
@@ -115,17 +119,21 @@ from bespokelabs.sandbox.control_plane.webhooks import (
     validate_webhook_url,
 )
 from bespokelabs.sandbox.exceptions import (
+    CapabilityNotSupportedError,
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
+    SandboxNotFoundError,
     SandboxTimeoutError,
 )
+from bespokelabs.sandbox.protocols import get_backend_capabilities
 from bespokelabs.sandbox.sandbox import Sandbox
 from bespokelabs.sandbox.types import (
     AgentRunResult,
+    BackendCapabilities,
     DestroyResult,
     NetworkPolicy,
     SandboxResult,
@@ -156,6 +164,7 @@ _SANDBOX_CONFIG_FIELDS = {
     "timeout_secs",
     "idle_timeout_secs",
     "image",
+    "memory_snapshot",
     "env_vars",
     "allow_internet",
     "network",
@@ -291,6 +300,7 @@ def _sandbox_usage_item(
             record.destroyed_at,
             record.failed_at,
             record.stopping_at,
+            record.suspended_at,
             record.running_at,
             record.provisioning_at,
             record.last_provider_observed_at,
@@ -300,6 +310,11 @@ def _sandbox_usage_item(
         if ts is not None
     ]
     updated_at = max(candidates) if candidates else record.created_at
+    suspended_secs = float(record.suspended_secs or 0.0)
+    if record.status == "suspended" and record.suspended_at is not None:
+        susp_dt = _parse_iso_utc(record.suspended_at)
+        if susp_dt is not None:
+            suspended_secs += max(0.0, (now - susp_dt).total_seconds())
     running_secs: float = 0.0
     if cost is not None and cost.get("billable_seconds") is not None:
         try:
@@ -310,7 +325,9 @@ def _sandbox_usage_item(
         start_dt = _parse_iso_utc(started_at)
         end_dt = _parse_iso_utc(ended_at) if ended_at is not None else now
         if start_dt is not None and end_dt is not None:
-            running_secs = max(0.0, (end_dt - start_dt).total_seconds())
+            running_secs = max(
+                0.0, (end_dt - start_dt).total_seconds() - suspended_secs
+            )
     estimated_cost_usd: str | None = None
     if cost is not None:
         estimated_cost_usd = cost.get("effective_cost_usd") or cost.get(
@@ -345,7 +362,7 @@ def _sandbox_usage_item(
         final_state=final_state,
         reason=reason,
         running_secs=running_secs,
-        suspended_secs=0.0,
+        suspended_secs=suspended_secs,
         estimated_cost_usd=estimated_cost_usd,
         version=record.version,
         change_seq=record.change_seq,
@@ -386,6 +403,10 @@ class ControlPlane:
         reconciliation_backoff_max_secs: float = 300.0,
         webhook_url_resolver: WebhookResolver | None = None,
         webhook_sender: WebhookSender | None = None,
+        provider_snapshot_deleters: (
+            dict[str, Callable[[str], None]] | None
+        ) = None,
+        storage_reaper: StorageReaper | None = None,
         now: Callable[[], datetime] | None = None,
     ) -> None:
         self.store = store
@@ -406,6 +427,10 @@ class ControlPlane:
         # the caller's organization.
         self._allow_unrecorded_snapshots = allow_unrecorded_snapshots
         self._sandbox_factory = sandbox_factory
+        self._provider_snapshot_deleters = dict(
+            provider_snapshot_deleters or {}
+        )
+        self._storage_reaper = storage_reaper
         self._customer_markup = Decimal(customer_markup)
         if self._customer_markup < 0:
             raise ValueError("customer_markup must be non-negative")
@@ -787,6 +812,20 @@ class ControlPlane:
                 raise ValueError("snapshot_id requires an explicit backend")
             self._require_snapshot_access(
                 principal, normalized_backend, config["snapshot_id"]
+            )
+            recorded_snap = self.store.get_snapshot(
+                principal.organization_id,
+                str(config["snapshot_id"]),
+                backend=normalized_backend,
+            )
+            wants_memory = bool(config.get("memory_snapshot")) or (
+                recorded_snap is not None
+                and recorded_snap.get("kind") == "memory"
+            )
+            self._require_capability(
+                normalized_backend,
+                "memory_snapshot" if wants_memory else "filesystem_snapshot",
+                op="create",
             )
         network = config.get("network")
         if network is not None:
@@ -1199,7 +1238,7 @@ class ControlPlane:
         costs = self.store.sandbox_lifecycle_costs(
             principal.organization_id, [rec.id for rec in records]
         )
-        now = datetime.now(timezone.utc)
+        now = self._now()
         items = [
             _sandbox_usage_item(rec, costs.get(rec.id), now=now)
             for rec in records
@@ -1356,11 +1395,16 @@ class ControlPlane:
             raise AttachmentConflict("Runtime attachment changed.")
 
     def _resolve_runtime(
-        self, principal: Principal, sandbox_id: str, *, scope: str
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        scope: str,
+        allowed_statuses: tuple[str, ...] = ("running",),
     ) -> SandboxRuntime:
         """Caller holds the lifecycle lock; install only under DB authority."""
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
-        if record.status != "running":
+        if record.status not in allowed_statuses:
             raise ConflictError(f"sandbox is {record.status}")
         with self._runtime_lock:
             runtime = self._runtimes.get(sandbox_id)
@@ -1714,6 +1758,35 @@ class ControlPlane:
                     raise
                 raise provider_error from exc
 
+    def _capabilities_for(
+        self, backend: str, runtime: Any = None
+    ) -> BackendCapabilities:
+        if runtime is not None:
+            caps = getattr(runtime, "capabilities", None)
+            if isinstance(caps, BackendCapabilities):
+                return caps
+        normalized = backend.lower().strip()
+        return get_backend_capabilities(
+            BACKENDS.get(normalized), backend=normalized
+        )
+
+    def _require_capability(
+        self,
+        backend: str,
+        capability: str,
+        *,
+        op: str,
+        runtime: Any = None,
+    ) -> None:
+        caps = self._capabilities_for(backend, runtime=runtime)
+        if not getattr(caps, capability, False):
+            raise CapabilityNotSupportedError(
+                f"Backend '{backend}' does not support {capability}.",
+                capability=capability,
+                backend=backend,
+                op=op,
+            )
+
     def _call_runtime(
         self,
         principal: Principal,
@@ -1723,8 +1796,9 @@ class ControlPlane:
         op: str,
         method: str,
         args: tuple = (),
+        allowed_statuses: tuple[str, ...] = ("running",),
     ) -> Any:
-        """Run one session operation on a running sandbox, metered as use.
+        """Run one session operation on a sandbox, metered as use.
 
         The call counts as sandbox activity for its whole duration and records
         its runtime like an execution. A backend without *method* reports the
@@ -1732,7 +1806,7 @@ class ControlPlane:
         """
         self.require(principal, scope)
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
-        if record.status != "running":
+        if record.status not in allowed_statuses:
             raise ConflictError(f"sandbox is {record.status}")
         if (
             op == "expose_port"
@@ -1747,7 +1821,10 @@ class ControlPlane:
         with self._sandbox_activity(sandbox_id):
             with self._lifecycle_lock(sandbox_id):
                 runtime = self._resolve_runtime(
-                    principal, sandbox_id, scope=scope
+                    principal,
+                    sandbox_id,
+                    scope=scope,
+                    allowed_statuses=allowed_statuses,
                 )
             started = time.monotonic()
             try:
@@ -1854,13 +1931,55 @@ class ControlPlane:
         )
 
     def snapshot_sandbox(
-        self, principal: Principal, sandbox_id: str, kind: str | None = None
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        kind: str | None = None,
+        *,
+        memory: bool | None = None,
     ) -> dict:
         """Save the sandbox's state and return the provider's snapshot info."""
         self.require(principal, "sandboxes:snapshot")
+        if memory is not None:
+            resolved = "memory" if memory else "filesystem"
+            if kind is not None and kind != resolved:
+                raise ValueError(
+                    f"conflicting snapshot options: kind={kind!r} and "
+                    f"memory={memory!r}"
+                )
+            kind = resolved
         # Read before the provider call: nothing between the snapshot and its
         # ownership record can then fail without naming the snapshot.
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        caps = self._capabilities_for(record.backend, runtime=runtime)
+        if kind == "memory":
+            if not caps.memory_snapshot:
+                raise CapabilityNotSupportedError(
+                    f"Backend '{record.backend}' does not support "
+                    "memory_snapshot.",
+                    capability="memory_snapshot",
+                    backend=record.backend,
+                    op="snapshot",
+                )
+        elif kind == "filesystem":
+            if not caps.filesystem_snapshot:
+                raise CapabilityNotSupportedError(
+                    f"Backend '{record.backend}' does not support "
+                    "filesystem_snapshot.",
+                    capability="filesystem_snapshot",
+                    backend=record.backend,
+                    op="snapshot",
+                )
+        elif not (caps.filesystem_snapshot or caps.memory_snapshot):
+            raise CapabilityNotSupportedError(
+                f"Backend '{record.backend}' does not support "
+                "filesystem_snapshot.",
+                capability="filesystem_snapshot",
+                backend=record.backend,
+                op="snapshot",
+            )
         snapshot = self._call_runtime(
             principal,
             sandbox_id,
@@ -1938,6 +2057,50 @@ class ControlPlane:
         self.require(principal, "sandboxes:read")
         return self.store.list_snapshots(principal.organization_id)
 
+    def delete_snapshot(
+        self,
+        principal: Principal,
+        snapshot_id: str,
+        *,
+        backend: str | None = None,
+    ) -> dict:
+        """Delete an organization-owned snapshot and its ownership record."""
+        self.require(principal, "sandboxes:snapshot")
+        record = self.store.get_snapshot(
+            principal.organization_id, snapshot_id, backend=backend
+        )
+        if record is None:
+            raise NotFoundError("snapshot not found")
+        deleter = self._provider_snapshot_deleters.get(record["backend"])
+        if deleter is not None:
+            try:
+                deleter(snapshot_id)
+            except SandboxNotFoundError as exc:
+                if exc.outcome is not ErrorOutcome.FAILED:
+                    raise
+        else:
+            self._delete_unrecorded_snapshot(record["sandbox_id"], snapshot_id)
+        deleted = self.store.delete_snapshot(
+            principal.organization_id,
+            snapshot_id,
+            backend=record["backend"],
+        )
+        if deleted is None:
+            raise NotFoundError("snapshot not found")
+        return {**deleted, "deleted": True}
+
+    def run_storage_reap_once(
+        self, *, dry_run: bool = True
+    ) -> StorageReapReport:
+        """Run one pass of the configured storage reaper (or an empty one)."""
+        reaper = self._storage_reaper or StorageReaper(
+            self.store,
+            lease_coordinator=self._lease_coordinator,
+            owner_id=self._supervisor_owner,
+            now=self._now,
+        )
+        return reaper.run_once(dry_run=dry_run)
+
     def _require_snapshot_access(
         self, principal: Principal, backend: str, snapshot_id: object
     ) -> None:
@@ -1956,26 +2119,60 @@ class ControlPlane:
     def suspend_sandbox(
         self, principal: Principal, sandbox_id: str
     ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        if record.status != "running":
+            raise ConflictError(f"sandbox is {record.status}")
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        self._require_capability(
+            record.backend, "suspend_resume", op="suspend", runtime=runtime
+        )
         self._call_runtime(
             principal,
             sandbox_id,
             scope="sandboxes:execute",
             op="suspend",
             method="suspend",
+            allowed_statuses=("running",),
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        return self.store.mark_sandbox_suspended(
+            principal.organization_id,
+            sandbox_id,
+            timestamp=self._now().isoformat(),
+        )
 
     def wake_sandbox(
         self, principal: Principal, sandbox_id: str
     ) -> SandboxRecord:
+        self.require(principal, "sandboxes:execute")
+        record = self.store.get_sandbox(principal.organization_id, sandbox_id)
+        with self._runtime_lock:
+            runtime = self._runtimes.get(sandbox_id)
+        if record.status not in {"running", "suspended"}:
+            raise ConflictError(f"sandbox is {record.status}")
+        self._require_capability(
+            record.backend, "suspend_resume", op="resume", runtime=runtime
+        )
         self._call_runtime(
             principal,
             sandbox_id,
             scope="sandboxes:execute",
             op="wake",
             method="wake",
+            allowed_statuses=("suspended",),
         )
-        return self.store.get_sandbox(principal.organization_id, sandbox_id)
+        return self.store.mark_sandbox_resumed(
+            principal.organization_id,
+            sandbox_id,
+            timestamp=self._now().isoformat(),
+        )
+
+    def resume_sandbox(
+        self, principal: Principal, sandbox_id: str
+    ) -> SandboxRecord:
+        """Resume a suspended sandbox (alias of :meth:`wake_sandbox`)."""
+        return self.wake_sandbox(principal, sandbox_id)
 
     def expose_port(
         self, principal: Principal, sandbox_id: str, port: int
@@ -2879,17 +3076,23 @@ class ControlPlane:
         *,
         operational_days: int,
         audit_days: int,
+        snapshot_retention_days: int | None = None,
     ) -> RetentionPolicy:
         self.require(principal, "retention:write")
         if not 1 <= operational_days <= 3650:
             raise ValueError("operational retention must be 1 to 3650 days")
         if not 1 <= audit_days <= 3650:
             raise ValueError("audit retention must be 1 to 3650 days")
+        if snapshot_retention_days is not None and not (
+            1 <= snapshot_retention_days <= 3650
+        ):
+            raise ValueError("snapshot retention must be 1 to 3650 days")
         return self.store.set_retention_policy(
             principal.organization_id,
             actor_api_key_id=principal.api_key_id,
             operational_days=operational_days,
             audit_days=audit_days,
+            snapshot_retention_days=snapshot_retention_days,
             timestamp=self._now().isoformat(),
         )
 

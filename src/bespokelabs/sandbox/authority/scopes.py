@@ -191,6 +191,7 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
         ("GET", "/v1/sandboxes"): _DENIED,
         ("POST", "/v1/sandboxes/terminate"): _DENIED,
         ("GET", "/v1/snapshots"): _DENIED,
+        ("DELETE", "/v1/snapshots/{snapshot_id}"): _DENIED,
         # Per-sandbox routes
         ("GET", "/v1/sandboxes/{sandbox_id}"): RouteAction(
             action="read_status",
@@ -253,6 +254,11 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             resource_param="sandbox_id",
         ),
         ("POST", "/v1/sandboxes/{sandbox_id}/wake"): RouteAction(
+            action="wake",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
+        ("POST", "/v1/sandboxes/{sandbox_id}/resume"): RouteAction(
             action="wake",
             resource_kind="sandbox",
             resource_param="sandbox_id",

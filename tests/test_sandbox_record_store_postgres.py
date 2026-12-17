@@ -223,7 +223,7 @@ def test_instances_starting_together_migrate_once(pg):
         with psycopg.connect(pg.dsn, options=options) as connection:
             assert connection.execute(
                 "SELECT version FROM sandbox_schema_migrations ORDER BY version"
-            ).fetchall() == [(1,), (2,), (3,), (4,), (5,)]
+            ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
     finally:
         with psycopg.connect(pg.dsn, autocommit=True) as connection:
             connection.execute(f"DROP SCHEMA {schema} CASCADE")

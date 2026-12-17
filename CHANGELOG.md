@@ -5,6 +5,38 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added granular `BackendCapabilities` flags (`filesystem_snapshot`,
+  `memory_snapshot`, `suspend_resume`) populated across built-in backends and
+  `BackendRouter`, plus admission-time rejection via
+  `CapabilityNotSupportedError` (HTTP `501`, `code: "capability_not_supported"`).
+- Added memory snapshot & restore support:
+  - Added `memory: bool | None` shorthand on `Sandbox.snapshot`,
+    `AsyncSandbox.snapshot`, `RemoteSandbox.snapshot`, and
+    `POST /v1/sandboxes/{sandbox_id}/snapshots`, plus `memory_snapshot: bool`
+    on `SandboxConfig`, `Sandbox`, `AsyncSandbox`, `SandboxClient.create`, and
+    `POST /v1/sandboxes`.
+  - Added SDK-gated Modal memory snapshot and restore in `ModalClient` /
+    `ModalSession` (`snapshot_memory` / `experimental_snapshot`, and
+    `from_memory_snapshot` / `from_snapshot` / `create(..., snapshot=...)`),
+    raising `FeatureNotSupportedError` when the installed Modal SDK lacks them.
+  - Added `DELETE /v1/snapshots/{snapshot_id}` (org-scoped, `404` for
+    cross-org/unknown) and `RemoteSandboxClient.delete_snapshot`.
+- Added tracked `suspended` lifecycle state in the control plane:
+  - Added `POST /v1/sandboxes/{sandbox_id}/resume` alongside `/wake`, and
+    persisted `status = "suspended"`, `suspended_at`, and cumulative
+    `suspended_secs` (SQLite v20 / PostgreSQL sandbox v6).
+  - Updated `GET /v1/usage/sandboxes` to report cumulative `suspended_secs` and
+    exclude suspension time from fallback `running_secs`.
+  - Ensured `suspended` sandboxes are skipped by idle reaping and
+    reconciliation while still being reaped when their hard lifetime cap
+    (`expires_at`) is reached.
+- Added `StorageReaper` (`bespokelabs.sandbox.control_plane.storage_reaper`) for
+  fail-closed, ownership-proof-only reaping of unreferenced owned snapshots,
+  templates, and storage objects with grace period, per-organization
+  `RetentionPolicy.snapshot_retention_days` (SQLite v20 / PostgreSQL
+  control-plane v8), `dry_run` mode, audit logging (`storage.reap`), and HA
+  lease fencing via `LeaseCoordinator`.
+
 - Added per-organization hosted-job caps (`max_concurrent_jobs`,
   `max_concurrent_job_gpus`, bounded to `0`–`2147483647`, plus
   `max_job_spend_hourly_usd` and `max_job_spend_daily_usd`) on

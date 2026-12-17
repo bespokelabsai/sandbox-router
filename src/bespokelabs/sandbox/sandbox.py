@@ -148,6 +148,7 @@ class Sandbox:
         app_name: str | None = None,
         template: str | None = None,
         snapshot_id: str | None = None,
+        memory_snapshot: bool = False,
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
@@ -296,6 +297,7 @@ class Sandbox:
             app_name=app_name,
             template=template,
             snapshot_id=snapshot_id,
+            memory_snapshot=memory_snapshot,
             workdir=workdir,
             backend_options=backend_options or {},
             docker=docker,
@@ -868,16 +870,29 @@ class Sandbox:
 
     # -- Lifecycle ---------------------------------------------------------
 
-    def snapshot(self, kind: SnapshotKind | None = None) -> SnapshotInfo:
+    def snapshot(
+        self, kind: SnapshotKind | None = None, *, memory: bool | None = None
+    ) -> SnapshotInfo:
         """Save the current sandbox state. Not all backends support this.
 
         *kind* asks for a ``"filesystem"`` snapshot (disk only) or a
-        ``"memory"`` one (disk, memory and running processes).  Omitted, the
-        backend takes the one kind it has, or the provider's default.  Only
-        Tensorlake lets the caller choose; a kind the backend cannot take
-        raises FeatureNotSupportedError, never a different kind of snapshot.
+        ``"memory"`` one (disk, memory and running processes).  *memory* is a
+        shorthand boolean for choosing ``"memory"`` vs ``"filesystem"``.
+        Omitted, the backend takes the one kind it has, or the provider's
+        default.  A kind the backend cannot take raises
+        FeatureNotSupportedError, never a different kind of snapshot.
         """
         self._check_alive()
+        if memory is not None:
+            resolved_kind: SnapshotKind = "memory" if memory else "filesystem"
+            if kind is not None and kind != resolved_kind:
+                raise SandboxConfigurationError(
+                    f"Conflicting snapshot options: kind={kind!r} and "
+                    f"memory={memory!r}",
+                    backend=self._config.backend,
+                    op="snapshot",
+                )
+            kind = resolved_kind
         if kind is None:
             return self._session.snapshot()
         if kind not in ("filesystem", "memory"):
@@ -1549,6 +1564,7 @@ class SandboxClient:
         app_name: str | None = None,
         template: str | None = None,
         snapshot_id: str | None = None,
+        memory_snapshot: bool = False,
         workdir: str | None = None,
         docker: bool = False,
         labels: dict[str, str] | None = None,
@@ -1586,6 +1602,7 @@ class SandboxClient:
             app_name=app_name,
             template=template,
             snapshot_id=snapshot_id,
+            memory_snapshot=memory_snapshot,
             workdir=workdir,
             docker=docker,
             labels=labels,

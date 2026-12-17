@@ -133,6 +133,17 @@ isolation on RunPod or `docker=True` on backends without
   `SandboxConfigurationError` if `timeout_secs > 86400` or if `disk_mb` is
   explicitly provided. Daytona, Tensorlake, RunPod, Kubernetes, and Maritime
   set `disk=True`.
+- **Snapshot & suspend capabilities (`BackendCapabilities`):**
+  `filesystem_snapshot`, `memory_snapshot`, and `suspend_resume` expose granular
+  boolean flags (synchronized with `snapshot_kinds` and `suspend_wake`).
+  `Sandbox.snapshot(kind=..., memory=...)` and `AsyncSandbox.snapshot(...)`
+  accept `memory: bool | None` as shorthand for `kind="memory"` /
+  `"filesystem"`. `SandboxConfig.memory_snapshot` (forwarded from `Sandbox`,
+  `AsyncSandbox`, and `SandboxClient.create`) requests restoring a memory
+  snapshot from `snapshot_id`. `RemoteSandbox.resume()` calls
+  `POST /v1/sandboxes/{id}/resume`, and
+  `RemoteSandboxClient.delete_snapshot(snapshot_id, backend=...)` calls
+  `DELETE /v1/snapshots/{snapshot_id}`.
 - **Daytona `timeout_secs` and lifecycle defaults:** Passing `timeout_secs`
   explicitly on Daytona sets `ttl_minutes` (rounded up, minimum 1) and
   `auto_stop_interval=0` so long-running lifetimes (such as `86400` / 24 hours)

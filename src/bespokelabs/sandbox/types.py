@@ -48,8 +48,11 @@ class BackendCapabilities:
     network_modes: frozenset[str] = frozenset()
     network_option_keys: frozenset[str] = frozenset()
     snapshot_kinds: frozenset[str] = frozenset()
+    filesystem_snapshot: bool = False
+    memory_snapshot: bool = False
     expose_port: bool = False
     suspend_wake: bool = False
+    suspend_resume: bool = False
     resource_usage: bool = False
     image_based: bool = False
     docker: bool = False
@@ -63,6 +66,12 @@ class BackendCapabilities:
             val = getattr(self, attr)
             if not isinstance(val, frozenset):
                 object.__setattr__(self, attr, frozenset(val))
+        if "filesystem" in self.snapshot_kinds and not self.filesystem_snapshot:
+            object.__setattr__(self, "filesystem_snapshot", True)
+        if "memory" in self.snapshot_kinds and not self.memory_snapshot:
+            object.__setattr__(self, "memory_snapshot", True)
+        if self.suspend_wake and not self.suspend_resume:
+            object.__setattr__(self, "suspend_resume", True)
 
 
 @dataclass(frozen=True)
@@ -227,6 +236,7 @@ class SandboxConfig:
     memory_limit_mb: int | None = None
     gpu_exact: bool = True
     name: str | None = None
+    memory_snapshot: bool = False
 
     def __post_init__(self) -> None:
         if self.idle_timeout_secs is not None:
