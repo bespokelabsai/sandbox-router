@@ -1333,7 +1333,7 @@ def test_enabled_backends_normalized_before_approval_intersection(
     cp = ControlPlane(
         store,
         sandbox_factory=lambda b, **kw: _FakeSandbox(b, "prov-norm", **kw),
-        allowed_backends=["LOCAL "],
+        allowed_backends=["LOCAL ", "docker"],
         destroy_on_close=False,
         resource_sampling_interval_secs=0,
     )
@@ -1345,7 +1345,13 @@ def test_enabled_backends_normalized_before_approval_intersection(
             owner_ref=None,
             limits=CreateApprovalLimits(allowed_backends=frozenset({"local"})),
         )
-        record = cp.create_sandbox(principal, "auto", {}, approval=approval)
+        record = cp.create_sandbox(
+            principal,
+            "auto",
+            {},
+            placement={"preferred_backends": ["docker"]},
+            approval=approval,
+        )
         assert record.backend == "local"
     finally:
         cp.close()
@@ -1381,3 +1387,22 @@ def test_hosted_job_remains_hashable_with_labels() -> None:
     )
     assert hash(j1) == hash(j2)
     assert len({j1, j2}) == 1
+    assert j1.labels == {"a": "1", "b": "2"}
+    with pytest.raises(TypeError):
+        j1.labels["x"] = "y"  # type: ignore[index]
+
+
+def test_flat_bearer_create_approval_not_misclassified_as_per_resource(
+    h: _Harness,
+) -> None:
+    h.set_mode("required")
+    # Flat create-approval token carries top-level resource_kind, which must
+    # not be misclassified as a per-resource token on POST /v1/sandboxes.
+    flat_tok = h.sign_approval(jti="apr-flat-bearer", nested=False)
+    resp = h.client.post(
+        "/v1/sandboxes",
+        headers={"Authorization": f"Bearer {flat_tok}"},
+        json={"backend": "local"},
+    )
+    assert resp.status_code == 201, resp.text
+    assert resp.json()["approval_id"] == "apr-flat-bearer"

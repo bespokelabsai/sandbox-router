@@ -27,6 +27,9 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.interfaces import AuthorityStore
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.authority.scopes import (
+    DEFAULT_TOKEN_STREAM_GRACE_SECS,
+)
 from bespokelabs.sandbox.authority.tokens import TokenVerifier, looks_like_jwt
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
@@ -35,6 +38,7 @@ from bespokelabs.sandbox.common.http import (
     install_exception_handlers,
     job_route_action,
     path_job_mutation_action,
+    token_scopes_for_request,
 )
 
 from .api import HostedJobConfiguration, install_job_routes
@@ -56,6 +60,7 @@ def create_job_app(
     sweep_limit: int = 100,
     token_verifier: TokenVerifier | None = None,
     get_approval_mode: Callable[[str], str] | None = None,
+    token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
 ) -> FastAPI:
     """Create the hosted-jobs API over caller-owned stores.
 
@@ -180,7 +185,18 @@ def create_job_app(
         credential = bearer(authorization)
         if token_verifier is not None and looks_like_jwt(credential):
             claims = token_verifier.verify(credential)
-            scopes: frozenset[str] = frozenset()
+            request_obj = state.get("request")
+            state["token_claims"] = claims
+            if request_obj is not None:
+                request_obj.state.token_claims = claims
+            state["principal"] = Principal(
+                organization_id=claims.organization_id,
+                api_key_id=f"tok:{claims.token_id}",
+                scopes=frozenset(),
+            )
+            scopes = token_scopes_for_request(
+                claims, request_obj, require_mapped_route=True
+            )
             if (
                 scope == "jobs:submit"
                 and is_create_approval_claims(claims)
@@ -189,7 +205,6 @@ def create_job_app(
             ):
                 scopes = frozenset({"jobs:submit"})
                 state["bearer_approval_claims"] = claims
-                request_obj = state.get("request")
                 if request_obj is not None:
                     request_obj.state.bearer_approval_claims = claims
             principal = Principal(
@@ -197,10 +212,6 @@ def create_job_app(
                 api_key_id=f"tok:{claims.token_id}",
                 scopes=scopes,
             )
-            state["token_claims"] = claims
-            request_obj = state.get("request")
-            if request_obj is not None:
-                request_obj.state.token_claims = claims
         else:
             principal = authority.authenticate(credential)
         state["principal"] = principal
@@ -217,6 +228,7 @@ def create_job_app(
         audit=authority.record_audit,
         token_verifier=token_verifier,
         get_approval_mode=resolve_approval_mode,
+        token_stream_grace_secs=token_stream_grace_secs,
     )
 
     @app.get("/healthz")

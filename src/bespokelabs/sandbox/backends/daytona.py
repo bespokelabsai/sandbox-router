@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import ipaddress
 import logging
@@ -12,9 +13,10 @@ import shlex
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, TypeVar
 
 from bespokelabs.sandbox import _metrics
 from bespokelabs.sandbox.exceptions import (
@@ -45,6 +47,7 @@ from bespokelabs.sandbox.types import (
     FileInfo,
     NetworkPolicy,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SandboxSessionState,
@@ -52,6 +55,7 @@ from bespokelabs.sandbox.types import (
 )
 
 logger = logging.getLogger(__name__)
+T = TypeVar("T")
 
 # Label stamped on every sandbox this backend creates, carrying a token unique
 # to the create call.  Daytona filters on labels server-side, so this token is
@@ -142,6 +146,7 @@ def _classify_daytona_error(
     *,
     op: str,
     cleanup: _CleanupReport | None = None,
+    sandbox_attached: bool = True,
 ) -> SandboxError:
     """Translate Daytona SDK exception types into the public error taxonomy."""
     try:
@@ -217,7 +222,11 @@ def _classify_daytona_error(
             ),
             **common,
         )
-    if op in _FILE_OPS and isinstance(exc, FileNotFoundError):
+    if (
+        sandbox_attached
+        and op in _FILE_OPS
+        and isinstance(exc, FileNotFoundError)
+    ):
         return SandboxPathNotFoundError(
             _append_provider_message(
                 f"Daytona path was not found during {op}.", provider_message
@@ -225,7 +234,11 @@ def _classify_daytona_error(
             **common,
         )
     if isinstance(exc, DaytonaNotFoundError) or provider_status == 404:
-        if op in _FILE_OPS and not _is_missing_sandbox_message(lower):
+        if (
+            sandbox_attached
+            and op in _FILE_OPS
+            and not _is_missing_sandbox_message(lower)
+        ):
             return SandboxPathNotFoundError(
                 _append_provider_message(
                     f"Daytona path was not found during {op}.",
@@ -437,6 +450,14 @@ class DaytonaClient:
             metric_tag_labels=data.get(_METRIC_TAG_LABELS_OPTION),
         )
 
+    def control(self) -> DaytonaControl:
+        """Return a synchronous bounded control client for Daytona."""
+        return DaytonaControl(self)
+
+    def async_control(self) -> AsyncDaytonaControl:
+        """Return an asynchronous bounded control client for Daytona."""
+        return AsyncDaytonaControl(self)
+
     def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
         """Every sandbox, in any state, that carries all of *labels*.
 
@@ -545,6 +566,23 @@ class DaytonaClient:
             page += 1
         return snapshots
 
+    def check_get_snapshot_supported(self) -> None:
+        """Raise :class:`FeatureNotSupportedError` unless ``snapshot.get`` exists."""
+        self._require_snapshot_get_api(op="get_snapshot")
+
+    def _require_snapshot_get_api(self, *, op: str) -> Any:
+        client = self._ensure_client(op=op)
+        snapshot_api = getattr(client, "snapshot", None)
+        if snapshot_api is None or not callable(
+            getattr(snapshot_api, "get", None)
+        ):
+            raise FeatureNotSupportedError(
+                "This Daytona SDK version cannot get snapshots",
+                backend="daytona",
+                op=op,
+            )
+        return snapshot_api
+
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Fetch one Daytona snapshot by name or id."""
         if not isinstance(snapshot_id, str) or not snapshot_id.strip():
@@ -553,16 +591,7 @@ class DaytonaClient:
                 backend="daytona",
                 op="get_snapshot",
             )
-        client = self._ensure_client(op="get_snapshot")
-        snapshot_api = getattr(client, "snapshot", None)
-        if snapshot_api is None or not callable(
-            getattr(snapshot_api, "get", None)
-        ):
-            raise FeatureNotSupportedError(
-                "This Daytona SDK version cannot get snapshots",
-                backend="daytona",
-                op="get_snapshot",
-            )
+        snapshot_api = self._require_snapshot_get_api(op="get_snapshot")
         try:
             item = snapshot_api.get(snapshot_id)
         except Exception as exc:
@@ -1475,10 +1504,11 @@ class DaytonaSession:
                 lambda: self._sandbox.process.code_run(code),
                 keepalive=True,
             )
+            raw_exit_code = getattr(response, "exit_code", None)
             return SandboxResult(
                 stdout=getattr(response, "result", "") or "",
                 stderr="",
-                exit_code=getattr(response, "exit_code", 0) or 0,
+                exit_code=_normalize_exit_code(raw_exit_code),
             )
         except Exception as exc:
             raise _classify_daytona_error(exc, op="execute") from exc
@@ -1497,10 +1527,11 @@ class DaytonaSession:
                 lambda: self._sandbox.process.exec(full_cmd, cwd=self._workdir),
                 keepalive=True,
             )
+            raw_exit_code = getattr(response, "exit_code", None)
             return SandboxResult(
                 stdout=getattr(response, "result", "") or "",
                 stderr="",
-                exit_code=getattr(response, "exit_code", 0) or 0,
+                exit_code=_normalize_exit_code(raw_exit_code),
             )
         except Exception as exc:
             raise _classify_daytona_error(exc, op="execute") from exc
@@ -1651,6 +1682,519 @@ class DaytonaSession:
             if max_gap is not None:
                 _metrics.emit(MAX_IDLE_GAP_METRIC, max_gap, self._tags)
         self._sandbox = None
+
+
+# -- Bounded control ---------------------------------------------------------
+
+_DAYTONA_RUNNING_STATES = frozenset({"started", "running"})
+_DAYTONA_PENDING_STATES = frozenset(
+    {
+        "creating",
+        "starting",
+        "pending",
+        "resuming",
+        "restoring",
+        "building_snapshot",
+        "pulling_snapshot",
+    }
+)
+_DAYTONA_TRANSITIONAL_STATES = frozenset(
+    {
+        "stopping",
+        "archiving",
+        "destroying",
+    }
+)
+_DAYTONA_FAILURE_STATES = frozenset({"error", "build_failed", "failed"})
+_DAYTONA_TERMINAL_STATES = _DAYTONA_FAILURE_STATES | frozenset(
+    {
+        "stopped",
+        "archived",
+        "destroyed",
+        "terminated",
+        "deleted",
+    }
+)
+_DAYTONA_OOM_TOKENS = ("oom", "out of memory", "oomkilled", "oom_killed")
+
+
+def _normalize_exit_code(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return int(value)
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _checked_control_timeout(timeout: object, *, op: str) -> float:
+    if (
+        isinstance(timeout, bool)
+        or not isinstance(timeout, (int, float))
+        or not math.isfinite(timeout)
+        or timeout <= 0
+    ):
+        raise SandboxConfigurationError(
+            "timeout must be a finite number greater than 0",
+            backend="daytona",
+            op=op,
+        )
+    return float(timeout)
+
+
+def _run_bounded(fn: Callable[[], T], *, timeout: float, op: str) -> T:
+    """Run *fn* in a daemon thread and raise ``SandboxTimeoutError`` on timeout.
+
+    Unlike ``ThreadPoolExecutor.__exit__(wait=True)``, this never blocks
+    waiting for a hung provider call once *timeout* has elapsed.
+    """
+    done = threading.Event()
+    result: dict[str, Any] = {}
+
+    def _runner() -> None:
+        try:
+            result["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001
+            result["error"] = exc
+        finally:
+            done.set()
+
+    thread = threading.Thread(
+        target=_runner, name=f"daytona-control-{op}", daemon=True
+    )
+    thread.start()
+    if not done.wait(timeout=timeout):
+        raise SandboxTimeoutError(
+            f"Daytona control {op} timed out after {timeout:g}s",
+            backend="daytona",
+            op=op,
+            retryable=True,
+            outcome=ErrorOutcome.UNKNOWN,
+        )
+    if "error" in result:
+        raise result["error"]
+    return result["value"]
+
+
+def _normalize_daytona_state(raw_state: Any) -> str | None:
+    if raw_state is None:
+        return None
+    val = getattr(raw_state, "value", None)
+    if isinstance(val, str) and val.strip():
+        return val.strip().lower()
+    name = getattr(raw_state, "name", None)
+    if isinstance(name, str) and name.strip():
+        return name.strip().lower()
+    if isinstance(raw_state, str) and raw_state.strip():
+        return raw_state.strip().lower()
+    text = str(raw_state).strip().lower()
+    return text or None
+
+
+def _extract_daytona_end(sandbox: Any) -> SandboxEnd | None:
+    """Extract normalized termination details from a Daytona sandbox object."""
+    state_str = _normalize_daytona_state(getattr(sandbox, "state", None))
+    if (
+        state_str in _DAYTONA_RUNNING_STATES
+        or state_str in _DAYTONA_PENDING_STATES
+        or state_str in _DAYTONA_TRANSITIONAL_STATES
+        or state_str == "unknown"
+    ):
+        return None
+
+    exit_code = _normalize_exit_code(getattr(sandbox, "exit_code", None))
+    raw_reason = getattr(sandbox, "error_reason", None) or ""
+    message = str(raw_reason).strip()
+
+    if state_str is None:
+        if exit_code is None and not message:
+            return None
+        status = (
+            "FAILURE"
+            if (message or (exit_code is not None and exit_code != 0))
+            else "STOPPED"
+        )
+    elif state_str in _DAYTONA_FAILURE_STATES:
+        status = "FAILURE"
+    elif state_str in _DAYTONA_TERMINAL_STATES:
+        status = state_str.upper()
+    else:
+        return None
+
+    lower_msg = message.lower()
+    oom_suspected = status == "FAILURE" and (
+        exit_code == 137 or any(tok in lower_msg for tok in _DAYTONA_OOM_TOKENS)
+    )
+    return SandboxEnd(
+        status=status,
+        exit_code=exit_code,
+        message=message,
+        oom_suspected=oom_suspected,
+    )
+
+
+class DaytonaControl:
+    """Synchronous bounded control client for Daytona sandboxes.
+
+    Every call executes in a daemon thread bounded by ``timeout`` so a hung
+    SDK call raises :class:`SandboxTimeoutError` promptly without waiting in
+    ``ThreadPoolExecutor.__exit__(wait=True)``.
+    """
+
+    def __init__(self, daytona_client: DaytonaClient) -> None:
+        self._daytona_client = daytona_client
+        self._closed = False
+
+    def close(self) -> None:
+        """Close this control handle (does not close the parent client)."""
+        self._closed = True
+
+    def __enter__(self) -> DaytonaControl:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+    def _with_sandbox(
+        self,
+        sandbox_id: str,
+        *,
+        op: str,
+        timeout: float,
+        action: Callable[[Any, Any], T],
+    ) -> T:
+        timeout_val = _checked_control_timeout(timeout, op=op)
+        if not isinstance(sandbox_id, str) or not sandbox_id.strip():
+            raise SandboxConfigurationError(
+                f"{op} requires a non-empty sandbox_id",
+                backend="daytona",
+                op=op,
+            )
+        sandbox_ref: list[Any] = []
+
+        def _call() -> T:
+            client = self._daytona_client._ensure_client(op=op)
+            getter = getattr(client, "get", None) or getattr(
+                client, "find_one", None
+            )
+            if getter is None:
+                raise FeatureNotSupportedError(
+                    "This Daytona SDK version has no get()/find_one(); "
+                    "cannot attach by id",
+                    backend="daytona",
+                    op=op,
+                )
+            sandbox = getter(sandbox_id)
+            sandbox_ref.append(sandbox)
+            return action(client, sandbox)
+
+        try:
+            return _run_bounded(_call, timeout=timeout_val, op=op)
+        except SandboxError:
+            raise
+        except Exception as exc:
+            err = _classify_daytona_error(
+                exc, op=op, sandbox_attached=bool(sandbox_ref)
+            )
+            if (
+                isinstance(err, SandboxNotFoundError)
+                and sandbox_ref
+                and "end" not in err.context
+            ):
+                end_info = _extract_daytona_end(sandbox_ref[0])
+                if end_info is not None:
+                    err.context["end"] = end_info
+            raise err from exc
+
+    def read_file(
+        self, sandbox_id: str, path: str, *, timeout: float = 30.0
+    ) -> bytes:
+        def _action(_client: Any, sandbox: Any) -> bytes:
+            content = sandbox.fs.download_file(path)
+            if isinstance(content, bytes):
+                return content
+            if isinstance(content, str):
+                return content.encode("utf-8")
+            return bytes(content)
+
+        return self._with_sandbox(
+            sandbox_id, op="read_file", timeout=timeout, action=_action
+        )
+
+    def write_file(
+        self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
+    ) -> None:
+        payload = data if isinstance(data, bytes) else bytes(data)
+
+        def _action(_client: Any, sandbox: Any) -> None:
+            sandbox.fs.upload_file(payload, path)
+
+        self._with_sandbox(
+            sandbox_id, op="write_file", timeout=timeout, action=_action
+        )
+
+    def list_files(
+        self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
+    ) -> list[str]:
+        def _action(_client: Any, sandbox: Any) -> list[str]:
+            entries = sandbox.fs.list_files(path)
+            return [
+                e if isinstance(e, str) else str(getattr(e, "name", e))
+                for e in entries
+            ]
+
+        return self._with_sandbox(
+            sandbox_id, op="list_files", timeout=timeout, action=_action
+        )
+
+    def execute_command(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: list[str] | None = None,
+        timeout: float = 30.0,
+        capture_output: bool = True,
+        wait: bool = True,
+    ) -> SandboxResult:
+        del wait  # Daytona process.exec runs synchronously to completion.
+        full_cmd = (
+            command
+            if not args
+            else f"{command} {' '.join(shlex.quote(a) for a in args)}"
+        )
+
+        def _action(_client: Any, sandbox: Any) -> SandboxResult:
+            response = sandbox.process.exec(full_cmd)
+            raw_exit_code = getattr(response, "exit_code", None)
+            stdout = (
+                (getattr(response, "result", "") or "")
+                if capture_output
+                else ""
+            )
+            return SandboxResult(
+                stdout=stdout,
+                stderr="",
+                exit_code=_normalize_exit_code(raw_exit_code),
+            )
+
+        return self._with_sandbox(
+            sandbox_id, op="execute_command", timeout=timeout, action=_action
+        )
+
+    def terminate(
+        self, sandbox_id: str, *, timeout: float = 30.0, wait: bool = False
+    ) -> None:
+        del wait  # Daytona client.delete removes the sandbox directly.
+
+        def _action(client: Any, sandbox: Any) -> None:
+            client.delete(sandbox)
+
+        self._with_sandbox(
+            sandbox_id, op="terminate", timeout=timeout, action=_action
+        )
+
+    def poll(self, sandbox_id: str, *, timeout: float = 30.0) -> int | None:
+        def _action(_client: Any, sandbox: Any) -> int | None:
+            end_info = _extract_daytona_end(sandbox)
+            if end_info is None:
+                return None
+            if end_info.exit_code is not None:
+                return end_info.exit_code
+            return 1 if end_info.status == "FAILURE" else 0
+
+        return self._with_sandbox(
+            sandbox_id, op="poll", timeout=timeout, action=_action
+        )
+
+    def end(
+        self, sandbox_id: str, *, timeout: float = 5.0
+    ) -> SandboxEnd | None:
+        def _action(_client: Any, sandbox: Any) -> SandboxEnd | None:
+            return _extract_daytona_end(sandbox)
+
+        return self._with_sandbox(
+            sandbox_id, op="end", timeout=timeout, action=_action
+        )
+
+    def is_scheduled(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 40.0,
+        probe_timeout: float = 10.0,
+    ) -> bool | None:
+        timeout_val = _checked_control_timeout(timeout, op="is_scheduled")
+        probe_timeout_val = _checked_control_timeout(
+            probe_timeout, op="is_scheduled"
+        )
+        effective_timeout = min(timeout_val, probe_timeout_val)
+
+        def _action(_client: Any, sandbox: Any) -> bool | None:
+            state_str = _normalize_daytona_state(
+                getattr(sandbox, "state", None)
+            )
+            if state_str in _DAYTONA_RUNNING_STATES:
+                return True
+            if (
+                state_str in _DAYTONA_PENDING_STATES
+                or state_str in _DAYTONA_TRANSITIONAL_STATES
+                or state_str in _DAYTONA_TERMINAL_STATES
+            ):
+                return False
+            return None
+
+        return self._with_sandbox(
+            sandbox_id,
+            op="is_scheduled",
+            timeout=effective_timeout,
+            action=_action,
+        )
+
+
+class AsyncDaytonaControl:
+    """Asynchronous wrapper around :class:`DaytonaControl`."""
+
+    def __init__(self, daytona_client: DaytonaClient) -> None:
+        self._sync = DaytonaControl(daytona_client)
+
+    async def aclose(self) -> None:
+        """Close this control handle (does not close the parent client)."""
+        self._sync.close()
+
+    async def __aenter__(self) -> AsyncDaytonaControl:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def _call(
+        self,
+        fn: Callable[..., T],
+        *args: Any,
+        op: str,
+        timeout: float,
+        **kwargs: Any,
+    ) -> T:
+        timeout_val = _checked_control_timeout(timeout, op=op)
+        try:
+            return await asyncio.wait_for(
+                asyncio.to_thread(fn, *args, timeout=timeout_val, **kwargs),
+                timeout=timeout_val,
+            )
+        except SandboxError:
+            raise
+        except asyncio.TimeoutError as exc:
+            raise SandboxTimeoutError(
+                f"Daytona control {op} timed out after {timeout_val:g}s",
+                backend="daytona",
+                op=op,
+                retryable=True,
+                outcome=ErrorOutcome.UNKNOWN,
+            ) from exc
+
+    async def read_file(
+        self, sandbox_id: str, path: str, *, timeout: float = 30.0
+    ) -> bytes:
+        return await self._call(
+            self._sync.read_file,
+            sandbox_id,
+            path,
+            op="read_file",
+            timeout=timeout,
+        )
+
+    async def write_file(
+        self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
+    ) -> None:
+        await self._call(
+            self._sync.write_file,
+            sandbox_id,
+            path,
+            data,
+            op="write_file",
+            timeout=timeout,
+        )
+
+    async def list_files(
+        self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
+    ) -> list[str]:
+        return await self._call(
+            self._sync.list_files,
+            sandbox_id,
+            path,
+            op="list_files",
+            timeout=timeout,
+        )
+
+    async def execute_command(
+        self,
+        sandbox_id: str,
+        command: str,
+        *,
+        args: list[str] | None = None,
+        timeout: float = 30.0,
+        capture_output: bool = True,
+        wait: bool = True,
+    ) -> SandboxResult:
+        return await self._call(
+            self._sync.execute_command,
+            sandbox_id,
+            command,
+            args=list(args) if args is not None else None,
+            capture_output=capture_output,
+            wait=wait,
+            op="execute_command",
+            timeout=timeout,
+        )
+
+    async def terminate(
+        self, sandbox_id: str, *, timeout: float = 30.0, wait: bool = False
+    ) -> None:
+        await self._call(
+            self._sync.terminate,
+            sandbox_id,
+            wait=wait,
+            op="terminate",
+            timeout=timeout,
+        )
+
+    async def poll(
+        self, sandbox_id: str, *, timeout: float = 30.0
+    ) -> int | None:
+        return await self._call(
+            self._sync.poll,
+            sandbox_id,
+            op="poll",
+            timeout=timeout,
+        )
+
+    async def end(
+        self, sandbox_id: str, *, timeout: float = 5.0
+    ) -> SandboxEnd | None:
+        return await self._call(
+            self._sync.end,
+            sandbox_id,
+            op="end",
+            timeout=timeout,
+        )
+
+    async def is_scheduled(
+        self,
+        sandbox_id: str,
+        *,
+        timeout: float = 40.0,
+        probe_timeout: float = 10.0,
+    ) -> bool | None:
+        return await self._call(
+            self._sync.is_scheduled,
+            sandbox_id,
+            probe_timeout=probe_timeout,
+            op="is_scheduled",
+            timeout=timeout,
+        )
 
 
 def _accepts_timeout(fn: Any) -> bool:

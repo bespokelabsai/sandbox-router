@@ -14,7 +14,7 @@ import time
 import typing
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Any, TypeVar, overload
+from typing import Any, Literal, TypeVar, overload
 
 from bespokelabs.sandbox import _jobs, _transfer, pricing, telemetry
 from bespokelabs.sandbox._usage import (
@@ -39,6 +39,7 @@ from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    SandboxConflictError,
     SandboxCreationError,
     SandboxError,
     SandboxExecutionError,
@@ -87,6 +88,13 @@ if typing.TYPE_CHECKING:
     from bespokelabs.sandbox.workspace import Manifest
 
 T = TypeVar("T")
+
+_DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS = 1800.0
+_SNAPSHOT_READY_STATES = frozenset({"active", "ready", "available"})
+_SNAPSHOT_FAILED_STATES = frozenset(
+    {"build_failed", "failed", "error", "errored"}
+)
+_snapshot_monotonic = time.monotonic
 
 
 class Sandbox:
@@ -354,7 +362,9 @@ class Sandbox:
             return {}
         script = Path(_resource_probe.__file__).read_text()
         result = self._session.execute_command("python3", ["-c", script])
-        if result.exit_code != 0 or len(result.stdout) > 65536:
+        if (result.exit_code is not None and result.exit_code != 0) or len(
+            result.stdout
+        ) > 65536:
             return {}
         try:
             value = json.loads(result.stdout)
@@ -1247,7 +1257,7 @@ class Sandbox:
         )
         for cmd in setup_commands:
             result = self._session.execute_command(cmd)
-            if result.exit_code != 0:
+            if result.exit_code is not None and result.exit_code != 0:
                 raise SandboxCreationError(
                     f"Preset '{preset.name}' setup failed on command: {cmd}\n"
                     f"exit_code={result.exit_code}\nstderr={result.stderr}",
@@ -1271,7 +1281,7 @@ class Sandbox:
             cmd += f"--branch {shlex.quote(ref)} "
         cmd += f"{shlex.quote(repo)} {shlex.quote(dest)}"
         result = self._session.execute_command(cmd, None)
-        if result.exit_code != 0:
+        if result.exit_code is not None and result.exit_code != 0:
             raise SandboxCreationError(
                 f"git clone of '{repo}' failed (exit {result.exit_code}):\n{result.stderr[:500]}",
                 backend=self._config.backend,
@@ -1497,11 +1507,29 @@ class SandboxClient:
         disk_mb: int | None = None,
         entrypoint: list[str] | None = None,
         backend_options: dict[str, Any] | None = None,
+        if_exists: Literal["raise", "return"] = "raise",
+        wait: bool = False,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 2.0,
     ) -> SnapshotInfo:
         """Create a saved snapshot on this backend.
 
-        Supported on ``daytona``; every other backend raises
+        Supported on ``daytona`` (and any backend implementing
+        ``create_snapshot``); every other backend raises
         :class:`FeatureNotSupportedError`.
+
+        When ``if_exists="return"``, a :class:`SandboxConflictError` (such as
+        HTTP 409 for an existing snapshot with the same name) is handled by
+        fetching and returning the existing snapshot via :meth:`get_snapshot`.
+
+        When ``wait=True``, polls :meth:`get_snapshot` every
+        ``poll_interval_secs`` until the snapshot enters a ready state
+        (``"active"``, ``"ready"``, or ``"available"``).  Raises
+        :class:`SandboxCreationError` on a failed state (``"build_failed"``,
+        ``"failed"``, ``"error"``, or ``"errored"``) and
+        :class:`SandboxTimeoutError` if ``timeout_secs`` elapses first
+        (defaults to ``1800.0`` seconds when ``wait=True`` and omitted or
+        ``None``).
         """
         if not isinstance(name, str) or not name.strip():
             raise SandboxConfigurationError(
@@ -1509,20 +1537,77 @@ class SandboxClient:
                 backend=self._backend_name,
                 op="create_snapshot",
             )
+        effective_timeout, poll_interval = _validate_create_snapshot_options(
+            if_exists=if_exists,
+            wait=wait,
+            timeout_secs=timeout_secs,
+            poll_interval_secs=poll_interval_secs,
+        )
         creator = self._get_backend_method(
             "create_snapshot",
             "create_snapshot",
             f"The '{self._backend_name}' backend cannot create snapshots",
         )
-        return creator(
-            name,
-            image=image,
-            cpu=cpu,
-            memory_mb=memory_mb,
-            disk_mb=disk_mb,
-            entrypoint=entrypoint,
-            backend_options=backend_options,
-        )
+        getter: Callable[[str], SnapshotInfo] | None = None
+        if if_exists == "return" or wait:
+            getter = self._get_backend_method(
+                "get_snapshot",
+                "create_snapshot",
+                f"The '{self._backend_name}' backend cannot get snapshots",
+            )
+            preflight = getattr(
+                type(self._backend_client),
+                "check_get_snapshot_supported",
+                None,
+            )
+            if callable(preflight):
+                self._backend_client.check_get_snapshot_supported()
+        try:
+            snapshot = creator(
+                name,
+                image=image,
+                cpu=cpu,
+                memory_mb=memory_mb,
+                disk_mb=disk_mb,
+                entrypoint=entrypoint,
+                backend_options=backend_options,
+            )
+        except SandboxConflictError:
+            if if_exists != "return":
+                raise
+            assert getter is not None
+            snapshot = getter(name)
+
+        if not wait:
+            return snapshot
+
+        assert getter is not None
+        assert effective_timeout is not None
+        target_id = snapshot.snapshot_id or name
+        deadline = _snapshot_clock() + effective_timeout
+        polled = False
+        while True:
+            delay = _snapshot_wait_delay(
+                snapshot,
+                backend=self._backend_name,
+                target_id=target_id,
+                deadline=deadline,
+                timeout_secs=effective_timeout,
+                poll_interval_secs=poll_interval,
+                polled=polled,
+            )
+            if delay is None:
+                return snapshot
+            time.sleep(delay)
+            if deadline - _snapshot_clock() <= 0:
+                raise _snapshot_timeout_error(
+                    backend=self._backend_name,
+                    target_id=target_id,
+                    timeout_secs=effective_timeout,
+                    state=snapshot.state,
+                )
+            snapshot = getter(target_id)
+            polled = True
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Fetch metadata for one saved snapshot by id or name.
@@ -1703,7 +1788,7 @@ class SandboxClient:
     def control(self) -> SandboxControl:
         """Return a synchronous bounded control client for this backend.
 
-        Supported on ``modal``; every other backend raises
+        Supported on ``modal`` and ``daytona``; every other backend raises
         :class:`FeatureNotSupportedError`.
         """
         factory = self._get_backend_method(
@@ -1798,6 +1883,125 @@ class SandboxClient:
 
     def _jobs(self, op: str) -> Any:
         return _jobs.job_runner(self._backend_name, self._backend_client, op)
+
+
+def _snapshot_clock() -> float:
+    """Return the monotonic clock reading used by snapshot wait loops."""
+    return _snapshot_monotonic()
+
+
+def _validate_positive_finite_float(
+    value: Any, field_name: str, *, allow_none: bool = False
+) -> float:
+    suffix = " or None" if allow_none else ""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"{field_name} must be a positive finite number{suffix}, got {value!r}"
+        )
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(
+            f"{field_name} must be a positive finite number{suffix}, got {value!r}"
+        ) from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(
+            f"{field_name} must be a positive finite number{suffix}, got {value!r}"
+        )
+    return numeric
+
+
+def _validate_create_snapshot_options(
+    *,
+    if_exists: Any,
+    wait: Any,
+    timeout_secs: Any,
+    poll_interval_secs: Any,
+) -> tuple[float | None, float]:
+    """Validate and normalize ``create_snapshot`` orchestration options."""
+    if if_exists not in ("raise", "return"):
+        raise ValueError(
+            f"if_exists must be 'raise' or 'return', got {if_exists!r}"
+        )
+    if not isinstance(wait, bool):
+        raise ValueError(f"wait must be a bool, got {wait!r}")
+    parsed_timeout: float | None = None
+    if timeout_secs is not None:
+        parsed_timeout = _validate_positive_finite_float(
+            timeout_secs, "timeout_secs", allow_none=True
+        )
+    parsed_poll_interval = _validate_positive_finite_float(
+        poll_interval_secs, "poll_interval_secs"
+    )
+    effective_timeout: float | None = parsed_timeout
+    if wait and effective_timeout is None:
+        effective_timeout = _DEFAULT_SNAPSHOT_WAIT_TIMEOUT_SECS
+    return effective_timeout, parsed_poll_interval
+
+
+def _snapshot_timeout_error(
+    *,
+    backend: str,
+    target_id: str,
+    timeout_secs: float,
+    state: str | None,
+) -> SandboxTimeoutError:
+    reported_state = (state or "").strip().lower() or "unknown"
+    return SandboxTimeoutError(
+        f"Timed out after {timeout_secs:g}s waiting for snapshot "
+        f"'{target_id}' to become ready (last state: {reported_state})",
+        backend=backend,
+        op="create_snapshot",
+        context={
+            "snapshot_id": target_id,
+            "state": reported_state,
+            "timeout_secs": timeout_secs,
+        },
+    )
+
+
+def _snapshot_wait_delay(
+    snapshot: SnapshotInfo,
+    *,
+    backend: str,
+    target_id: str,
+    deadline: float,
+    timeout_secs: float,
+    poll_interval_secs: float,
+    polled: bool = True,
+) -> float | None:
+    """Return sleep delay before the next poll, ``None`` if ready, or raise."""
+    state = (snapshot.state or "").strip().lower()
+    if state in _SNAPSHOT_FAILED_STATES:
+        error_reason = snapshot.details.get("error_reason")
+        context: dict[str, Any] = {"snapshot_id": target_id, "state": state}
+        if error_reason:
+            context["error_reason"] = str(error_reason)
+            msg = (
+                f"Snapshot '{target_id}' entered failed state '{state}': "
+                f"{error_reason}"
+            )
+        else:
+            msg = f"Snapshot '{target_id}' entered failed state '{state}'"
+        raise SandboxCreationError(
+            msg,
+            backend=backend,
+            op="create_snapshot",
+            context=context,
+        )
+    if not polled and state in _SNAPSHOT_READY_STATES:
+        return None
+    remaining = deadline - _snapshot_clock()
+    if remaining <= 0:
+        raise _snapshot_timeout_error(
+            backend=backend,
+            target_id=target_id,
+            timeout_secs=timeout_secs,
+            state=state,
+        )
+    if state in _SNAPSHOT_READY_STATES:
+        return None
+    return min(poll_interval_secs, remaining)
 
 
 def _validate_backend_config(
@@ -2112,7 +2316,7 @@ def _try_construct(data: dict, return_type: type[T]) -> T:
 
 def _parse_result(result: SandboxResult, return_type: type[T]) -> T:
     """Parse a SandboxResult's stdout into *return_type*."""
-    if result.exit_code != 0:
+    if result.exit_code is not None and result.exit_code != 0:
         raise CommandFailedError(
             f"Command failed (exit {result.exit_code}) before parsing return_type.\n"
             f"stderr: {result.stderr[:500]}",

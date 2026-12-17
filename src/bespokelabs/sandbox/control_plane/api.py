@@ -36,6 +36,9 @@ from bespokelabs.sandbox.authority.approvals import (
     is_create_approval_claims,
     parse_create_approval,
 )
+from bespokelabs.sandbox.authority.scopes import (
+    DEFAULT_TOKEN_STREAM_GRACE_SECS,
+)
 from bespokelabs.sandbox.authority.tokens import looks_like_jwt
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
@@ -45,6 +48,7 @@ from bespokelabs.sandbox.common.http import (
     job_route_action,
     path_job_mutation_action,
     reject_per_resource_token,
+    token_scopes_for_request,
 )
 from bespokelabs.sandbox.common.usage import (
     DEFAULT_USAGE_LIMIT,
@@ -314,6 +318,7 @@ def create_app(
     readiness_check: Callable[[], None] | None = None,
     readiness_timeout_secs: float = 5.0,
     token_verifier: TokenVerifier | None = None,
+    token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -401,6 +406,10 @@ def create_app(
             ("DELETE", "/v1/sandboxes/{sandbox_id}"): "sandbox.terminate",
             ("POST", "/v1/sandboxes/terminate"): "sandbox.terminate_by_labels",
             ("POST", "/v1/sandboxes/{sandbox_id}/execute"): "sandbox.execute",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/heartbeat",
+            ): "sandbox.heartbeat",
             ("POST", "/v1/sandboxes/{sandbox_id}/attach"): "sandbox.attach",
             ("GET", "/v1/sandboxes/{sandbox_id}/files"): "sandbox.list_files",
             (
@@ -545,16 +554,24 @@ def create_app(
             credential = bearer(authorization)
             if token_verifier is not None and looks_like_jwt(credential):
                 claims = token_verifier.verify(credential)
-                principal = Principal(
+                request_obj = state.get("request")
+                state["token_claims"] = claims
+                if request_obj is not None:
+                    request_obj.state.token_claims = claims
+                state["principal"] = Principal(
                     organization_id=claims.organization_id,
                     api_key_id=f"tok:{claims.token_id}",
                     scopes=frozenset(),
                 )
+                scopes = token_scopes_for_request(
+                    claims, request_obj, require_mapped_route=True
+                )
+                principal = Principal(
+                    organization_id=claims.organization_id,
+                    api_key_id=f"tok:{claims.token_id}",
+                    scopes=scopes,
+                )
                 state["principal"] = principal
-                state["token_claims"] = claims
-                request_obj = state.get("request")
-                if request_obj is not None:
-                    request_obj.state.token_claims = claims
                 return principal
             principal = control_plane.store.authenticate(credential)
             state["principal"] = principal
@@ -619,6 +636,7 @@ def create_app(
             audit=control_plane.store.record_audit,
             token_verifier=token_verifier,
             get_approval_mode=pinned_approval_mode,
+            token_stream_grace_secs=token_stream_grace_secs,
         )
 
     @app.get("/", include_in_schema=False)
@@ -1215,6 +1233,16 @@ def create_app(
             control_plane.attach_sandbox, principal, sandbox_id
         )
         return _sandbox_response(record)
+
+    @app.post("/v1/sandboxes/{sandbox_id}/heartbeat")
+    def heartbeat_sandbox(
+        sandbox_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        return _sandbox_response(
+            control_plane.heartbeat_sandbox(principal, sandbox_id)
+        )
 
     @app.post("/v1/sandboxes/{sandbox_id}/execute")
     def execute(

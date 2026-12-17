@@ -6,6 +6,7 @@ import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from enum import Enum
+from types import MappingProxyType
 from typing import Callable, Collection, Protocol
 
 from bespokelabs.sandbox.types import JobSpec, JobStatus
@@ -296,7 +297,15 @@ class HostedJob:
     change_seq: int = 0
     owner_ref: str | None = None
     approval_id: str | None = None
-    labels: dict[str, str] = field(default_factory=dict)
+    labels: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.labels, MappingProxyType):
+            object.__setattr__(
+                self, "labels", MappingProxyType(dict(self.labels))
+            )
 
     def __hash__(self) -> int:
         return hash(
