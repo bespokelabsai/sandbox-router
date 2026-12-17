@@ -25,7 +25,9 @@ class AuthorityStore(Protocol):
     ) -> IssuedAPIKey:
         ...
 
-    def authenticate(self, secret: str) -> Principal:
+    def authenticate(
+        self, secret: str, *, timestamp: str | None = None
+    ) -> Principal:
         ...
 
     def record_audit(

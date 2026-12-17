@@ -1367,6 +1367,19 @@ class PostgresSandboxRecordStore:
             record for record in records if labels_match(record.labels, labels)
         ]
 
+    def count_sandboxes_by_backend_and_status(
+        self,
+    ) -> list[tuple[str, str, int]]:
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                "SELECT backend, status, COUNT(*) AS cnt "
+                "FROM sandboxes GROUP BY backend, status"
+            )
+            rows = cursor.fetchall()
+        return [
+            (row["backend"], row["status"], int(row["cnt"])) for row in rows
+        ]
+
     def list_sandbox_changes(
         self,
         organization_id: str,
@@ -2944,19 +2957,6 @@ class PostgresStore(
                     (_now(), execution_id),
                 )
         return self.get_execution(organization_id, sandbox_id, execution_id)
-
-    def count_sandboxes_by_backend_and_status(
-        self,
-    ) -> list[tuple[str, str, int]]:
-        with transaction(self._connections) as cursor:
-            cursor.execute(
-                "SELECT backend, status, COUNT(*) AS cnt "
-                "FROM sandboxes GROUP BY backend, status"
-            )
-            rows = cursor.fetchall()
-        return [
-            (row["backend"], row["status"], int(row["cnt"])) for row in rows
-        ]
 
     def _stored_execution(
         self, organization_id: str, sandbox_id: str, request_id: str
