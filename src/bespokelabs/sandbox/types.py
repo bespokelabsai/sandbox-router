@@ -63,6 +63,8 @@ class BackendCapabilities:
     network_egress_rules: bool | None = None
     persistent_volumes: bool = False
     exec_stream_reconnect: bool = False
+    image_import: bool = False
+    image_prepare: bool = False
     signed_url_transfer: bool = False
 
     def __post_init__(self) -> None:

@@ -35,6 +35,40 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     `POST /v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply`
     (supporting `.tar.gz` archives with traversal/link checks, SHA-256
     verification, size limits, and mid-transfer termination handling).
+- Added backend-neutral managed image import, per-organization registry
+  credentials, inventory, reconciliation, and per-backend image preparation in
+  `bespokelabs.sandbox.control_plane.images`, `images_store`, and `images_api`
+  (with a dedicated `images_schema_migrations` table, schema v1):
+  - Added `BackendCapabilities.image_import` and
+    `BackendCapabilities.image_prepare` (both `True` on `TensorlakeClient`,
+    `False` by default elsewhere).
+  - Added `POST/GET/DELETE /v1/registry-credentials` (`images:write` /
+    `images:read`), encrypting secrets at rest when an encryption key or
+    `SecretCipher` is configured (Fernet when `cryptography` is installed,
+    HMAC-SHA256 envelope fallback; `PlaintextSecretCipher` base64 encoding only
+    when no key is provided in embedded usage) and passing only the requesting
+    organization's credential into an isolated environment mapping/subprocess
+    during import without mutating `os.environ`.
+  - Added `POST /v1/images/import` (async, idempotent on
+    `(organization_id, source_ref, digest)`, enforcing per-organization source
+    registry allow-lists with HTTP `403`, and returning HTTP `501` for
+    unsupported backends), `GET /v1/images`, `GET /v1/images/{image_id}`,
+    `DELETE /v1/images/{image_id}` (cascading to prepared artifacts and
+    best-effort provider deletion), and `POST /v1/images/reconcile` (marking
+    absent records `missing` and reporting unknown provider images without ever
+    deleting them), plus `TensorlakeImageAdapter` and `SubprocessImageImporter`.
+  - Added `POST /v1/images/{image_id}/prepare` (async, idempotent on
+    `(image_id, image_digest, backend, gpu_variant, canonical_options)`, with
+    immediate no-op `ready` artifacts returning `source_ref` for
+    direct-container backends) and `GET /v1/images/{image_id}/artifacts`.
+  - Added `image_id` support to `POST /v1/sandboxes` and
+    `ControlPlane.create_sandbox`, refusing cross-organization access (`403`)
+    unless `shared=True` and automatically resolving the ready prepared
+    artifact for the chosen backend and GPU variant.
+  - Registered all 10 new routes in `ROUTE_ACTION_MAP` (refused for
+    per-resource signed tokens) and documented them in
+    `docs/CONTROL_PLANE_API.md`, `docs/BACKENDS.md`, and
+    `docs/CONTROL_PLANE_OPERATIONS.md`.
 - Added control-plane parity and remote-driver capabilities:
   - **Sandbox copy:** `POST /v1/sandboxes/{sandbox_id}/copy` (snapshot +
     restore, gated by `BackendCapabilities.sandbox_copy`, enforced against
