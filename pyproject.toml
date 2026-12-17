@@ -25,7 +25,8 @@ classifiers = [
 
 [project.optional-dependencies]
 daytona = ["daytona>=0.207.0,<1"]
-tensorlake = ["tensorlake>=0.1.0"]
+# 0.5.1 is the first release whose create/create_and_connect accept disk_mb.
+tensorlake = ["tensorlake>=0.5.1"]
 modal = ["modal>=0.60.0"]
 e2b = ["e2b-code-interpreter>=1.0.0"]
 # 2.1.3 is the tested public Code Interpreter create/connect baseline.
@@ -41,7 +42,7 @@ server = ["fastapi>=0.115.0", "uvicorn>=0.30.0", "PyJWT[crypto]>=2.8.0"]
 postgres = ["psycopg[binary,pool]>=3.2,<4"]
 all = [
     "daytona>=0.207.0,<1",
-    "tensorlake>=0.1.0",
+    "tensorlake>=0.5.1",
     "modal>=0.60.0",
     "e2b-code-interpreter>=1.0.0",
     "novita-sandbox>=2.1.3,<2.2",

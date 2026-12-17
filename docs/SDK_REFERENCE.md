@@ -373,13 +373,44 @@ sb.download_dir("/workspace/output", "./results")
 > `Sandbox(files=...)`, or a `Manifest` containing `LocalDir`.
 > See [`examples/move_files_into_sandbox.py`](../examples/move_files_into_sandbox.py).
 
-Directory methods return the number of transferred files. Uploads skip symlinks
-and empty directories. `method="auto"` uses tar when available, otherwise
-`"per_file"`; the per-file download fallback does not preserve executable bits.
-`build_files_map` and `files=` carry contents only. Some provider file APIs
-require parent directories to exist, so create them before writing nested paths.
-On macOS, `COPYFILE_DISABLE=1` avoids AppleDouble metadata files in local tar
-downloads.
+Directory methods return the number of transferred files. Uploads skip symlinks,
+empty directories, and files or directories that vanish mid-walk.
+`method="auto"` uses tar when available, otherwise `"per_file"`; the per-file
+download fallback does not preserve executable bits. `build_files_map` and
+`files=` carry contents only. Some provider file APIs require parent directories
+to exist, so create them before writing nested paths. On macOS,
+`COPYFILE_DISABLE=1` avoids AppleDouble metadata files in local tar downloads.
+
+`upload_dir` accepts two optional keyword-only safety parameters (also forwarded
+on `AsyncSandbox.upload_dir`):
+
+- `exclude: Iterable[str] = ()` — glob patterns (trailing `/` stripped; bare
+  `str`/`bytes` raises `TypeError`) matched case-sensitively with
+  `fnmatch.fnmatchcase` against both the full POSIX relative path (for example,
+  `"sub/secret.txt"`) and each individual path segment/basename (for example,
+  `".env"`, `"*.pyc"`, `"__pycache__"`, `".git"`, `"node_modules"`). Matching
+  directories are pruned during traversal and never descended into.
+- `deterministic: bool = False` — when `True`, sorts entries deterministically,
+  normalizes tar metadata (`uid=0`, `gid=0`, `uname=""`, `gname=""`, `mtime=0`,
+  POSIX modes `0o755` for executable files and `0o644` otherwise, empty
+  `pax_headers`), and writes the gzip stream with `mtime=0` so identical content
+  produces byte-identical archives across runs.
+
+`download_dir` accepts three optional keyword-only safety parameters (also
+forwarded on `AsyncSandbox.download_dir`):
+
+- `allow_links: bool = False` — by default, symlink and hardlink archive members
+  are refused with `WorkspaceError`. Set `allow_links=True` to allow in-tree
+  links validated with PEP 706 `tarfile.data_filter` (links escaping `local_dir`
+  are always rejected; on interpreters without `tarfile.data_filter`, links
+  remain rejected).
+- `max_entries: int | None = None` — optional positive integer upper bound on
+  the total number of archive entries (including directories, or total file
+  count in `"per_file"` mode). Exceeding the limit raises `WorkspaceError`.
+- `max_bytes: int | None = None` — optional non-negative integer upper bound on
+  total extracted bytes, checked against both tar header sizes and streamed file
+  writes (or downloaded file sizes in `"per_file"` mode). Exceeding the limit
+  removes the partial file and raises `WorkspaceError`.
 
 ### Exposing ports
 
@@ -676,7 +707,7 @@ destroying either affects the other.
 | Docker | container id (`containers.get`) | `container_id` |
 | E2B | sandbox id (`Sandbox.connect`) | `sandbox_id` |
 | Modal | sandbox id (`Sandbox.from_id`) | `sandbox_id` |
-| Tensorlake | sandbox id (`client.connect`) | `sandbox_id` |
+| Tensorlake | sandbox id (`client.connect`) | `sandbox_id`, `workdir`, `snapshot_timeout_secs` (when non-default); `env_vars` are omitted |
 | Daytona | sandbox id (`client.get`) | `sandbox_id`, `workdir` (when set) |
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |
 | boxd | machine id (`machines.get`) | `machine_id`, workdir, env vars, org |

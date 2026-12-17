@@ -17,7 +17,18 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   `create_postgres_app(...)`, and `create_job_app(...)` with empty default
   scopes (`frozenset()`), `request.state.token_claims` attachment, and
   structured `401` responses with stable error codes.
-
+- Added directory transfer safety options to `upload_dir` (`exclude` glob
+  filtering with directory pruning, `deterministic=True` byte-identical tar.gz
+  output, and graceful skipping of files vanishing mid-walk) and `download_dir`
+  (`allow_links=False` default rejecting symlinks/hardlinks, plus `max_entries`
+  and `max_bytes` extraction limits with streaming byte checks), forwarded on
+  both `Sandbox` and `AsyncSandbox`.
+- Omitted `env_vars` from Tensorlake `session_state()` so serialized session
+  handles do not persist secret values; `resume()` remains backward-compatible
+  whether `env_vars` is absent or present in legacy payloads.
+- Raised the `[tensorlake]` (and `[all]`) extra floor in `pyproject.toml` from
+  `tensorlake>=0.1.0` to `tensorlake>=0.5.1`, the first release whose sandbox
+  creation API accepts `disk_mb`.
 - Added Daytona lifecycle defaults (`auto_stop_interval=240`,
   `auto_delete_interval=60`, `ttl_minutes=1440` when omitted or `None`),
   in-flight `refresh_activity()` keepalive heartbeat during blocking
