@@ -196,6 +196,16 @@ class SandboxRecordStore(Protocol):
         """List a tenant's sandboxes, optionally only those with all *labels*."""
         ...
 
+    def list_sandbox_changes(
+        self,
+        organization_id: str,
+        *,
+        limit: int = 100,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[SandboxRecord], tuple[int, str] | None, bool]:
+        """Return sandboxes ordered by ``(change_seq ASC, id ASC)``."""
+        ...
+
     def list_accruable_sandboxes(
         self, organization_id: str
     ) -> list[SandboxRecord]:
@@ -710,6 +720,12 @@ class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
         ...
 
     def list_provider_health(self) -> dict[str, dict]:
+        ...
+
+    def sandbox_lifecycle_costs(
+        self, organization_id: str, sandbox_ids: Iterable[str]
+    ) -> dict[str, dict[str, str | None]]:
+        """Return latest lifecycle cost rows keyed by ``sandbox_id``."""
         ...
 
     def record_lifecycle_cost(

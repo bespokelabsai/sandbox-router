@@ -796,7 +796,7 @@ def test_namespaced_schema_and_same_authority_database(h, tmp_path):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations"
-        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
         versions = connection.execute(
             "SELECT * FROM schema_migrations"
         ).fetchall()
@@ -1257,7 +1257,7 @@ def test_older_durable_rows_reopen_without_losing_dispatch_fence(h):
     with sqlite3.connect(h.path) as connection:
         assert connection.execute(
             "SELECT version FROM hosted_jobs_schema_migrations ORDER BY version"
-        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
+        ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
 
 
 def test_update_rejects_a_change_key_that_is_not_a_column_name():

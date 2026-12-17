@@ -6,7 +6,7 @@ app factories can use it without importing each other.
 
 from __future__ import annotations
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 from bespokelabs.sandbox.authority.approvals import ApprovalLimitError
@@ -18,6 +18,7 @@ from bespokelabs.sandbox.authority.errors import (
     PolicyDeniedError,
     provider_error_payload,
 )
+from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.authority.tokens import TokenVerificationError
 from bespokelabs.sandbox.exceptions import ErrorCode, SandboxError
 
@@ -28,7 +29,19 @@ _JOB_ROUTE_ACTIONS = {
     ("GET", "/v1/jobs/{job_id}/result"): "job.result",
     ("GET", "/v1/jobs/{job_id}/logs"): "job.logs",
     ("POST", "/v1/jobs/{job_id}/cancel"): "job.cancel",
+    ("GET", "/v1/usage/jobs"): "usage.list_jobs",
 }
+
+
+def reject_per_resource_token(request: Request, principal: Principal) -> None:
+    """Reject per-resource tokens from reading organization-wide listings."""
+    if principal.api_key_id.startswith("tok:") or hasattr(
+        request.state, "token_claims"
+    ):
+        raise HTTPException(
+            status_code=403,
+            detail="Per-resource tokens cannot access organization usage listings",
+        )
 
 
 def bearer(authorization: str | None) -> str:

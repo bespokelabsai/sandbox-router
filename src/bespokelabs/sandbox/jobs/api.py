@@ -13,9 +13,16 @@ import math
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Callable, Collection, Iterator, Protocol
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Callable,
+    Collection,
+    Iterator,
+    Protocol,
+)
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, JsonValue
@@ -35,6 +42,16 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.interfaces import AuthorityStore
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.common.http import reject_per_resource_token
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    MAX_USAGE_LIMIT,
+    MachineShape,
+    UsageChangeItem,
+    UsageChangePage,
+    decode_usage_cursor,
+    encode_usage_cursor,
+)
 from bespokelabs.sandbox.exceptions import SandboxConfigurationError
 from bespokelabs.sandbox.types import JobSpec, JobState
 
@@ -69,6 +86,7 @@ if TYPE_CHECKING:
 
 _MAX_REQUEST_BYTES = 64 * 1024
 _LIST_QUERY_PARAMS = frozenset({"phase", "state", "backend", "cursor", "limit"})
+_USAGE_LIST_QUERY_PARAMS = frozenset({"cursor", "limit"})
 _STREAM_QUERY_PARAMS = frozenset({"tail", "follow"})
 _WAIT_QUERY_PARAMS = frozenset({"timeout_secs", "poll_interval_secs"})
 _VALID_STATES = frozenset(s.value for s in JobState)
@@ -315,6 +333,87 @@ def _job_response(
     if record.labels:
         response["labels"] = dict(record.labels)
     return response
+
+
+def _epoch_to_iso(value: float | None) -> str | None:
+    if value is None or value <= 0:
+        return None
+    return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
+
+
+def _job_usage_item(
+    record: HostedJob,
+    *,
+    safe_reasons: Collection[str] = DEFAULT_FAILURE_REASONS,
+) -> UsageChangeItem:
+    result = (
+        _result_response(record.terminal_result, safe_reasons=safe_reasons)
+        if record.phase is JobPhase.TERMINAL
+        else None
+    )
+    created_at = _epoch_to_iso(record.created_at)
+    started_at = result.get("started_at") if result else None
+    ended_at = result.get("finished_at") if result else None
+    updated_at = (
+        _epoch_to_iso(record.updated_at)
+        or ended_at
+        or _epoch_to_iso(record.checked_at)
+        or created_at
+    )
+    running_secs: float | None = None
+    if started_at is not None and ended_at is not None:
+        try:
+            delta = (
+                datetime.fromisoformat(ended_at)
+                - datetime.fromisoformat(started_at)
+            ).total_seconds()
+            running_secs = max(0.0, delta)
+        except ValueError:
+            running_secs = None
+    tasks = result.get("tasks") if result else None
+    task_count = (
+        tasks["count"]
+        if isinstance(tasks, dict) and type(tasks.get("count")) is int
+        else 1
+    )
+    state = (
+        record.state if record.state in _VALID_STATES else record.phase.value
+    )
+    final_state: str | None = None
+    if record.phase is JobPhase.TERMINAL:
+        final_state = (
+            result.get("state")
+            if result and result.get("state") is not None
+            else (record.state if record.state in _VALID_STATES else None)
+        )
+    reason = result.get("reason") if result else None
+    if reason is None and record.error_code in _SAFE_ERRORS:
+        reason = record.error_code
+    region = record.region or record.binding.region
+    return UsageChangeItem(
+        id=record.id,
+        kind="job",
+        organization_id=record.organization_id,
+        owner_ref=None,
+        approval_id=None,
+        labels={},
+        backend=record.binding.backend,
+        region=region,
+        machine_shape=MachineShape(),
+        task_count=task_count,
+        created_at=created_at,
+        started_at=started_at,
+        ended_at=ended_at,
+        updated_at=updated_at,
+        state=state,
+        final_state=final_state,
+        reason=reason,
+        running_secs=running_secs,
+        suspended_secs=None,
+        estimated_cost_usd=None,
+        version=record.version,
+        change_seq=record.change_seq,
+    )
 
 
 def install_job_routes(
@@ -796,6 +895,50 @@ def install_job_routes(
         return invoke(
             lambda: job_response(principal, service.cancel(principal, job_id))
         )
+
+    @app.get("/v1/usage/jobs", response_model=UsageChangePage)
+    def list_job_usage_changes(
+        request: Request,
+        cursor: Annotated[str | None, Query()] = None,
+        limit: Annotated[
+            int, Query(ge=1, le=MAX_USAGE_LIMIT)
+        ] = DEFAULT_USAGE_LIMIT,
+    ) -> UsageChangePage:
+        principal = authenticate(
+            request.headers.get("authorization"), "usage:read"
+        )
+        reject_per_resource_token(request, principal)
+        if set(request.query_params.keys()) - _USAGE_LIST_QUERY_PARAMS:
+            raise HTTPException(422, "Invalid hosted-job query parameters")
+        try:
+            keyset = decode_usage_cursor(cursor) if cursor is not None else None
+        except ValueError:
+            raise HTTPException(422, "Invalid pagination cursor") from None
+
+        def list_page() -> UsageChangePage:
+            items, next_keyset, has_more = service.list_usage_changes(
+                principal, limit=limit, cursor=keyset
+            )
+            usage_items = [
+                _job_usage_item(
+                    rec,
+                    safe_reasons=(
+                        service.failure_reasons_for(principal, rec)
+                        if rec.phase is JobPhase.TERMINAL
+                        else DEFAULT_FAILURE_REASONS
+                    ),
+                )
+                for rec in items
+            ]
+            return UsageChangePage(
+                items=usage_items,
+                next_cursor=encode_usage_cursor(next_keyset[0], next_keyset[1])
+                if next_keyset is not None
+                else None,
+                has_more=has_more,
+            )
+
+        return invoke(list_page)
 
     app.state.hosted_jobs = service
     return service

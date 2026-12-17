@@ -525,10 +525,10 @@ class SQLiteMigrationTest(unittest.TestCase):
                 ).fetchone()
 
             # Assert the new tip and retain every original phase-5 assertion.
-            self.assertEqual(versions.pop(), (17,))
+            self.assertEqual(versions.pop(), (18,))
             self.assertEqual(
                 versions,
-                [(n,) for n in range(1, 17)],
+                [(n,) for n in range(1, 18)],
             )
             self.assertIn("create_approval_mode", policy_columns)
             self.assertIn("owner_ref", sandbox_columns)
@@ -627,10 +627,10 @@ class SQLiteMigrationTest(unittest.TestCase):
             self.assertIn("owner_ref", sandbox_columns)
             self.assertIn("approval_id", sandbox_columns)
             self.assertEqual(approval_index, ("sandboxes_approval_idx",))
-            self.assertEqual(versions.pop(), (17,))
+            self.assertEqual(versions.pop(), (18,))
             self.assertEqual(
                 versions,
-                [(n,) for n in range(1, 17)],
+                [(n,) for n in range(1, 18)],
             )
             self.assertEqual(observation_table, ("provider_observations",))
             self.assertEqual(policy_table, ("organization_policies",))
@@ -638,17 +638,17 @@ class SQLiteMigrationTest(unittest.TestCase):
             self.assertEqual(health_table, ("provider_health",))
             self.assertEqual(orphan_table, ("orphan_cleanups",))
 
-            # Verify a pre-v17 organization_policies row is migrated with
+            # Verify a pre-v18 organization_policies row is migrated with
             # create_approval_mode='ignored' while preserving existing columns.
-            v16_path = Path(directory) / "v16.db"
-            with sqlite3.connect(v16_path) as connection:
+            v17_path = Path(directory) / "v17.db"
+            with sqlite3.connect(v17_path) as connection:
                 connection.executescript(_SCHEMA)
                 connection.execute(
                     "CREATE TABLE schema_migrations ("
                     "version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL)"
                 )
                 for version, statements in _MIGRATIONS:
-                    if version >= 17:
+                    if version >= 18:
                         continue
                     for statement in statements:
                         connection.execute(statement)
@@ -670,8 +670,8 @@ class SQLiteMigrationTest(unittest.TestCase):
                     """,
                     ("org_old", 7, 2, "2026-01-01T00:00:00+00:00"),
                 )
-            migrated_v16 = SQLiteStore(v16_path, key_pepper="migration-pepper")
-            migrated_policy = migrated_v16.get_policy("org_old")
+            migrated_v17 = SQLiteStore(v17_path, key_pepper="migration-pepper")
+            migrated_policy = migrated_v17.get_policy("org_old")
             self.assertEqual(migrated_policy.create_approval_mode, "ignored")
             self.assertEqual(migrated_policy.max_concurrent_sandboxes, 7)
             self.assertEqual(migrated_policy.version, 2)

@@ -66,6 +66,16 @@ class JobRepository(Protocol):
         """Return a keyset-paginated page of durable jobs, newest first."""
         ...
 
+    def list_changes(
+        self,
+        organization_id: str,
+        *,
+        limit: int = 100,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[int, str] | None, bool]:
+        """Return durable jobs ordered by ``(change_seq ASC, id ASC)``."""
+        ...
+
     def reserve(
         self,
         organization_id: str,

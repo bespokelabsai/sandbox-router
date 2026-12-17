@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import Enum
 from typing import Callable, Collection, Protocol
 
@@ -290,9 +290,23 @@ class HostedJob:
     checked_at: float | None = None
     #: Epoch seconds when the job row was reserved (0 for pre-migration rows).
     created_at: float | None = None
+    #: Epoch seconds of the last non-lease lifecycle mutation (None for legacy rows).
+    updated_at: float | None = None
+    #: Monotonic change sequence assigned on reserve and non-lease mutations.
+    change_seq: int = 0
     owner_ref: str | None = None
     approval_id: str | None = None
     labels: dict[str, str] = field(default_factory=dict)
+
+    def __hash__(self) -> int:
+        return hash(
+            tuple(
+                tuple(sorted(self.labels.items()))
+                if item.name == "labels"
+                else getattr(self, item.name)
+                for item in fields(self)
+            )
+        )
 
 
 @dataclass(frozen=True)

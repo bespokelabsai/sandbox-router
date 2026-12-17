@@ -1321,3 +1321,63 @@ def test_approved_auto_route_replay_skips_placement_resolution(
     )
     assert replayed.status_code == 201, replayed.text
     assert replayed.json()["id"] == first_id
+
+
+def test_enabled_backends_normalized_before_approval_intersection(
+    tmp_path: Path,
+) -> None:
+    store = SQLiteStore(tmp_path / "norm.sqlite", key_pepper="pepper")
+    org = store.create_organization("Norm")["id"]
+    key = store.issue_api_key(org, name="k", scopes=("*",))
+    principal = store.authenticate(key.secret)
+    cp = ControlPlane(
+        store,
+        sandbox_factory=lambda b, **kw: _FakeSandbox(b, "prov-norm", **kw),
+        allowed_backends=["LOCAL "],
+        destroy_on_close=False,
+        resource_sampling_interval_secs=0,
+    )
+    try:
+        approval = CreateApproval(
+            approval_id="apr-norm",
+            organization_id=org,
+            resource_kind="sandbox",
+            owner_ref=None,
+            limits=CreateApprovalLimits(allowed_backends=frozenset({"local"})),
+        )
+        record = cp.create_sandbox(principal, "auto", {}, approval=approval)
+        assert record.backend == "local"
+    finally:
+        cp.close()
+
+
+def test_hosted_job_remains_hashable_with_labels() -> None:
+    from bespokelabs.sandbox.jobs.models import HostedJob, JobPhase
+
+    binding = JobBinding(
+        id="b1", version=1, backend="gcp_batch", account="acct-1"
+    )
+    j1 = HostedJob(
+        id="hjob_1",
+        organization_id="org_1",
+        binding=binding,
+        resource_name="jobs/1",
+        ownership_marker="m1",
+        phase=JobPhase.RESERVED,
+        version=1,
+        fingerprint="fp",
+        labels={"b": "2", "a": "1"},
+    )
+    j2 = HostedJob(
+        id="hjob_1",
+        organization_id="org_1",
+        binding=binding,
+        resource_name="jobs/1",
+        ownership_marker="m1",
+        phase=JobPhase.RESERVED,
+        version=1,
+        fingerprint="fp",
+        labels={"a": "1", "b": "2"},
+    )
+    assert hash(j1) == hash(j2)
+    assert len({j1, j2}) == 1
