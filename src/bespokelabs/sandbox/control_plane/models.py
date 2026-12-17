@@ -57,6 +57,9 @@ class SandboxRecord:
     observed_state: str | None = None
     incarnation_id: str | None = None
     resource_hold: bool = False
+    change_seq: int = 0
+    owner_ref: str | None = None
+    approval_id: str | None = None
 
 
 @dataclass(frozen=True)

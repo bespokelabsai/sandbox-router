@@ -23,6 +23,10 @@ from bespokelabs.sandbox.authority.errors import (
     ConflictError,
     NotFoundError,
 )
+from bespokelabs.sandbox.common.usage import (
+    DEFAULT_USAGE_LIMIT,
+    validate_usage_list_args,
+)
 
 from .models import (
     DEFAULT_LIST_LIMIT,
@@ -67,6 +71,8 @@ _SCHEMA = (
         deadline REAL,
         checked_at REAL,
         created_at REAL NOT NULL DEFAULT 0,
+        updated_at REAL,
+        change_seq INTEGER NOT NULL DEFAULT 0,
         UNIQUE(organization_id, operation, key_digest),
         UNIQUE(backend, account, resource_name)
     )""",
@@ -81,6 +87,11 @@ _LIST_INDEX = (
     "CREATE INDEX IF NOT EXISTS hosted_jobs_org_created "
     "ON hosted_jobs(organization_id, created_at DESC, id DESC)"
 )
+_CHANGE_SEQ_INDEX = (
+    "CREATE INDEX IF NOT EXISTS idx_hosted_jobs_org_change_seq "
+    "ON hosted_jobs(organization_id, change_seq, id)"
+)
+_LEASE_ONLY_COLUMNS = frozenset({"lease_token", "lease_until", "checked_at"})
 # One due job, oldest check first. Parameters: now, stale_before, now.
 STALE_JOB = (
     "SELECT id FROM hosted_jobs "
@@ -216,6 +227,12 @@ class HostedJobRepositoryBase:
             deadline=row["deadline"],
             checked_at=row["checked_at"],
             created_at=row["created_at"],
+            updated_at=row["updated_at"]
+            if "updated_at" in row.keys()
+            else None,
+            change_seq=int(row["change_seq"])
+            if "change_seq" in row.keys()
+            else 0,
         )
 
     def start_dispatch(
@@ -418,6 +435,44 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (5, CURRENT_TIMESTAMP)"
             )
+            applied_v6 = (
+                connection.execute(
+                    "SELECT 1 FROM hosted_jobs_schema_migrations WHERE version=6"
+                ).fetchone()
+                is not None
+            )
+            if "change_seq" not in columns:
+                connection.execute(
+                    "ALTER TABLE hosted_jobs "
+                    "ADD COLUMN change_seq INTEGER NOT NULL DEFAULT 0"
+                )
+            if "updated_at" not in columns:
+                connection.execute(
+                    "ALTER TABLE hosted_jobs ADD COLUMN updated_at REAL"
+                )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS hosted_job_change_seq ("
+                "id INTEGER PRIMARY KEY CHECK (id = 1), "
+                "seq INTEGER NOT NULL)"
+            )
+            if not applied_v6:
+                connection.execute(
+                    "UPDATE hosted_jobs SET change_seq = rowid "
+                    "WHERE change_seq = 0"
+                )
+                connection.execute(
+                    "INSERT OR REPLACE INTO hosted_job_change_seq (id, seq) "
+                    "VALUES (1, COALESCE((SELECT MAX(change_seq) FROM hosted_jobs), 0))"
+                )
+            else:
+                connection.execute(
+                    "INSERT OR IGNORE INTO hosted_job_change_seq (id, seq) "
+                    "VALUES (1, COALESCE((SELECT MAX(change_seq) FROM hosted_jobs), 0))"
+                )
+            connection.execute(_CHANGE_SEQ_INDEX)
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (6, CURRENT_TIMESTAMP)"
+            )
 
     @contextmanager
     def _transaction(
@@ -505,6 +560,45 @@ class HostedJobRepository(HostedJobRepositoryBase):
         )
         return items, next_cursor
 
+    def list_changes(
+        self,
+        organization_id: str,
+        *,
+        limit: int = DEFAULT_USAGE_LIMIT,
+        cursor: tuple[int, str] | None = None,
+    ) -> tuple[list[HostedJob], tuple[int, str] | None, bool]:
+        limit, keyset = validate_usage_list_args(limit=limit, cursor=cursor)
+        with self._transaction(write=False) as connection:
+            if keyset is not None:
+                rows = connection.execute(
+                    "SELECT * FROM hosted_jobs "
+                    "WHERE organization_id=? AND (change_seq, id) > (?, ?) "
+                    "ORDER BY change_seq ASC, id ASC LIMIT ?",
+                    (organization_id, keyset[0], keyset[1], limit + 1),
+                ).fetchall()
+            else:
+                rows = connection.execute(
+                    "SELECT * FROM hosted_jobs "
+                    "WHERE organization_id=? "
+                    "ORDER BY change_seq ASC, id ASC LIMIT ?",
+                    (organization_id, limit + 1),
+                ).fetchall()
+        has_more = len(rows) > limit
+        items = [self._decode(row) for row in rows[:limit]]
+        next_cursor = (items[-1].change_seq, items[-1].id) if items else keyset
+        return items, next_cursor, has_more
+
+    @staticmethod
+    def _next_change_seq(connection: sqlite3.Connection) -> int:
+        connection.execute(
+            "UPDATE hosted_job_change_seq SET seq = seq + 1 WHERE id = 1"
+        )
+        return int(
+            connection.execute(
+                "SELECT seq FROM hosted_job_change_seq WHERE id = 1"
+            ).fetchone()[0]
+        )
+
     def reserve(
         self,
         organization_id: str,
@@ -533,12 +627,14 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     )
                 return self._decode(row)
             job_id = "hjob_" + uuid.uuid4().hex
+            change_seq = self._next_change_seq(connection)
+            now_ts = time.time()
             connection.execute(
                 """INSERT INTO hosted_jobs
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name, ownership_marker,
-                 phase, created_at)
-                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?)""",
+                 phase, created_at, updated_at, change_seq)
+                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?)""",
                 (
                     job_id,
                     organization_id,
@@ -549,7 +645,9 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     binding.account,
                     resource_name,
                     marker,
-                    time.time(),
+                    now_ts,
+                    now_ts,
+                    change_seq,
                 ),
             )
             row = connection.execute(
@@ -587,8 +685,15 @@ class HostedJobRepository(HostedJobRepositoryBase):
         values never become SQL.
         """
         check_column_names(changes)
+        bump_seq = bool(set(changes) - _LEASE_ONLY_COLUMNS)
         with self._transaction() as connection:
-            assignments = ", ".join(f"{key}=?" for key in changes)
+            updated_changes = dict(changes)
+            if bump_seq:
+                updated_changes["change_seq"] = self._next_change_seq(
+                    connection
+                )
+                updated_changes["updated_at"] = time.time()
+            assignments = ", ".join(f"{key}=?" for key in updated_changes)
             return (
                 connection.execute(
                     f"UPDATE hosted_jobs SET {assignments}, version=version+1 "
@@ -596,7 +701,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     "AND lease_token IS ? AND binding_json=? AND resource_name=? "
                     "AND phase=? AND phase != 'terminal'",
                     (
-                        *changes.values(),
+                        *updated_changes.values(),
                         record.id,
                         record.organization_id,
                         record.version,
