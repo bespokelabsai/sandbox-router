@@ -652,13 +652,15 @@ Novita's reattachment limitations are covered in the
 | `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
 | `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) | No |
 | `snapshot(kind=)` | No | No | No | No | No | filesystem, memory | No | No | No | No | No | No | No |
-| `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
+| `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | Client-level | Yes | No | No | No | No | No | No | No |
 | `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | No | No | No |
 | `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | In-cluster BuildKit build |
 | `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
 | Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
 | `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes | Yes (NetworkPolicy) |
 | `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) | public, none, allowlist (CIDRs only) |
+| `docker=True` (Docker-in-sandbox) | Rejected | Rejected | Rejected | Rejected | Yes (Sysbox) | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Yes (`privileged` pod) |
+| `labels=` (portable metadata) | Ignored | Ignored | Ignored | Ignored | `labels` | Ignored | `tags` (max 10) | Ignored | `metadata` | Ignored | Ignored | Ignored | `labels` |
 | `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata | Labels |
 | `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No |
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes | No |
@@ -668,7 +670,12 @@ Novita's reattachment limitations are covered in the
 | Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key | Cluster access |
 
 Daytona applies CPU/RAM/disk overrides when creating from `image`; the snapshot
-creation path uses the snapshot's resources. RunPod CPU/RAM values are minimums
+creation path uses the snapshot's resources. Passing `timeout_secs` explicitly
+on Daytona sets `ttl_minutes` and `auto_stop_interval=0` (preventing Daytona's
+15-minute default idle auto-stop from stopping long-running sandboxes such as
+24-hour runs, unless `auto_stop_interval` is overridden in `backend_options`).
+Modal enforces a limit of 10 tags per sandbox (validated across merged `labels`
+and `backend_options["tags"]` before creation). RunPod CPU/RAM values are minimums
 per GPU, not exact allocations. Ray reserves CPU scheduling resources without
 requesting GPU or memory limits. Tensorlake's create call takes no
 environment, so `env_vars` are passed to every `execute_code` and

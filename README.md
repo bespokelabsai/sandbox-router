@@ -304,8 +304,10 @@ before deploying.
 | [Provider reconciliation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/PROVIDER_RECONCILIATION.md) | Conservative reconciliation, signed provenance, orphan quarantine, billing ledger |
 | [Resource reaper](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/RESOURCE_REAPER.md) | Fail-closed orphan/leak planning and fenced deletion library |
 | [Hosted native jobs](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/HOSTED_JOBS.md) | Durable tenant-scoped Cloud Batch and Kubernetes jobs over shared authority |
+| [Remote hosted-job SDK](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/REMOTE_JOBS.md) | `JobClient` / `RemoteJobClient` for submit, list, wait, SSE log streaming, and cancel |
 | [Jobs-only service deployment](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/JOBS_SERVICE_DEPLOYMENT.md) | Running the hosted-jobs API as a stateless container service on PostgreSQL |
-| [HTTP API contract](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md) | Endpoints, authentication, placement, quarantine resolution, exports |
+| [HTTP API contract](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md) | Endpoints, authentication, placement, lifecycle overview, webhooks, quarantine resolution, exports |
+| [Changelog](https://github.com/bespokelabsai/sandbox-router/blob/main/CHANGELOG.md) | Release highlights and unreleased user-facing changes |
 
 ## Examples
 

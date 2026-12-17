@@ -87,6 +87,10 @@ snapshot (`sandboxes:snapshot`).
 | `POST /v1/reconciliation/{backend}` | `providers:reconcile` | Apply provider observations |
 | `GET/PUT /v1/alerts/configuration` | alert scope | Thresholds and feature toggles |
 | `GET /v1/alerts` | `alerts:read` | Cursor-paginated durable events |
+| `GET /v1/lifecycle/overview` | `sandboxes:read` | Cursor-paginated sandboxes with lifecycle anomalies |
+| `POST /v1/webhooks` | `alerts:write` | Register a tenant-scoped webhook subscription (returns `signing_secret` once) |
+| `GET /v1/webhooks` | `alerts:read` | List active tenant webhook subscriptions |
+| `DELETE /v1/webhooks/{webhook_id}` | `alerts:write` | Delete a tenant webhook subscription |
 | `GET /v1/audit` | `audit:read` | Cursor-paginated append-only history |
 | `GET/PUT /v1/retention/current` | retention scope | Operational/audit days |
 | `POST /v1/retention/apply` | `retention:write` | Apply tenant purge and return counts |
@@ -136,7 +140,8 @@ Supported `placement` fields:
 - `network_mode`, `network_domains`, `network_cidrs`: egress requirements (also
   inferred from top-level `network` or `allow_internet`).
 - Capability requirements: `requires_dockerfile`, `requires_expose_port`,
-  `requires_suspend_wake`, `requires_snapshots`, `requires_commands`.
+  `requires_suspend_wake`, `requires_snapshots`, `requires_commands`,
+  `requires_docker` (also inferred from top-level `docker`).
 
 `BackendRouter` (`control_plane/router.py`) intersects the server's
 `BESPOKE_ALLOWED_BACKENDS` with the organization's policy allowlist, filters out
@@ -199,11 +204,24 @@ values the caller chooses to find its sandboxes again:
 A sandbox carries at most 64 labels. A key is 1 to 63 letters, digits, `_`,
 `.`, `/` or `-`, and starts and ends with a letter or digit. A value is at most
 255 letters, digits, spaces or any of `_.:/@=+-`, and may be empty. Anything
-else returns `422` and creates nothing. Labels are opaque to the service: they
-are stored with the sandbox record, returned as `labels` by every sandbox
-response (`{}` when none were given), and are not sent to the provider, so
-every backend accepts them. They are part of the idempotent creation request
-and cannot be changed after creation.
+else returns `422` and creates nothing. Reserved system keys
+(`bespokelabs.sandbox/*`, `bespokelabs.ai/organization-id`, and
+`organization_id`, matched case-insensitively) are rejected on creation with
+`422`. Validated labels are stored with the sandbox record, returned as `labels`
+by every sandbox response (`{}` when none were given), and forwarded to
+provider-native metadata on label-supporting backends (`daytona` and
+`kubernetes` `labels`, `modal` `tags`, `e2b` `metadata`; no-op on backends
+without portable label maps such as `tensorlake` or `local`). System ownership
+and provenance tags always take precedence over caller labels. Note that Modal
+enforces a hard limit of 10 tags per sandbox **including** system ownership and
+provenance tags (up to 4 slots when provenance signing is configured), so a
+request with more remaining caller labels can fail before provider creation even
+though it is under the 64-label control-plane limit. Labels are part
+of the idempotent creation request and cannot be changed after creation.
+
+Read and terminate label selectors (`GET /v1/sandboxes` and
+`POST /v1/sandboxes/terminate`) still allow reserved keys so operators can match
+legacy records.
 
 `GET /v1/sandboxes` accepts a repeatable `label=key:value` query parameter and
 returns only sandboxes that carry every given label, in any lifecycle state.
@@ -461,10 +479,49 @@ not affected by operational retention.
 Alert configuration fields are `budget_threshold_percent` (1–100 or null),
 `repeated_failures_count` (positive or null),
 `repeated_failures_window_minutes` (1–10080),
-`provider_degradation_enabled`, `long_running_secs` (positive or null), and
-`failed_cleanup_enabled`. Alert types are `budget_threshold`,
-`repeated_failures`, `provider_degradation`, `long_running`, and
-`failed_cleanup`.
+`provider_degradation_enabled`, `long_running_secs` (positive or null),
+`failed_cleanup_enabled`, `unexpected_exit_enabled` (boolean, default `true`),
+and `stale_observation_secs` (positive or null). When `unexpected_exit_enabled`
+or `stale_observation_secs` is omitted on `PUT /v1/alerts/configuration`, its
+existing stored value is preserved. Alert types are `budget_threshold`,
+`repeated_failures`, `provider_degradation`, `long_running`, `failed_cleanup`,
+`unexpected_exit`, and `stale_observation`.
+
+## Lifecycle overview
+
+`GET /v1/lifecycle/overview` (scope `sandboxes:read`) returns a cursor-paginated
+list (`{"items": [...], "next_cursor": string|null}`) of tenant sandboxes
+exhibiting lifecycle anomalies. Supported query parameters:
+
+- `issue_type`: optional filter — one of `unexpected_exit`,
+  `stale_observation`, `failed_cleanup`, `provider_missing`, or `resource_hold`.
+- `backend`: optional backend name filter.
+- `stale_secs`: optional positive integer overriding the organization's
+  configured `stale_observation_secs`.
+- `cursor`, `limit` (1–200, default 50).
+
+## Webhooks
+
+Tenant-scoped webhooks receive signed HTTP `POST` notifications for lifecycle
+alerts (`event_types`: subset of `unexpected_exit`, `stale_observation`, and
+`failed_cleanup`; omitting `event_types` subscribes to all three):
+
+- `POST /v1/webhooks` (scope `alerts:write`): body
+  `{"url": "https://...", "event_types": [...]}`. Returns the created
+  subscription including `signing_secret` **once**.
+- `GET /v1/webhooks` (scope `alerts:read`): returns `{"items": [...]}` of active
+  subscriptions (without `signing_secret`).
+- `DELETE /v1/webhooks/{webhook_id}` (scope `alerts:write`): returns
+  `{"deleted": true, "id": "..."}`.
+
+Deliveries send a redacted JSON envelope bounded to 4 KiB (`event_id`,
+`event_type`, `organization_id`, `sandbox_id`, `backend`, `occurred_at`,
+`details`) with headers `X-Bespoke-Signature` (`sha256=<HMAC-SHA256 hex>`),
+`X-Bespoke-Event-Id`, and `X-Bespoke-Delivery-Id`. Webhook URLs are validated
+against SSRF and DNS rebinding (blocking loopback, private, link-local, CGNAT,
+metadata, and `.localhost`/`.local`/`.internal` targets), connected directly to
+the validated pinned IP (preserving TLS SNI and `Host`), and sent with HTTP
+redirects disabled.
 
 Retention accepts `operational_days` and `audit_days`, each from 1 to 3650.
 Applying it deletes only aged alerts, policy denials, provider observations,

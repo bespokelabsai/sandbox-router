@@ -1,0 +1,71 @@
+# Changelog
+
+All notable user-facing changes to `bespokelabs-sandbox` and
+`bespokelabs-sandbox-server` are documented in this file.
+
+## [Unreleased]
+
+- Added `AGENTS.md`, `CHANGELOG.md`, and `.github/pull_request_template.md`
+  establishing the repository rule that every feature or behavior change
+  updates its Markdown docs in the same PR.
+- Backfilled missing and stale documentation for `v0.7.0` features across
+  `README.md`, `DEVELOPMENT.md`, `docs/SDK_REFERENCE.md`, `docs/BACKENDS.md`,
+  `docs/CONTROL_PLANE_API.md`, `docs/CONTROL_PLANE_OPERATIONS.md`,
+  `docs/HOSTED_JOBS.md`, and `docs/REMOTE_JOBS.md`.
+
+## [0.7.0] - 2026-12-17
+
+### Added
+
+- **Kubernetes backend & control-plane integration:** Run interactive pods and
+  detached `batch/v1` jobs on your own Kubernetes cluster via
+  `bespokelabs-sandbox[kubernetes]` (`docs/INSTALLATION.md`,
+  `docs/BACKENDS.md#kubernetes-pods-on-your-own-cluster`), plus
+  `KubernetesHostedJobAdapter` for hosted jobs (`docs/HOSTED_JOBS.md`) and
+  automatic lazy `build_provider_ops(...)` wiring in `bespokelabs-sandbox-api`
+  honoring `KUBECONFIG`, `KUBERNETES_CONTEXT`, and `KUBERNETES_NAMESPACE`
+  (`docs/CONTROL_PLANE_OPERATIONS.md`).
+- **Unified SDK without direct provider SDK calls** (`docs/SDK_REFERENCE.md`):
+  - Per-client `backend_config` and `close()` / `aclose()` on `SandboxClient`
+    and `AsyncSandboxClient` (Daytona and Modal), plus `SandboxConflictError`.
+  - Daytona client-level snapshot CRUD (`create_snapshot`, `get_snapshot`,
+    `list_snapshots`, `delete_snapshot`).
+  - Modal image lifecycle (`ImageBuildSpec`, `ImagePullSecret`, `ImageInfo`,
+    `build_image`, `publish_image`, `list_images`, `image_name`, and
+    `gcp_artifact_registry`).
+  - Leak-free, bounded fresh-client `SandboxClient.control()` /
+    `AsyncSandboxClient.control()`.
+- **Docker-in-sandbox, portable labels, and 24-hour Daytona timeouts**
+  (`docs/SDK_REFERENCE.md`, `docs/BACKENDS.md`, `docs/CONTROL_PLANE_API.md`):
+  - `docker=True` parameter and `BackendCapabilities.docker` (Daytona Sysbox
+    and Kubernetes; `requires_docker` in control-plane `placement`).
+  - Portable `labels` forwarded to Daytona (`labels`), Kubernetes (`labels`),
+    Modal (`tags`, max 10), and E2B (`metadata`), with reserved-key protection on
+    control-plane creation (`allow_reserved=True` retained for legacy
+    selectors).
+  - Explicit `timeout_secs` on Daytona sets `ttl_minutes` and
+    `auto_stop_interval=0` so long-running sandboxes (e.g. 24h / `86400s`) are
+    not stopped early by Daytona's default 15-minute idle auto-stop.
+- **Control plane & hosted jobs readiness**
+  (`docs/CONTROL_PLANE_GUIDE.md`, `docs/CONTROL_PLANE_API.md`,
+  `docs/CONTROL_PLANE_OPERATIONS.md`, `docs/PROVIDER_RECONCILIATION.md`,
+  `docs/HOSTED_JOBS.md`, `docs/REMOTE_JOBS.md`):
+  - Two-package split: lean `bespokelabs-sandbox` SDK and
+    `bespokelabs-sandbox-server` (`packages/server`).
+  - Unified naming aliases: `SandboxService` (`ControlPlane`), `JobService`
+    (`HostedJobService`), and `JobClient` (`RemoteJobClient`), plus shared
+    `bespokelabs.sandbox.authority` layer.
+  - Service-side multi-cloud placement & failover router (`BackendRouter`),
+    fail-closed `BESPOKE_ALLOWED_BACKENDS`, `/readyz`, and `destroy_on_close`.
+  - Concrete lazy `provider_ops` adapters (Kubernetes, Modal, Daytona, E2B,
+    Tensorlake), HMAC-SHA256 signed provenance, and orphan quarantine
+    endpoints (`/v1/reconciliation/quarantine`).
+  - HA `LeaseCoordinator` (`LocalLeaseCoordinator`, `SQLiteLeaseCoordinator`,
+    `PostgresLeaseCoordinator`) with monotonic `fencing_token`.
+  - Bounded lease-fenced reconciliation worker, `unexpected_exit` and
+    `stale_observation` alerts, `GET /v1/lifecycle/overview`, and SSRF-safe
+    IP-pinned TLS HMAC webhooks (`/v1/webhooks`).
+  - Remote-job discovery (`GET /v1/jobs` with keyset cursor &
+    `RemoteJobClient.list()`), version-pinned `binding_version` replay, SSE log
+    streaming (`GET /v1/jobs/{id}/logs/stream` & `stream_logs()`), and
+    server-side wait (`GET /v1/jobs/{id}/wait` & `wait()`).

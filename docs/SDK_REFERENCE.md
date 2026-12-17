@@ -37,7 +37,7 @@ For a complete first workflow, see [process a file in a sandbox](../README.md#pr
 from bespokelabs.sandbox import Sandbox
 
 sb = Sandbox(
-    "local",              # "local" | "safehouse" | "docker" | "ray" | "daytona" | "tensorlake" | "modal" | "runpod" | "e2b" | "boxd"
+    "local",              # "local" | "safehouse" | "docker" | "ray" | "daytona" | "tensorlake" | "modal" | "runpod" | "e2b" | "boxd" | "kubernetes"
     preset=None,          # Preset name or SandboxPreset object
     cpu=1.0,              # vCPUs (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
     memory_mb=1024,       # RAM in MB (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
@@ -54,6 +54,8 @@ sb = Sandbox(
     app_name=None,        # App name (Modal)
     snapshot_id=None,     # Restore from snapshot (Tensorlake, Modal, Daytona, boxd)
     workdir=None,         # Sandbox root or command working directory
+    docker=False,         # Request Docker-in-sandbox (Daytona, Kubernetes)
+    labels=None,          # dict[str, str] forwarded to provider-native metadata
     backend_options=None, # dict merged into the backend's native create call
     files=None,           # {path: bytes|str} written into the sandbox on create
     git_repo=None,        # repo URL cloned into the sandbox on create
@@ -64,7 +66,21 @@ sb = Sandbox(
 
 Not every backend uses every parameter. Most unsupported parameters are
 ignored; a backend rejects values it cannot safely honor, such as network
-isolation on RunPod.
+isolation on RunPod or `docker=True` on backends without
+`BackendCapabilities.docker`.
+
+- **`docker=True`:** Supported on **Daytona** (Sysbox) and **Kubernetes** (sets
+  `securityContext.privileged=True` unless explicitly overridden in
+  `backend_options`). Raises `FeatureNotSupportedError` on other backends.
+- **`labels`:** Portable `dict[str, str]` forwarded to provider-native metadata
+  on **Daytona** (`labels`), **Kubernetes** (`labels`), **Modal** (`tags`, at
+  most 10 tags per sandbox — validated before creating), and **E2B**
+  (`metadata`). Entries inside `backend_options` merge on top of `labels`.
+- **Daytona explicit `timeout_secs`:** Passing `timeout_secs` explicitly on
+  Daytona sets `ttl_minutes` (rounded up, minimum 1) and also sets
+  `auto_stop_interval=0` so long-running lifetimes (such as `86400` / 24 hours)
+  are governed by `ttl_minutes` rather than Daytona's default 15-minute idle
+  auto-stop. Pass `backend_options={"auto_stop_interval": ...}` to override.
 
 Modal GPU sandboxes accept Modal's GPU reservation strings, including a GPU
 type such as `gpu="L4"` or a type and count such as `gpu="H100:2"`:
