@@ -492,6 +492,7 @@ With `RemoteSandboxClient`, pass the existing Python value object:
 from bespokelabs.sandbox import NetworkPolicy, RemoteSandboxClient
 
 client = RemoteSandboxClient("https://sandbox.example", product_api_key)
+# Behind a gateway, pass api_prefix="", extra_headers={...}, and/or trust_env=False.
 with client.create(
     "daytona",
     network=NetworkPolicy(mode="allowlist", domains=["api.example.com"]),

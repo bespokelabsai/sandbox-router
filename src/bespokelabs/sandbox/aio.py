@@ -766,19 +766,24 @@ class AsyncSandboxClient:
                     state=snapshot.state,
                 )
             task = asyncio.create_task(asyncio.to_thread(getter, target_id))
-            done, _ = await asyncio.wait({task}, timeout=remaining)
-            if not done:
-                task.cancel()
-                task.add_done_callback(
-                    lambda t: None if t.cancelled() else t.exception()
-                )
-                raise _snapshot_timeout_error(
-                    backend=self._backend_name,
-                    target_id=target_id,
-                    timeout_secs=effective_timeout,
-                    state=snapshot.state,
-                )
-            snapshot = task.result()
+            try:
+                done, _ = await asyncio.wait({task}, timeout=remaining)
+                if not done:
+                    raise _snapshot_timeout_error(
+                        backend=self._backend_name,
+                        target_id=target_id,
+                        timeout_secs=effective_timeout,
+                        state=snapshot.state,
+                    )
+                snapshot = task.result()
+            finally:
+                if not task.done():
+                    task.cancel()
+                    task.add_done_callback(
+                        lambda t: None if t.cancelled() else t.exception()
+                    )
+                elif not task.cancelled():
+                    task.exception()
             polled = True
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:

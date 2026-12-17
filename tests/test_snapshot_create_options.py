@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import itertools
 import math
 import threading
@@ -595,7 +596,77 @@ class CreateSnapshotOptionsAsyncTests(unittest.IsolatedAsyncioTestCase):
                 await client.create_snapshot(
                     "snap-to", wait=True, timeout_secs=10.0
                 )
-        self.assertIs(ctx.exception, backend_err)
+        # CPython 3.11/3.12's asyncio.futures._convert_future_exc recreates
+        # TimeoutError(*exc.args) when copying from a worker-thread Future, so
+        # assert exact exception type and message rather than object identity.
+        self.assertIs(type(ctx.exception), TimeoutError)
+        self.assertEqual(str(ctx.exception), "backend socket timed out")
+
+    async def test_async_wait_cancels_poll_task_on_caller_cancel(self) -> None:
+        started = threading.Event()
+        release = threading.Event()
+        created_tasks: list[asyncio.Task[Any]] = []
+        cancel_calls: list[asyncio.Task[Any]] = []
+        real_create_task = asyncio.create_task
+        real_sleep = asyncio.sleep
+
+        def tracking_create_task(coro: Any) -> asyncio.Task[Any]:
+            task = real_create_task(coro)
+            orig_cancel = task.cancel
+
+            def tracking_cancel(*args: Any, **kwargs: Any) -> bool:
+                cancel_calls.append(task)
+                return orig_cancel(*args, **kwargs)
+
+            task.cancel = tracking_cancel  # type: ignore[method-assign]
+            created_tasks.append(task)
+            return task
+
+        class _BlockingGetBackend:
+
+            def create_snapshot(self, name: str, **_: Any) -> SnapshotInfo:
+                return _snap(name, "building")
+
+            def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
+                started.set()
+                release.wait(timeout=5.0)
+                return _snap(snapshot_id, "active")
+
+        try:
+            with (
+                mock.patch.dict(
+                    "bespokelabs.sandbox.backends.BACKENDS",
+                    {"fake_blocking_get": _BlockingGetBackend},
+                    clear=False,
+                ),
+                mock.patch(
+                    "bespokelabs.sandbox.sandbox._snapshot_monotonic",
+                    side_effect=_make_clock(0.0, 0.1, 0.2),
+                ),
+                mock.patch(
+                    "bespokelabs.sandbox.aio.asyncio.sleep",
+                    new_callable=mock.AsyncMock,
+                ),
+                mock.patch(
+                    "bespokelabs.sandbox.aio.asyncio.create_task",
+                    side_effect=tracking_create_task,
+                ),
+            ):
+                client = AsyncSandboxClient("fake_blocking_get")
+                outer = real_create_task(
+                    client.create_snapshot(
+                        "cancel-snap", wait=True, timeout_secs=10.0
+                    )
+                )
+                while not started.is_set():
+                    await real_sleep(0.005)
+                outer.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await outer
+            self.assertEqual(len(created_tasks), 1)
+            self.assertEqual(cancel_calls, created_tasks)
+        finally:
+            release.set()
 
     async def test_async_requires_get_snapshot_and_preflight(self) -> None:
         create_only = _CreateOnlySnapshotBackend()
