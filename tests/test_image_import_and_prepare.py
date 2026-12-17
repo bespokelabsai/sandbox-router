@@ -311,8 +311,13 @@ class ImageHelpersTest(unittest.TestCase):
             names.index("image_prepare"), names.index("image_import") + 1
         )
         self.assertEqual(
-            names[-3:],
-            ["filesystem_snapshot", "memory_snapshot", "suspend_resume"],
+            names[-4:],
+            [
+                "filesystem_snapshot",
+                "memory_snapshot",
+                "suspend_resume",
+                "ephemeral_job_secret",
+            ],
         )
 
 

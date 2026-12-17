@@ -62,6 +62,7 @@ class SandboxRecord:
     approval_id: str | None = None
     suspended_at: str | None = None
     suspended_secs: float = 0.0
+    account: str | None = None
 
 
 @dataclass(frozen=True)

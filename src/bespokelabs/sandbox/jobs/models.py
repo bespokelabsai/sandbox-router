@@ -35,6 +35,9 @@ COMMON_RESERVED_OPTIONS: frozenset[str] = frozenset(
         "account",
         "job_id",
         "job_id_prefix",
+        "ephemeral_secret",
+        "ephemeral_secret_ref",
+        "ephemeral_secret_keys",
     }
 )
 DEFAULT_RESERVED_OPTIONS: frozenset[str] = frozenset(
@@ -43,6 +46,9 @@ DEFAULT_RESERVED_OPTIONS: frozenset[str] = frozenset(
         "region",
         "job_id",
         "job_id_prefix",
+        "ephemeral_secret",
+        "ephemeral_secret_ref",
+        "ephemeral_secret_keys",
     }
 )
 COMMON_FAILURE_REASONS: frozenset[str] = frozenset(
@@ -433,6 +439,7 @@ class ConfiguredJobBinding:
     binding: JobBinding
     organizations: frozenset[str]
     adapter_factory: Callable[[], HostedJobAdapter]
+    reader_identity: str | None = None
 
     def __post_init__(self) -> None:
         if (

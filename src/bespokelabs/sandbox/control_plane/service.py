@@ -13,7 +13,7 @@ import threading
 import time
 import uuid
 from collections import Counter
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta, timezone
@@ -58,6 +58,7 @@ from bespokelabs.sandbox.control_plane.errors import (
     FileTooLargeError,
     ImageBuildError,
     NotFoundError,
+    PolicyDeniedError,
     normalize_provider_error,
     provider_error_payload,
 )
@@ -109,7 +110,9 @@ from bespokelabs.sandbox.control_plane.resource_metrics import (
     ResourceMonitor,
 )
 from bespokelabs.sandbox.control_plane.router import (
+    AccountCandidate,
     BackendRouter,
+    NoBackendCapacityError,
     NoEligibleBackendError,
     PlacementDecision,
     PlacementRequest,
@@ -466,6 +469,9 @@ class ControlPlane:
         ) = None,
         metrics: MetricsRegistry | None = None,
         now: Callable[[], datetime] | None = None,
+        accounts: Iterable[AccountCandidate] | None = None,
+        max_total_concurrent_sandboxes: int | None = None,
+        org_allowed_accounts: Mapping[str, Collection[str]] | None = None,
     ) -> None:
         self.store = store
         if provenance_key is None:
@@ -481,6 +487,31 @@ class ControlPlane:
         else:
             raise TypeError("provenance_key must be str, bytes, or None")
         self._router = router if router is not None else BackendRouter()
+        if max_total_concurrent_sandboxes is not None and (
+            isinstance(max_total_concurrent_sandboxes, bool)
+            or not isinstance(max_total_concurrent_sandboxes, int)
+            or max_total_concurrent_sandboxes < 0
+        ):
+            raise ValueError(
+                "max_total_concurrent_sandboxes must be a non-negative "
+                "integer or None"
+            )
+        self._max_total_concurrent_sandboxes = max_total_concurrent_sandboxes
+        self._accounts: dict[str, AccountCandidate] = {}
+        for account in accounts or ():
+            if not isinstance(account, AccountCandidate):
+                raise TypeError(
+                    "accounts entries must be AccountCandidate instances"
+                )
+            if account.name in self._accounts:
+                raise ValueError(f"duplicate account name: {account.name}")
+            self._accounts[account.name] = account
+        self._org_allowed_accounts: dict[str, frozenset[str]] = {
+            org_id: frozenset(
+                name.strip().lower() for name in names if name.strip()
+            )
+            for org_id, names in (org_allowed_accounts or {}).items()
+        }
         self._image_builders = {
             name.lower().strip(): builder
             for name, builder in (image_builders or {}).items()
@@ -910,6 +941,66 @@ class ControlPlane:
             )
         return count
 
+    def set_org_allowed_accounts(
+        self, organization_id: str, accounts: Collection[str] | None
+    ) -> None:
+        """Restrict which named accounts *organization_id* may be placed on."""
+        if accounts is None:
+            self._org_allowed_accounts.pop(organization_id, None)
+        else:
+            self._org_allowed_accounts[organization_id] = frozenset(
+                name.strip().lower() for name in accounts if name.strip()
+            )
+
+    def _active_sandbox_counts(self) -> tuple[int, dict[str, int]]:
+        counter = getattr(self.store, "count_active_sandboxes", None)
+        if callable(counter):
+            return counter()
+        return 0, {}
+
+    def _effective_org_allowed_accounts(
+        self, organization_id: str, policy: OrganizationPolicy | None
+    ) -> frozenset[str] | None:
+        service_allowed = self._org_allowed_accounts.get(organization_id)
+        raw_policy_allowed = (
+            getattr(policy, "allowed_accounts", None)
+            if policy is not None
+            else None
+        )
+        policy_allowed = (
+            frozenset(
+                name.strip().lower()
+                for name in raw_policy_allowed
+                if isinstance(name, str) and name.strip()
+            )
+            if raw_policy_allowed is not None
+            else None
+        )
+        if service_allowed is not None and policy_allowed is not None:
+            return service_allowed & policy_allowed
+        return (
+            service_allowed if service_allowed is not None else policy_allowed
+        )
+
+    def _raise_if_org_concurrency_exceeded(self, principal: Principal) -> None:
+        policy = self.store.get_policy(principal.organization_id)
+        if policy is None or policy.max_concurrent_sandboxes is None:
+            return
+        counter = getattr(self.store, "count_org_active_sandboxes", None)
+        if not callable(counter):
+            return
+        active = counter(principal.organization_id)
+        if active >= policy.max_concurrent_sandboxes:
+            raise PolicyDeniedError(
+                "Concurrent sandbox limit has been reached.",
+                policy="max_concurrent_sandboxes",
+                current=active,
+                limit=policy.max_concurrent_sandboxes,
+                code="org_concurrency_limit_exceeded",
+                retryable=True,
+                status_code=429,
+            )
+
     def resolve_placement(
         self,
         principal: Principal,
@@ -1018,12 +1109,29 @@ class ControlPlane:
             and isinstance(row, dict)
             and isinstance(row.get("status"), str)
         }
+        org_allowed_accounts = self._effective_org_allowed_accounts(
+            principal.organization_id, policy
+        )
+        accounts_to_use = (
+            tuple(self._accounts.values()) if self._accounts else None
+        )
+        active_total: int | None = None
+        active_by_account: dict[str, int] | None = None
+        if accounts_to_use or self._max_total_concurrent_sandboxes is not None:
+            active_total, active_by_account = self._active_sandbox_counts()
         try:
             return self._router.select(
                 request,
                 allowed_backends=self._allowed_backends,
                 org_allowed_backends=org_allowed,
                 health_by_backend=health_by_backend or None,
+                accounts=accounts_to_use,
+                org_allowed_accounts=org_allowed_accounts,
+                active_by_account=active_by_account,
+                active_total=active_total,
+                max_total_concurrent_sandboxes=(
+                    self._max_total_concurrent_sandboxes
+                ),
             )
         except NoEligibleBackendError as exc:
             if exc.rejected:
@@ -1391,6 +1499,10 @@ class ControlPlane:
                     )
                 return existing
 
+        has_backend_accounts = (not auto_route) and any(
+            acct.backend == normalized_backend
+            for acct in self._accounts.values()
+        )
         if auto_route:
             extra_backends = (
                 approval.limits.allowed_backends
@@ -1409,12 +1521,27 @@ class ControlPlane:
                         "No enabled backend is allowed by create approval.",
                         limit="allowed_backends",
                     )
-            decision = self.resolve_placement(
-                principal,
-                config=config,
-                placement=placement,
-                extra_allowed_backends=extra_backends,
-            )
+            try:
+                decision = self.resolve_placement(
+                    principal,
+                    config=config,
+                    placement=placement,
+                    extra_allowed_backends=extra_backends,
+                )
+            except NoBackendCapacityError:
+                self._raise_if_org_concurrency_exceeded(principal)
+                raise
+        elif has_backend_accounts:
+            try:
+                decision = self.resolve_placement(
+                    principal,
+                    config=config,
+                    placement=placement,
+                    extra_allowed_backends=(normalized_backend,),
+                )
+            except NoBackendCapacityError:
+                self._raise_if_org_concurrency_exceeded(principal)
+                raise
         else:
             decision = PlacementDecision(
                 selected_backend=normalized_backend,
@@ -1540,6 +1667,36 @@ class ControlPlane:
         if owner_ref is not None or approval_id is not None:
             approval_kwargs["owner_ref"] = owner_ref
             approval_kwargs["approval_id"] = approval_id
+        selected_acct = (
+            self._accounts.get(decision.selected_account)
+            if decision.selected_account is not None
+            else None
+        )
+        capacity_kwargs: dict[str, Any] = {}
+        if (
+            decision.selected_account is not None
+            or self._max_total_concurrent_sandboxes is not None
+        ):
+            claim_params = inspect.signature(
+                self.store.claim_sandbox_creation
+            ).parameters
+            if "account" in claim_params:
+                capacity_kwargs["account"] = decision.selected_account
+            if (
+                "max_total_concurrent_sandboxes" in claim_params
+                and self._max_total_concurrent_sandboxes is not None
+            ):
+                capacity_kwargs["max_total_concurrent_sandboxes"] = (
+                    self._max_total_concurrent_sandboxes
+                )
+            if (
+                "max_account_concurrent_sandboxes" in claim_params
+                and selected_acct is not None
+                and selected_acct.max_concurrent_sandboxes is not None
+            ):
+                capacity_kwargs["max_account_concurrent_sandboxes"] = (
+                    selected_acct.max_concurrent_sandboxes
+                )
         record, claimed = self.store.claim_sandbox_creation(
             principal.organization_id,
             decision.selected_backend,
@@ -1553,6 +1710,7 @@ class ControlPlane:
             enforce_policy=True,
             labels=labels,
             **approval_kwargs,
+            **capacity_kwargs,
         )
         # Durable 'creating' row is now committed (or idempotent hit returned);
         # release the per-snapshot admission lock before calling the provider.
@@ -1562,6 +1720,7 @@ class ControlPlane:
             return record
 
         candidates = decision.ordered_backends
+        ordered_candidates = decision.ordered_candidates
         last_index = len(candidates) - 1
         attempt_index = 0
         current_incarnation_id = record.incarnation_id
@@ -1570,6 +1729,7 @@ class ControlPlane:
             nonlocal attempt_index, current_incarnation_id
             current_index = attempt_index
             attempt_index += 1
+            chosen_account = ordered_candidates[current_index][1]
             runtime = None
             runtime_verified = False
             binding = None
@@ -1614,6 +1774,11 @@ class ControlPlane:
                 runtime_config = apply_provider_labels(
                     chosen, attempt_config, labels
                 )
+                if chosen_account is not None:
+                    acct_obj = self._accounts.get(chosen_account)
+                    if acct_obj is not None and acct_obj.credentials:
+                        for cred_key, cred_val in acct_obj.credentials.items():
+                            runtime_config.setdefault(cred_key, cred_val)
                 if runtime_config.get("nested_containers") and not (
                     runtime_config.get("docker")
                 ):
@@ -1748,20 +1913,55 @@ class ControlPlane:
                 if current_index < last_index and is_retryable_placement_error(
                     provider_error
                 ):
-                    next_backend = candidates[current_index + 1]
+                    next_backend, next_account = ordered_candidates[
+                        current_index + 1
+                    ]
                     next_incarnation_id = f"inc_{uuid.uuid4().hex}"
-                    self.store.advance_sandbox_creation_failover(
-                        record.id,
-                        next_backend=next_backend,
-                        next_hourly_rate_usd=self._estimate_hourly_rate(
-                            next_backend, config
-                        ),
-                        error=payload,
-                        retry_status=retry_status,
-                        cleanup_status=cleanup_status,
-                        timestamp=completed_at,
-                        next_incarnation_id=next_incarnation_id,
+                    failover_params = inspect.signature(
+                        self.store.advance_sandbox_creation_failover
+                    ).parameters
+                    failover_kwargs: dict[str, Any] = {}
+                    if "next_account" in failover_params:
+                        failover_kwargs["next_account"] = next_account
+                    next_acct = (
+                        self._accounts.get(next_account)
+                        if next_account is not None
+                        else None
                     )
+                    if (
+                        "next_max_account_concurrent_sandboxes"
+                        in failover_params
+                        and next_acct is not None
+                        and next_acct.max_concurrent_sandboxes is not None
+                    ):
+                        failover_kwargs[
+                            "next_max_account_concurrent_sandboxes"
+                        ] = next_acct.max_concurrent_sandboxes
+                    try:
+                        self.store.advance_sandbox_creation_failover(
+                            record.id,
+                            next_backend=next_backend,
+                            next_hourly_rate_usd=self._estimate_hourly_rate(
+                                next_backend, config
+                            ),
+                            error=payload,
+                            retry_status=retry_status,
+                            cleanup_status=cleanup_status,
+                            timestamp=completed_at,
+                            next_incarnation_id=next_incarnation_id,
+                            **failover_kwargs,
+                        )
+                    except NoBackendCapacityError:
+                        self.store.complete_sandbox_creation(
+                            record.id,
+                            status="failed",
+                            error=payload,
+                            retry_status=retry_status,
+                            cleanup_status=cleanup_status,
+                            provider_resource_id=provider_resource_id,
+                            timestamp=completed_at,
+                        )
+                        raise
                     current_incarnation_id = next_incarnation_id
                 else:
                     self.store.complete_sandbox_creation(

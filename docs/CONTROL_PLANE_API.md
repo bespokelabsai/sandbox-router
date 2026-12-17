@@ -447,6 +447,26 @@ ordered fallbacks **only** when a failure is proven non-mutating
 transient `429`/`502`/`503`/`504` transport errors). Ambiguous errors with
 `outcome="unknown"` never trigger automatic failover.
 
+### Multi-account placement and capacity errors
+
+Operators can register multiple named `AccountCandidate` entries per backend
+type on `ControlPlane` (e.g. `modal-prod-1`, `modal-prod-2`), each with its own
+`credentials`, optional `max_concurrent_sandboxes`, optional `priority`, and
+optional `remaining_capacity` hook, alongside an optional service-wide
+`max_total_concurrent_sandboxes` cap and per-organization
+`org_allowed_accounts` filters (callers never need to name an account). When an
+account is placed, the response includes `"account"` (omitted when no named
+account is used). Active counts are read from durable storage (`sandbox_accounts`
+joined with active `sandboxes` rows) so they survive restarts.
+
+Capacity and concurrency rejections return distinct machine-readable responses:
+
+| Status | `detail.code` | `retryable` | When returned |
+| --- | --- | --- | --- |
+| `429` | `org_concurrency_limit_exceeded` | `true` | The caller's organization reached its `max_concurrent_sandboxes` policy limit (takes precedence over `503`). |
+| `503` | `no_backend_capacity` | `true` | The service-wide `max_total_concurrent_sandboxes` cap is reached, or all eligible accounts/backends are at capacity or unhealthy (`NoBackendCapacityError`). |
+| `422` | `no_eligible_backend` | `false` | No allowed backend satisfies static capability, GPU, network, or allowlist requirements. |
+
 ## Sandbox identity, intent, and orphan quarantine
 
 Each persisted `SandboxRecord` returned by the sandboxes API records both

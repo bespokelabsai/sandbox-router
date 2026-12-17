@@ -741,6 +741,7 @@ class GcpBatchClient:
         commands=False,
         sessions=False,
         directory_transfer=False,
+        ephemeral_job_secret=True,
     )
 
     def __init__(self) -> None:

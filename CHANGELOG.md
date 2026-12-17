@@ -5,6 +5,32 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added multi-account placement and service/per-account sandbox capacity caps:
+  - Added `AccountCandidate` and `NoBackendCapacityError` in
+    `bespokelabs.sandbox.control_plane.router` (re-exported from
+    `bespokelabs.sandbox.control_plane`), supporting multiple named credential
+    accounts per backend type, per-account `max_concurrent_sandboxes`, optional
+    `remaining_capacity` hooks, `max_total_concurrent_sandboxes` on
+    `ControlPlane`, and per-organization `org_allowed_accounts` filtering
+    (plus `set_org_allowed_accounts`). Active sandbox counts are read from
+    durable SQLite state (`sandbox_accounts`) so they survive restarts.
+  - Mapped organization concurrency exhaustion (`max_concurrent_sandboxes`) to
+    HTTP `429` (`org_concurrency_limit_exceeded`, `retryable: true`) and
+    service-wide or all-accounts-full/unhealthy capacity exhaustion to HTTP
+    `503` (`no_backend_capacity`, `retryable: true`), with org `429` taking
+    precedence over `503`.
+- Added per-job short-lived ephemeral secrets for hosted jobs:
+  - Added `BackendCapabilities.ephemeral_job_secret` (default `False`, `True`
+    on `GcpBatchClient`) and `GcpBatchHostedAdapter.supports_ephemeral_job_secret`.
+  - Added `bespokelabs.sandbox.jobs.secrets` defining the `SecretStore`
+    protocol, `InMemorySecretStore`, and `GCPSecretManagerStore` (with lazy
+    `google.cloud.secretmanager` import), plus strict validation (16 KiB max).
+  - Extended `POST /v1/jobs` and `HostedJobService.submit` with optional
+    `ephemeral_secret: dict[str, str] | None`. Secret values are never written
+    to the database, logs, error messages, `repr()`, or API responses; only the
+    opaque reference is persisted (`hosted_job_secrets`) and forwarded to the
+    adapter. Idempotency hashes include a keyed HMAC of the secret. Secrets are
+    deleted on terminal transitions and via `sweep_orphan_secrets(prefix)`.
 - Added granular `BackendCapabilities` flags (`filesystem_snapshot`,
   `memory_snapshot`, `suspend_resume`) populated across built-in backends and
   `BackendRouter`, plus admission-time rejection via

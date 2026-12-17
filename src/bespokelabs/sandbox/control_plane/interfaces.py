@@ -136,6 +136,9 @@ class SandboxRecordStore(Protocol):
         incarnation_id: str | None = None,
         owner_ref: str | None = None,
         approval_id: str | None = None,
+        account: str | None = None,
+        max_total_concurrent_sandboxes: int | None = None,
+        max_account_concurrent_sandboxes: int | None = None,
     ) -> tuple[SandboxRecord, bool]:
         """Atomically claim a logical create and its first provider attempt."""
         ...
@@ -160,6 +163,8 @@ class SandboxRecordStore(Protocol):
         cleanup_status: str | None = None,
         timestamp: str | None = None,
         next_incarnation_id: str | None = None,
+        next_account: str | None = None,
+        next_max_account_concurrent_sandboxes: int | None = None,
     ) -> None:
         """Record a failed attempt and atomically switch to *next_backend*."""
         ...

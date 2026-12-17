@@ -833,14 +833,14 @@ class RoleAndProviderAPITest(unittest.TestCase):
         )
 
         self.assertEqual(configured.status_code, 200)
-        self.assertEqual(denied.status_code, 403)
+        self.assertEqual(denied.status_code, 429)
         self.assertEqual(
             denied.json()["detail"],
             {
                 "message": "Concurrent sandbox limit has been reached.",
-                "code": "policy_denied",
+                "code": "org_concurrency_limit_exceeded",
                 "policy": "max_concurrent_sandboxes",
-                "retryable": False,
+                "retryable": True,
                 "current": 0,
                 "limit": 0,
             },

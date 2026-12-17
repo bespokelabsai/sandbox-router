@@ -890,6 +890,53 @@ from provider capacity errors) with `detail` containing `code`, `policy`,
 | `job_daily_spend_limit_exceeded` | `max_job_spend_daily_usd` | `429` |
 | `job_shape_unpriced` | `max_job_spend_hourly_usd` / `max_job_spend_daily_usd` | `422` |
 
+## Per-job ephemeral short-lived secrets
+
+`POST /v1/jobs` accepts an optional top-level `ephemeral_secret` mapping of
+environment-variable name to secret string (strictly validated: non-empty,
+valid `^[A-Za-z_][A-Za-z0-9_]{0,127}$` keys, string values, at most 64 entries,
+and at most `16384` bytes / 16 KiB total UTF-8 across keys and values).
+
+- **Capability gate:** Backends declare support via
+  `BackendCapabilities.ephemeral_job_secret` (default `False`; `True` on
+  `gcp_batch`) and adapters via `supports_ephemeral_job_secret = True` (or
+  `capabilities`). Submissions with `ephemeral_secret` on unsupported adapters
+  or when no `secret_store` is configured are refused at admission with HTTP
+  `422`.
+- **Pluggable store (`bespokelabs.sandbox.jobs.secrets`):** Configure
+  `secret_store` and optional `secret_prefix` (default `"hosted-job-secret-"`)
+  on `HostedJobConfiguration` / `HostedJobService`. Built-in implementations
+  are `InMemorySecretStore` (tests/local) and `GCPSecretManagerStore` (lazy
+  `google.cloud.secretmanager` import).
+- **Zero persistence of secret values:** Secret values are never written to
+  SQLite/PostgreSQL, logs, error messages, `repr()`, or API responses. Only the
+  opaque secret reference name is stored (in `hosted_job_secrets`) and passed to
+  the adapter via `spec.backend_options["ephemeral_secret_ref"]` (on
+  `GcpBatchHostedAdapter`, wired into `secret_env_vars["BESPOKE_EPHEMERAL_SECRET_JSON"]`
+  containing the JSON-encoded mapping). Callers cannot inject `ephemeral_secret`,
+  `ephemeral_secret_ref`, or `ephemeral_secret_keys` via `backend_options`.
+- **Idempotency:** The submission fingerprint hashes the sorted
+  `ephemeral_secret` mapping using the repository's keyed HMAC-SHA256
+  (`domain="ephemeral-secret"`), so identical replays succeed and mismatched
+  replays return HTTP `409` without storing plaintext.
+- **Cleanup & orphan sweep:** Secrets are deleted automatically when a job
+  reaches any terminal state (succeeded, failed, cancelled, pre-dispatch
+  cancel, sweep terminal, or proven-not-created `ErrorOutcome.FAILED` submit).
+  Call `service.sweep_orphan_secrets(prefix)` periodically to remove any leaked
+  secrets under the prefix that do not belong to an active (non-terminal) job.
+- **Narrowest IAM permissions (GCP Secret Manager):**
+  - Control-plane service account (scoped with an IAM condition to
+    `resource.name.startsWith("projects/<PROJECT>/secrets/<PREFIX>")`):
+    - `secretmanager.secrets.create`
+    - `secretmanager.secrets.delete`
+    - `secretmanager.secrets.list` (project-level or prefix-filtered for orphan sweep)
+    - `secretmanager.versions.add`
+    - `secretmanager.secrets.getIamPolicy` and `secretmanager.secrets.setIamPolicy`
+      (when assigning `reader_identity` per secret)
+  - Job runner identity (`ConfiguredJobBinding.reader_identity`):
+    - `roles/secretmanager.secretAccessor` granted only on that job's individual
+      secret resource (never project-wide).
+
 ## Offline verification
 
 `tests/test_hosted_jobs.py` uses deterministic native fakes, separate repository
