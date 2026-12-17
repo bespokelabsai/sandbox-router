@@ -45,7 +45,6 @@ class BackendCapabilities:
     dockerfile: bool = False
     sessions: bool = True
     directory_transfer: bool = True
-    signed_url_transfer: bool = False
     network_modes: frozenset[str] = frozenset()
     network_option_keys: frozenset[str] = frozenset()
     snapshot_kinds: frozenset[str] = frozenset()
@@ -58,6 +57,7 @@ class BackendCapabilities:
     disk: bool | None = None
     max_labels: int | None = None
     label_value_pattern: str | None = None
+    signed_url_transfer: bool = False
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):

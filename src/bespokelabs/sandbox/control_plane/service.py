@@ -35,9 +35,9 @@ from bespokelabs.sandbox.common.filesets import (
     EXPORT_PREPARE_SCRIPT,
     EXPORT_UPLOAD_SCRIPT,
     IMPORT_APPLY_SCRIPT,
-    FileSetRepository,
     FileSetService,
     ImportTransferRecord,
+    build_sqlite_fileset_service,
 )
 from bespokelabs.sandbox.common.object_store import (
     ObjectStore,
@@ -533,13 +533,11 @@ class ControlPlane:
         self.object_store = object_store
         self.max_transfer_bytes = max_transfer_bytes
         if file_set_service is None and object_store is not None:
-            connect = getattr(store, "connect", None)
-            if callable(connect):
-                file_set_service = FileSetService(
-                    FileSetRepository(connect),
-                    object_store,
-                    clock=lambda: self._now().timestamp(),
-                )
+            file_set_service = build_sqlite_fileset_service(
+                store,
+                object_store,
+                clock=lambda: self._now().timestamp(),
+            )
         self.file_set_service = file_set_service
         self._transfers_lock = threading.RLock()
         self._memory_transfers: dict[str, ImportTransferRecord] = {}

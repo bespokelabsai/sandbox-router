@@ -41,8 +41,8 @@ from bespokelabs.sandbox.authority.scopes import (
 )
 from bespokelabs.sandbox.authority.tokens import looks_like_jwt
 from bespokelabs.sandbox.common.filesets import (
-    FileSetRepository,
     FileSetService,
+    build_sqlite_fileset_service,
     install_fileset_routes,
 )
 from bespokelabs.sandbox.common.http import (
@@ -681,13 +681,9 @@ def create_app(
         if file_set_service is not None
         else control_plane.file_set_service
     )
-    if (
-        effective_file_sets is None
-        and effective_object_store is not None
-        and callable(getattr(control_plane.store, "connect", None))
-    ):
-        effective_file_sets = FileSetService(
-            FileSetRepository(control_plane.store.connect),
+    if effective_file_sets is None and effective_object_store is not None:
+        effective_file_sets = build_sqlite_fileset_service(
+            control_plane.store,
             effective_object_store,
             clock=lambda: control_plane._now().timestamp(),
         )

@@ -868,6 +868,27 @@ class FileSetService:
         return removed
 
 
+def build_sqlite_fileset_service(
+    db_store: object | None,
+    object_store: ObjectStore,
+    *,
+    limits: FileSetLimits | None = None,
+    clock: Callable[[], float] = time.time,
+) -> FileSetService | None:
+    """Build a SQLite-backed ``FileSetService`` when *db_store* opens SQLite connections."""
+    if db_store is None:
+        return None
+    connect = getattr(db_store, "connect", None)
+    if not callable(connect):
+        return None
+    return FileSetService(
+        FileSetRepository(connect),
+        object_store,
+        limits=limits,
+        clock=clock,
+    )
+
+
 def list_job_outputs_for_store(
     object_store: ObjectStore,
     organization_id: str,
