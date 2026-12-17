@@ -194,11 +194,29 @@ class SandboxConfig:
 
 @dataclass
 class SandboxResult:
-    """Normalized execution result returned by every backend."""
+    """Normalized execution result returned by every backend.
+
+    ``exit_code`` is ``None`` when the provider does not report one rather
+    than being coerced to ``0``.
+    """
 
     stdout: str = ""
     stderr: str = ""
-    exit_code: int = 0
+    exit_code: int | None = 0
+
+
+@dataclass(frozen=True)
+class SandboxEnd:
+    """Normalized termination details for a stopped or failed sandbox.
+
+    Returned by :meth:`bespokelabs.sandbox.protocols.SandboxControl.end` when
+    a sandbox has ended and the provider exposes termination details.
+    """
+
+    status: str
+    exit_code: int | None
+    message: str
+    oom_suspected: bool
 
 
 @dataclass

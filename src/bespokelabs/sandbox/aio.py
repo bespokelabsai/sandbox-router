@@ -829,7 +829,7 @@ class AsyncSandboxClient:
     async def control(self) -> AsyncSandboxControl:
         """Return an asynchronous bounded control client for this backend.
 
-        Supported on ``modal``; every other backend raises
+        Supported on ``modal`` and ``daytona``; every other backend raises
         :class:`FeatureNotSupportedError`.
         """
         factory = await self._get_backend_method(

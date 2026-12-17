@@ -1532,7 +1532,7 @@ class SandboxClient:
     def control(self) -> SandboxControl:
         """Return a synchronous bounded control client for this backend.
 
-        Supported on ``modal``; every other backend raises
+        Supported on ``modal`` and ``daytona``; every other backend raises
         :class:`FeatureNotSupportedError`.
         """
         factory = self._get_backend_method(

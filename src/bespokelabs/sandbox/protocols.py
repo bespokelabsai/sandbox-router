@@ -16,6 +16,7 @@ from bespokelabs.sandbox.types import (
     JobStatus,
     NetworkPolicy,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SnapshotInfo,
@@ -363,6 +364,11 @@ class SandboxControl(Protocol):
     def poll(self, sandbox_id: str, *, timeout: float = 30.0) -> int | None:
         ...
 
+    def end(
+        self, sandbox_id: str, *, timeout: float = 5.0
+    ) -> SandboxEnd | None:
+        ...
+
     def is_scheduled(
         self,
         sandbox_id: str,
@@ -412,6 +418,11 @@ class AsyncSandboxControl(Protocol):
     async def poll(
         self, sandbox_id: str, *, timeout: float = 30.0
     ) -> int | None:
+        ...
+
+    async def end(
+        self, sandbox_id: str, *, timeout: float = 5.0
+    ) -> SandboxEnd | None:
         ...
 
     async def is_scheduled(

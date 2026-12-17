@@ -51,6 +51,7 @@ from bespokelabs.sandbox.types import (
     ImagePullSecret,
     NetworkPolicy,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SandboxSessionState,
@@ -1955,6 +1956,154 @@ def _image_info_from_record(item: Any) -> ImageInfo:
 
 DEFAULT_MODAL_SERVER_URL = "https://api.modal.com"
 _CLOSE_CLIENT_TIMEOUT_SECS = 5.0
+_FILE_CHUNK_SIZE = 1024 * 1024
+_MODAL_STATUS_NAMES: dict[int, str] = {
+    0: "UNSPECIFIED",
+    1: "SUCCESS",
+    2: "FAILURE",
+    3: "TERMINATED",
+    4: "TIMEOUT",
+    5: "INIT_FAILURE",
+    6: "INTERNAL_FAILURE",
+    7: "IDLE_TIMEOUT",
+}
+_OOM_TOKENS = ("oom", "out of memory", "oomkilled", "oom_killed")
+
+
+def _as_bytes(data: Any) -> bytes:
+    if isinstance(data, bytes):
+        return data
+    if isinstance(data, str):
+        return data.encode("utf-8")
+    return bytes(data)
+
+
+def _resolve_aio(obj: Any, attr: str) -> Callable[..., Any] | None:
+    if obj is None:
+        return None
+    fn = getattr(obj, attr, None)
+    if fn is None:
+        return None
+    aio_fn = getattr(fn, "aio", None)
+    if callable(aio_fn):
+        return aio_fn
+    return fn if callable(fn) else None
+
+
+def _resolve_fs_method(fs: Any, name: str) -> Callable[..., Any] | None:
+    if fs is None:
+        return None
+    fn = _resolve_aio(fs, name)
+    if fn is not None:
+        return fn
+    fs_aio = getattr(fs, "aio", None)
+    if fs_aio is not None and fs_aio is not fs:
+        return _resolve_aio(fs_aio, name)
+    return None
+
+
+def _read_accepts_size(read_fn: Callable[..., Any]) -> bool:
+    try:
+        sig = inspect.signature(read_fn)
+    except (TypeError, ValueError):
+        return False
+    for param in sig.parameters.values():
+        if param.kind in (
+            inspect.Parameter.POSITIONAL_ONLY,
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            inspect.Parameter.VAR_POSITIONAL,
+        ):
+            return True
+    return False
+
+
+def _normalize_modal_status(raw_status: Any) -> str | None:
+    if raw_status is None or isinstance(raw_status, bool):
+        return None
+    if isinstance(raw_status, int):
+        name: str | None = None
+        try:
+            api_pb2 = importlib.import_module("modal_proto.api_pb2")
+            name = api_pb2.GenericResult.GenericStatus.Name(raw_status)
+        except Exception:
+            name = _MODAL_STATUS_NAMES.get(raw_status)
+        if not name:
+            return None
+        text = name
+    elif isinstance(getattr(raw_status, "name", None), str):
+        text = raw_status.name
+    elif isinstance(raw_status, str):
+        text = raw_status
+    else:
+        return None
+    normalized = text.strip().upper()
+    if normalized.startswith("GENERIC_STATUS_"):
+        normalized = normalized[len("GENERIC_STATUS_") :]
+    if not normalized or normalized == "UNSPECIFIED":
+        return None
+    return normalized
+
+
+def _is_modal_oom(exit_code: int | None, status: str, message: str) -> bool:
+    if status in ("TERMINATED", "SUCCESS"):
+        return False
+    lower_status = status.lower()
+    if any(tok in lower_status for tok in _OOM_TOKENS):
+        return True
+    if status == "FAILURE":
+        if exit_code == 137:
+            return True
+        lower_msg = message.lower()
+        return any(tok in lower_msg for tok in _OOM_TOKENS)
+    return False
+
+
+def _extract_modal_end(
+    sandbox: Any, *, polled_code: int | None = None
+) -> SandboxEnd | None:
+    """Extract normalized termination details from a Modal sandbox object."""
+    result_obj = getattr(sandbox, "result", None)
+    if callable(result_obj) or result_obj is None:
+        result_obj = getattr(sandbox, "_result", None)
+        if callable(result_obj):
+            result_obj = None
+
+    status: str | None = None
+    exit_code: int | None = None
+    message = ""
+
+    if result_obj is not None:
+        status = _normalize_modal_status(getattr(result_obj, "status", None))
+        for attr in ("exitcode", "exit_code", "returncode"):
+            raw_exit = getattr(result_obj, attr, None)
+            if isinstance(raw_exit, int) and not isinstance(raw_exit, bool):
+                exit_code = int(raw_exit)
+                break
+        raw_msg = (
+            getattr(result_obj, "exception", None)
+            or getattr(result_obj, "message", None)
+            or ""
+        )
+        if raw_msg:
+            message = str(raw_msg).strip()
+
+    if exit_code is None:
+        for candidate in (polled_code, getattr(sandbox, "returncode", None)):
+            if isinstance(candidate, int) and not isinstance(candidate, bool):
+                exit_code = int(candidate)
+                break
+
+    if status is None and exit_code is None and not message:
+        return None
+    if status is None:
+        status = "SUCCESS" if exit_code == 0 else "FAILURE"
+
+    return SandboxEnd(
+        status=status,
+        exit_code=exit_code,
+        message=message,
+        oom_suspected=_is_modal_oom(exit_code, status, message),
+    )
 
 
 def _checked_control_timeout(timeout: object, *, op: str) -> float:
@@ -2264,6 +2413,7 @@ class AsyncModalControl:
                 op=op,
             )
         holder: list[Any] = []
+        sandbox_ref: list[Any] = []
         attached = False
         try:
 
@@ -2271,10 +2421,13 @@ class AsyncModalControl:
                 nonlocal attached
                 client = await self._open_fresh_client(op=op, holder=holder)
                 sandbox = await self._attach_sandbox(sandbox_id, client=client)
+                sandbox_ref.append(sandbox)
                 attached = True
                 return await action(sandbox)
 
             return await asyncio.wait_for(_run(), timeout=timeout_val)
+        except SandboxError:
+            raise
         except asyncio.TimeoutError as exc:
             raise SandboxTimeoutError(
                 f"Modal control {op} timed out after {timeout_val:g}s",
@@ -2283,12 +2436,17 @@ class AsyncModalControl:
                 retryable=True,
                 outcome=ErrorOutcome.UNKNOWN,
             ) from exc
-        except SandboxError:
-            raise
         except Exception as exc:
-            raise _classify_control_error(
-                exc, op=op, sandbox_attached=attached
-            ) from exc
+            err = _classify_control_error(exc, op=op, sandbox_attached=attached)
+            if (
+                isinstance(err, SandboxNotFoundError)
+                and sandbox_ref
+                and "end" not in err.context
+            ):
+                end_info = _extract_modal_end(sandbox_ref[0])
+                if end_info is not None:
+                    err.context["end"] = end_info
+            raise err from exc
         finally:
             if holder:
                 client = holder[0]
@@ -2303,7 +2461,16 @@ class AsyncModalControl:
     async def read_file(
         self, sandbox_id: str, path: str, *, timeout: float = 30.0
     ) -> bytes:
+        timeout_val = _checked_control_timeout(timeout, op="read_file")
+
         async def _action(sandbox: Any) -> bytes:
+            fs = getattr(sandbox, "filesystem", None)
+            read_bytes_fn = _resolve_fs_method(fs, "read_bytes")
+            if read_bytes_fn is not None:
+                extra = _optional_kwargs(read_bytes_fn, timeout=timeout_val)
+                data = await _maybe_await(read_bytes_fn(path, **extra))
+                return _as_bytes(data)
+
             open_fn = sandbox.open
             open_aio = getattr(open_fn, "aio", None)
             handle = await _maybe_await(
@@ -2314,27 +2481,38 @@ class AsyncModalControl:
             try:
                 read_fn = handle.read
                 read_aio = getattr(read_fn, "aio", None)
-                data = await _maybe_await(
-                    read_aio() if callable(read_aio) else read_fn()
-                )
+                target = read_aio if callable(read_aio) else read_fn
+                if _read_accepts_size(target):
+                    chunks: list[bytes] = []
+                    while True:
+                        chunk = await _maybe_await(target(_FILE_CHUNK_SIZE))
+                        if not chunk:
+                            break
+                        chunks.append(_as_bytes(chunk))
+                    return b"".join(chunks)
+                data = await _maybe_await(target())
+                return _as_bytes(data)
             finally:
-                await _close_file_handle(handle, timeout=timeout)
-            if isinstance(data, bytes):
-                return data
-            if isinstance(data, str):
-                return data.encode("utf-8")
-            return bytes(data)
+                await _close_file_handle(handle, timeout=timeout_val)
 
         return await self._with_sandbox(
-            sandbox_id, op="read_file", timeout=timeout, action=_action
+            sandbox_id, op="read_file", timeout=timeout_val, action=_action
         )
 
     async def write_file(
         self, sandbox_id: str, path: str, data: bytes, *, timeout: float = 30.0
     ) -> None:
+        timeout_val = _checked_control_timeout(timeout, op="write_file")
         payload = data if isinstance(data, bytes) else bytes(data)
 
         async def _action(sandbox: Any) -> None:
+            fs = getattr(sandbox, "filesystem", None)
+            write_bytes_fn = _resolve_fs_method(fs, "write_bytes")
+            if write_bytes_fn is not None:
+                extra = _optional_kwargs(write_bytes_fn, timeout=timeout_val)
+                await _maybe_await(write_bytes_fn(payload, path, **extra))
+                return
+
             open_fn = sandbox.open
             open_aio = getattr(open_fn, "aio", None)
             handle = await _maybe_await(
@@ -2345,16 +2523,18 @@ class AsyncModalControl:
             try:
                 write_fn = handle.write
                 write_aio = getattr(write_fn, "aio", None)
-                await _maybe_await(
-                    write_aio(payload)
-                    if callable(write_aio)
-                    else write_fn(payload)
-                )
+                target = write_aio if callable(write_aio) else write_fn
+                if len(payload) <= _FILE_CHUNK_SIZE:
+                    await _maybe_await(target(payload))
+                else:
+                    for offset in range(0, len(payload), _FILE_CHUNK_SIZE):
+                        chunk = payload[offset : offset + _FILE_CHUNK_SIZE]
+                        await _maybe_await(target(chunk))
             finally:
-                await _close_file_handle(handle, timeout=timeout)
+                await _close_file_handle(handle, timeout=timeout_val)
 
         await self._with_sandbox(
-            sandbox_id, op="write_file", timeout=timeout, action=_action
+            sandbox_id, op="write_file", timeout=timeout_val, action=_action
         )
 
     async def list_files(
@@ -2426,11 +2606,11 @@ class AsyncModalControl:
                 wait_aio() if callable(wait_aio) else wait_fn()
             )
             if rc is None:
-                rc = getattr(proc, "returncode", 0)
+                rc = getattr(proc, "returncode", None)
             return SandboxResult(
                 stdout=stdout_str,
                 stderr=stderr_str,
-                exit_code=int(rc or 0),
+                exit_code=None if rc is None else int(rc),
             )
 
         return await self._with_sandbox(
@@ -2463,6 +2643,22 @@ class AsyncModalControl:
 
         return await self._with_sandbox(
             sandbox_id, op="poll", timeout=timeout, action=_action
+        )
+
+    async def end(
+        self, sandbox_id: str, *, timeout: float = 5.0
+    ) -> SandboxEnd | None:
+        async def _action(sandbox: Any) -> SandboxEnd | None:
+            polled_code: int | None = None
+            poll_fn = _resolve_aio(sandbox, "poll")
+            if poll_fn is not None:
+                raw_poll = await _maybe_await(poll_fn())
+                if isinstance(raw_poll, int) and not isinstance(raw_poll, bool):
+                    polled_code = int(raw_poll)
+            return _extract_modal_end(sandbox, polled_code=polled_code)
+
+        return await self._with_sandbox(
+            sandbox_id, op="end", timeout=timeout, action=_action
         )
 
     async def is_scheduled(
@@ -2551,6 +2747,11 @@ class ModalControl:
 
     def poll(self, sandbox_id: str, *, timeout: float = 30.0) -> int | None:
         return _run_sync_coro(self._async.poll(sandbox_id, timeout=timeout))
+
+    def end(
+        self, sandbox_id: str, *, timeout: float = 5.0
+    ) -> SandboxEnd | None:
+        return _run_sync_coro(self._async.end(sandbox_id, timeout=timeout))
 
     def is_scheduled(
         self,

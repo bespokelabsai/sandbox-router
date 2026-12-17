@@ -175,8 +175,12 @@ class CommandFailedError(SandboxExecutionError):
         self.stderr = stderr
 
 
-class SandboxTimeoutError(SandboxError):
-    """An operation timed out. Retryable."""
+class SandboxTimeoutError(SandboxError, TimeoutError):
+    """An operation timed out. Retryable.
+
+    Inherits from both :class:`SandboxError` and builtin :class:`TimeoutError`
+    so callers catching either exception class handle timeouts cleanly.
+    """
 
     code = ErrorCode.TIMEOUT
     retryable = True
