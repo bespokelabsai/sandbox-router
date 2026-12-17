@@ -708,7 +708,9 @@ def test_server_stream_logs_honors_last_event_id(tmp_path) -> None:
         assert created.status_code == 202
         job_id = created.json()["id"]
 
-        def fake_stream(principal, jid, *, tail=1000, follow=False):
+        def fake_stream(
+            principal, jid, *, tail=1000, follow=False, stop_event=None
+        ):
             yield "first\n"
             yield "second\n"
             yield "third\n"
