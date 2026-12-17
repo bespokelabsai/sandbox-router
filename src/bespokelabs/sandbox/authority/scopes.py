@@ -176,6 +176,8 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
         ("POST", "/v1/retention/apply"): _DENIED,
         ("GET", "/v1/exports/{kind}.csv"): _DENIED,
         ("GET", "/v1/costs"): _DENIED,
+        ("GET", "/v1/usage/sandboxes"): _DENIED,
+        ("GET", "/v1/usage/jobs"): _DENIED,
         # Reconciliation & quarantine
         ("GET", "/v1/reconciliation"): _DENIED,
         ("GET", "/v1/reconciliation/quarantine"): _DENIED,

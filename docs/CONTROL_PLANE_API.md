@@ -162,6 +162,8 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/retention/apply` | denied | — | — | — |
 | `GET` | `/v1/exports/{kind}.csv` | denied | — | — | — |
 | `GET` | `/v1/costs` | denied | — | — | — |
+| `GET` | `/v1/usage/sandboxes` | denied | — | — | — |
+| `GET` | `/v1/usage/jobs` | denied | — | — | — |
 | `GET` | `/v1/reconciliation` | denied | — | — | — |
 | `GET` | `/v1/reconciliation/quarantine` | denied | — | — | — |
 | `POST` | `/v1/reconciliation/quarantine/{quarantine_id}/resolve` | denied | — | — | — |
@@ -263,6 +265,8 @@ snapshot (`sandboxes:snapshot`).
 | `POST /v1/sandboxes/{id}/wake` | `sandboxes:execute` | Start a suspended sandbox again |
 | `POST /v1/sandboxes/{id}/ports` | `sandboxes:network` | Expose a port; returns its URL and request headers |
 | `DELETE /v1/sandboxes/{id}` | `sandboxes:terminate` | Idempotent termination; optional revision `If-Match` |
+| `GET /v1/usage/sandboxes` | `usage:read` | Cursor-paginated sandbox changes ordered by `(change_seq ASC, id ASC)` |
+| `GET /v1/usage/jobs` | `usage:read` | Cursor-paginated hosted-job changes ordered by `(change_seq ASC, id ASC)` (when hosted jobs are enabled) |
 | `GET /v1/costs` | `usage:read` | Group by `sandbox`, `backend`, or `day` |
 | `GET/PUT /v1/policies/current` | policy scope | Tenant guardrails |
 | `GET /v1/policy-summary` | policy + usage read | Limits, utilization, denials |
@@ -665,6 +669,59 @@ Exports are snapshot-like pages over ordered current data, not a transaction
 spanning every page. If exact point-in-time evidence is required, quiesce tenant
 writes or export from a consistent database backup. Financial ledger rows are
 not affected by operational retention.
+
+## Usage change listings
+
+`GET /v1/usage/sandboxes` and (when hosted jobs are mounted) `GET /v1/usage/jobs`
+expose incremental, organization-scoped "changed since" feeds for polling usage
+and lifecycle consumers. Both endpoints require the `usage:read` scope and reject
+per-resource tokens (`api_key_id` prefixed with `tok:` or requests carrying
+`request.state.token_claims`) with `403`.
+
+Query parameters:
+
+- `cursor` (optional string): opaque, unpadded base64url-encoded JSON encoding
+  `{"seq": <int>, "id": <str>}`. Malformed, padded, or non-canonical cursors
+  return `422`.
+- `limit` (optional integer, default `100`, bounded `1`–`500`): maximum number of
+  items returned per page. Values outside `1`–`500` return `422`.
+
+Response (`UsageChangePage`):
+
+```json
+{
+  "items": [ ... ],
+  "next_cursor": "eyJzZXEiOjQyLCJpZCI6InNieF8xMjMifQ",
+  "has_more": false
+}
+```
+
+Items are ordered strictly by `(change_seq ASC, id ASC)` using a monotonic
+per-table change sequence assigned inside the same transaction as each insert or
+state/metadata mutation. Each `UsageChangeItem` contains:
+`id`, `kind` (`"sandbox"` or `"job"`), `organization_id`, `owner_ref`,
+`approval_id`, `labels`, `backend`, `region`, `machine_shape` (`cpu`,
+`memory_mb`, `gpu`, `gpu_count`), `task_count`, `created_at`, `started_at`,
+`ended_at`, `updated_at`, `state`, `final_state`, `reason`, `running_secs`,
+`suspended_secs`, `estimated_cost_usd`, `version`, and `change_seq`.
+
+Cursor and mutation rules:
+
+- Resume polling from `next_cursor` on each subsequent request (both while
+  `has_more` is `true` and after catching up). When a page is empty, `next_cursor`
+  echoes the input cursor (or `null` when no cursor was supplied).
+- When a resource is mutated again after a poll, it receives a strictly higher
+  `change_seq` and reappears in a later page.
+- High-frequency keepalive/lease heartbeats (`touch_sandbox_activity` and
+  hosted-job observation-lease claims/releases) do not bump `change_seq`.
+- For sandboxes, `running_secs` reflects recorded lifecycle `billable_seconds`
+  when available (falling back to wall-clock elapsed time since `running_at`),
+  `estimated_cost_usd` reflects the latest `lifecycle_costs` row (or `null` when
+  unavailable), and `suspended_secs` is currently `0.0` (separate suspended
+  intervals are not persisted on `sandboxes`).
+- For hosted jobs, the durable repository does not retain the full `JobSpec`, so
+  `labels` is `{}` and `machine_shape` fields are `null`; `task_count` is taken
+  from the verified terminal task summary when present (default `1`).
 
 ## Alert and retention payloads
 
