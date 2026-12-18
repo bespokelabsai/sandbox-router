@@ -34,7 +34,7 @@ from bespokelabs.sandbox.token_source import (
     CreateApprovalRequest,
     Token,
     TokenSource,
-    _normalize_token,
+    _normalize_create_approval,
     _TokenManager,
     extract_jwt_jti,
     is_token_expired_response,
@@ -210,6 +210,42 @@ def _identifier(value: str) -> str:
     return value
 
 
+def _build_list_query(
+    *,
+    phase: str | None = None,
+    state: JobState | str | None = None,
+    backend: str | None = None,
+    cursor: str | None = None,
+    limit: int = 50,
+) -> str:
+    """Validate hosted-job list filters and return the encoded query string."""
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    params: dict[str, str] = {"limit": str(limit)}
+    if phase is not None:
+        if not isinstance(phase, str) or phase not in _VALID_PHASES:
+            raise ValueError("Invalid hosted-job phase")
+        params["phase"] = phase
+    if state is not None:
+        state_value = state.value if isinstance(state, JobState) else state
+        if not isinstance(state_value, str) or state_value not in _VALID_STATES:
+            raise ValueError("Invalid hosted-job state")
+        params["state"] = state_value
+    if backend is not None:
+        if not isinstance(backend, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,255}", backend
+        ):
+            raise ValueError("Invalid hosted-job backend")
+        params["backend"] = backend
+    if cursor is not None:
+        if not isinstance(cursor, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,256}", cursor
+        ):
+            raise ValueError("Invalid pagination cursor")
+        params["cursor"] = cursor
+    return urllib.parse.urlencode(params)
+
+
 def _header(value: str, name: str, maximum: int) -> str:
     if not isinstance(value, str) or not re.fullmatch(
         rf"[\x21-\x7e]{{1,{maximum}}}", value
@@ -383,13 +419,13 @@ class JobClient:
         Replays still require server admission and the original binding version;
         pass ``binding_version`` to pin a replay across a binding rotation.
         """
-        explicit_approval: str | None = None
+        explicit_approval_tok: Token | None = None
         if approval is not None:
-            explicit_approval, _ = _normalize_token(
-                approval, kind="create approval", op="submit"
+            explicit_approval_tok = _normalize_create_approval(
+                approval, op="submit"
             )
         uses_approval = (
-            self._token_manager is not None or explicit_approval is not None
+            self._token_manager is not None or explicit_approval_tok is not None
         )
         if not uses_approval:
             if idempotency_key is _MISSING:
@@ -448,7 +484,7 @@ class JobClient:
                 json_body=payload,
                 idempotency_key=key,
             )
-            if self._token_manager is not None and explicit_approval is None
+            if self._token_manager is not None and explicit_approval_tok is None
             else None
         )
         return self._request(
@@ -459,7 +495,7 @@ class JobClient:
             key=key,
             expected=202,
             create_approval=approval_req,
-            explicit_approval=explicit_approval,
+            explicit_approval=explicit_approval_tok,
         )
 
     def list(
@@ -472,34 +508,13 @@ class JobClient:
         limit: int = 50,
     ) -> RemoteJobList:
         """List durable jobs for the authenticated organization, newest first."""
-        if type(limit) is not int or not 1 <= limit <= 200:
-            raise ValueError("limit must be an integer between 1 and 200")
-        params: dict[str, str] = {"limit": str(limit)}
-        if phase is not None:
-            if not isinstance(phase, str) or phase not in _VALID_PHASES:
-                raise ValueError("Invalid hosted-job phase")
-            params["phase"] = phase
-        if state is not None:
-            state_value = state.value if isinstance(state, JobState) else state
-            if (
-                not isinstance(state_value, str)
-                or state_value not in _VALID_STATES
-            ):
-                raise ValueError("Invalid hosted-job state")
-            params["state"] = state_value
-        if backend is not None:
-            if not isinstance(backend, str) or not re.fullmatch(
-                r"[A-Za-z0-9_.-]{1,255}", backend
-            ):
-                raise ValueError("Invalid hosted-job backend")
-            params["backend"] = backend
-        if cursor is not None:
-            if not isinstance(cursor, str) or not re.fullmatch(
-                r"[A-Za-z0-9_-]{1,256}", cursor
-            ):
-                raise ValueError("Invalid pagination cursor")
-            params["cursor"] = cursor
-        query = urllib.parse.urlencode(params)
+        query = _build_list_query(
+            phase=phase,
+            state=state,
+            backend=backend,
+            cursor=cursor,
+            limit=limit,
+        )
         return self._request("GET", f"/jobs?{query}", RemoteJobList)
 
     def find(self, idempotency_key: str) -> RemoteJobStatus | None:
@@ -561,7 +576,7 @@ class JobClient:
         ) -> tuple[Any, str | None]:
             for attempt in range(2):
                 headers = self._caller_headers()
-                auth_headers, used_token = self._auth_headers(
+                auth_headers, used_token, _, _ = self._auth_headers(
                     create_approval=None,
                     resource_auth=stream_auth,
                     force_refresh=force_initial_refresh or attempt > 0,
@@ -976,43 +991,62 @@ class JobClient:
         create_approval: CreateApprovalRequest | None,
         resource_auth: tuple[str, str, tuple[str, ...]] | None,
         force_refresh: bool,
-        explicit_approval: str | None = None,
-    ) -> tuple[dict[str, str], str | None]:
+        explicit_approval: Token | None = None,
+    ) -> tuple[dict[str, str], str | None, bytes | None, str | None]:
         if explicit_approval is not None:
             if self._api_key is None:
-                return (
-                    {"Authorization": f"Bearer {explicit_approval}"},
-                    explicit_approval,
-                )
-            return (
-                {
+                auth_headers = {
+                    "Authorization": f"Bearer {explicit_approval.value}"
+                }
+            else:
+                auth_headers = {
                     "Authorization": f"Bearer {self._api_key}",
-                    "X-Create-Approval": explicit_approval,
-                },
-                explicit_approval,
+                    "X-Create-Approval": explicit_approval.value,
+                }
+            return (
+                auth_headers,
+                explicit_approval.value,
+                explicit_approval.body,
+                explicit_approval.idempotency_key,
             )
         if self._token_manager is None:
             assert self._api_key is not None
-            return {"Authorization": f"Bearer {self._api_key}"}, None
-        if create_approval is not None:
-            approval = self._token_manager.get_create_approval(create_approval)
-            if self._api_key is None:
-                return {"Authorization": f"Bearer {approval}"}, approval
             return (
-                {
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
+        if create_approval is not None:
+            approval = self._token_manager.get_create_approval(
+                create_approval, force_refresh=force_refresh
+            )
+            if self._api_key is None:
+                auth_headers = {"Authorization": f"Bearer {approval.value}"}
+            else:
+                auth_headers = {
                     "Authorization": f"Bearer {self._api_key}",
-                    "X-Create-Approval": approval,
-                },
-                approval,
+                    "X-Create-Approval": approval.value,
+                }
+            return (
+                auth_headers,
+                approval.value,
+                approval.body,
+                approval.idempotency_key,
             )
         if resource_auth is not None:
             kind, resource_id, actions = resource_auth
             token = self._token_manager.get_resource_token(
                 kind, resource_id, actions, force_refresh=force_refresh
             )
-            return {"Authorization": f"Bearer {token}"}, token
+            return {"Authorization": f"Bearer {token}"}, token, None, None
         if self._api_key is not None:
-            return {"Authorization": f"Bearer {self._api_key}"}, None
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
         raise RemoteJobError(
             "An api_key is required for organization-wide routes; "
             "per-resource tokens cannot access this endpoint.",
@@ -1031,7 +1065,7 @@ class JobClient:
         expected: int = 200,
         timeout_secs: float | None = None,
         create_approval: CreateApprovalRequest | None = None,
-        explicit_approval: str | None = None,
+        explicit_approval: Token | None = None,
     ) -> _ResponseT:
         is_approval_call = (
             create_approval is not None or explicit_approval is not None
@@ -1056,28 +1090,42 @@ class JobClient:
             else _MAX_REQUEST_BYTES
         )
         raw = b""
+        approval_ctx: dict[str, Any] | None = None
         for attempt in range(2):
             headers = self._caller_headers()
-            auth_headers, used_token = self._auth_headers(
-                create_approval=create_approval,
-                resource_auth=resource_auth,
-                force_refresh=attempt > 0,
-                explicit_approval=explicit_approval,
+            auth_headers, used_token, override_body, override_key = (
+                self._auth_headers(
+                    create_approval=create_approval,
+                    resource_auth=resource_auth,
+                    force_refresh=attempt > 0,
+                    explicit_approval=explicit_approval,
+                )
+            )
+            effective_body = (
+                override_body if override_body is not None else body
+            )
+            effective_key = (
+                _header(override_key, "idempotency_key", 512)
+                if override_key is not None
+                else key
             )
             approval_ctx = (
                 _approval_error_context(used_token)
                 if is_approval_call
                 else None
             )
+            if effective_key is not None and is_approval_call:
+                approval_ctx = dict(approval_ctx or {})
+                approval_ctx["idempotency_key"] = effective_key
             headers.update(auth_headers)
             headers["Accept"] = "application/json"
-            if body is not None:
+            if effective_body is not None:
                 headers["Content-Type"] = "application/json"
-            if key is not None:
-                headers["Idempotency-Key"] = key
+            if effective_key is not None:
+                headers["Idempotency-Key"] = effective_key
             request = urllib.request.Request(
                 self._base_url + self._api_prefix + path,
-                data=body,
+                data=effective_body,
                 headers=headers,
                 method=method,
             )
@@ -1118,6 +1166,12 @@ class JobClient:
                             resource_auth[2],
                             failed_token=used_token,
                         )
+                    elif create_approval is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate_create_approval(
+                            create_approval,
+                            failed_token=used_token,
+                        )
                     continue
                 raise RemoteJobError(
                     "Hosted-job HTTP request rejected",
@@ -1137,13 +1191,17 @@ class JobClient:
         try:
             if len(raw) > limit:
                 raise ValueError()
-            return model.model_validate_json(raw)
+            parsed = model.model_validate_json(raw)
         except (ValueError, RecursionError):
             raise RemoteJobError(
                 "Invalid or oversized hosted-job response; remote outcome unknown",
                 code="invalid_response",
                 op="http_request",
+                context=approval_ctx,
             ) from None
+        if create_approval is not None and self._token_manager is not None:
+            self._token_manager.consume_create_approval(create_approval)
+        return parsed
 
 
 class RemoteJob:
