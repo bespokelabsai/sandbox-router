@@ -14,22 +14,22 @@ from unittest.mock import Mock, patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.exceptions import SandboxExecutionError
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
     provider_error_payload,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import SandboxExecutionError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import AgentRunResult
 from tests.test_control_plane import FakeSandbox
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = create_app = None
 
@@ -53,7 +53,7 @@ def hosted(tmp_path):
     path = tmp_path / "executions.db"
     store = SQLiteStore(path, key_pepper="test-pepper")
     runtime = ExecutionSandbox("local")
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=lambda *a, **kw: runtime,
         allowed_backends={"local"},
@@ -64,7 +64,7 @@ def hosted(tmp_path):
     principal = service.authenticate(key.secret, "sandboxes:execute")
     sandbox = service.create_sandbox(principal, "local", {})
     reopened = SQLiteStore(path, key_pepper="test-pepper")
-    restarted = ControlPlane(
+    restarted = SandboxService(
         reopened,
         sandbox_factory=Mock(
             side_effect=AssertionError("no provider creation")
@@ -183,7 +183,7 @@ def test_replay_after_restart_and_termination_never_calls_provider_or_billing(
     # Re-open after completion, rather than reusing the original store object.
     hosted.restarted.close()
     hosted.reopened = SQLiteStore(hosted.store._path, key_pepper="test-pepper")
-    hosted.restarted = ControlPlane(
+    hosted.restarted = SandboxService(
         hosted.reopened,
         sandbox_factory=Mock(
             side_effect=AssertionError("no provider creation")

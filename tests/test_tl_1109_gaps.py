@@ -29,40 +29,40 @@ from bespokelabs.sandbox.backends.daytona import (
 from bespokelabs.sandbox.backends.e2b import E2BClient
 from bespokelabs.sandbox.backends.kubernetes import KubernetesClient
 from bespokelabs.sandbox.backends.modal import ModalClient
-from bespokelabs.sandbox.control_plane.labels import (
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
+from bespokelabs.sandbox.sandboxes.labels import (
     is_reserved_label_key,
     parse_label_selector,
     validate_labels,
 )
-from bespokelabs.sandbox.control_plane.provenance import (
+from bespokelabs.sandbox.sandboxes.provenance import (
     INCARNATION_ID_LABEL,
     PROVENANCE_LABEL,
     SANDBOX_ID_LABEL,
 )
-from bespokelabs.sandbox.control_plane.provider_ops import (
+from bespokelabs.sandbox.sandboxes.provider_ops import (
     TENANT_ORG_LABEL,
     KubernetesReconciler,
     _make_kubernetes_terminator,
     apply_provider_labels,
     apply_tenant_ownership,
 )
-from bespokelabs.sandbox.control_plane.router import (
+from bespokelabs.sandbox.sandboxes.router import (
     BackendRouter,
     NoEligibleBackendError,
     PlacementRequest,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import (
-    FeatureNotSupportedError,
-    SandboxConfigurationError,
-)
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxConfig, SandboxResult
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
@@ -700,7 +700,7 @@ class ControlPlaneTL1109APITests(unittest.TestCase):
             Path(self.temp_dir.name) / "cp.db", key_pepper="cp-pepper"
         )
         self.factory = _FakeRuntimeFactory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={

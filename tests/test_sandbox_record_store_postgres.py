@@ -16,13 +16,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes.errors import (
     ConflictError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.interfaces import SandboxRecordStore
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.interfaces import SandboxRecordStore
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresAuthorityStore,
     PostgresSandboxRecordStore,
 )
@@ -153,7 +153,7 @@ def test_postgres_store_imports_without_the_driver():
     script = (
         "import sys\n"
         "sys.modules['psycopg'] = None\n"
-        "from bespokelabs.sandbox.control_plane.store_postgres import "
+        "from bespokelabs.sandbox.sandboxes.store_postgres import "
         "PostgresSandboxRecordStore\n"
         "try:\n"
         "    PostgresSandboxRecordStore(lambda: None, key_pepper='pepper')\n"

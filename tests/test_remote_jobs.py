@@ -17,9 +17,9 @@ from types import SimpleNamespace
 import pytest
 
 from bespokelabs.sandbox import (
+    JobClient,
     JobSpec,
     JobState,
-    RemoteJobClient,
     RemoteJobError,
     RemoteJobResult,
     RemoteJobStatus,
@@ -91,7 +91,7 @@ def transport(monkeypatch):
         remote_jobs.urllib.request, "build_opener", lambda *args: opener
     )
     return (
-        RemoteJobClient("https://jobs.example.test/gateway", "test-key"),
+        JobClient("https://jobs.example.test/gateway", "test-key"),
         calls,
         queued,
     )
@@ -416,7 +416,7 @@ def test_invalid_ids_never_reach_transport(transport, value):
 )
 def test_invalid_base_url(value):
     with pytest.raises(ValueError, match="Invalid base_url"):
-        RemoteJobClient(value, "key")
+        JobClient(value, "key")
 
 
 @pytest.mark.parametrize(
@@ -424,9 +424,7 @@ def test_invalid_base_url(value):
 )
 def test_invalid_timeout(timeout):
     with pytest.raises(ValueError):
-        RemoteJobClient(
-            "https://jobs.example.test", "key", timeout_secs=timeout
-        )
+        JobClient("https://jobs.example.test", "key", timeout_secs=timeout)
 
 
 @pytest.mark.parametrize(
@@ -476,8 +474,8 @@ def test_proxy_options_and_redirect_handler(monkeypatch):
         "build_opener",
         lambda *handlers: captured.append(handlers),
     )
-    RemoteJobClient("https://jobs.example.test", "key", trust_env=False)
-    RemoteJobClient("https://jobs.example.test", "key")
+    JobClient("https://jobs.example.test", "key", trust_env=False)
+    JobClient("https://jobs.example.test", "key")
     assert captured[0][0].proxies == {}
     assert captured[1][0].proxies["https"] == "http://proxy.example.test:8080"
     assert (
@@ -534,7 +532,7 @@ def test_real_redirects_never_forward_credentials_or_replay(cross_origin):
             worker = threading.Thread(target=source.serve_forever, daemon=True)
             worker.start()
             try:
-                client = RemoteJobClient(
+                client = JobClient(
                     f"http://127.0.0.1:{source.server_port}",
                     "synthetic-key",
                     trust_env=False,
@@ -597,7 +595,7 @@ def test_absent_extra_headers_send_exactly_the_existing_headers(transport):
 def test_static_extra_headers_sent_on_every_method(transport):
     _, calls, queued = transport
     supplied = {"X-Platform-Token": "platform-secret", "x-trace": "a b"}
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "test-key", extra_headers=supplied
     )
     supplied["X-Later"] = "ignored"  # The mapping is copied at construction.
@@ -622,7 +620,7 @@ def test_callable_extra_headers_evaluated_per_request_and_on_retry(transport):
         issued.append(f"token-{len(issued) + 1}")
         return {"X-Platform-Token": issued[-1]}
 
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "test-key", extra_headers=fresh
     )
     assert issued == []  # Not evaluated until a request is made.
@@ -667,14 +665,14 @@ def test_extra_headers_cannot_override_client_owned_headers(transport, name):
     _, calls, queued = transport
     supplied = {"X-Ok": "fine", name: "override-secret"}
     with pytest.raises(RemoteJobError) as caught:
-        RemoteJobClient(
+        JobClient(
             "https://jobs.example.test", "test-key", extra_headers=supplied
         )
     assert name.lower() in str(caught.value)
     assert "override-secret" not in "".join(
         traceback.format_exception(caught.value)
     )
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "test-key", extra_headers=lambda: supplied
     )
     with pytest.raises(RemoteJobError) as caught:
@@ -715,11 +713,11 @@ def test_extra_headers_cannot_override_client_owned_headers(transport, name):
 def test_invalid_extra_headers_rejected_without_reflection(transport, supplied):
     _, calls, queued = transport
     with pytest.raises(RemoteJobError) as caught:
-        RemoteJobClient(
+        JobClient(
             "https://jobs.example.test", "test-key", extra_headers=supplied
         )
     static = "".join(traceback.format_exception(caught.value))
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "test-key", extra_headers=lambda: supplied
     )
     with pytest.raises(RemoteJobError) as caught:
@@ -733,7 +731,7 @@ def test_invalid_extra_headers_rejected_without_reflection(transport, supplied):
 
 def test_extra_headers_bounds_are_inclusive(transport):
     _, calls, queued = transport
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test",
         "test-key",
         extra_headers={
@@ -744,9 +742,7 @@ def test_extra_headers_bounds_are_inclusive(transport):
     queued.append((200, status()))
     client.status("hjob_synthetic")
     assert calls[0][0].get_header("N" + "n" * 255) == "v" * 8192
-    assert RemoteJobClient(
-        "https://jobs.example.test", "test-key", extra_headers={}
-    )
+    assert JobClient("https://jobs.example.test", "test-key", extra_headers={})
 
 
 def test_extra_headers_callable_failure_is_sanitized_and_sends_nothing(
@@ -760,7 +756,7 @@ def test_extra_headers_callable_failure_is_sanitized_and_sends_nothing(
     def failing():
         raise TokenUnavailable("credential-secret")
 
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "test-key", extra_headers=failing
     )
     with pytest.raises(RemoteJobError) as caught:
@@ -801,7 +797,7 @@ def test_extra_headers_reach_a_real_server_with_owned_headers_intact():
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
-            client = RemoteJobClient(
+            client = JobClient(
                 f"http://127.0.0.1:{server.server_port}",
                 "synthetic-key",
                 trust_env=False,
@@ -849,9 +845,9 @@ def test_default_import_and_new_client_are_server_provider_free():
     script = """
 import sys
 before = set(sys.modules)
-from bespokelabs.sandbox import RemoteJobClient, RemoteJobStatus, JobSpec
-RemoteJobClient('https://jobs.example.test', 'synthetic-key', trust_env=False)
-assert not any(n.startswith('bespokelabs.sandbox.control_plane') for n in sys.modules)
+from bespokelabs.sandbox import JobClient, RemoteJobStatus, JobSpec
+JobClient('https://jobs.example.test', 'synthetic-key', trust_env=False)
+assert not any(n.startswith('bespokelabs.sandbox.sandboxes') for n in sys.modules)
 assert not any(n.split('.')[0] in {'fastapi', 'uvicorn', 'google', 'modal', 'daytona', 'tensorlake', 'e2b_code_interpreter'} for n in set(sys.modules) - before)
 """
     result = subprocess.run(
@@ -918,9 +914,7 @@ def test_multi_task_result_is_typed(transport):
 )
 def test_api_prefix_normalization(transport, prefix, expected_url):
     _, calls, queued = transport
-    client = RemoteJobClient(
-        "https://gw.example/x", "test-key", api_prefix=prefix
-    )
+    client = JobClient("https://gw.example/x", "test-key", api_prefix=prefix)
     queued.append((202, status()))
     client.submit(JobSpec("true"), binding_id="batch", idempotency_key="key-1")
     assert calls[-1][0].method == "POST"
@@ -955,7 +949,7 @@ def test_api_prefix_applies_to_all_job_routes(monkeypatch):
     monkeypatch.setattr(
         remote_jobs.urllib.request, "build_opener", lambda *args: opener
     )
-    client = RemoteJobClient("https://gw.example/x", "test-key", api_prefix="")
+    client = JobClient("https://gw.example/x", "test-key", api_prefix="")
     client.submit(JobSpec("true"), binding_id="batch", idempotency_key="k1")
     client.list()
     client.find("k1")
@@ -1001,4 +995,4 @@ def test_api_prefix_applies_to_all_job_routes(monkeypatch):
 )
 def test_invalid_api_prefix(value):
     with pytest.raises(ValueError, match="Invalid api_prefix"):
-        RemoteJobClient("https://gw.example", "test-key", api_prefix=value)
+        JobClient("https://gw.example", "test-key", api_prefix=value)

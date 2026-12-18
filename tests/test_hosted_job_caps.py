@@ -16,10 +16,6 @@ from fastapi.testclient import TestClient
 
 from bespokelabs.sandbox.authority.errors import JobCapExceededError
 from bespokelabs.sandbox.authority.models import Principal
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.models import OrganizationPolicy
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxCreationError
 from bespokelabs.sandbox.jobs.api import (
     HostedJobConfiguration,
@@ -36,10 +32,14 @@ from bespokelabs.sandbox.jobs.models import (
     ProviderMissing,
 )
 from bespokelabs.sandbox.jobs.service import (
-    HostedJobService,
+    JobService,
     default_job_hourly_rate,
 )
 from bespokelabs.sandbox.jobs.store import HostedJobRepository, hosted_job_hmac
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.models import OrganizationPolicy
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
 
@@ -181,14 +181,14 @@ class Harness:
             2026, 1, 1, 12, 0, 0, tzinfo=timezone.utc
         ).timestamp()
         self.estimate_hourly_rate = estimate_hourly_rate
-        self.service = HostedJobService(
+        self.service = JobService(
             self.repo,
             (self.configured,),
             clock=lambda: self.now,
             get_policy=self.store.get_policy,
             estimate_hourly_rate=estimate_hourly_rate,
         )
-        self.control_plane = ControlPlane(self.store)
+        self.control_plane = SandboxService(self.store)
         self.config = HostedJobConfiguration(
             bindings=(self.configured,),
             submit_bindings={"batch-default": 1},
@@ -819,7 +819,7 @@ def test_legacy_repository_without_cap_kwargs_still_works(tmp_path):
             del record, now, duration
             return None
 
-    svc = HostedJobService(LegacyRepo(), (configured,))
+    svc = JobService(LegacyRepo(), (configured,))
     job = svc.submit(
         Principal("org-1", "k1", frozenset({"*"})),
         JobSpec(command=["echo"], gpu="A100:1"),
@@ -853,7 +853,7 @@ def test_kubernetes_bundled_zero_rate_fails_closed_when_spend_cap_set(tmp_path):
         organizations=frozenset({h.org_a}),
         adapter_factory=lambda: k8s_adapter,
     )
-    svc = HostedJobService(
+    svc = JobService(
         h.repo, (k8s_cfg,), get_policy=h.store.get_policy, clock=lambda: h.now
     )
     with pytest.raises(JobCapExceededError) as exc_info:
@@ -868,7 +868,7 @@ def test_kubernetes_bundled_zero_rate_fails_closed_when_spend_cap_set(tmp_path):
     assert exc_info.value.status_code == 422
 
     # Explicit host-provided estimator overrides bundled placeholder.
-    svc_priced = HostedJobService(
+    svc_priced = JobService(
         h.repo,
         (k8s_cfg,),
         get_policy=h.store.get_policy,
@@ -956,7 +956,7 @@ def test_pre_migration_active_job_counts_conservatively_toward_gpu_cap(
     assert raw_gpus is None
 
     h.set_caps(max_concurrent_job_gpus=1)
-    svc = HostedJobService(
+    svc = JobService(
         migrated_repo,
         (h.configured,),
         clock=lambda: h.now,

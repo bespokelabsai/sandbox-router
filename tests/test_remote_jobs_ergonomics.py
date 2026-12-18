@@ -25,9 +25,9 @@ from bespokelabs.sandbox.jobs.models import (
     OwnershipConflict,
     ProviderMissing,
 )
-from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.service import JobService
 from bespokelabs.sandbox.remote_jobs import (
-    RemoteJobClient,
+    JobClient,
     RemoteJobError,
     RemoteJobList,
 )
@@ -81,9 +81,7 @@ def live_http(tmp_path):
         worker.start()
         try:
             assert ready.wait(5), "Local HTTP server did not start"
-            client = RemoteJobClient(
-                origin, harness.key.secret, trust_env=False
-            )
+            client = JobClient(origin, harness.key.secret, trust_env=False)
             yield harness, client, origin
         finally:
             server.should_exit = True
@@ -500,7 +498,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
     base_adapter = h.configured().adapter_factory()
     streaming = StreamingAdapter(base_adapter, ["hello ", "世界", " overflow"])
     binding = ConfiguredJobBinding(h.binding, (h.org,), lambda: streaming)
-    svc = HostedJobService(h.repository, (binding,), clock=lambda: now[0])
+    svc = JobService(h.repository, (binding,), clock=lambda: now[0])
     # "hello " is 6 bytes, "世界" is 6 bytes -> cap at 10 bytes clips cleanly.
     capped = list(
         svc.stream_logs(
@@ -520,7 +518,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
     timed = StreamingAdapter(
         base_adapter, ["first\n", advance_and_yield, "never\n"]
     )
-    timed_svc = HostedJobService(
+    timed_svc = JobService(
         h.repository,
         (ConfiguredJobBinding(h.binding, (h.org,), lambda: timed),),
         clock=lambda: now[0],
@@ -550,7 +548,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
 
         err_adapter = StreamingAdapter(base_adapter, [])
         err_adapter.stream_logs = failing_stream
-        err_svc = HostedJobService(
+        err_svc = JobService(
             h.repository,
             (
                 ConfiguredJobBinding(
@@ -576,7 +574,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
 
         blocking_adapter = StreamingAdapter(base_adapter, [])
         blocking_adapter.stream_logs = blocking_stream
-        blocking_svc = HostedJobService(
+        blocking_svc = JobService(
             h.repository,
             (
                 ConfiguredJobBinding(
@@ -607,7 +605,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
 
     coop_adapter = StreamingAdapter(base_adapter, [])
     coop_adapter.stream_logs = cooperative_stream
-    coop_svc = HostedJobService(
+    coop_svc = JobService(
         h.repository,
         (ConfiguredJobBinding(h.binding, (h.org,), lambda: coop_adapter),),
     )
@@ -622,7 +620,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
     # Oversized 200 KiB chunk from a custom streaming adapter is split below STREAM_CHUNK_BYTES.
     huge_chunk = "x" * (200 * 1024)
     huge_adapter = StreamingAdapter(base_adapter, [huge_chunk])
-    huge_svc = HostedJobService(
+    huge_svc = JobService(
         h.repository,
         (ConfiguredJobBinding(h.binding, (h.org,), lambda: huge_adapter),),
     )
@@ -648,7 +646,7 @@ def test_service_stream_logs_adapter_fallback_and_caps(h):
         def logs(self, rec, tail):
             return emoji_text
 
-    emoji_svc = HostedJobService(
+    emoji_svc = JobService(
         h.repository,
         (
             ConfiguredJobBinding(
@@ -733,7 +731,7 @@ def test_http_and_client_stream_logs_sse_and_errors(live_http):
     thread = threading.Thread(target=srv.serve_forever, daemon=True)
     thread.start()
     try:
-        err_client = RemoteJobClient(
+        err_client = JobClient(
             f"http://127.0.0.1:{port}", "synthetic-api-key", trust_env=False
         )
         gen = err_client.stream_logs("hjob_test")
@@ -743,7 +741,7 @@ def test_http_and_client_stream_logs_sse_and_errors(live_http):
         assert caught.value.code == "stream_error"
 
         # Redirects are never followed (_NoRedirect).
-        redir_client = RemoteJobClient(
+        redir_client = JobClient(
             f"http://127.0.0.1:{port}/redirect",
             "synthetic-api-key",
             trust_env=False,
@@ -753,7 +751,7 @@ def test_http_and_client_stream_logs_sse_and_errors(live_http):
         assert caught.value.status_code == 302
 
         # Empty data: line flood trips the frame limit.
-        flood_client = RemoteJobClient(
+        flood_client = JobClient(
             f"http://127.0.0.1:{port}/empty-flood",
             "synthetic-api-key",
             trust_env=False,
@@ -783,7 +781,7 @@ def test_service_wait_completion_timeout_and_cap(h):
         if len(sleeps) == 2:
             h.finish(record)
 
-    svc = HostedJobService(
+    svc = JobService(
         h.repository,
         (h.configured(),),
         clock=lambda: now[0],

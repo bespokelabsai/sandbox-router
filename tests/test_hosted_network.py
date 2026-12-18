@@ -12,8 +12,6 @@ from unittest import mock
 import pytest
 
 from bespokelabs.sandbox import NetworkPolicy, Sandbox
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     FeatureNotSupportedError,
@@ -21,6 +19,8 @@ from bespokelabs.sandbox.exceptions import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.remote import RemoteSandboxClient, RemoteSandboxError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from tests.test_control_plane import FakeSandbox
 from tests.test_remote import FakeResponse
 
@@ -28,7 +28,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bespokelabs.sandbox.control_plane.api import create_app  # noqa: E402
+from bespokelabs.sandbox.sandboxes.api import create_app  # noqa: E402
 
 
 @pytest.fixture
@@ -42,7 +42,7 @@ def hosted(tmp_path):
         runtimes.append(runtime)
         return runtime
 
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=factory,
         allowed_backends={"daytona", "docker", "local"},

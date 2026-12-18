@@ -18,13 +18,13 @@ from unittest import mock
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxError
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentDescriptor,
     AttachmentError,
     ProviderBinding,
     SDKAttachmentAdapter,
 )
-from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxError
 
 _PROVIDER = os.environ.get("ATTACHMENT_CONTRACT_PROVIDER")
 _PROVIDERS = (
@@ -338,8 +338,8 @@ def test_modal_real_control_plane_unknown_termination_keeps_accounting_hold(
     from google.protobuf.empty_pb2 import Empty
     from modal_proto import api_pb2
 
-    from bespokelabs.sandbox.control_plane.service import ControlPlane
-    from bespokelabs.sandbox.control_plane.store import SQLiteStore
+    from bespokelabs.sandbox.sandboxes.service import SandboxService
+    from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
     transport = modal_transport
     terminate = mock.AsyncMock(
@@ -368,7 +368,7 @@ def test_modal_real_control_plane_unknown_termination_keeps_accounting_hold(
     principal = store.authenticate(key.secret)
     binding = replace(transport.binding, organization_ids=[org["id"]])
     clock = [datetime(2026, 1, 1, tzinfo=timezone.utc)]
-    service = ControlPlane(
+    service = SandboxService(
         store,
         allowed_backends={"modal"},
         attachment_bindings=(binding,),
@@ -435,7 +435,7 @@ def test_modal_real_disposed_owned_session_stays_strict(
     from google.protobuf.empty_pb2 import Empty
     from modal_proto import api_pb2
 
-    from bespokelabs.sandbox.control_plane.attachments import (
+    from bespokelabs.sandbox.sandboxes.attachments import (
         release_owned_transport,
     )
 

@@ -44,7 +44,7 @@ function dashboard() {
       addEventListener() {},
     },
   });
-  vm.runInContext(readFileSync(new URL("../src/bespokelabs/sandbox/control_plane/static/dashboard.js", import.meta.url), "utf8"), context);
+  vm.runInContext(readFileSync(new URL("../src/bespokelabs/sandbox/sandboxes/static/dashboard.js", import.meta.url), "utf8"), context);
   return { context, elements };
 }
 

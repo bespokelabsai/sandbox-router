@@ -9,8 +9,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bespokelabs.sandbox.control_plane import cli
-from bespokelabs.sandbox.control_plane.provider_ops import (
+from bespokelabs.sandbox.sandboxes import cli
+from bespokelabs.sandbox.sandboxes.provider_ops import (
     DEFAULT_KUBERNETES_NAMESPACE,
     TENANT_ORG_LABEL,
     KubernetesReconciler,
@@ -18,7 +18,7 @@ from bespokelabs.sandbox.control_plane.provider_ops import (
     ProviderTerminator,
     _default_kubernetes_client,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
+from bespokelabs.sandbox.sandboxes.service import SandboxService
 
 
 class ControlPlaneCliKubernetesTests(unittest.TestCase):
@@ -216,7 +216,7 @@ class ControlPlaneCliKubernetesTests(unittest.TestCase):
                 captured["host"] = host
                 captured["port"] = port
 
-            real_init = ControlPlane.__init__
+            real_init = SandboxService.__init__
 
             def spy_init(cp_self, *args, **kwargs):
                 captured["kwargs"] = dict(kwargs)
@@ -235,7 +235,7 @@ class ControlPlaneCliKubernetesTests(unittest.TestCase):
                 mock.patch.dict(cli.os.environ, env, clear=True),
                 mock.patch("uvicorn.run", side_effect=fake_run),
                 mock.patch.object(
-                    ControlPlane,
+                    SandboxService,
                     "__init__",
                     autospec=True,
                     side_effect=spy_init,

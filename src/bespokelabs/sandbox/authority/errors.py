@@ -84,6 +84,10 @@ class NotFoundError(ControlPlaneError):
 class FileTooLargeError(Exception):
     """A file exceeds what one hosted file request may carry."""
 
+    def __init__(self, path: str = "", *, max_bytes: int | None = None) -> None:
+        super().__init__(path)
+        self.max_bytes = max_bytes
+
 
 class ConflictError(ControlPlaneError):
     """The requested operation conflicts with current state."""

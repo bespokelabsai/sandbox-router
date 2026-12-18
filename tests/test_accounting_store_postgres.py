@@ -17,10 +17,10 @@ from decimal import Decimal
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.accounting import LifecycleAccounting
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
+from bespokelabs.sandbox.sandboxes.accounting import LifecycleAccounting
+from bespokelabs.sandbox.sandboxes.errors import PolicyDeniedError
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import PostgresStore
 from tests import test_accounting_store as sqlite_suite
 from tests.test_sandbox_record_store import at
 from tests.test_sandbox_record_store_postgres import (

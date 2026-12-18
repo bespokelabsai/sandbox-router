@@ -5,7 +5,12 @@ from __future__ import annotations
 import unittest
 from datetime import datetime, timedelta, timezone
 
-from bespokelabs.sandbox.control_plane.reaper import (
+from bespokelabs.sandbox.exceptions import (
+    ErrorOutcome,
+    SandboxError,
+    SandboxNotFoundError,
+)
+from bespokelabs.sandbox.sandboxes.reaper import (
     DEFAULT_MAX_DELETES,
     DEFAULT_MAX_UNREFERENCED_FRACTION,
     DEFAULT_MIN_AGE,
@@ -21,11 +26,6 @@ from bespokelabs.sandbox.control_plane.reaper import (
     ReapReason,
     execute_reap_plan,
     plan_reap,
-)
-from bespokelabs.sandbox.exceptions import (
-    ErrorOutcome,
-    SandboxError,
-    SandboxNotFoundError,
 )
 from bespokelabs.sandbox.types import SandboxListing, SandboxSessionState
 

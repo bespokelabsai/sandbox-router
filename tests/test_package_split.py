@@ -28,7 +28,6 @@ _FORBIDDEN_SDK_IMPORT_PREFIXES = (
     "psycopg",
     "psycopg_pool",
     "jwt",
-    "bespokelabs.sandbox.control_plane",
     "bespokelabs.sandbox.sandboxes",
     "bespokelabs.sandbox.jobs",
 )
@@ -164,7 +163,7 @@ class PackageSplitTest(unittest.TestCase):
         server_scripts = server_project.get("scripts", {})
         self.assertEqual(
             server_scripts.get("bespokelabs-sandbox-api"),
-            "bespokelabs.sandbox.control_plane.cli:main",
+            "bespokelabs.sandbox.sandboxes.cli:main",
         )
         self.assertEqual(
             server_scripts.get("bespokelabs-sandbox-jobs-seed"),

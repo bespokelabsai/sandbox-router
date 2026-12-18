@@ -7,7 +7,6 @@ from unittest.mock import create_autospec, patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import ControlPlaneError
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
@@ -19,7 +18,8 @@ from bespokelabs.sandbox.jobs.models import (
     ObservationConfidence,
     OwnershipConflict,
 )
-from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.service import JobService
+from bespokelabs.sandbox.sandboxes.errors import ControlPlaneError
 from bespokelabs.sandbox.types import JobState
 from tests.test_hosted_jobs import _REGIONS, Harness, regional
 
@@ -73,9 +73,7 @@ def sdk_harness(tmp_path):
         logging_client_factory=lambda: h.logging,
     )
     configured = replace(h.configured(), adapter_factory=lambda: adapter)
-    h.service = HostedJobService(
-        h.repository, [configured], clock=lambda: h.now
-    )
+    h.service = JobService(h.repository, [configured], clock=lambda: h.now)
     return h, rpc, jobs
 
 

@@ -873,7 +873,7 @@ sandbox backends (verified against `BackendCapabilities` and adapter code;
 `gcp_batch` is jobs-only and does not serve interactive sandboxes). Control-plane
 idle reaping (`claim_idle_sandboxes` in the watchdog loop when heartbeats stop)
 defaults to **disabled** (`BESPOKE_IDLE_TIMEOUT_SECS=0` /
-`ControlPlane(idle_timeout_secs=None)`); when enabled or passed per sandbox, the
+`SandboxService(idle_timeout_secs=None)`); when enabled or passed per sandbox, the
 minimum is **60 seconds**.
 
 | Backend | 1. Build context (`dockerfile` / `build_from_context`) | 2. GPU | 3. Nested containers (`nested_containers`) | 4. Network egress rules (`network_egress_rules`) | 5. Long commands / reconnect & cancel | 6. Files / snapshots / copy / volumes | 7. Bulk terminate & default idle timeout |

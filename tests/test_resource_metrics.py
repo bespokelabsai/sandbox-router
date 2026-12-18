@@ -12,17 +12,17 @@ from unittest.mock import Mock, patch
 
 from bespokelabs.sandbox import Sandbox
 from bespokelabs.sandbox import _resource_probe as probe
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.exceptions import SandboxError
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthorizationError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.resource_metrics import (
+from bespokelabs.sandbox.sandboxes.resource_metrics import (
     ResourceMonitor,
     normalize,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import SandboxError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxConfig, SandboxResult
 
 UTC = timezone.utc
@@ -169,7 +169,7 @@ class MetricsServiceTests(unittest.TestCase):
         self.now = datetime(2026, 11, 8, tzinfo=UTC)
         self.runtime = Mock(provider_resource_id="fake")
         self.runtime.resource_usage.return_value = RAW
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=lambda *_args, **_kwargs: self.runtime,
             allowed_backends=["local"],
@@ -263,7 +263,7 @@ class MetricsServiceTests(unittest.TestCase):
     ):
         from fastapi.testclient import TestClient
 
-        from bespokelabs.sandbox.control_plane.api import create_app
+        from bespokelabs.sandbox.sandboxes.api import create_app
 
         self.store.record_resource_sample(
             self.principal.organization_id, self.sb.id, self.sample()
@@ -334,7 +334,7 @@ class MonitorTests(unittest.TestCase):
                     interval=interval,
                 )
                 with patch(
-                    "bespokelabs.sandbox.control_plane.resource_metrics.time.monotonic"
+                    "bespokelabs.sandbox.sandboxes.resource_metrics.time.monotonic"
                 ) as clock:
                     for tick in range(interval):
                         clock.return_value = tick

@@ -24,9 +24,6 @@ from bespokelabs.sandbox.authority import (
     enforce_approval_limits,
     parse_create_approval,
 )
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 from bespokelabs.sandbox.jobs.app import create_job_app
 from bespokelabs.sandbox.jobs.models import (
@@ -35,6 +32,9 @@ from bespokelabs.sandbox.jobs.models import (
     JobObservation,
 )
 from bespokelabs.sandbox.jobs.store import HostedJobRepository, hosted_job_hmac
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
 ISSUER = "https://issuer.example.test"
@@ -163,12 +163,12 @@ class _Harness:
         self.created.append(sbx)
         return sbx
 
-    def _build_control_plane(self, store: SQLiteStore) -> ControlPlane:
+    def _build_control_plane(self, store: SQLiteStore) -> SandboxService:
         def terminator(organization_id: str, provider_resource_id: str) -> bool:
             self.terminated_ids.append(provider_resource_id)
             return True
 
-        return ControlPlane(
+        return SandboxService(
             store,
             sandbox_factory=self._sandbox_factory,
             allowed_backends=["local", "docker"],
@@ -199,7 +199,7 @@ class _Harness:
             admit=lambda principal, b, spec: True,
         )
 
-    def reopen(self) -> ControlPlane:
+    def reopen(self) -> SandboxService:
         self.cp.close()
         self.store = SQLiteStore(self.db_path, key_pepper="test-pepper")
         self.cp = self._build_control_plane(self.store)
@@ -719,7 +719,7 @@ def test_sandbox_max_lifetime_persists_across_restart_and_reaped(
     expected_expiry = (h.clock[0] + timedelta(seconds=120)).isoformat()
     assert resp.json()["expires_at"] == expected_expiry
 
-    # Close and reopen store + ControlPlane.
+    # Close and reopen store + SandboxService.
     reopened = h.reopen()
     record = reopened.store.get_sandbox(h.org, sbx_id)
     assert record.expires_at == expected_expiry
@@ -1000,7 +1000,7 @@ def test_direct_set_policy_and_store_preserve_mode_by_default(
     )
     assert h.store.get_policy(h.org).create_approval_mode == "required"
 
-    # Direct ControlPlane.set_policy omitting create_approval_mode preserves "required".
+    # Direct SandboxService.set_policy omitting create_approval_mode preserves "required".
     updated = h.cp.set_policy(
         principal,
         max_concurrent_sandboxes=8,
@@ -1042,7 +1042,7 @@ def test_direct_set_policy_and_store_preserve_mode_by_default(
 
 
 def test_organization_policy_positional_field_order() -> None:
-    from bespokelabs.sandbox.control_plane.models import OrganizationPolicy
+    from bespokelabs.sandbox.sandboxes.models import OrganizationPolicy
 
     policy = OrganizationPolicy(
         "org_1",
@@ -1062,7 +1062,7 @@ def test_organization_policy_positional_field_order() -> None:
 
 
 def test_pinned_approval_mode_prevents_mid_request_flip(h: _Harness) -> None:
-    from bespokelabs.sandbox.control_plane.models import OrganizationPolicy
+    from bespokelabs.sandbox.sandboxes.models import OrganizationPolicy
 
     calls = {"count": 0}
     real_get_policy = h.store.get_policy
@@ -1168,7 +1168,7 @@ def test_legacy_custom_store_compatibility(tmp_path: Path) -> None:
             )
 
     legacy = _LegacyStoreWrapper(base_store)
-    cp = ControlPlane(
+    cp = SandboxService(
         legacy,  # type: ignore[arg-type]
         sandbox_factory=lambda b, **kw: _FakeSandbox(b, "prov-legacy", **kw),
         allowed_backends=["local"],
@@ -1340,7 +1340,7 @@ def test_enabled_backends_normalized_before_approval_intersection(
     org = store.create_organization("Norm")["id"]
     key = store.issue_api_key(org, name="k", scopes=("*",))
     principal = store.authenticate(key.secret)
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         sandbox_factory=lambda b, **kw: _FakeSandbox(b, "prov-norm", **kw),
         allowed_backends=["LOCAL ", "docker"],

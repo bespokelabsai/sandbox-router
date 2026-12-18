@@ -215,7 +215,7 @@ class RunpodClient:
     """Factory for SSH-backed RunPod GPU Pods."""
 
     capabilities = BackendCapabilities(
-        # Requires python3 in the sandbox image; ControlPlane returns HTTP 422
+        # Requires python3 in the sandbox image; SandboxService returns HTTP 422
         # if python3 is unavailable during export/import execution.
         signed_url_transfer=True,
         resource_usage=True,

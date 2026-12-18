@@ -8,13 +8,13 @@ import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.resource_metrics import normalize
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import SandboxTimeoutError
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.errors import PolicyDeniedError
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.resource_metrics import normalize
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import AgentRunResult, SandboxResult, Usage
 
 _fixture_dir = tempfile.TemporaryDirectory(prefix="bespoke-dashboard-")
@@ -127,7 +127,7 @@ def current_time() -> datetime:
 store = SQLiteStore(DB_PATH, key_pepper="phase5-browser-fixture")
 factory = BrowserFactory()
 reconciler = BrowserReconciler()
-service = ControlPlane(
+service = SandboxService(
     store,
     sandbox_factory=factory,
     allowed_backends={"daytona", "e2b", "runpod"},

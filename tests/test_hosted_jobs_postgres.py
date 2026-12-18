@@ -19,15 +19,6 @@ from unittest.mock import patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import (
-    AuthenticationError,
-    ConflictError,
-    NotFoundError,
-)
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import (
-    PostgresAuthorityStore,
-)
 from bespokelabs.sandbox.jobs.interfaces import (
     AuthorityStore,
     JobRepository,
@@ -43,6 +34,15 @@ from bespokelabs.sandbox.jobs.store import (
 )
 from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
+)
+from bespokelabs.sandbox.sandboxes.errors import (
+    AuthenticationError,
+    ConflictError,
+    NotFoundError,
+)
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import (
+    PostgresAuthorityStore,
 )
 from tests import test_hosted_jobs as sqlite_suite
 
@@ -173,7 +173,7 @@ def test_postgres_modules_import_without_the_driver():
         "sys.modules['psycopg'] = None\n"
         "from bespokelabs.sandbox.jobs.store_postgres import "
         "PostgresHostedJobRepository\n"
-        "from bespokelabs.sandbox.control_plane.store_postgres import "
+        "from bespokelabs.sandbox.sandboxes.store_postgres import "
         "PostgresAuthorityStore\n"
         "try:\n"
         "    PostgresAuthorityStore(lambda: None, key_pepper='pepper')\n"

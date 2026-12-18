@@ -1,6 +1,6 @@
 """One application for a PostgreSQL deployment: sandboxes, and jobs if asked.
 
-``create_app`` in ``api.py`` serves any initialized ``ControlPlane``. This
+``create_app`` in ``api.py`` serves any initialized ``SandboxService``. This
 module builds that control plane on one PostgreSQL database, which also holds
 the organizations, API keys and audit trail the hosted-job routes use, so one
 process serves both APIs from one database. Nothing here is read from the
@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any
 from bespokelabs.sandbox.common.postgres import ConnectionSource
 
 from .provenance import derive_provenance_key
-from .service import ControlPlane
+from .service import SandboxService
 from .store_postgres import PostgresStore
 
 if TYPE_CHECKING:
@@ -46,7 +46,7 @@ def create_postgres_app(
     sandboxes therefore share the ``organizations``, ``api_keys`` and
     ``audit_log`` tables of one database.
 
-    ``control_plane_options`` are passed to ``ControlPlane`` (backends,
+    ``control_plane_options`` are passed to ``SandboxService`` (backends,
     provider settings, supervision and idle timeouts) and ``app_options`` to
     ``create_app`` (admin token, cookie and dashboard settings).
     ``on_shutdown`` runs once at server shutdown, for example to close a
@@ -59,7 +59,7 @@ def create_postgres_app(
     cp_options.setdefault("provenance_key", derive_provenance_key(key_pepper))
     if lease_coordinator is not None:
         cp_options.setdefault("lease_coordinator", lease_coordinator)
-    control_plane = ControlPlane(store, **cp_options)
+    control_plane = SandboxService(store, **cp_options)
     job_repository = None
     if hosted_job_configuration is not None:
         from bespokelabs.sandbox.jobs.store import hosted_job_hmac

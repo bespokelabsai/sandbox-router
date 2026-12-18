@@ -10,7 +10,7 @@ It is built by `create_job_app` in
 `bespokelabs.sandbox.jobs.app`. Compared with `create_app`, it
 does **not**:
 
-- construct a sandbox `ControlPlane` or serve any `/v1/sandboxes` route;
+- construct a sandbox `SandboxService` or serve any `/v1/sandboxes` route;
 - mount the dashboard, issue dashboard sessions, or accept cookies;
 - expose organization bootstrap, API-key, policy, or audit-listing routes, or
   the interactive API documentation;
@@ -53,7 +53,7 @@ from bespokelabs.sandbox.jobs.store import hosted_job_hmac
 from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
 )
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresAuthorityStore,
 )
 
@@ -248,7 +248,7 @@ as needed and record what they see. Without the sweeper:
 ### The sweeper
 
 `create_job_app(..., sweep_interval_secs=30)` starts one daemon thread per
-instance that calls `HostedJobService.sweep_once` on that interval. At
+instance that calls `JobService.sweep_once` on that interval. At
 shutdown the thread is stopped after the job it is on, and `on_shutdown` runs
 only once it has ended, so a pool closed there is no longer in use. Each
 pass:

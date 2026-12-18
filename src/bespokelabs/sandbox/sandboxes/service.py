@@ -54,106 +54,6 @@ from bespokelabs.sandbox.common.usage import (
     MachineShape,
     UsageChangeItem,
 )
-from bespokelabs.sandbox.control_plane.agent_usage import (
-    add_agent_usage,
-    agent_usage_record,
-    empty_agent_summary,
-)
-from bespokelabs.sandbox.control_plane.attachments import (
-    AttachmentConflict,
-    AttachmentCoordinator,
-    AttachmentDescriptor,
-    AttachmentRecord,
-    BindingRegistry,
-    ProviderBinding,
-    SDKAttachmentAdapter,
-    release_owned_transport,
-)
-from bespokelabs.sandbox.control_plane.errors import (
-    AuthorizationError,
-    ConflictError,
-    FileTooLargeError,
-    ImageBuildError,
-    NotFoundError,
-    PolicyDeniedError,
-    normalize_provider_error,
-    provider_error_payload,
-)
-from bespokelabs.sandbox.control_plane.images import ImageService
-from bespokelabs.sandbox.control_plane.images_store import (
-    SQLiteImageStore,
-    derive_credential_key,
-)
-from bespokelabs.sandbox.control_plane.interfaces import SandboxStore
-from bespokelabs.sandbox.control_plane.labels import validate_labels
-from bespokelabs.sandbox.control_plane.metrics import MetricsRegistry
-from bespokelabs.sandbox.control_plane.models import (
-    AlertConfiguration,
-    IssuedAPIKey,
-    OrganizationPolicy,
-    Principal,
-    RetentionPolicy,
-    SandboxRecord,
-)
-from bespokelabs.sandbox.control_plane.provenance import (
-    INCARNATION_ID_LABEL,
-    PROVENANCE_LABEL,
-    SANDBOX_ID_LABEL,
-    sign_provenance,
-    verify_provenance,
-)
-from bespokelabs.sandbox.control_plane.provider_ops import (
-    ProviderHealthCheck,
-    ProviderTerminator,
-    apply_provider_labels,
-    apply_tenant_ownership,
-)
-from bespokelabs.sandbox.control_plane.reaper import (
-    LivenessReport,
-    ReapCandidate,
-    ReapLimits,
-    plan_reap,
-)
-from bespokelabs.sandbox.control_plane.reconciliation import (
-    PROVIDER_STATUSES,
-    ProviderObservation,
-    ProviderReconciler,
-    lookup_resource,
-    normalize_observation,
-    provider_timestamp,
-)
-from bespokelabs.sandbox.control_plane.resource_metrics import (
-    STALE_SECONDS,
-    ResourceMonitor,
-)
-from bespokelabs.sandbox.control_plane.router import (
-    AccountCandidate,
-    BackendRouter,
-    NoBackendCapacityError,
-    NoEligibleBackendError,
-    PlacementDecision,
-    PlacementRequest,
-    is_retryable_placement_error,
-)
-from bespokelabs.sandbox.control_plane.security import (
-    decode_cursor,
-    encode_cursor,
-    redact_payload,
-    sanitize_stream_text,
-)
-from bespokelabs.sandbox.control_plane.storage_reaper import (
-    StorageReaper,
-    StorageReapReport,
-)
-from bespokelabs.sandbox.control_plane.webhooks import (
-    WEBHOOK_EVENT_TYPES,
-    WebhookResolver,
-    WebhookSender,
-    build_webhook_headers,
-    build_webhook_payload,
-    send_webhook_request,
-    validate_webhook_url,
-)
 from bespokelabs.sandbox.exceptions import (
     CapabilityNotSupportedError,
     ErrorOutcome,
@@ -167,6 +67,106 @@ from bespokelabs.sandbox.exceptions import (
 )
 from bespokelabs.sandbox.protocols import get_backend_capabilities
 from bespokelabs.sandbox.sandbox import Sandbox
+from bespokelabs.sandbox.sandboxes.agent_usage import (
+    add_agent_usage,
+    agent_usage_record,
+    empty_agent_summary,
+)
+from bespokelabs.sandbox.sandboxes.attachments import (
+    AttachmentConflict,
+    AttachmentCoordinator,
+    AttachmentDescriptor,
+    AttachmentRecord,
+    BindingRegistry,
+    ProviderBinding,
+    SDKAttachmentAdapter,
+    release_owned_transport,
+)
+from bespokelabs.sandbox.sandboxes.errors import (
+    AuthorizationError,
+    ConflictError,
+    FileTooLargeError,
+    ImageBuildError,
+    NotFoundError,
+    PolicyDeniedError,
+    normalize_provider_error,
+    provider_error_payload,
+)
+from bespokelabs.sandbox.sandboxes.images import ImageService
+from bespokelabs.sandbox.sandboxes.images_store import (
+    SQLiteImageStore,
+    derive_credential_key,
+)
+from bespokelabs.sandbox.sandboxes.interfaces import SandboxStore
+from bespokelabs.sandbox.sandboxes.labels import validate_labels
+from bespokelabs.sandbox.sandboxes.metrics import MetricsRegistry
+from bespokelabs.sandbox.sandboxes.models import (
+    AlertConfiguration,
+    IssuedAPIKey,
+    OrganizationPolicy,
+    Principal,
+    RetentionPolicy,
+    SandboxRecord,
+)
+from bespokelabs.sandbox.sandboxes.provenance import (
+    INCARNATION_ID_LABEL,
+    PROVENANCE_LABEL,
+    SANDBOX_ID_LABEL,
+    sign_provenance,
+    verify_provenance,
+)
+from bespokelabs.sandbox.sandboxes.provider_ops import (
+    ProviderHealthCheck,
+    ProviderTerminator,
+    apply_provider_labels,
+    apply_tenant_ownership,
+)
+from bespokelabs.sandbox.sandboxes.reaper import (
+    LivenessReport,
+    ReapCandidate,
+    ReapLimits,
+    plan_reap,
+)
+from bespokelabs.sandbox.sandboxes.reconciliation import (
+    PROVIDER_STATUSES,
+    ProviderObservation,
+    ProviderReconciler,
+    lookup_resource,
+    normalize_observation,
+    provider_timestamp,
+)
+from bespokelabs.sandbox.sandboxes.resource_metrics import (
+    STALE_SECONDS,
+    ResourceMonitor,
+)
+from bespokelabs.sandbox.sandboxes.router import (
+    AccountCandidate,
+    BackendRouter,
+    NoBackendCapacityError,
+    NoEligibleBackendError,
+    PlacementDecision,
+    PlacementRequest,
+    is_retryable_placement_error,
+)
+from bespokelabs.sandbox.sandboxes.security import (
+    decode_cursor,
+    encode_cursor,
+    redact_payload,
+    sanitize_stream_text,
+)
+from bespokelabs.sandbox.sandboxes.storage_reaper import (
+    StorageReaper,
+    StorageReapReport,
+)
+from bespokelabs.sandbox.sandboxes.webhooks import (
+    WEBHOOK_EVENT_TYPES,
+    WebhookResolver,
+    WebhookSender,
+    build_webhook_headers,
+    build_webhook_payload,
+    send_webhook_request,
+    validate_webhook_url,
+)
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     BackendCapabilities,
@@ -442,7 +442,7 @@ def _sandbox_usage_item(
     )
 
 
-class ControlPlane:
+class SandboxService:
     """Coordinates authentication, sandbox routing, and usage accounting."""
 
     def __init__(
@@ -3409,7 +3409,9 @@ class ControlPlane:
         )
         err = parsed.get("error")
         if err == "archive_too_large":
-            raise FileTooLargeError(transfer.target_path)
+            raise FileTooLargeError(
+                transfer.target_path, max_bytes=self.max_transfer_bytes
+            )
         if err in {
             "size_mismatch",
             "sha256_mismatch",
@@ -5284,7 +5286,7 @@ class ControlPlane:
                 and self._image_service is not service
             ):
                 raise ValueError(
-                    "ControlPlane already has a different image_service configured"
+                    "SandboxService already has a different image_service configured"
                 )
             self._image_service = service
 

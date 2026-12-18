@@ -15,9 +15,6 @@ import pytest
 from bespokelabs.sandbox.backends import _kubernetes_job as _kjob
 from bespokelabs.sandbox.backends import _kubernetes_pod as _kpod
 from bespokelabs.sandbox.backends.kubernetes import KubernetesClient
-from bespokelabs.sandbox.control_plane.errors import ControlPlaneError
-from bespokelabs.sandbox.control_plane.models import Principal
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import GcpBatchHostedAdapter
 from bespokelabs.sandbox.jobs.adapters.kubernetes import (
     OWNERSHIP_LABEL,
@@ -33,9 +30,12 @@ from bespokelabs.sandbox.jobs.models import (
     OwnershipConflict,
     ProviderMissing,
 )
-from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.service import JobService
 from bespokelabs.sandbox.jobs.store import HostedJobRepository, canonical
 from bespokelabs.sandbox.remote_jobs import RemoteJobResult, RemoteJobStatus
+from bespokelabs.sandbox.sandboxes.errors import ControlPlaneError
+from bespokelabs.sandbox.sandboxes.models import Principal
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 from tests import kubernetes_fakes
 
@@ -127,7 +127,7 @@ class K8sHarness:
                 self.pepper, value, hashlib.sha256
             ).hexdigest(),
         )
-        self.service = HostedJobService(
+        self.service = JobService(
             self.repository,
             [self.configured()],
             clock=lambda: self.now,
@@ -605,7 +605,7 @@ def test_k8s_adapter_validate_is_pure_local_and_fail_closed():
         assert "secret-val" not in str(exc_info.value)
 
 
-# -- 4. KubernetesHostedJobAdapter + HostedJobService lifecycle tests ---------
+# -- 4. KubernetesHostedJobAdapter + JobService lifecycle tests ---------
 
 
 def test_k8s_submit_observe_succeed_and_idempotent_replay(k8s):
@@ -855,7 +855,7 @@ def test_k8s_cancel_unavailable_when_backend_lacks_cancel(tmp_path):
         adapter = KubernetesHostedJobAdapter(
             h.binding, lambda: NoCancelBackend()
         )
-        h.service = HostedJobService(
+        h.service = JobService(
             h.repository,
             [
                 ConfiguredJobBinding(
@@ -948,7 +948,7 @@ def test_k8s_observe_missing_raises_provider_missing(k8s):
         adapter.observe(record)
 
 
-# -- 5. HTTP API + RemoteJobClient schema integration -------------------------
+# -- 5. HTTP API + JobClient schema integration -------------------------
 
 
 def test_k8s_http_api_end_to_end_and_remote_job_models(k8s):

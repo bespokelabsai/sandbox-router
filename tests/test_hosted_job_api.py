@@ -13,11 +13,11 @@ from unittest.mock import patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
-from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.service import JobService
 from bespokelabs.sandbox.jobs.store import HostedJobRepository
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import JobState
 from tests.test_hosted_jobs import Harness, logging_response, regional
 
@@ -59,11 +59,11 @@ class HTTPHarness(Harness):
     def restart(self, configuration=None):
         from fastapi.testclient import TestClient
 
-        from bespokelabs.sandbox.control_plane.api import create_app
+        from bespokelabs.sandbox.sandboxes.api import create_app
 
         # Re-open the authority too: the HTTP host supplies no separate DB path.
         self.store = SQLiteStore(self.path, key_pepper="stable-authority-key")
-        self.control = ControlPlane(
+        self.control = SandboxService(
             self.store, resource_sampling_interval_secs=0
         )
         return TestClient(
@@ -670,13 +670,13 @@ def test_configuration_requires_stable_secret_admission_and_versions(h):
         with pytest.raises(ValueError):
             h.config(**overrides)
     with pytest.raises(ValueError):
-        HostedJobService(h.repository, iter(()))
+        JobService(h.repository, iter(()))
 
 
 def test_default_app_has_no_jobs_and_sdk_import_stays_server_free(h):
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 
     client = TestClient(create_app(h.control))
     assert (
@@ -691,14 +691,14 @@ preloaded = set(sys.modules)  # SDK namespace .pth files can run at startup.
 import bespokelabs.sandbox
 assert 'fastapi' not in sys.modules
 assert 'bespokelabs.sandbox.jobs.api' not in sys.modules
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 import tempfile
 from pathlib import Path
 with tempfile.TemporaryDirectory() as d:
     store = SQLiteStore(Path(d) / 'db', key_pepper='pepper')
-    create_app(ControlPlane(store, resource_sampling_interval_secs=0))
+    create_app(SandboxService(store, resource_sampling_interval_secs=0))
     with store.connect() as c:
         assert c.execute("SELECT 1 FROM sqlite_master WHERE name='hosted_jobs'").fetchone() is None
 assert 'bespokelabs.sandbox.jobs.api' not in sys.modules
@@ -725,7 +725,7 @@ assert not any(n.split('.')[0] in {'google', 'daytona', 'modal', 'tensorlake', '
 def job_security_client(h, *, admin_token=None, cookie=True):
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 
     client = TestClient(
         create_app(
@@ -929,7 +929,7 @@ def test_job_csrf_denial_resets_request_context_when_auditing_raises(
 
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane import api
+    from bespokelabs.sandbox.sandboxes import api
 
     class TrackingContext:
 

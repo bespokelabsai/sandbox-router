@@ -27,7 +27,7 @@ classifiers = [
 ]
 
 [project.scripts]
-bespokelabs-sandbox-api = "bespokelabs.sandbox.control_plane.cli:main"
+bespokelabs-sandbox-api = "bespokelabs.sandbox.sandboxes.cli:main"
 bespokelabs-sandbox-jobs-seed = "bespokelabs.sandbox.jobs.seed:main"
 
 [project.optional-dependencies]

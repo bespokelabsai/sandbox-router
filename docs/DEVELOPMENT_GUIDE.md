@@ -48,7 +48,7 @@ The test suite exercises Python/API behavior and dashboard asset contracts;
 | `src/bespokelabs/sandbox/agents.py`, `_agent_runtime.py`, `_usage.py` | Agent placement, command preparation, Claude/OpenCode usage parsing |
 | `src/bespokelabs/sandbox/presets.py`, `pricing.py`, `pricing.json` | Preset configuration and bundled compute rates |
 | `src/bespokelabs/sandbox/remote.py` | Standard-library HTTP client for the control plane |
-| `src/bespokelabs/sandbox/control_plane/` | FastAPI routes, tenant service, SQLite migrations/ledgers, supervision, dashboard assets |
+| `src/bespokelabs/sandbox/sandboxes/` | FastAPI routes, tenant service, SQLite migrations/ledgers, supervision, dashboard assets |
 | `images/`, `.github/workflows/build-images.yml` | Preset Dockerfiles and image publishing workflow |
 | `tests/`, `examples/`, `docs/` | Regression coverage, usage examples, API contract and operations runbook |
 

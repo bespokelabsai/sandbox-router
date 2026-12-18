@@ -824,9 +824,9 @@ class DetachedJobsDaytonaModalTests(unittest.TestCase):
                     store.cleanup_all()
 
     def test_remote_job_client_rejects_sandbox_only_spec_fields(self) -> None:
-        from bespokelabs.sandbox.remote_jobs import RemoteJobClient
+        from bespokelabs.sandbox.remote_jobs import JobClient
 
-        client = RemoteJobClient("https://jobs.example.com", api_key="k")
+        client = JobClient("https://jobs.example.com", api_key="k")
         for spec, field_name in (
             (JobSpec("true", snapshot_id="snap-1"), "snapshot_id"),
             (JobSpec("true", files={"/tmp/a": b"1"}), "files"),

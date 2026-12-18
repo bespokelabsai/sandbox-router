@@ -9,14 +9,14 @@ from unittest import mock
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import ConflictError
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxExecutionError,
 )
 from bespokelabs.sandbox.remote import RemoteSandboxClient, RemoteSandboxError
+from bespokelabs.sandbox.sandboxes.errors import ConflictError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
     ExposedPort,
@@ -30,7 +30,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bespokelabs.sandbox.control_plane.api import create_app  # noqa: E402
+from bespokelabs.sandbox.sandboxes.api import create_app  # noqa: E402
 
 MAX_FILE_BYTES = 64
 BINARY = bytes(range(256))[:MAX_FILE_BYTES]
@@ -143,7 +143,7 @@ def hosted(tmp_path):
         runtimes.append(session)
         return session
 
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=factory,
         allowed_backends={"daytona", "docker", "tensorlake"},

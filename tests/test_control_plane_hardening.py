@@ -15,24 +15,24 @@ from unittest import mock
 
 from fastapi.testclient import TestClient
 
-from bespokelabs.sandbox.control_plane import cli, store_postgres
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.errors import AuthorizationError
-from bespokelabs.sandbox.control_plane.interfaces import (
+from bespokelabs.sandbox.sandboxes import cli, store_postgres
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.errors import AuthorizationError
+from bespokelabs.sandbox.sandboxes.interfaces import (
     SandboxRecordStore,
     SandboxStore,
 )
-from bespokelabs.sandbox.control_plane.reaper import ReapLimits
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.resource_metrics import ResourceMonitor
-from bespokelabs.sandbox.control_plane.security import (
+from bespokelabs.sandbox.sandboxes.reaper import ReapLimits
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.resource_metrics import ResourceMonitor
+from bespokelabs.sandbox.sandboxes.security import (
     MAX_PERSISTED_STREAM_BYTES,
     sanitize_execution_response,
     sanitize_stream_text,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresSandboxRecordStore,
     PostgresStore,
 )
@@ -152,7 +152,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
             captured["host"] = host
             captured["port"] = port
 
-        real_init = ControlPlane.__init__
+        real_init = SandboxService.__init__
 
         def spy_init(cp_self, *args, **kwargs):
             captured["allowed_backends"] = kwargs.get("allowed_backends")
@@ -168,7 +168,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
             mock.patch.dict(cli.os.environ, env, clear=True),
             mock.patch("uvicorn.run", side_effect=fake_run),
             mock.patch.object(
-                ControlPlane, "__init__", autospec=True, side_effect=spy_init
+                SandboxService, "__init__", autospec=True, side_effect=spy_init
             ),
         ):
             cli.main()
@@ -178,11 +178,11 @@ class ControlPlaneHardeningTests(unittest.TestCase):
     def test_programmatic_control_plane_keeps_backward_compatible_default(
         self,
     ) -> None:
-        default_cp = ControlPlane(self.store, supervision_interval_secs=0)
+        default_cp = SandboxService(self.store, supervision_interval_secs=0)
         self.assertIn("local", default_cp._allowed_backends)
         default_cp.close()
 
-        closed_cp = ControlPlane(
+        closed_cp = SandboxService(
             self.store, allowed_backends=(), supervision_interval_secs=0
         )
         _, admin_key = closed_cp.bootstrap_organization("Closed org")
@@ -193,7 +193,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
 
     # 2. Fix keys:write privilege escalation
     def test_issue_api_key_prevents_scope_escalation(self) -> None:
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             allowed_backends=("daytona",),
             supervision_interval_secs=0,
@@ -266,7 +266,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         )
         oversized_stderr = "E" * (MAX_PERSISTED_STREAM_BYTES + 4096)
 
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             sandbox_factory=lambda backend, **kw: _FakeRuntime(
                 backend, stdout=secret_stdout, stderr=oversized_stderr
@@ -314,9 +314,9 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         self.assertLessEqual(len(text.encode("utf-8")), 32)
         service.close()
 
-    # 4. /readyz in control_plane/api.py
+    # 4. /readyz in sandboxes/api.py
     def test_readyz_reports_ready_unavailable_and_timeout(self) -> None:
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             allowed_backends=("daytona",),
             supervision_interval_secs=0,
@@ -361,7 +361,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
 
     # 5. Fix _accrue_organization() N+1 full-history scan
     def test_accrue_organization_queries_only_accruable_sandboxes(self) -> None:
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             sandbox_factory=lambda backend, **kw: _FakeRuntime(backend),
             allowed_backends=("daytona",),
@@ -406,7 +406,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
 
     # 6. Structured logging in background loops
     def test_background_loops_log_exceptions(self) -> None:
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             allowed_backends=("daytona",),
             supervision_interval_secs=0.01,
@@ -420,7 +420,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
 
         service.run_watchdog_once = failing_watchdog  # type: ignore[method-assign]
         with self.assertLogs(
-            "bespokelabs.sandbox.control_plane.service", level="ERROR"
+            "bespokelabs.sandbox.sandboxes.service", level="ERROR"
         ) as supervisor_logs:
             service._supervision_loop()
         self.assertTrue(
@@ -441,7 +441,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
                 self.store, "touch_sandbox_activity", side_effect=failing_touch
             ),
             self.assertLogs(
-                "bespokelabs.sandbox.control_plane.service", level="ERROR"
+                "bespokelabs.sandbox.sandboxes.service", level="ERROR"
             ) as hb_logs,
         ):
             service._activity_heartbeat_loop()
@@ -461,7 +461,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
 
         monitor.tick = failing_tick  # type: ignore[method-assign]
         with self.assertLogs(
-            "bespokelabs.sandbox.control_plane.resource_metrics", level="ERROR"
+            "bespokelabs.sandbox.sandboxes.resource_metrics", level="ERROR"
         ) as mon_logs:
             monitor._loop()
         self.assertTrue(any("monitor boom" in msg for msg in mon_logs.output))
@@ -470,7 +470,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
     # 7. Fail-closed reaper.py planner in watchdog orphan cleanup
     def test_watchdog_orphan_cleanup_enforces_plan_reap_guards(self) -> None:
         deleted: list[str] = []
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             sandbox_factory=lambda backend, **kw: _FakeRuntime(
                 backend, provider_resource_id="known-res"
@@ -622,7 +622,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
             runtimes.append(rt)
             return rt
 
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             sandbox_factory=factory,
             allowed_backends=("daytona",),
@@ -648,7 +648,7 @@ class ControlPlaneHardeningTests(unittest.TestCase):
         self.assertEqual(service._runtimes, {})
 
         # Default destroy_on_close=True still destroys on close.
-        destructive = ControlPlane(
+        destructive = SandboxService(
             self.store,
             sandbox_factory=factory,
             allowed_backends=("daytona",),

@@ -11,7 +11,7 @@ from decimal import Decimal
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
+from bespokelabs.sandbox.sandboxes.errors import PolicyDeniedError
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import at
 

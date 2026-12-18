@@ -94,7 +94,7 @@ from .secrets import (
     SecretStore,
     validate_secret_prefix,
 )
-from .service import HostedJobService, _accepts_stop_event
+from .service import JobService, _accepts_stop_event
 from .store import HostedJobRepository, hosted_job_hmac
 
 if TYPE_CHECKING:
@@ -475,7 +475,7 @@ def install_job_routes(
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
     object_store: ObjectStore | None = None,
     file_set_service: FileSetService | None = None,
-) -> HostedJobService:
+) -> JobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
 
     By default the repository is built on ``store``'s SQLite database. Pass a
@@ -518,7 +518,7 @@ def install_job_routes(
         candidate = getattr(store, "get_policy", None)
         if callable(candidate):
             get_policy = candidate
-    service = HostedJobService(
+    service = JobService(
         repository,
         bindings,
         audit=audit,

@@ -17,7 +17,8 @@ from typing import Any
 from unittest import mock
 
 from bespokelabs.sandbox.backends import BACKENDS
-from bespokelabs.sandbox.control_plane.images import (
+from bespokelabs.sandbox.protocols import get_backend_capabilities
+from bespokelabs.sandbox.sandboxes.images import (
     ImageService,
     PrepareResult,
     SubprocessImageImporter,
@@ -25,21 +26,20 @@ from bespokelabs.sandbox.control_plane.images import (
     extract_registry,
     registry_allowed,
 )
-from bespokelabs.sandbox.control_plane.images_store import (
+from bespokelabs.sandbox.sandboxes.images_store import (
     IMAGES_SCHEMA_VERSION,
     DecryptedRegistryCredential,
     HmacEnvelopeCipher,
     ImageRecord,
     SQLiteImageStore,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.protocols import get_backend_capabilities
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
@@ -374,7 +374,7 @@ class ImagePipelineAPITest(unittest.TestCase):
             },
         )
         self.factory = _FakeFactory()
-        self.cp = ControlPlane(
+        self.cp = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"tensorlake", "docker", "e2b", "local"},
@@ -523,7 +523,7 @@ class ImagePipelineAPITest(unittest.TestCase):
         # Failure error message and logs must scrub the credential secret.
         self.tl_sdk.fail_next_import = f"auth failed for password={secret_a}"
         with self.assertLogs(
-            "bespokelabs.sandbox.control_plane.images", level=logging.WARNING
+            "bespokelabs.sandbox.sandboxes.images", level=logging.WARNING
         ) as logs:
             resp = self.client.post(
                 "/v1/images/import",
@@ -979,7 +979,7 @@ class ImagePipelineAPITest(unittest.TestCase):
                 shared: bool = False,
             ):
                 del source_ref, digest, env, shared
-                from bespokelabs.sandbox.control_plane.images import (
+                from bespokelabs.sandbox.sandboxes.images import (
                     ImportResult,
                 )
 
@@ -1060,7 +1060,7 @@ class ImagePipelineAPITest(unittest.TestCase):
     def test_create_app_shares_injected_image_service_and_rejects_conflict(
         self,
     ) -> None:
-        cp_plain = ControlPlane(
+        cp_plain = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"docker"},

@@ -78,7 +78,7 @@ def create_job_app(
     ``on_shutdown`` runs once at server shutdown, for example to close a
     connection pool the host opened.
 
-    A positive ``sweep_interval_secs`` runs ``HostedJobService.sweep_once``
+    A positive ``sweep_interval_secs`` runs ``JobService.sweep_once``
     that often while the server is up, with ``sweep_stale_after_secs`` and
     ``sweep_limit`` as its arguments. Every instance may sweep. The service
     is also ``app.state.hosted_jobs``, for a host that sweeps on its own

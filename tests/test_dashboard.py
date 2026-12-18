@@ -11,13 +11,13 @@ from pathlib import Path
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
 
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 UTC = timezone.utc
@@ -74,7 +74,7 @@ class DashboardTest(unittest.TestCase):
         )
         self.now = datetime(2026, 9, 4, 12, 0, tzinfo=UTC)
         self.factory = DashboardFakeFactory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona", "local"},

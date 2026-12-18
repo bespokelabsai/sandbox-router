@@ -22,7 +22,7 @@ from bespokelabs.sandbox import (
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.backends.daytona import DaytonaSession
-from bespokelabs.sandbox.control_plane.service import _destroy_runtime
+from bespokelabs.sandbox.sandboxes.service import _destroy_runtime
 
 
 class _StubSession:

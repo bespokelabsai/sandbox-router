@@ -13,27 +13,27 @@ from types import SimpleNamespace
 from bespokelabs.sandbox import Sandbox
 from bespokelabs.sandbox.backends.docker import DockerSession
 from bespokelabs.sandbox.backends.runpod import RunpodSession
-from bespokelabs.sandbox.control_plane.errors import (
-    AuthorizationError,
-    NotFoundError,
-)
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import (
-    _MIGRATIONS,
-    _SCHEMA,
-    SQLiteStore,
-)
 from bespokelabs.sandbox.exceptions import (
     ErrorOutcome,
     SandboxExecutionError,
     SandboxTimeoutError,
+)
+from bespokelabs.sandbox.sandboxes.errors import (
+    AuthorizationError,
+    NotFoundError,
+)
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import (
+    _MIGRATIONS,
+    _SCHEMA,
+    SQLiteStore,
 )
 from bespokelabs.sandbox.types import SandboxConfig, SandboxResult
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
@@ -86,7 +86,7 @@ class ControlPlaneTest(unittest.TestCase):
         self.db_path = Path(self.temp_dir.name) / "control-plane.db"
         self.store = SQLiteStore(self.db_path, key_pepper="test-pepper")
         self.factory = FakeFactory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             customer_markup=Decimal("1.5"),
@@ -233,7 +233,7 @@ class ControlPlaneAPILifecycleTest(unittest.TestCase):
             Path(self.temp_dir.name) / "api.db", key_pepper="api-pepper"
         )
         self.factory = FakeFactory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona", "docker", "local", "runpod"},

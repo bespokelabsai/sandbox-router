@@ -10,19 +10,19 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from bespokelabs.sandbox.control_plane.labels import (
+from bespokelabs.sandbox.remote import RemoteSandboxClient
+from bespokelabs.sandbox.sandboxes.labels import (
     parse_label_selector,
     validate_labels,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import _SCHEMA, SQLiteStore
-from bespokelabs.sandbox.remote import RemoteSandboxClient
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import _SCHEMA, SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
@@ -104,7 +104,7 @@ class SandboxLabelsAPITest(unittest.TestCase):
             Path(self.temp_dir.name) / "labels.db", key_pepper="labels-pepper"
         )
         self.factory = FakeFactory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"local"},

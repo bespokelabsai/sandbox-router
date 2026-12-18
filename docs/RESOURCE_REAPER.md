@@ -2,7 +2,7 @@
 
 [Back to provider reconciliation](PROVIDER_RECONCILIATION.md)
 
-`bespokelabs.sandbox.control_plane.reaper` is a small library for cleaning up
+`bespokelabs.sandbox.sandboxes.reaper` is a small library for cleaning up
 leaked provider resources (sandboxes, snapshots, or anything else a provider
 can list). It splits the work into three steps with separate owners:
 
@@ -19,7 +19,7 @@ the listing, the facts about what is still in use, and the delete call.
 ```python
 from datetime import datetime, timezone
 
-from bespokelabs.sandbox.control_plane.reaper import (
+from bespokelabs.sandbox.sandboxes.reaper import (
     LivenessReport,
     execute_reap_plan,
     plan_reap,
@@ -149,7 +149,7 @@ default app. `list_apps` returns every app the credentials can see.
 from datetime import datetime, timedelta, timezone
 
 from bespokelabs.sandbox import SandboxClient, SandboxNotFoundError
-from bespokelabs.sandbox.control_plane.reaper import (
+from bespokelabs.sandbox.sandboxes.reaper import (
     LivenessReport,
     ReapCandidate,
     ReapLimits,
@@ -212,7 +212,7 @@ Use `reaper.py` alongside the control plane's operational primitives rather than
 replacing them:
 
 - **Orphan quarantine vs fenced reaping:** Control-plane reconciliation verifies
-  HMAC-SHA256 signed provenance (`bespokelabs.sandbox.control_plane.provenance`)
+  HMAC-SHA256 signed provenance (`bespokelabs.sandbox.sandboxes.provenance`)
   on unrecognized resources. Any resource with missing, incomplete, or invalid
   provenance is placed in **orphan quarantine**
   (`GET /v1/reconciliation/quarantine`, resolved via
@@ -223,7 +223,7 @@ replacing them:
   trusted `LivenessReport`.
 - **Concrete provider adapters:** For Kubernetes, Modal, Daytona, E2B, and
   Tensorlake, `build_provider_ops(...)` in
-  `bespokelabs.sandbox.control_plane.provider_ops` supplies concrete
+  `bespokelabs.sandbox.sandboxes.provider_ops` supplies concrete
   reconcilers and out-of-process terminators whose observations and delete
   callables can feed your operational workflows.
 - **HA lease fencing:** When running scheduled reap loops across multiple
@@ -234,7 +234,7 @@ replacing them:
 
 ## Owned snapshot, template, and storage object reaper (`StorageReaper`)
 
-`bespokelabs.sandbox.control_plane.storage_reaper.StorageReaper` implements a
+`bespokelabs.sandbox.sandboxes.storage_reaper.StorageReaper` implements a
 periodic, fail-closed, HA-safe reaping pass for organization-owned snapshots
 (`sandbox_snapshots`), prepared templates, and storage objects:
 

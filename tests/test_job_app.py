@@ -14,8 +14,6 @@ from unittest.mock import patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.interfaces import (
     AuthorityStore,
     SeedableAuthorityStore,
@@ -24,6 +22,8 @@ from bespokelabs.sandbox.jobs.store import (
     HostedJobRepository,
     hosted_job_hmac,
 )
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from tests.test_hosted_jobs import Harness
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -476,8 +476,8 @@ def test_app_starts_no_thread_and_needs_no_control_plane(h):
         raise AssertionError("the jobs-only app must not use a control plane")
 
     with (
-        patch.object(ControlPlane, "__init__", forbidden),
-        patch.object(ControlPlane, "start_supervision", forbidden),
+        patch.object(SandboxService, "__init__", forbidden),
+        patch.object(SandboxService, "start_supervision", forbidden),
         patch.object(threading.Thread, "start", forbidden),
     ):
         app = create_job_app(
@@ -487,7 +487,7 @@ def test_app_starts_no_thread_and_needs_no_control_plane(h):
             on_shutdown=lambda: closed.append(True),
         )
     before = set(threading.enumerate())
-    with patch.object(ControlPlane, "__init__", forbidden):
+    with patch.object(SandboxService, "__init__", forbidden):
         with TestClient(app) as client:
             assert h.post(client=client).status_code == 202
             assert client.get("/readyz").status_code == 200
@@ -558,7 +558,7 @@ def test_seed_command_prints_a_new_key_exactly_once(
 
     database = tmp_path / "authority.sqlite"
     (tmp_path / "seed_host_example.py").write_text(
-        "from bespokelabs.sandbox.control_plane.store import SQLiteStore\n"
+        "from bespokelabs.sandbox.sandboxes.store import SQLiteStore\n"
         f"authority = SQLiteStore({str(database)!r}, key_pepper={PEPPER!r})\n"
         "app = object()\n"
     )

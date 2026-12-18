@@ -10,15 +10,15 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from bespokelabs.sandbox import RemoteSandbox, RemoteSandboxClient, Sandbox
-from bespokelabs.sandbox.control_plane.agent_usage import agent_usage_record
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.exceptions import SandboxExecutionError
+from bespokelabs.sandbox.sandboxes.agent_usage import agent_usage_record
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import SandboxExecutionError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     SandboxConfig,
@@ -29,7 +29,7 @@ from bespokelabs.sandbox.types import (
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:
     TestClient = create_app = None
 
@@ -98,7 +98,7 @@ class AgentDashboardTests(unittest.TestCase):
             runtime.estimate_compute_cost = lambda elapsed: 0.5
             return runtime
 
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store, sandbox_factory=factory, allowed_backends=["local"]
         )
         _, self.key = self.service.bootstrap_organization("One")
@@ -136,7 +136,7 @@ class AgentDashboardTests(unittest.TestCase):
         self.assertEqual(usage["rates_per_million"]["cached_input"], "0.175")
         self.assertEqual(first["usage"]["provider_cost_usd"], "0.5")
         reopened = SQLiteStore(self.path, key_pepper="test")
-        fresh_service = ControlPlane(reopened, allowed_backends=["local"])
+        fresh_service = SandboxService(reopened, allowed_backends=["local"])
         replay = fresh_service.run_agent(
             self.principal,
             self.sb.id,
@@ -349,7 +349,7 @@ class AgentDashboardTests(unittest.TestCase):
         self.sessions[0].execute_command.side_effect = KeyboardInterrupt
         with self.assertRaises(KeyboardInterrupt):
             self.run_agent(request_id="interrupted")
-        restarted = ControlPlane(SQLiteStore(self.path, key_pepper="test"))
+        restarted = SandboxService(SQLiteStore(self.path, key_pepper="test"))
         with self.assertRaisesRegex(
             ConflictError, "verify the prior run has stopped"
         ):

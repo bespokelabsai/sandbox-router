@@ -22,7 +22,7 @@ yet" or "no list route" claims when shipping the feature).
 | Control-plane deployment, ops env vars, `provider_ops`, HA, schema versions | `docs/CONTROL_PLANE_OPERATIONS.md` |
 | Reconciliation, provenance, orphan quarantine, reaper | `docs/PROVIDER_RECONCILIATION.md`, `docs/RESOURCE_REAPER.md` |
 | Hosted jobs API and repository contract | `docs/HOSTED_JOBS.md` |
-| Remote job HTTP client (`JobClient` / `RemoteJobClient`) | `docs/REMOTE_JOBS.md` |
+| Remote job HTTP client (`JobClient`) | `docs/REMOTE_JOBS.md` |
 | New top-level guide or doc file | `README.md` (`## Documentation` table) |
 | Any user-facing addition, change, or fix | `CHANGELOG.md` (under `## [Unreleased]`) |
 | Architecture or module layout | `DEVELOPMENT.md` |
@@ -42,9 +42,8 @@ variable against `src/bespokelabs/sandbox/` rather than writing from memory.
 - **Keep the core SDK lean:** `bespokelabs-sandbox` depends only on Pydantic.
   Keep provider SDKs and server dependencies behind optional extras or
   `packages/server/pyproject.toml` (`bespokelabs-sandbox-server`).
-- **Additive changes:** Preserve existing return types, context manager
-  behavior, and backward-compatible aliases (`ControlPlane` / `SandboxService`,
-  `HostedJobService` / `JobService`, `RemoteJobClient` / `JobClient`).
+- **Additive changes:** Preserve existing return types and context manager
+  behavior.
 - **Formatting and lint:** Run `ruff check .` and `pyink --check .` before
   pushing, and run the relevant unit/contract tests for your change.
 

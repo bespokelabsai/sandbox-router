@@ -1,6 +1,6 @@
 """Storage interfaces the hosted sandbox service depends on.
 
-``ControlPlane`` and its HTTP routes call only the methods listed here, so a
+``SandboxService`` and its HTTP routes call only the methods listed here, so a
 store that implements them can replace the SQLite one. The methods are split
 the way they can be moved to another database: ``SandboxRecordStore`` is the
 sandbox rows and the claims several service instances race for, and
@@ -478,7 +478,7 @@ class SandboxRecordStore(Protocol):
 
 @runtime_checkable
 class SandboxStore(SandboxRecordStore, AuthorityStore, Protocol):
-    """Everything ``ControlPlane`` and the sandboxes API ask of a store.
+    """Everything ``SandboxService`` and the sandboxes API ask of a store.
 
     Besides sandbox records: organizations and API keys, dashboard sessions,
     audit, policies, alerts, retention, provider health and reconciliation,

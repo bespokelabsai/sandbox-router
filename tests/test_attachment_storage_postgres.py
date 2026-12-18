@@ -15,13 +15,13 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentConflict,
     AttachmentError,
 )
-from bespokelabs.sandbox.control_plane.errors import ConflictError
-from bespokelabs.sandbox.control_plane.interfaces import AttachmentStorage
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.errors import ConflictError
+from bespokelabs.sandbox.sandboxes.interfaces import AttachmentStorage
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresAttachmentRepository,
 )
 from tests import test_attachment_storage as sqlite_suite

@@ -277,7 +277,7 @@ def _base_url(value: str) -> str:
         raise ValueError("Invalid base_url") from None
 
 
-class RemoteJobClient:
+class JobClient:
     """Synchronous client for an explicitly enabled hosted-job API.
 
     ``base_url`` is an HTTP(S) origin with an optional plain path prefix; it
@@ -347,7 +347,7 @@ class RemoteJobClient:
     def __repr__(self) -> str:
         safe_url = _sanitize_url_for_repr(self._base_url)
         return (
-            f"RemoteJobClient(base_url={safe_url!r}, "
+            f"JobClient(base_url={safe_url!r}, "
             f"api_prefix={self._api_prefix!r})"
         )
 
@@ -393,7 +393,7 @@ class RemoteJobClient:
         if not uses_approval:
             if idempotency_key is _MISSING:
                 raise TypeError(
-                    "RemoteJobClient.submit() missing 1 required keyword-only "
+                    "JobClient.submit() missing 1 required keyword-only "
                     "argument: 'idempotency_key'"
                 )
             key: str | None = _header(idempotency_key, "idempotency_key", 512)  # type: ignore[arg-type]
@@ -1146,9 +1146,9 @@ class RemoteJobClient:
 
 
 class RemoteJob:
-    """Handle for a single hosted job addressed through :class:`RemoteJobClient`."""
+    """Handle for a single hosted job addressed through :class:`JobClient`."""
 
-    def __init__(self, client: RemoteJobClient, job_id: str) -> None:
+    def __init__(self, client: JobClient, job_id: str) -> None:
         self._client = client
         self.id = _identifier(job_id)
 
@@ -1191,6 +1191,3 @@ class RemoteJob:
     def cancel(self) -> RemoteJobStatus:
         """Request cancellation of this job."""
         return self._client.cancel(self.id)
-
-
-JobClient = RemoteJobClient

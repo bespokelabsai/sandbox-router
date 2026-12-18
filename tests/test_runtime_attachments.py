@@ -14,7 +14,7 @@ from pathlib import Path
 from types import ModuleType
 from unittest import mock
 
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentConflict,
     AttachmentCoordinator,
     AttachmentDescriptor,
@@ -25,8 +25,8 @@ from bespokelabs.sandbox.control_plane.attachments import (
     ProviderBinding,
     SDKAttachmentAdapter,
 )
-from bespokelabs.sandbox.control_plane.errors import AuthorizationError
-from bespokelabs.sandbox.control_plane.models import Principal
+from bespokelabs.sandbox.sandboxes.errors import AuthorizationError
+from bespokelabs.sandbox.sandboxes.models import Principal
 
 _SECRET = "credential-sentinel-never-persist"
 
@@ -671,7 +671,7 @@ class RepositoryAndCoordinatorTests(unittest.TestCase):
         script = """
 import sqlite3, sys
 from tests.test_runtime_attachments import binding
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentError, AttachmentRepository, BindingRegistry,
 )
 repo = AttachmentRepository(lambda: sqlite3.connect(sys.argv[1]))
@@ -845,7 +845,7 @@ class SDKAdapterTests(unittest.TestCase):
 import sys
 for name in ('modal', 'e2b_code_interpreter', 'daytona', 'tensorlake'):
     sys.modules[name] = None
-from bespokelabs.sandbox.control_plane.attachments import AttachmentCoordinator
+from bespokelabs.sandbox.sandboxes.attachments import AttachmentCoordinator
 assert AttachmentCoordinator is not None
 """
         result = subprocess.run(
@@ -859,7 +859,7 @@ assert AttachmentCoordinator is not None
     def test_unreviewed_sdk_is_rejected_before_import_or_calls(self) -> None:
         with (
             mock.patch(
-                "bespokelabs.sandbox.control_plane.attachments.sdk_version",
+                "bespokelabs.sandbox.sandboxes.attachments.sdk_version",
                 return_value="999.0",
             ),
             mock.patch.dict(sys.modules, {"daytona": None}),

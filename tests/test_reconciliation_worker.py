@@ -10,9 +10,9 @@ from bespokelabs.sandbox.common.coordination import (
     LeaseCoordinator,
     LocalLeaseCoordinator,
 )
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 UTC = timezone.utc
@@ -173,7 +173,7 @@ def _setup_service(
     destroy_on_close: bool = True,
 ):
     db = store or SQLiteStore(tmp_path / "cp.sqlite", key_pepper="test-pepper")
-    cp = ControlPlane(
+    cp = SandboxService(
         db,
         sandbox_factory=factory or _FakeFactory(),
         allowed_backends=["daytona"],

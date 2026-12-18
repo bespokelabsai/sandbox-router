@@ -1,4 +1,4 @@
-"""ControlPlane sandbox restart recovery tests over SQLite + HTTP.
+"""SandboxService sandbox restart recovery tests over SQLite + HTTP.
 
 Covers PDK-454:
 - Stable sandbox ID remains queryable after restart with zero in-memory runtimes.
@@ -19,12 +19,12 @@ from pathlib import Path
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.reconciliation import (
+from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxCreationError
+from bespokelabs.sandbox.sandboxes.reconciliation import (
     ProviderObservation,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxCreationError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 _KEY_PEPPER = "service-recovery-test-pepper"
@@ -118,12 +118,12 @@ def _make_instance(
 ):
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 
     store = SQLiteStore(db_path, key_pepper=_KEY_PEPPER)
     reconcilers = {"local": reconciler} if reconciler is not None else None
     clock = (lambda: now) if now is not None else None
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         sandbox_factory=factory,
         allowed_backends={"local"},
@@ -174,12 +174,12 @@ def test_sandbox_survives_restart_with_idempotent_replay_and_conflict(
     assert factory_before.calls == 1
     assert sandbox_id in cp_before._runtimes
 
-    # Tear down ControlPlane with destroy_on_close=False (simulating restart).
+    # Tear down SandboxService with destroy_on_close=False (simulating restart).
     cp_before.close()
     assert factory_before.created[0].destroyed is False
     del store_before, cp_before, client_before
 
-    # Construct brand-new ControlPlane + SQLiteStore against the same SQLite DB.
+    # Construct brand-new SandboxService + SQLiteStore against the same SQLite DB.
     factory_after = _FakeFactory()
     store_after, cp_after, client_after = _make_instance(
         db_path, factory=factory_after

@@ -22,9 +22,9 @@ from bespokelabs.sandbox.authority import (
     TrustedIssuerConfig,
     looks_like_jwt,
 )
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
 ISSUER = "https://issuer.example"
 AUDIENCE = "https://sandbox.example"
@@ -609,7 +609,7 @@ class ControlPlaneTokenAuthHttpTest(unittest.TestCase):
                 )
             ]
         )
-        self.cp = ControlPlane(self.store, allowed_backends=["local"])
+        self.cp = SandboxService(self.store, allowed_backends=["local"])
         self.app = create_app(
             self.cp,
             admin_token="admin-secret",

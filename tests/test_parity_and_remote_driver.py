@@ -17,14 +17,14 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from fastapi.testclient import TestClient
 
 from bespokelabs.sandbox.authority import TokenVerifier, TrustedIssuerConfig
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.router import (
+from bespokelabs.sandbox.exceptions import SandboxExecutionError
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.router import (
     BackendCandidate,
     BackendRouter,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import SandboxExecutionError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
     SandboxConfig,
@@ -240,7 +240,7 @@ class ParityAndRemoteDriverTest(unittest.TestCase):
             }
 
         self.priv_pem, self.pub_pem = _ec_keypair()
-        self.cp = ControlPlane(
+        self.cp = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"alpha", "beta"},

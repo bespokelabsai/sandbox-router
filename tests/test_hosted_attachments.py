@@ -16,10 +16,16 @@ from unittest import mock
 
 import pytest
 
-from bespokelabs.sandbox.control_plane import (
+from bespokelabs.sandbox.exceptions import (
+    ErrorOutcome,
+    FeatureNotSupportedError,
+    SandboxCreationError,
+    SandboxError,
+)
+from bespokelabs.sandbox.sandboxes import (
     attachments as attachment_module,
 )
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentConflict,
     AttachmentCoordinator,
     AttachmentDescriptor,
@@ -30,20 +36,14 @@ from bespokelabs.sandbox.control_plane.attachments import (
     _BoundResumeBackend,
     release_owned_transport,
 )
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthorizationError,
     ConflictError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import (
-    ErrorOutcome,
-    FeatureNotSupportedError,
-    SandboxCreationError,
-    SandboxError,
-)
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import (
     AgentRunResult,
     NetworkPolicy,
@@ -103,7 +103,7 @@ def modal_client_contract(monkeypatch, request):
     monkeypatch.setitem(sys.modules, "modal", sdk)
     monkeypatch.setitem(sys.modules, "modal.config", config)
     monkeypatch.setattr(
-        "bespokelabs.sandbox.control_plane.attachments.sdk_version",
+        "bespokelabs.sandbox.sandboxes.attachments.sdk_version",
         lambda name: request.param,
     )
     binding = ProviderBinding(
@@ -383,7 +383,7 @@ def forbidden_factory(*args, **kwargs):
 
 
 def service_for(store, binding, adapter, **kwargs):
-    return ControlPlane(
+    return SandboxService(
         store,
         sandbox_factory=forbidden_factory,
         allowed_backends={"e2b"},
@@ -433,7 +433,7 @@ def test_modal_control_plane_does_not_confirm_failed_owned_termination(
             return self.runtime
 
     adapter = ModalCreationAdapter()
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=forbidden_factory,
         allowed_backends={"modal"},
@@ -451,7 +451,7 @@ def test_modal_control_plane_does_not_confirm_failed_owned_termination(
     elif cleanup == "http":
         from fastapi.testclient import TestClient
 
-        from bespokelabs.sandbox.control_plane.api import create_app
+        from bespokelabs.sandbox.sandboxes.api import create_app
 
         key = store.issue_api_key(
             principal.organization_id, name="Owner", scopes=("*",)
@@ -772,7 +772,7 @@ def test_modal_unverified_creation_alias_cannot_dispose_cache_owner(
         def create(self, *args, **kwargs):
             return runtime
 
-    service = ControlPlane(
+    service = SandboxService(
         store,
         allowed_backends={"modal"},
         attachment_bindings=(binding,),
@@ -1096,7 +1096,7 @@ def test_modal_failed_commit_rolls_back_control_plane_install(
     binding = coordinator.bindings.resolve(
         principal.organization_id, contract.descriptor
     )
-    service = ControlPlane(
+    service = SandboxService(
         store,
         allowed_backends={"modal"},
         attachment_bindings=(binding,),
@@ -1438,7 +1438,7 @@ def test_ambiguous_creation_failure_does_not_grant_unverified_identity(
     if bound:
         adapter.create = ambiguous
     else:
-        service = ControlPlane(
+        service = SandboxService(
             store,
             sandbox_factory=ambiguous,
             allowed_backends={"e2b"},
@@ -1481,7 +1481,7 @@ def test_unavailable_bindings_and_adapters_are_safe(setup, mode):
         adapter.failure = ImportError("opaque sdk failure")
     second = service_for(store, binding, adapter)
     if mode == "adapter":
-        second = ControlPlane(
+        second = SandboxService(
             store,
             attachment_bindings=(binding,),
             resource_sampling_interval_secs=0,
@@ -1833,7 +1833,7 @@ def test_http_attach_contract_auth_csrf_audit_and_no_provider_payload(setup):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 
     _, store, key, principal, _, _, service = setup
     record = service.create_sandbox(principal, "e2b", {})
@@ -2000,7 +2000,7 @@ def test_http_unsupported_attachment_is_sanitized(setup, mode):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 
     path, _, key, principal, _, _, service = setup
     record = service.create_sandbox(principal, "e2b", {})
@@ -2008,7 +2008,7 @@ def test_http_unsupported_attachment_is_sanitized(setup, mode):
         _, _, adapter, second = fresh(setup)
         adapter.failure = ImportError("opaque fake-credential failure")
     else:
-        second = ControlPlane(
+        second = SandboxService(
             SQLiteStore(path, key_pepper="test-pepper"),
             sandbox_factory=forbidden_factory,
             resource_sampling_interval_secs=0,

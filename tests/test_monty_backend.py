@@ -292,12 +292,12 @@ def test_control_plane_can_create_and_execute(monty, tmp_path):
     pytest.importorskip("fastapi")
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
-    from bespokelabs.sandbox.control_plane.service import ControlPlane
-    from bespokelabs.sandbox.control_plane.store import SQLiteStore
+    from bespokelabs.sandbox.sandboxes.api import create_app
+    from bespokelabs.sandbox.sandboxes.service import SandboxService
+    from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
     store = SQLiteStore(tmp_path / "monty.db", key_pepper="test")
-    service = ControlPlane(
+    service = SandboxService(
         store, allowed_backends={"monty"}, supervision_interval_secs=0
     )
     _, key = service.bootstrap_organization("Monty test")

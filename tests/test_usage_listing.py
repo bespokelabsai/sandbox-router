@@ -23,17 +23,6 @@ from bespokelabs.sandbox.common.usage import (
     decode_usage_cursor,
     encode_usage_cursor,
 )
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.interfaces import (
-    SandboxRecordStore,
-    SandboxStore,
-)
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import (
-    PostgresSandboxRecordStore,
-    PostgresStore,
-)
 from bespokelabs.sandbox.jobs.api import (
     HostedJobConfiguration,
     install_job_routes,
@@ -46,6 +35,17 @@ from bespokelabs.sandbox.jobs.models import (
 )
 from bespokelabs.sandbox.jobs.store import HostedJobRepository, hosted_job_hmac
 from bespokelabs.sandbox.jobs.store_postgres import PostgresHostedJobRepository
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.interfaces import (
+    SandboxRecordStore,
+    SandboxStore,
+)
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import (
+    PostgresSandboxRecordStore,
+    PostgresStore,
+)
 from tests.test_sandbox_record_store import (
     _assert_implements,
     _protocol_methods,
@@ -133,7 +133,7 @@ def _make_harness(tmp_path: Path):
         admit=lambda *_: True,
     )
     job_repo = HostedJobRepository(store.connect, hosted_job_hmac(_HMAC_SECRET))
-    service = ControlPlane(store=store)
+    service = SandboxService(store=store)
     app = create_app(
         service,
         hosted_job_configuration=job_config,
@@ -451,7 +451,7 @@ def test_per_resource_tokens_are_rejected(tmp_path):
 
     # 2. request.state.token_claims set via middleware on both endpoints
     app_claims = create_app(
-        ControlPlane(store=h["store"]),
+        SandboxService(store=h["store"]),
         hosted_job_configuration=h["job_config"],
         job_repository=h["job_repo"],
     )
@@ -857,10 +857,10 @@ def test_placement_gpu_fields_and_cost_updated_at_and_noop_cost(tmp_path):
     assert by_id[sbx_p.id]["machine_shape"]["gpu"] == "A100"
     assert by_id[sbx_p.id]["machine_shape"]["gpu_count"] == 2
 
-    # Placement passed to ControlPlane.create_sandbox persists gpu/gpu_count
+    # Placement passed to SandboxService.create_sandbox persists gpu/gpu_count
     from tests.test_control_plane import FakeFactory
 
-    cp = ControlPlane(
+    cp = SandboxService(
         store=store,
         allowed_backends={"local"},
         sandbox_factory=FakeFactory(),
@@ -980,7 +980,7 @@ def test_signed_token_rejected_with_403_when_token_verifier_configured(
         ]
     )
     app = create_app(
-        ControlPlane(store=h["store"]),
+        SandboxService(store=h["store"]),
         hosted_job_configuration=h["job_config"],
         job_repository=h["job_repo"],
         token_verifier=verifier,

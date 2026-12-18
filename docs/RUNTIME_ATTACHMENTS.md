@@ -1,7 +1,7 @@
 # Durable runtime attachments
 
 `control_plane.attachments` provides opt-in persistence and reconnection hooks,
-wired into `ControlPlane` creation, execution, agents, network updates and an
+wired into `SandboxService` creation, execution, agents, network updates and an
 explicit hosted-ID attachment endpoint. With no attachment configuration,
 existing creation and restart behavior remains unchanged. Direct SDK session
 state remains a separate interface. There is no automatic provider discovery.
@@ -56,7 +56,7 @@ Routing URLs must be explicit HTTPS endpoints without userinfo, query strings,
 fragments or whitespace; routing settings must contain no secrets.
 
 `BindingRegistry` checks organization membership, backend, identity and version
-on every resolution, including cache hits. `ControlPlane` automatically attaches
+on every resolution, including cache hits. `SandboxService` automatically attaches
 its registry to shared version authority in the **same SQLite ownership database**
 when attachments are opted in. A revocation committed by one worker rejects
 subsequent resolution by other workers, even with retained handles. It cannot
@@ -162,7 +162,7 @@ handle stays open. Final cache publication stays locked through repository commi
 and rollback eviction, in DB → binding → cache acquisition order. A concurrent
 resolver cannot acquire a provisional handle that a rejected commit will dispose.
 The provider reconnect itself remains outside this synchronized section. Failed
-ControlPlane installation also removes its outer local cache entry. Deterministic
+SandboxService installation also removes its outer local cache entry. Deterministic
 rollback/commit-failure and concurrent-install tests cover these custody fences.
 
 Owned stock Modal sessions additionally carry a single immutable cache-publication
@@ -240,7 +240,7 @@ implicit host-path or Docker daemon binding. Unsupported backends fail explicitl
 Attachment configuration is server-owned and opt-in per backend:
 
 ```python
-control_plane = ControlPlane(
+control_plane = SandboxService(
     store,
     attachment_bindings=tuple(server_bindings),
     attachment_adapters={"e2b": bound_adapter},
@@ -324,11 +324,11 @@ when simulating a crash or expecting resources to remain available for restart.
 ## Repository setup
 
 Descriptor and binding-version persistence is behind the `AttachmentStorage`
-protocol in `control_plane/interfaces.py`. The service, `BindingRegistry` and
+protocol in `sandboxes/interfaces.py`. The service, `BindingRegistry` and
 `AttachmentCoordinator` receive an opaque transaction handle from
 `storage.transaction()` and pass it back as `connection`; only the storage
 runs statements on it. `AttachmentRepository` is the SQLite implementation and
-`PostgresAttachmentRepository` (`control_plane/store_postgres.py`) the
+`PostgresAttachmentRepository` (`sandboxes/store_postgres.py`) the
 PostgreSQL one, created by `PostgresSandboxRecordStore` as its
 `attachment_repository` on the same database. The rest of this section
 describes the SQLite implementation; see
@@ -342,7 +342,7 @@ caller-disposable SQLite connection to the same database as authoritative sandbo
 records.
 
 ```python
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentCoordinator,
     AttachmentRepository,
     BindingRegistry,
@@ -472,7 +472,7 @@ coordinator.forget(organization_id, sandbox_id)
 `forget` does not call a provider. It is only a cache optimization: other
 processes also reject stale cached entries on their next durable-authority read.
 Keep provider destruction in the service's existing termination path.
-`ControlPlane.close` also destroys attached runtimes as before, invalidating
+`SandboxService.close` also destroys attached runtimes as before, invalidating
 descriptors through its stopping and terminal writes while retaining tombstones.
 
 ## Verification and limitations
@@ -522,7 +522,7 @@ Modal-floor SDK release-then-destroy contract silently succeeds instead of raisi
 
 The coordinator race uses fake owned transports and actual SQLite rollback,
 including an injected `KeyboardInterrupt` exception (not an OS signal). It tests
-local transaction/cache custody, not a provider lease or a new ControlPlane
+local transaction/cache custody, not a provider lease or a new SandboxService
 close/destroy concurrency claim. Real SDK lifecycle contracts separately exercise
 public client exit and stub RPCs before eager client opening. A further negative
 control against `7603dc9` reproduces the three-generation delayed-disposal race

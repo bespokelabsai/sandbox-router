@@ -172,7 +172,7 @@ organization-wide admin/usage routes) is refused for per-resource tokens.
 When a per-resource token passes validation, route, action, resource-kind, and
 resource-ID checks, it is granted only the mapped API-key scope(s) for that
 request (a single scope for every action except `read_resources`, which maps to
-both `sandboxes:read` and `usage:read` to match `ControlPlane.resource_usage`)
+both `sandboxes:read` and `usage:read` to match `SandboxService.resource_usage`)
 so downstream service and organization checks remain authoritative.
 API-key and dashboard-session authentication are unchanged.
 
@@ -449,7 +449,7 @@ Supported `placement` fields:
   `requires_suspend_wake`, `requires_snapshots`, `requires_commands`,
   `requires_docker` (also inferred from top-level `docker`).
 
-`BackendRouter` (`control_plane/router.py`) intersects the server's
+`BackendRouter` (`sandboxes/router.py`) intersects the server's
 `BESPOKE_ALLOWED_BACKENDS` with the organization's policy allowlist, filters out
 unhealthy/unconfigured backends and capability mismatches, and ranks eligible
 candidates. If no backend satisfies the request, `POST /v1/sandboxes` returns
@@ -467,7 +467,7 @@ transient `429`/`502`/`503`/`504` transport errors). Ambiguous errors with
 ### Multi-account placement and capacity errors
 
 Operators can register multiple named `AccountCandidate` entries per backend
-type on `ControlPlane` (e.g. `modal-prod-1`, `modal-prod-2`), each with its own
+type on `SandboxService` (e.g. `modal-prod-1`, `modal-prod-2`), each with its own
 `credentials`, optional `max_concurrent_sandboxes`, optional `priority`, and
 optional `remaining_capacity` hook, alongside an optional service-wide
 `max_total_concurrent_sandboxes` cap and per-organization
@@ -639,7 +639,7 @@ and paths are not echoed.
 
 When an `ObjectStore` (`InMemoryObjectStore`, `GCSObjectStore`, or a custom
 implementation of `bespokelabs.sandbox.common.object_store.ObjectStore`) is
-configured on `ControlPlane` or `create_app`, callers can move large files or
+configured on `SandboxService` or `create_app`, callers can move large files or
 directories without buffering them through the control-plane process:
 
 - `POST /v1/sandboxes/{sandbox_id}/files/export` accepts `{path, archive=false,
@@ -992,7 +992,7 @@ per-resource signed tokens).
   `{"name", "registry", "username", "secret"}`. Stores the secret encrypted at
   rest whenever an encryption key or `SecretCipher` is configured (`bespokelabs-sandbox-api`
   always configures one via `BESPOKE_IMAGE_CREDENTIAL_KEY` or a key derived from
-  `BESPOKE_API_KEY_PEPPER`, and an embedded `ControlPlane` derives one from
+  `BESPOKE_API_KEY_PEPPER`, and an embedded `SandboxService` derives one from
   `provenance_key`; when neither a key nor a cipher is supplied in an embedded
   deployment, `SQLiteImageStore` defaults to `PlaintextSecretCipher`, which only
   base64-encodes secrets and must not be used in production). Returns credential

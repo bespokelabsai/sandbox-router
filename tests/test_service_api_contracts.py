@@ -15,7 +15,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
     GcpBatchHostedAdapter,
@@ -27,6 +26,7 @@ from bespokelabs.sandbox.jobs.store import (
     HostedJobRepository,
     hosted_job_hmac,
 )
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import JobState, JobStatus
 
 _AUTHORITY_PEPPER = "service-api-contract-test-pepper"

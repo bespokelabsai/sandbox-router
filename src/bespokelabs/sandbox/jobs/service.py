@@ -179,7 +179,7 @@ def _chunk_log_text(
         pos = end
 
 
-class HostedJobService:
+class JobService:
 
     def __init__(
         self,
@@ -1513,6 +1513,3 @@ class HostedJobService:
         if final.phase is JobPhase.TERMINAL:
             self._cleanup_job_secret(final.id)
         return final
-
-
-JobService = HostedJobService
