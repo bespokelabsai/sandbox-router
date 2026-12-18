@@ -984,11 +984,7 @@ def diagnose(
         if (
             reason == "CreateContainerConfigError"
             and allow_missing_secret is not None
-            and (
-                not detail_msg
-                or allow_missing_secret in detail_msg
-                or "secret" in detail_msg.lower()
-            )
+            and (not detail_msg or allow_missing_secret in detail_msg)
         ):
             return "pending", text
         return ("failed" if reason in _FATAL_WAITING_REASONS else "pending"), (

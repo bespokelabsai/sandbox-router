@@ -1957,6 +1957,40 @@ class Post081GapTests(_KubernetesTest):
         self.assertEqual(polls, 2)
         self.assertIsNotNone(session._secret_name)
 
+        # Even with an ephemeral secret, CreateContainerConfigError for an
+        # unrelated missing external Secret must fail fast.
+        unrelated_polls = 0
+
+        def _missing_external_secret(pod: dict) -> dict:
+            nonlocal unrelated_polls
+            unrelated_polls += 1
+            return {
+                "phase": "Pending",
+                "containerStatuses": [
+                    {
+                        "name": k8s_pod.CONTAINER_NAME,
+                        "state": {
+                            "waiting": {
+                                "reason": "CreateContainerConfigError",
+                                "message": (
+                                    'secret "missing-user-secret" not found'
+                                ),
+                            }
+                        },
+                    }
+                ],
+            }
+
+        self.cluster.status_for = _missing_external_secret
+        with self.assertRaises(SandboxCreationError):
+            self.create(
+                backend_options={
+                    "secret_env": {"TOKEN": "s"},
+                    "env_from_secrets": ["missing-user-secret"],
+                }
+            )
+        self.assertEqual(unrelated_polls, 1)
+
         # Without an ephemeral secret, CreateContainerConfigError still fails fast.
         self.cluster.status_for = lambda pod: {
             "phase": "Pending",
