@@ -5,8 +5,6 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
-## [0.8.3] - 2026-12-18
-
 ### Added
 
 - Completed `GET /v1/usage/jobs` parity with `GET /v1/usage/sandboxes`:
@@ -19,6 +17,11 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     reported live for running jobs (elapsed time at read) as well as terminal
     jobs, and `estimated_cost_usd` is populated when the admitted shape has a
     configured price.
+
+## [0.8.3] - 2026-12-18
+
+### Added
+
 - Added authoritative compute cost tracking (`bespokelabs.sandbox.common.cost_tracking`):
   - Every sandbox and hosted-job lifecycle HTTP response (`POST /v1/sandboxes`,
     `GET /v1/sandboxes/{id}`, `DELETE /v1/sandboxes/{id}`,
