@@ -272,6 +272,7 @@ class KubernetesClient:
         gpu_node_selector_key: str | None = None,
         gpu_type_node_selectors: dict[str, dict[str, str]] | None = None,
         exec_timeout: float | int | None = None,
+        ephemeral_block_volumes: list[dict[str, Any]] | None = None,
     ) -> None:
         try:
             import kubernetes  # type: ignore[import-untyped]
@@ -328,6 +329,16 @@ class KubernetesClient:
         self._default_exec_timeout = (
             float(_validate_timeout(exec_timeout, op="init"))
             if exec_timeout is not None
+            else None
+        )
+        if ephemeral_block_volumes is not None:
+            # Validate up front so bad client config fails fast at init.
+            _pod.parse_ephemeral_block_volumes(
+                ephemeral_block_volumes, op="init"
+            )
+        self._default_ephemeral_block_volumes = (
+            [dict(v) for v in ephemeral_block_volumes]
+            if ephemeral_block_volumes is not None
             else None
         )
         self._k8s = kubernetes
@@ -444,6 +455,13 @@ class KubernetesClient:
             and "exec_timeout" not in merged
         ):
             merged["exec_timeout"] = self._default_exec_timeout
+        if (
+            self._default_ephemeral_block_volumes is not None
+            and "ephemeral_block_volumes" not in merged
+        ):
+            merged["ephemeral_block_volumes"] = [
+                dict(v) for v in self._default_ephemeral_block_volumes
+            ]
         return merged
 
     # -- Sessions -----------------------------------------------------------

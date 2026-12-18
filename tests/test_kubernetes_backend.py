@@ -2075,6 +2075,150 @@ class Post081GapTests(_KubernetesTest):
 
         asyncio.run(_run_async())
 
+    def test_ephemeral_block_volumes_pod_spec_and_client_default(self) -> None:
+        from bespokelabs.sandbox.backends.kubernetes import KubernetesClient
+
+        self.create(
+            docker=True,
+            backend_options={
+                "runtime_class": "microvm",
+                "ephemeral_block_volumes": [
+                    {
+                        "name": "docker-data",
+                        "device_path": "/dev/xvda",
+                        "size_gb": 50,
+                        "storage_class": "standard-rwo",
+                    },
+                    {
+                        "name": "scratch-blk",
+                        "device_path": "/dev/xvdb",
+                        "size": "20Gi",
+                        "access_modes": ["ReadWriteOncePod"],
+                    },
+                ],
+            },
+        )
+        pod = self.pod()
+        container = self.container()
+        self.assertEqual(pod["spec"]["runtimeClassName"], "microvm")
+        self.assertTrue(container["securityContext"]["privileged"])
+        self.assertEqual(
+            container["volumeDevices"],
+            [
+                {"name": "docker-data", "devicePath": "/dev/xvda"},
+                {"name": "scratch-blk", "devicePath": "/dev/xvdb"},
+            ],
+        )
+        self.assertEqual(
+            pod["spec"]["volumes"],
+            [
+                {
+                    "name": "docker-data",
+                    "ephemeral": {
+                        "volumeClaimTemplate": {
+                            "spec": {
+                                "accessModes": ["ReadWriteOnce"],
+                                "volumeMode": "Block",
+                                "storageClassName": "standard-rwo",
+                                "resources": {"requests": {"storage": "50Gi"}},
+                            }
+                        }
+                    },
+                },
+                {
+                    "name": "scratch-blk",
+                    "ephemeral": {
+                        "volumeClaimTemplate": {
+                            "spec": {
+                                "accessModes": ["ReadWriteOncePod"],
+                                "volumeMode": "Block",
+                                "resources": {"requests": {"storage": "20Gi"}},
+                            }
+                        }
+                    },
+                },
+            ],
+        )
+
+        # Client-level default is applied when not passed per-sandbox.
+        default_client = KubernetesClient(
+            namespace="team-a",
+            ephemeral_block_volumes=[
+                {
+                    "name": "default-blk",
+                    "device_path": "/dev/xvdc",
+                    "size_gb": 30,
+                }
+            ],
+        )
+        default_client.create(
+            SandboxConfig(backend="kubernetes", image="python:3.12-slim")
+        )
+        pods = list(self.cluster.pods.values())
+        self.assertEqual(
+            pods[-1]["spec"]["containers"][0]["volumeDevices"],
+            [{"name": "default-blk", "devicePath": "/dev/xvdc"}],
+        )
+
+    def test_ephemeral_block_volumes_validation_errors(self) -> None:
+        bad_cases = [
+            "not-a-list",
+            ["not-a-dict"],
+            [
+                {
+                    "name": "a",
+                    "device_path": "/dev/xvda",
+                    "size_gb": 10,
+                    "extra": 1,
+                }
+            ],
+            [{"name": "BAD_NAME", "device_path": "/dev/xvda", "size_gb": 10}],
+            [{"name": "a", "device_path": "/mnt/not-dev", "size_gb": 10}],
+            [{"name": "a", "device_path": "/dev/../etc/passwd", "size_gb": 10}],
+            [{"name": "a", "device_path": "/dev/xvda"}],
+            [
+                {
+                    "name": "a",
+                    "device_path": "/dev/xvda",
+                    "size_gb": 10,
+                    "size": "10Gi",
+                }
+            ],
+            [{"name": "a", "device_path": "/dev/xvda", "size_gb": 0}],
+            [{"name": "a", "device_path": "/dev/xvda", "size_gb": True}],
+            [{"name": "a", "device_path": "/dev/xvda", "size": "not-a-size"}],
+            [
+                {
+                    "name": "a",
+                    "device_path": "/dev/xvda",
+                    "size_gb": 10,
+                    "storage_class": "BAD_SC",
+                }
+            ],
+            [
+                {
+                    "name": "a",
+                    "device_path": "/dev/xvda",
+                    "size_gb": 10,
+                    "access_modes": ["InvalidMode"],
+                }
+            ],
+            [
+                {"name": "dup", "device_path": "/dev/xvda", "size_gb": 10},
+                {"name": "dup", "device_path": "/dev/xvdb", "size_gb": 10},
+            ],
+            [
+                {"name": "a", "device_path": "/dev/xvda", "size_gb": 10},
+                {"name": "b", "device_path": "/dev/xvda", "size_gb": 10},
+            ],
+        ]
+        for bad in bad_cases:
+            with self.subTest(bad=bad):
+                with self.assertRaises(SandboxConfigurationError):
+                    self.create(
+                        backend_options={"ephemeral_block_volumes": bad}
+                    )
+
 
 if __name__ == "__main__":
     unittest.main()

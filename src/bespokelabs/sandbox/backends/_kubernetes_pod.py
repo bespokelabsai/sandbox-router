@@ -77,9 +77,18 @@ OPTION_KEYS = frozenset(
         "env_vars_in_secret",
         "create_timeout",
         "exec_timeout",
+        "ephemeral_block_volumes",
     }
 )
 _PULL_POLICIES = ("Always", "IfNotPresent", "Never")
+_ACCESS_MODES = frozenset(
+    {"ReadWriteOnce", "ReadOnlyMany", "ReadWriteMany", "ReadWriteOncePod"}
+)
+_BLOCK_VOL_KEYS = frozenset(
+    {"name", "device_path", "size_gb", "size", "storage_class", "access_modes"}
+)
+_STORAGE_QUANTITY_RE = re.compile(r"^[1-9][0-9]*(?:[EPTGMK]i?)?$")
+_DEVICE_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 # Container waiting reasons that will not fix themselves: fail the create
 # instead of waiting out the whole create timeout.
@@ -150,6 +159,7 @@ class PodOptions:
     env_vars_in_secret: bool = False
     create_timeout: float = DEFAULT_CREATE_TIMEOUT
     exec_timeout: float | None = None
+    ephemeral_block_volumes: tuple[dict[str, Any], ...] = ()
     privileged_explicit: bool = False
 
 
@@ -342,6 +352,136 @@ def validate_network_policy_labels(
     return clean
 
 
+def parse_ephemeral_block_volumes(
+    raw: object, *, op: str = "create"
+) -> tuple[dict[str, Any], ...]:
+    """Validate ``ephemeral_block_volumes`` for raw block PVC mounts."""
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise _bad(
+            "backend_options['ephemeral_block_volumes'] must be a list of "
+            "volume specs",
+            op,
+        )
+    parsed: list[dict[str, Any]] = []
+    seen_names: set[str] = set()
+    seen_paths: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise _bad(f"ephemeral_block_volumes[{idx}] must be a dict", op)
+        unknown = sorted(set(item) - _BLOCK_VOL_KEYS)
+        if unknown:
+            raise _bad(
+                f"Unknown ephemeral_block_volumes[{idx}] keys {unknown}; "
+                f"supported: {sorted(_BLOCK_VOL_KEYS)}",
+                op,
+            )
+        name = item.get("name")
+        if not isinstance(name, str) or not re.fullmatch(_DNS_LABEL, name):
+            raise _bad(
+                f"ephemeral_block_volumes[{idx}]['name'] must be a valid DNS "
+                f"label, got {name!r}",
+                op,
+            )
+        if name in seen_names:
+            raise _bad(f"Duplicate ephemeral_block_volumes name {name!r}", op)
+        seen_names.add(name)
+
+        device_path = item.get("device_path")
+        if (
+            not isinstance(device_path, str)
+            or not _DEVICE_PATH_RE.fullmatch(device_path)
+            or ".." in device_path.split("/")
+        ):
+            raise _bad(
+                f"ephemeral_block_volumes[{idx}]['device_path'] must be a "
+                f"valid /dev/... path, got {device_path!r}",
+                op,
+            )
+        if device_path in seen_paths:
+            raise _bad(
+                f"Duplicate ephemeral_block_volumes device_path "
+                f"{device_path!r}",
+                op,
+            )
+        seen_paths.add(device_path)
+
+        has_size_gb = item.get("size_gb") is not None
+        has_size = item.get("size") is not None
+        if has_size_gb == has_size:
+            raise _bad(
+                f"ephemeral_block_volumes[{idx}] must specify exactly one of "
+                "'size_gb' or 'size'",
+                op,
+            )
+        if has_size_gb:
+            size_gb = item["size_gb"]
+            if (
+                isinstance(size_gb, bool)
+                or not isinstance(size_gb, int)
+                or (size_gb <= 0)
+            ):
+                raise _bad(
+                    f"ephemeral_block_volumes[{idx}]['size_gb'] must be a "
+                    f"positive integer, got {size_gb!r}",
+                    op,
+                )
+            storage = f"{size_gb}Gi"
+        else:
+            size = item["size"]
+            if not isinstance(size, str) or not _STORAGE_QUANTITY_RE.fullmatch(
+                size.strip()
+            ):
+                raise _bad(
+                    f"ephemeral_block_volumes[{idx}]['size'] must be a valid "
+                    f"Kubernetes storage quantity (e.g. '50Gi'), got {size!r}",
+                    op,
+                )
+            storage = size.strip()
+
+        storage_class = item.get("storage_class")
+        if storage_class is not None:
+            if not isinstance(
+                storage_class, str
+            ) or not SECRET_NAME_RE.fullmatch(storage_class.strip()):
+                raise _bad(
+                    f"ephemeral_block_volumes[{idx}]['storage_class'] must be "
+                    f"a valid Kubernetes name, got {storage_class!r}",
+                    op,
+                )
+            storage_class = storage_class.strip()
+
+        raw_modes = item.get("access_modes")
+        if raw_modes is None:
+            access_modes = ("ReadWriteOnce",)
+        else:
+            if (
+                not isinstance(raw_modes, (list, tuple))
+                or not raw_modes
+                or not all(
+                    isinstance(m, str) and m in _ACCESS_MODES for m in raw_modes
+                )
+            ):
+                raise _bad(
+                    f"ephemeral_block_volumes[{idx}]['access_modes'] must be "
+                    f"a non-empty list of {sorted(_ACCESS_MODES)}",
+                    op,
+                )
+            access_modes = tuple(raw_modes)
+
+        entry: dict[str, Any] = {
+            "name": name,
+            "device_path": device_path,
+            "storage": storage,
+            "access_modes": access_modes,
+        }
+        if storage_class is not None:
+            entry["storage_class"] = storage_class
+        parsed.append(entry)
+    return tuple(parsed)
+
+
 def parse_options(backend_options: dict) -> PodOptions:
     """Validate ``backend_options``; unknown keys are an error, not ignored."""
     options = dict(backend_options or {})
@@ -443,6 +583,9 @@ def parse_options(backend_options: dict) -> PodOptions:
         env_vars_in_secret=_flag(options, "env_vars_in_secret"),
         create_timeout=_create_timeout(options),
         exec_timeout=exec_timeout,
+        ephemeral_block_volumes=parse_ephemeral_block_volumes(
+            options.get("ephemeral_block_volumes")
+        ),
         privileged_explicit="privileged" in options,
     )
 
@@ -865,6 +1008,11 @@ def pod_spec(
         container["workingDir"] = config.workdir
     if options.image_pull_policy:
         container["imagePullPolicy"] = options.image_pull_policy
+    if options.ephemeral_block_volumes:
+        container["volumeDevices"] = [
+            {"name": vol["name"], "devicePath": vol["device_path"]}
+            for vol in options.ephemeral_block_volumes
+        ]
 
     spec: dict[str, Any] = {
         "containers": [container],
@@ -874,6 +1022,25 @@ def pod_spec(
         "automountServiceAccountToken": options.automount_service_account_token,
         "enableServiceLinks": False,
     }
+    if options.ephemeral_block_volumes:
+        volumes: list[dict[str, Any]] = []
+        for vol in options.ephemeral_block_volumes:
+            pvc_spec: dict[str, Any] = {
+                "accessModes": list(vol["access_modes"]),
+                "volumeMode": "Block",
+                "resources": {"requests": {"storage": vol["storage"]}},
+            }
+            if vol.get("storage_class"):
+                pvc_spec["storageClassName"] = vol["storage_class"]
+            volumes.append(
+                {
+                    "name": vol["name"],
+                    "ephemeral": {
+                        "volumeClaimTemplate": {"spec": pvc_spec},
+                    },
+                }
+            )
+        spec["volumes"] = volumes
     if options.service_account:
         spec["serviceAccountName"] = options.service_account
     merged_node_selector = {
