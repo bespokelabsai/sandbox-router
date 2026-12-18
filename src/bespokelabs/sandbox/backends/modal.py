@@ -3160,12 +3160,13 @@ class AsyncModalControl:
                 if result.exit_code == 0:
                     return
             remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
+            end_timeout = (
+                min(probe_timeout_val, remaining)
+                if remaining > 0
+                else is_scheduled_timeout_val
+            )
             try:
-                end_info = await self.end(
-                    sandbox_id, timeout=min(probe_timeout_val, remaining)
-                )
+                end_info = await self.end(sandbox_id, timeout=end_timeout)
             except SandboxNotFoundError:
                 raise
             except SandboxError:

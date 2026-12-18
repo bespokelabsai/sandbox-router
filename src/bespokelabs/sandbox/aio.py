@@ -840,8 +840,9 @@ class AsyncSandboxClient:
             assert deadline is not None
             target_id = snapshot.snapshot_id or name
             polled = False
-            try:
-                while True:
+            should_rebuild = False
+            while True:
+                try:
                     delay = _snapshot_wait_delay(
                         snapshot,
                         backend=self._backend_name,
@@ -851,56 +852,57 @@ class AsyncSandboxClient:
                         poll_interval_secs=poll_interval,
                         polled=polled,
                     )
-                    if delay is None:
-                        return snapshot
-                    await asyncio.sleep(delay)
-                    remaining = deadline - _snapshot_clock()
-                    if remaining <= 0:
+                except SandboxCreationError:
+                    if (
+                        rebuild_on_failure
+                        and owned_build
+                        and not rebuilt
+                        and deadline - _snapshot_clock() > 0
+                    ):
+                        assert deleter is not None
+                        rebuilt = True
+                        try:
+                            await asyncio.to_thread(deleter, target_id)
+                        except SandboxNotFoundError:
+                            pass
+                        if deadline - _snapshot_clock() <= 0:
+                            raise
+                        should_rebuild = True
+                        break
+                    raise
+                if delay is None:
+                    return snapshot
+                await asyncio.sleep(delay)
+                remaining = deadline - _snapshot_clock()
+                if remaining <= 0:
+                    raise _snapshot_timeout_error(
+                        backend=self._backend_name,
+                        target_id=target_id,
+                        timeout_secs=effective_timeout,
+                        state=snapshot.state,
+                    )
+                task = asyncio.create_task(asyncio.to_thread(getter, target_id))
+                try:
+                    done, _ = await asyncio.wait({task}, timeout=remaining)
+                    if not done:
                         raise _snapshot_timeout_error(
                             backend=self._backend_name,
                             target_id=target_id,
                             timeout_secs=effective_timeout,
                             state=snapshot.state,
                         )
-                    task = asyncio.create_task(
-                        asyncio.to_thread(getter, target_id)
-                    )
-                    try:
-                        done, _ = await asyncio.wait({task}, timeout=remaining)
-                        if not done:
-                            raise _snapshot_timeout_error(
-                                backend=self._backend_name,
-                                target_id=target_id,
-                                timeout_secs=effective_timeout,
-                                state=snapshot.state,
-                            )
-                        snapshot = task.result()
-                    finally:
-                        if not task.done():
-                            task.cancel()
-                            task.add_done_callback(
-                                lambda t: None
-                                if t.cancelled()
-                                else t.exception()
-                            )
-                        elif not task.cancelled():
-                            task.exception()
-                    polled = True
-            except SandboxCreationError:
-                if (
-                    rebuild_on_failure
-                    and owned_build
-                    and not rebuilt
-                    and deadline - _snapshot_clock() > 0
-                ):
-                    assert deleter is not None
-                    rebuilt = True
-                    try:
-                        await asyncio.to_thread(deleter, target_id)
-                    except SandboxNotFoundError:
-                        pass
-                    continue
-                raise
+                    snapshot = task.result()
+                finally:
+                    if not task.done():
+                        task.cancel()
+                        task.add_done_callback(
+                            lambda t: None if t.cancelled() else t.exception()
+                        )
+                    elif not task.cancelled():
+                        task.exception()
+                polled = True
+            if should_rebuild:
+                continue
 
     async def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Async version of :meth:`SandboxClient.get_snapshot`."""

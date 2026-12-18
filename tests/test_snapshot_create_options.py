@@ -696,9 +696,18 @@ class _DeletableSnapshotBackend(_FakeSnapshotBackend):
     def __init__(self) -> None:
         super().__init__()
         self.delete_calls: list[str] = []
+        self.events: list[str] = []
+        self.on_delete: Callable[[str], None] | None = None
+
+    def create_snapshot(self, name: str, **kwargs: Any) -> SnapshotInfo:
+        self.events.append(f"create:{len(self.create_calls) + 1}")
+        return super().create_snapshot(name, **kwargs)
 
     def delete_snapshot(self, snapshot_id: str) -> None:
         self.delete_calls.append(snapshot_id)
+        self.events.append(f"delete:{snapshot_id}")
+        if self.on_delete is not None:
+            self.on_delete(snapshot_id)
 
 
 class RebuildOnFailureSnapshotTests(unittest.TestCase):
@@ -757,6 +766,7 @@ class RebuildOnFailureSnapshotTests(unittest.TestCase):
         self.assertEqual(result.state, "active")
         self.assertEqual(backend.delete_calls, ["s-1"])
         self.assertEqual(len(backend.create_calls), 2)
+        self.assertEqual(backend.events, ["create:1", "delete:s-1", "create:2"])
 
     def test_second_failure_raises_without_second_delete(self) -> None:
         backend = _DeletableSnapshotBackend()
@@ -779,6 +789,7 @@ class RebuildOnFailureSnapshotTests(unittest.TestCase):
                 )
         self.assertEqual(backend.delete_calls, ["s-1"])
         self.assertEqual(len(backend.create_calls), 2)
+        self.assertEqual(backend.events, ["create:1", "delete:s-1", "create:2"])
 
     def test_unowned_conflict_snapshot_is_not_deleted(self) -> None:
         backend = _DeletableSnapshotBackend()
@@ -803,6 +814,67 @@ class RebuildOnFailureSnapshotTests(unittest.TestCase):
         self.assertEqual(backend.delete_calls, [])
         self.assertEqual(len(backend.create_calls), 1)
 
+    def test_poll_auth_error_does_not_delete_snapshot(self) -> None:
+        from bespokelabs.sandbox import SandboxAuthenticationError
+
+        backend = _DeletableSnapshotBackend()
+        backend.create_responses = [
+            SnapshotInfo(snapshot_id="s-1", backend="fake", state="building")
+        ]
+        backend.get_responses = [SandboxAuthenticationError("token expired")]
+        with (
+            mock.patch.dict(
+                "bespokelabs.sandbox.backends.BACKENDS",
+                {"fake_del": lambda: backend},
+                clear=False,
+            ),
+            mock.patch("bespokelabs.sandbox.sandbox.time.sleep"),
+        ):
+            with self.assertRaises(SandboxAuthenticationError):
+                SandboxClient("fake_del").create_snapshot(
+                    "snap",
+                    wait=True,
+                    poll_interval_secs=0.1,
+                    rebuild_on_failure=True,
+                )
+        self.assertEqual(backend.delete_calls, [])
+        self.assertEqual(len(backend.create_calls), 1)
+
+    def test_slow_delete_past_deadline_skips_second_create(self) -> None:
+        now = 0.0
+
+        def clock() -> float:
+            return now
+
+        def slow_delete(_snapshot_id: str) -> None:
+            nonlocal now
+            now = 2.0
+
+        backend = _DeletableSnapshotBackend()
+        backend.on_delete = slow_delete
+        backend.create_responses = [
+            SnapshotInfo(
+                snapshot_id="s-1", backend="fake", state="build_failed"
+            )
+        ]
+        with (
+            mock.patch.dict(
+                "bespokelabs.sandbox.backends.BACKENDS",
+                {"fake_del": lambda: backend},
+                clear=False,
+            ),
+            mock.patch("bespokelabs.sandbox.sandbox._snapshot_clock", clock),
+        ):
+            with self.assertRaises(SandboxCreationError):
+                SandboxClient("fake_del").create_snapshot(
+                    "snap",
+                    wait=True,
+                    timeout_secs=1.0,
+                    rebuild_on_failure=True,
+                )
+        self.assertEqual(backend.delete_calls, ["s-1"])
+        self.assertEqual(len(backend.create_calls), 1)
+
 
 class AsyncRebuildOnFailureSnapshotTests(unittest.IsolatedAsyncioTestCase):
 
@@ -825,6 +897,7 @@ class AsyncRebuildOnFailureSnapshotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.snapshot_id, "s-2")
         self.assertEqual(backend.delete_calls, ["s-1"])
         self.assertEqual(len(backend.create_calls), 2)
+        self.assertEqual(backend.events, ["create:1", "delete:s-1", "create:2"])
 
 
 if __name__ == "__main__":

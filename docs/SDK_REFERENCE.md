@@ -606,8 +606,10 @@ Subtypes include `SandboxConfigurationError`, `SandboxCreationError`,
 `stderr`), `SandboxTimeoutError` (which also inherits from builtin
 `TimeoutError`) and `SandboxConnectionError` (both
 `retryable`), `SandboxAuthenticationError`, `SandboxPermissionDeniedError`
-(subclass of `SandboxAuthenticationError` for HTTP 403 / permission denial,
-with `status_code=403`), `SandboxNotFoundError`,
+(subclass of `SandboxAuthenticationError` with `status_code=403`, currently
+raised by the Modal backend for `PermissionDeniedError`, HTTP 403, and
+`PERMISSION_DENIED`; other backends such as Daytona continue to raise
+`SandboxAuthenticationError` for HTTP 403), `SandboxNotFoundError`,
 `SandboxPathNotFoundError`, `SandboxConflictError`, `SandboxQuotaError`,
 `SandboxRateLimitError` (`retryable`), `SandboxCapacityError` (`retryable`),
 `WorkspaceError`, `BackendNotInstalledError`, and `FeatureNotSupportedError`.
