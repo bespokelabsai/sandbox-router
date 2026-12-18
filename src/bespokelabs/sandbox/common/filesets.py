@@ -1385,6 +1385,7 @@ expected_size = int(cfg["size_bytes"])
 expected_sha = str(cfg["sha256"]).lower()
 is_archive = bool(cfg.get("is_archive"))
 timeout = int(cfg.get("timeout_secs", 300))
+max_unpacked_bytes = int(cfg.get("max_unpacked_bytes", 5 * 1024 * 1024 * 1024))
 
 def _fail(code):
     print(json.dumps({"error": code}))
@@ -1414,7 +1415,7 @@ def _open_dir_nofollow(base_fd, parts, create=True):
         os.close(cur_fd)
         raise
 
-def _write_file_atomic_nofollow(parent_fd, name, src_fp, mode):
+def _write_file_atomic_nofollow(parent_fd, name, src_fp, mode, max_bytes=None):
     try:
         st = os.lstat(name, dir_fd=parent_fd)
     except FileNotFoundError:
@@ -1443,11 +1444,22 @@ def _write_file_atomic_nofollow(parent_fd, name, src_fp, mode):
             continue
     if tmp_fd is None or tmp_name is None:
         raise RuntimeError("Could not create temporary sibling file")
+    written = 0
     try:
         with os.fdopen(tmp_fd, "wb") as dst:
             tmp_fd = None
             if src_fp is not None:
-                shutil.copyfileobj(src_fp, dst, 1024 * 1024)
+                if max_bytes is None:
+                    shutil.copyfileobj(src_fp, dst, 1024 * 1024)
+                else:
+                    while True:
+                        chunk = src_fp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        written += len(chunk)
+                        if written > max_bytes:
+                            _fail("archive_too_large")
+                        dst.write(chunk)
         try:
             os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
         except IsADirectoryError:
@@ -1457,6 +1469,7 @@ def _write_file_atomic_nofollow(parent_fd, name, src_fp, mode):
                 pass
             _fail("target_is_directory")
         tmp_name = None
+        return written
     except BaseException:
         if tmp_fd is not None:
             try:
@@ -1510,6 +1523,7 @@ try:
             validated = []
             seen_files = set()
             seen_dirs = set()
+            seen_ancestors = set()
             total_unpacked = 0
             for member in members:
                 if (
@@ -1526,21 +1540,23 @@ try:
                 if not (member.isdir() or member.isfile()):
                     _fail("unsafe_archive_path")
                 rel_key = "/".join(m_parts)
-                for i in range(1, len(m_parts)):
-                    anc = "/".join(m_parts[:i])
-                    if anc in seen_files:
-                        _fail("unsafe_archive_path")
+                ancs = ["/".join(m_parts[:i]) for i in range(1, len(m_parts))]
+                if any(anc in seen_files for anc in ancs):
+                    _fail("unsafe_archive_path")
                 if member.isdir():
                     if rel_key in seen_files:
                         _fail("unsafe_archive_path")
                     seen_dirs.add(rel_key)
                 else:
-                    if rel_key in seen_dirs:
+                    if rel_key in seen_dirs or rel_key in seen_ancestors:
                         _fail("unsafe_archive_path")
                     if member.size < 0:
                         _fail("unsafe_archive_path")
                     total_unpacked += member.size
+                    if total_unpacked > max_unpacked_bytes:
+                        _fail("archive_too_large")
                     seen_files.add(rel_key)
+                seen_ancestors.update(ancs)
                 validated.append((member, m_parts))
             # Pass 2: open target dir and extract validated members.
             try:
@@ -1549,6 +1565,7 @@ try:
                 if exc.errno in (errno.ELOOP, errno.ENOTDIR):
                     _fail("target_is_symlink")
                 raise
+            extracted_total = 0
             for member, m_parts in validated:
                 if member.isdir():
                     try:
@@ -1565,10 +1582,15 @@ try:
                             target_fd, m_parts[:-1], create=True
                         )
                         mode = (member.mode & 0o777) or 0o644
+                        remaining = max_unpacked_bytes - extracted_total
                         extracted = tf.extractfile(member)
                         try:
-                            _write_file_atomic_nofollow(
-                                m_parent_fd, m_parts[-1], extracted, mode
+                            extracted_total += _write_file_atomic_nofollow(
+                                m_parent_fd,
+                                m_parts[-1],
+                                extracted,
+                                mode,
+                                max_bytes=remaining,
                             )
                         finally:
                             if extracted is not None:

@@ -3379,6 +3379,7 @@ class ControlPlane:
                     "size_bytes": transfer.size_bytes,
                     "sha256": transfer.sha256,
                     "is_archive": transfer.is_archive,
+                    "max_unpacked_bytes": self.max_transfer_bytes,
                 },
                 separators=(",", ":"),
             ).encode("utf-8")
@@ -3407,6 +3408,8 @@ class ControlPlane:
             res, op="import_file", backend=record.backend
         )
         err = parsed.get("error")
+        if err == "archive_too_large":
+            raise FileTooLargeError(transfer.target_path)
         if err in {
             "size_mismatch",
             "sha256_mismatch",

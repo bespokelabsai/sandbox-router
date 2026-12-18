@@ -1803,6 +1803,8 @@ def create_app(
                 status_code=422,
                 detail=str(exc),
             ) from None
+        except FileTooLargeError:
+            raise file_too_large() from None
 
     @app.post(
         "/v1/sandboxes/{sandbox_id}/snapshots",

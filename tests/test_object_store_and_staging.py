@@ -1721,6 +1721,69 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             os.listdir(os.path.join(rt.workdir, "atomic")), ["keep.txt"]
         )
 
+        # 1f. Archive with a/b followed by regular file a -> 409, nothing extracted.
+        desc_buf = io.BytesIO()
+        with tarfile.open(fileobj=desc_buf, mode="w:gz") as tf:
+            ab = tarfile.TarInfo(name="a/b")
+            ab.size = 1
+            tf.addfile(ab, io.BytesIO(b"1"))
+            a = tarfile.TarInfo(name="a")
+            a.size = 1
+            tf.addfile(a, io.BytesIO(b"2"))
+        desc_bytes = desc_buf.getvalue()
+        imp_desc = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/desc_out",
+                "size_bytes": len(desc_bytes),
+                "sha256": _sha256(desc_bytes),
+                "is_archive": True,
+            },
+        )
+        self.object_store.fulfill_upload(
+            imp_desc.json()["upload_url"], desc_bytes
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import/{imp_desc.json()['transfer_id']}/apply",
+                headers=self._hdr(self.key_a.secret),
+            ).status_code,
+            409,
+        )
+        self.assertFalse(os.path.exists(os.path.join(rt.workdir, "desc_out")))
+
+        # 1g. Archive whose unpacked size exceeds max_transfer_bytes -> 413, nothing extracted.
+        bomb_data = b"0" * (2 * 1024 * 1024)
+        bomb_buf = io.BytesIO()
+        with tarfile.open(fileobj=bomb_buf, mode="w:gz") as tf:
+            bi = tarfile.TarInfo(name="big.txt")
+            bi.size = len(bomb_data)
+            tf.addfile(bi, io.BytesIO(bomb_data))
+        bomb_bytes = bomb_buf.getvalue()
+        self.assertLess(len(bomb_bytes), self.cp.max_transfer_bytes)
+        imp_bomb = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/bomb_out",
+                "size_bytes": len(bomb_bytes),
+                "sha256": _sha256(bomb_bytes),
+                "is_archive": True,
+            },
+        )
+        self.object_store.fulfill_upload(
+            imp_bomb.json()["upload_url"], bomb_bytes
+        )
+        self.assertEqual(
+            self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import/{imp_bomb.json()['transfer_id']}/apply",
+                headers=self._hdr(self.key_a.secret),
+            ).status_code,
+            413,
+        )
+        self.assertFalse(os.path.exists(os.path.join(rt.workdir, "bomb_out")))
+
         # 2. Missing python3 (exit code 127) -> 422.
         with patch.object(
             rt,
