@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-18
+
 ### Added
 
 - Added authoritative compute cost tracking (`bespokelabs.sandbox.common.cost_tracking`):
