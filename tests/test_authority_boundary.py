@@ -61,6 +61,30 @@ def _is_type_checking_guard(test: ast.expr) -> bool:
 def _runtime_imported_modules(path: Path) -> list[str]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     modules: list[str] = []
+    import_module_aliases: set[str] = set()
+    importlib_aliases: set[str] = {"importlib"}
+
+    def _dynamic_import_target(node: ast.Call) -> str | None:
+        if not node.args:
+            return None
+        first = node.args[0]
+        if not isinstance(first, ast.Constant) or not isinstance(
+            first.value, str
+        ):
+            return None
+        func = node.func
+        if isinstance(func, ast.Name) and (
+            func.id == "__import__" or func.id in import_module_aliases
+        ):
+            return first.value
+        if (
+            isinstance(func, ast.Attribute)
+            and func.attr == "import_module"
+            and isinstance(func.value, ast.Name)
+            and func.value.id in importlib_aliases
+        ):
+            return first.value
+        return None
 
     def visit(node: ast.AST) -> None:
         if isinstance(node, ast.If) and _is_type_checking_guard(node.test):
@@ -70,15 +94,27 @@ def _runtime_imported_modules(path: Path) -> list[str]:
         if isinstance(node, ast.Import):
             for alias in node.names:
                 modules.append(alias.name)
+                if alias.name == "importlib":
+                    importlib_aliases.add(alias.asname or alias.name)
             return
         if isinstance(node, ast.ImportFrom):
             if node.module:
                 prefix = "." * node.level
                 modules.append(f"{prefix}{node.module}")
+                if node.level == 0 and node.module == "importlib":
+                    for alias in node.names:
+                        if alias.name == "import_module":
+                            import_module_aliases.add(
+                                alias.asname or alias.name
+                            )
             elif node.level:
                 for alias in node.names:
                     modules.append(f"{'.' * node.level}{alias.name}")
             return
+        if isinstance(node, ast.Call):
+            target = _dynamic_import_target(node)
+            if target is not None:
+                modules.append(target)
         for child in ast.iter_child_nodes(node):
             visit(child)
 

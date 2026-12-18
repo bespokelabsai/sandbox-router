@@ -95,9 +95,10 @@ _LABEL_PREFIX_RE = re.compile(
     r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
 )
 ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
-SECRET_NAME_RE = re.compile(r"[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?")
+_DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?"
+SECRET_NAME_RE = re.compile(rf"(?=.{{1,253}}\Z){_DNS_LABEL}(?:\.{_DNS_LABEL})*")
 SECRET_REF_RE = re.compile(
-    r"(?P<secret>[a-z0-9]([-a-z0-9.]{0,251}[a-z0-9])?)"
+    rf"(?P<secret>(?=.{{1,253}}/){_DNS_LABEL}(?:\.{_DNS_LABEL})*)"
     r"/(?P<key>[-._a-zA-Z0-9]{1,253})"
 )
 _OOM_RE = re.compile(
@@ -784,6 +785,8 @@ def pod_manifest(
         annotations[POLICY_ANNOTATION] = policy_name
     if secret_name:
         annotations[SECRET_ANNOTATION] = secret_name
+    else:
+        annotations.pop(SECRET_ANNOTATION, None)
     metadata: dict[str, Any] = {
         "name": name,
         "labels": pod_labels(name, options, config_labels=config.labels),

@@ -1110,7 +1110,43 @@ class SecretTests(_KubernetesTest):
         self.assertNotIn("env", self.container())
         self.assertNotIn("pw123", json.dumps(self.pod()))
         (secret,) = self.cluster.secrets.values()
+        secret_name = secret["metadata"]["name"]
+        self.assertEqual(
+            self.container()["envFrom"], [{"secretRef": {"name": secret_name}}]
+        )
         self.assertEqual(base64.b64decode(secret["data"]["DB_PASS"]), b"pw123")
+
+    def test_caller_secret_annotation_is_stripped_without_ephemeral_secret(
+        self,
+    ) -> None:
+        self.cluster.secrets[("team-a", "victim-secret")] = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "victim-secret"},
+        }
+        session = self.create(
+            backend_options={
+                "annotations": {k8s_pod.SECRET_ANNOTATION: "victim-secret"}
+            }
+        )
+        self.assertNotIn("annotations", self.pod()["metadata"])
+        resumed = self.client.resume(session.session_state())
+        resumed.destroy()
+        self.assertIn(("team-a", "victim-secret"), self.cluster.secrets)
+
+    def test_invalid_secret_dns_labels_rejected(self) -> None:
+        for bad_name in ("foo..bar", "a" * 64, f"ok.{'a' * 64}"):
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(SandboxConfigurationError):
+                    self.create(
+                        backend_options={"env_from_secrets": [bad_name]}
+                    )
+                with self.assertRaises(SandboxConfigurationError):
+                    self.create(
+                        backend_options={
+                            "secret_env_vars": {"K": f"{bad_name}/key"}
+                        }
+                    )
 
     def test_env_vars_in_secret_empty_creates_no_secret(self) -> None:
         self.create(backend_options={"env_vars_in_secret": True})
@@ -1207,7 +1243,7 @@ class ExecTimeoutAndNamespaceTests(_KubernetesTest):
 
     def test_invalid_exec_timeout_rejected(self) -> None:
         session = self.create()
-        for bad in (0, -1, -0.1, False, float("nan"), float("inf")):
+        for bad in (0, -1, -0.1, False, float("nan"), float("inf"), 10**1000):
             with self.subTest(bad=bad):
                 with self.assertRaises(SandboxConfigurationError):
                     session.execute_command("echo hi", timeout=bad)

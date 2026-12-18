@@ -333,7 +333,8 @@ class _CoreV1Api:
             raise not_found("secrets", name)
         assert isinstance(body, list), "a JSON patch is a list of operations"
         for operation in body:
-            assert operation["op"] in ("add", "replace")
+            op = operation["op"]
+            assert op in ("add", "replace")
             keys = [
                 key.replace("~1", "/").replace("~0", "~")
                 for key in operation["path"].split("/")[1:]
@@ -341,6 +342,19 @@ class _CoreV1Api:
             target = secret
             for key in keys[:-1]:
                 target = target[key]
+            if op == "replace" and keys[-1] not in target:
+                raise ApiException(
+                    422,
+                    "Unprocessable Entity",
+                    json.dumps(
+                        {
+                            "message": (
+                                f"JSON patch replace target does not exist: "
+                                f"{operation['path']}"
+                            )
+                        }
+                    ),
+                )
             target[keys[-1]] = operation["value"]
         return _raw(_preload_content, secret)
 

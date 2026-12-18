@@ -156,12 +156,13 @@ class _Cluster:
 
 
 def _validate_timeout(value: object, *, op: str) -> float | int:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not math.isfinite(value)
-        or value <= 0
-    ):
+    valid = False
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            valid = math.isfinite(float(value)) and value > 0
+        except OverflowError:
+            valid = False
+    if not valid:
         raise SandboxConfigurationError(
             "timeout must be a finite number greater than 0, " f"got {value!r}",
             backend=_BACKEND,
