@@ -324,6 +324,7 @@ class RemoteSandboxClient:
                     "Pass either network or allow_internet, not both"
                 )
             payload["network"] = asdict(network)
+        approval_req: CreateApprovalRequest | None = None
         if self._token_manager is not None:
             body = json.dumps(
                 payload, separators=(",", ":"), sort_keys=True
@@ -351,7 +352,23 @@ class RemoteSandboxClient:
                 payload,
                 idempotency_key=idempotency_key,
             )
-        return RemoteSandbox(self, record["id"], record["backend"])
+        sandbox_id = record["id"]
+        sandbox_backend = record["backend"]
+        if (
+            not isinstance(sandbox_id, str)
+            or not sandbox_id
+            or not isinstance(sandbox_backend, str)
+            or not sandbox_backend
+        ):
+            raise RemoteSandboxError(
+                "Invalid sandbox create response; remote outcome unknown",
+                code="invalid_response",
+                op="create",
+                outcome="unknown",
+            )
+        if approval_req is not None and self._token_manager is not None:
+            self._token_manager.consume_create_approval(approval_req)
+        return RemoteSandbox(self, sandbox_id, sandbox_backend)
 
     def sandbox(self, sandbox_id: str, *, backend: str = "") -> RemoteSandbox:
         """Return a handle for ``sandbox_id`` without making an HTTP request.
@@ -628,10 +645,9 @@ class RemoteSandboxClient:
                     retryable=True,
                     outcome="unknown",
                 ) from exc
-        result = raw if raw_response else (json.loads(raw) if raw else None)
-        if create_approval is not None and self._token_manager is not None:
-            self._token_manager.consume_create_approval(create_approval)
-        return result
+        if raw_response:
+            return raw
+        return json.loads(raw) if raw else None
 
 
 def _path_query(path: str) -> str:

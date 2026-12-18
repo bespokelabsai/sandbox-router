@@ -1702,3 +1702,100 @@ def test_async_job_client_stream_logs_refresh_reconnect_and_handle_delegation(
         assert calls[2][0].get_header("Last-event-id") == "ev1"
 
     asyncio.run(_run())
+
+
+def test_sandbox_create_preserves_cached_approval_on_incomplete_2xx_response(
+    monkeypatch,
+) -> None:
+    approved_body = b'{"backend":"e2b","image":"approved:1"}'
+    approved_key = "approval:jti-sandbox-incomplete-2xx"
+    clock = [6000.0]
+
+    # Sync RemoteSandboxClient
+    sync_src = _RecordingTokenSource(
+        approval_fn=lambda req: Token(
+            value="appr_sbx_sync",
+            expires_at=clock[0] + 120.0,
+            body=approved_body,
+            idempotency_key=approved_key,
+        )
+    )
+    sync_responses = iter(
+        [
+            _JsonResponse({}),
+            _JsonResponse({"id": "sbx_recovered", "backend": "e2b"}),
+            _JsonResponse({"id": "sbx_fresh", "backend": "e2b"}),
+        ]
+    )
+    sync_calls: list[object] = []
+
+    def fake_urlopen_sync(req, timeout=None):
+        sync_calls.append(req)
+        return next(sync_responses)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_sync)
+    client = RemoteSandboxClient(
+        "https://sandbox.example", token_source=sync_src
+    )
+    client._token_manager._clock = lambda: clock[0]
+
+    with pytest.raises(KeyError):
+        client.create("e2b", image="requested:1")
+    assert len(sync_src.approval_requests) == 1
+
+    # Retry reuses the exact cached approval, body, and idempotency key.
+    recovered = client.create("e2b", image="requested:1")
+    assert recovered.id == "sbx_recovered"
+    assert len(sync_src.approval_requests) == 1
+    assert sync_calls[1].data == approved_body
+    assert sync_calls[1].get_header("Idempotency-key") == approved_key
+
+    # Now that the valid record was validated, the approval was consumed.
+    fresh = client.create("e2b", image="requested:1")
+    assert fresh.id == "sbx_fresh"
+    assert len(sync_src.approval_requests) == 2
+
+    # Async AsyncRemoteSandboxClient
+    async def _run_async() -> None:
+        async_src = _RecordingTokenSource(
+            approval_fn=lambda req: Token(
+                value="appr_sbx_async",
+                expires_at=clock[0] + 120.0,
+                body=approved_body,
+                idempotency_key=approved_key,
+            )
+        )
+        async_responses = iter(
+            [
+                _JsonResponse({}),
+                _JsonResponse({"id": "sbx_async_recovered", "backend": "e2b"}),
+                _JsonResponse({"id": "sbx_async_fresh", "backend": "e2b"}),
+            ]
+        )
+        async_calls: list[object] = []
+
+        def fake_urlopen_async(req, timeout=None):
+            async_calls.append(req)
+            return next(async_responses)
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_async)
+        aclient = AsyncRemoteSandboxClient(
+            "https://sandbox.example", token_source=async_src
+        )
+        aclient._token_manager._clock = lambda: clock[0]
+
+        with pytest.raises(KeyError):
+            await aclient.create("e2b", image="requested:1")
+        assert len(async_src.approval_requests) == 1
+
+        arecovered = await aclient.create("e2b", image="requested:1")
+        assert arecovered.id == "sbx_async_recovered"
+        assert len(async_src.approval_requests) == 1
+        assert async_calls[1].data == approved_body
+        assert async_calls[1].get_header("Idempotency-key") == approved_key
+
+        afresh = await aclient.create("e2b", image="requested:1")
+        assert afresh.id == "sbx_async_fresh"
+        assert len(async_src.approval_requests) == 2
+
+    asyncio.run(_run_async())
