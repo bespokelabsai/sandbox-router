@@ -1723,6 +1723,7 @@ def test_sandbox_create_preserves_cached_approval_on_incomplete_2xx_response(
     sync_responses = iter(
         [
             _JsonResponse({}),
+            _JsonResponse(b"[]"),
             _JsonResponse({"id": "sbx_recovered", "backend": "e2b"}),
             _JsonResponse({"id": "sbx_fresh", "backend": "e2b"}),
         ]
@@ -1739,16 +1740,19 @@ def test_sandbox_create_preserves_cached_approval_on_incomplete_2xx_response(
     )
     client._token_manager._clock = lambda: clock[0]
 
-    with pytest.raises(KeyError):
-        client.create("e2b", image="requested:1")
+    for _ in range(2):
+        with pytest.raises(RemoteSandboxError) as err:
+            client.create("e2b", image="requested:1")
+        assert err.value.code == "invalid_response"
+        assert err.value.outcome == "unknown"
     assert len(sync_src.approval_requests) == 1
 
     # Retry reuses the exact cached approval, body, and idempotency key.
     recovered = client.create("e2b", image="requested:1")
     assert recovered.id == "sbx_recovered"
     assert len(sync_src.approval_requests) == 1
-    assert sync_calls[1].data == approved_body
-    assert sync_calls[1].get_header("Idempotency-key") == approved_key
+    assert sync_calls[2].data == approved_body
+    assert sync_calls[2].get_header("Idempotency-key") == approved_key
 
     # Now that the valid record was validated, the approval was consumed.
     fresh = client.create("e2b", image="requested:1")
@@ -1768,6 +1772,7 @@ def test_sandbox_create_preserves_cached_approval_on_incomplete_2xx_response(
         async_responses = iter(
             [
                 _JsonResponse({}),
+                _JsonResponse(b"null"),
                 _JsonResponse({"id": "sbx_async_recovered", "backend": "e2b"}),
                 _JsonResponse({"id": "sbx_async_fresh", "backend": "e2b"}),
             ]
@@ -1784,15 +1789,18 @@ def test_sandbox_create_preserves_cached_approval_on_incomplete_2xx_response(
         )
         aclient._token_manager._clock = lambda: clock[0]
 
-        with pytest.raises(KeyError):
-            await aclient.create("e2b", image="requested:1")
+        for _ in range(2):
+            with pytest.raises(RemoteSandboxError) as aerr:
+                await aclient.create("e2b", image="requested:1")
+            assert aerr.value.code == "invalid_response"
+            assert aerr.value.outcome == "unknown"
         assert len(async_src.approval_requests) == 1
 
         arecovered = await aclient.create("e2b", image="requested:1")
         assert arecovered.id == "sbx_async_recovered"
         assert len(async_src.approval_requests) == 1
-        assert async_calls[1].data == approved_body
-        assert async_calls[1].get_header("Idempotency-key") == approved_key
+        assert async_calls[2].data == approved_body
+        assert async_calls[2].get_header("Idempotency-key") == approved_key
 
         afresh = await aclient.create("e2b", image="requested:1")
         assert afresh.id == "sbx_async_fresh"

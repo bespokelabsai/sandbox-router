@@ -1335,8 +1335,10 @@ class AsyncRemoteSandboxClient:
                 payload,
                 idempotency_key=idempotency_key,
             )
-        sandbox_id = record["id"]
-        sandbox_backend = record["backend"]
+        sandbox_id = record.get("id") if isinstance(record, Mapping) else None
+        sandbox_backend = (
+            record.get("backend") if isinstance(record, Mapping) else None
+        )
         if (
             not isinstance(sandbox_id, str)
             or not sandbox_id
