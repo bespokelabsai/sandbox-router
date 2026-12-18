@@ -276,6 +276,9 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `GET` | `/v1/sandboxes/{sandbox_id}/files` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/files/content` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `PUT` | `/v1/sandboxes/{sandbox_id}/files/content` | `write_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/files/export` | `read_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/files/import` | `write_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply` | `write_files` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/snapshots` | `snapshot` | `sandbox` | `sandbox_id` | `sandboxes:snapshot` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/suspend` | `suspend` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/wake` | `wake` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
@@ -283,6 +286,11 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `POST` | `/v1/sandboxes/{sandbox_id}/ports` | `ports` | `sandbox` | `sandbox_id` | `sandboxes:network` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/agent` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `DELETE` | `/v1/sandboxes/{sandbox_id}` | `delete` | `sandbox` | `sandbox_id` | `sandboxes:terminate` |
+| `POST` | `/v1/file-sets` | denied | — | — | — |
+| `POST` | `/v1/file-sets/{file_set_id}/files` | denied | — | — | — |
+| `POST` | `/v1/file-sets/{file_set_id}/seal` | denied | — | — | — |
+| `GET` | `/v1/file-sets/{file_set_id}` | denied | — | — | — |
+| `DELETE` | `/v1/file-sets/{file_set_id}` | denied | — | — | — |
 | `POST` | `/v1/jobs` | denied | — | — | — |
 | `GET` | `/v1/jobs` | denied | — | — | — |
 | `GET` | `/v1/jobs/{job_id}` | `read_status` | `job` | `job_id` | `jobs:read` |
@@ -323,6 +331,7 @@ the running job or sandbox.
 | Retention | `retention:read` | `retention:write` |
 | API keys | — | `keys:write` |
 | Create approvals | — | `approvals:bypass` (explicit break-glass; not matched by `*`) |
+| File sets | `files:read` | `files:write` |
 
 `*` grants all scopes. Legacy `sandboxes:write` maps to create, execute,
 terminate, and provider reconciliation only.
@@ -355,6 +364,14 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/sandboxes/{id}/files?path=` | `sandboxes:execute` | List a directory (default `/`) |
 | `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |
 | `PUT /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Write the raw request body to one file |
+| `POST /v1/sandboxes/{id}/files/export` | `sandboxes:execute` | Export a sandbox file or directory (as `.tar.gz`) to managed object storage via signed URL |
+| `POST /v1/sandboxes/{id}/files/import` | `sandboxes:execute` | Issue a create-only signed upload URL and `transfer_id` for importing a file or archive |
+| `POST /v1/sandboxes/{id}/files/import/{transfer_id}/apply` | `sandboxes:execute` | Download, verify SHA-256, and place (or extract) an uploaded import object in the sandbox |
+| `POST /v1/file-sets` | `files:write` | Create an open staged file set with a retention TTL (default `86400`s) |
+| `POST /v1/file-sets/{file_set_id}/files` | `files:write` | Register a file in an open file set and return a create-only signed upload URL |
+| `POST /v1/file-sets/{file_set_id}/seal` | `files:write` | Verify all registered objects exist (size and SHA-256), compute `content_digest`, and mark immutable |
+| `GET /v1/file-sets/{file_set_id}` | `files:read` | Inspect metadata and registered files for an org-owned file set |
+| `DELETE /v1/file-sets/{file_set_id}` | `files:write` | Delete an org-owned file set and its objects |
 | `POST /v1/sandboxes/{id}/snapshots` | `sandboxes:snapshot` | Save the sandbox's state; optional `kind` (`filesystem`\|`memory`) or `memory` bool |
 | `GET /v1/snapshots` | `sandboxes:read` | Snapshots the organization took through this API |
 | `DELETE /v1/snapshots/{snapshot_id}` | `sandboxes:snapshot` | Delete an organization-owned snapshot (optional `backend` query param) |
@@ -617,6 +634,44 @@ a missing file or directory reports `detail.code="path_not_found"` with message
 `"Requested path was not found in the sandbox."` (distinct from
 `detail.code="not_found"` for a missing sandbox or snapshot). Provider messages
 and paths are not echoed.
+
+### Large file transfers by signed URL
+
+When an `ObjectStore` (`InMemoryObjectStore`, `GCSObjectStore`, or a custom
+implementation of `bespokelabs.sandbox.common.object_store.ObjectStore`) is
+configured on `ControlPlane` or `create_app`, callers can move large files or
+directories without buffering them through the control-plane process:
+
+- `POST /v1/sandboxes/{sandbox_id}/files/export` accepts `{path, archive=false,
+  max_bytes=null, expires_in_secs=900}`. Directories (or any path when
+  `archive=true`) are packed as `.tar.gz` before upload. The sandbox runs a
+  bounded command to compute the SHA-256 digest and PUT the payload to a
+  create-only signed URL under `orgs/{organization_id}/sandboxes/{sandbox_id}/exports/`.
+  Returns `{transfer_id, path, is_archive, size_bytes, sha256, download_url,
+  expires_in_secs}`.
+- `POST /v1/sandboxes/{sandbox_id}/files/import` accepts `{path, size_bytes,
+  sha256, is_archive=false, content_type="application/octet-stream",
+  expires_in_secs=900}` and returns `{transfer_id, upload_url, upload_method,
+  upload_headers, expires_at}`.
+- `POST /v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply` verifies
+  the object in storage, downloads it inside the sandbox via a short-lived
+  signed GET URL, checks size and SHA-256, and writes it to `path` (or safely
+  extracts `.tar.gz` when `is_archive=true`, rejecting path traversal and
+  escaping links).
+
+Requests are refused at admission with HTTP `422` when no `ObjectStore` is
+configured, when the backend lacks `BackendCapabilities.signed_url_transfer`,
+when the sandbox disables outbound network (`allow_internet=false` or
+`network.mode="none"`), or when `network.mode="allowlist"` does not permit the
+object-store host (fail-closed when the host cannot be determined). Transfer
+commands require `python3` inside the sandbox image and return HTTP `422` if
+`python3` is missing. Import routes require a durable transfer store (auto-wired
+on SQLite via `FileSetService`, or supplied explicitly via `file_set_service` /
+`transfer_store` on PostgreSQL); without one they return HTTP `501`
+(`feature_not_supported`) rather than falling back to process-local memory.
+Single-file imports targeting an existing directory, expired transfers, missing
+uploads, files modified during export, or sandboxes terminated mid-transfer
+return `409` (or `404` when deleted or owned by another organization).
 
 **Files.** `path` is a required query parameter of 1 to 4096 characters
 (optional for a listing, where it defaults to `/`); relative paths resolve as

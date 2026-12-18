@@ -401,11 +401,24 @@ def resolve_sandbox_route_auth(
         if action is not None:
             return ("sandbox", sandbox_id, (action,))
         return None
-    if len(parts) == 4 and parts[2] == "files" and parts[3] == "content":
-        if verb == "GET":
+    if len(parts) == 4 and parts[2] == "files":
+        if parts[3] == "content":
+            if verb == "GET":
+                return ("sandbox", sandbox_id, ("read_files",))
+            if verb == "PUT":
+                return ("sandbox", sandbox_id, ("write_files",))
+        if verb == "POST" and parts[3] == "export":
             return ("sandbox", sandbox_id, ("read_files",))
-        if verb == "PUT":
+        if verb == "POST" and parts[3] == "import":
             return ("sandbox", sandbox_id, ("write_files",))
+    if (
+        len(parts) == 6
+        and verb == "POST"
+        and parts[2] == "files"
+        and parts[3] == "import"
+        and parts[5] == "apply"
+    ):
+        return ("sandbox", sandbox_id, ("write_files",))
     if len(parts) == 4 and parts[2] == "executions" and verb == "GET":
         return ("sandbox", sandbox_id, ("exec",))
     if (

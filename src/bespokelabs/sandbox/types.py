@@ -70,6 +70,7 @@ class BackendCapabilities:
     memory_snapshot: bool = False
     suspend_resume: bool = False
     ephemeral_job_secret: bool = False
+    signed_url_transfer: bool = False
 
     def __post_init__(self) -> None:
         for attr in ("network_modes", "network_option_keys", "snapshot_kinds"):

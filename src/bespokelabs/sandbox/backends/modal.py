@@ -526,6 +526,7 @@ class ModalClient:
 
     # cidr_allowlist is the deprecated name of outbound_cidr_allowlist.
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         dockerfile=True,
         network_modes=frozenset({"public", "none", "allowlist"}),
         network_option_keys=frozenset(

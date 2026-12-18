@@ -119,6 +119,7 @@ class E2BClient:
     """Factory for E2B sandboxes."""
 
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         expose_port=True,
         resource_usage=True,
     )

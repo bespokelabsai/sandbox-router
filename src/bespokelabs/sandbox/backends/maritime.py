@@ -254,6 +254,7 @@ class MaritimeClient:
     """
 
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         dockerfile=False,
         network_modes=frozenset({"public", "none", "allowlist"}),
         network_option_keys=frozenset({"network"}),

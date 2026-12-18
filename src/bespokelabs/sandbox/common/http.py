@@ -47,6 +47,11 @@ _JOB_ROUTE_ACTIONS = {
     ("GET", "/v1/jobs/{job_id}/logs"): "job.logs",
     ("POST", "/v1/jobs/{job_id}/cancel"): "job.cancel",
     ("GET", "/v1/usage/jobs"): "usage.list_jobs",
+    ("POST", "/v1/file-sets"): "file_set.create",
+    ("POST", "/v1/file-sets/{file_set_id}/files"): "file_set.register_file",
+    ("POST", "/v1/file-sets/{file_set_id}/seal"): "file_set.seal",
+    ("GET", "/v1/file-sets/{file_set_id}"): "file_set.read",
+    ("DELETE", "/v1/file-sets/{file_set_id}"): "file_set.delete",
 }
 
 

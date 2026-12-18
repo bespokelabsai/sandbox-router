@@ -275,6 +275,24 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             resource_kind="sandbox",
             resource_param="sandbox_id",
         ),
+        ("POST", "/v1/sandboxes/{sandbox_id}/files/export"): RouteAction(
+            action="read_files",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
+        ("POST", "/v1/sandboxes/{sandbox_id}/files/import"): RouteAction(
+            action="write_files",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
+        (
+            "POST",
+            "/v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply",
+        ): RouteAction(
+            action="write_files",
+            resource_kind="sandbox",
+            resource_param="sandbox_id",
+        ),
         ("POST", "/v1/sandboxes/{sandbox_id}/snapshots"): RouteAction(
             action="snapshot",
             resource_kind="sandbox",
@@ -310,6 +328,12 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             resource_kind="sandbox",
             resource_param="sandbox_id",
         ),
+        # Staged file sets (refused for per-resource tokens)
+        ("POST", "/v1/file-sets"): _DENIED,
+        ("POST", "/v1/file-sets/{file_set_id}/files"): _DENIED,
+        ("POST", "/v1/file-sets/{file_set_id}/seal"): _DENIED,
+        ("GET", "/v1/file-sets/{file_set_id}"): _DENIED,
+        ("DELETE", "/v1/file-sets/{file_set_id}"): _DENIED,
         # Hosted job collection / create routes (refused for per-resource tokens)
         ("POST", "/v1/jobs"): _DENIED,
         ("GET", "/v1/jobs"): _DENIED,

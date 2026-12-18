@@ -14,7 +14,15 @@ import uuid
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from decimal import Decimal
-from typing import Any, Callable, Collection, Iterable, Iterator
+from typing import (
+    Any,
+    Callable,
+    Collection,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 
 from bespokelabs.sandbox import pricing
 from bespokelabs.sandbox.authority.approvals import parse_gpu_spec
@@ -24,8 +32,17 @@ from bespokelabs.sandbox.authority.errors import (
     ControlPlaneError,
 )
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.common.filesets import (
+    FILE_SETS_ENV_VAR,
+    check_no_path_conflicts,
+    wrap_command_with_file_set_staging,
+)
 from bespokelabs.sandbox.common.usage import DEFAULT_USAGE_LIMIT
-from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxError
+from bespokelabs.sandbox.exceptions import (
+    ErrorOutcome,
+    FeatureNotSupportedError,
+    SandboxError,
+)
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -425,6 +442,8 @@ class HostedJobService:
         labels: dict[str, str] | None = None,
         max_lifetime_secs: int | None = None,
         ephemeral_secret: dict[str, str] | None = None,
+        file_set_digests: Iterable[tuple[str, str]] | None = None,
+        staged_files: Sequence[Mapping[str, Any]] | None = None,
     ) -> HostedJob:
         self._authorize(principal, "submit")
         if (
@@ -461,6 +480,11 @@ class HostedJobService:
                         },
                     )
                 )
+            if file_set_digests:
+                fingerprint_payload["file_sets"] = [
+                    [fs_id, digest]
+                    for fs_id, digest in sorted(file_set_digests)
+                ]
             fingerprint = self.repository.digest(
                 "submit-payload", fingerprint_payload
             )
@@ -498,6 +522,30 @@ class HostedJobService:
                     f"{EPHEMERAL_SECRET_ENV_VAR} is reserved for ephemeral "
                     "job secrets"
                 )
+        if staged_files:
+            if FILE_SETS_ENV_VAR in runtime_spec.env_vars:
+                raise ValueError(
+                    f"Environment variable {FILE_SETS_ENV_VAR} is reserved "
+                    "for staged file sets"
+                )
+            if runtime_spec.allow_internet is False:
+                raise ValueError(
+                    "Cannot stage file sets when allow_internet is False"
+                )
+            if getattr(adapter, "supports_file_sets", True) is False:
+                raise FeatureNotSupportedError(
+                    "Hosted-job adapter does not support staged file sets",
+                    backend=configured.binding.backend,
+                    op="submit_job",
+                )
+            check_no_path_conflicts(str(item["path"]) for item in staged_files)
+            wrapped_command = wrap_command_with_file_set_staging(
+                runtime_spec.command
+            )
+            adapter.validate(
+                replace(runtime_spec, command=wrapped_command),
+                configured.binding,
+            )
         caps: JobCapLimits | None = None
         if self._get_policy is not None:
             policy = self._get_policy(principal.organization_id)
@@ -631,6 +679,20 @@ class HostedJobService:
             secret_ref: str | None = None
             provider_submit_attempted = False
             try:
+                if staged_files:
+                    dispatch_spec = replace(
+                        dispatch_spec,
+                        command=wrap_command_with_file_set_staging(
+                            dispatch_spec.command
+                        ),
+                        env_vars={
+                            **dispatch_spec.env_vars,
+                            FILE_SETS_ENV_VAR: json.dumps(
+                                [dict(item) for item in staged_files],
+                                separators=(",", ":"),
+                            ),
+                        },
+                    )
                 if (
                     validated_secret is not None
                     and self._secret_store is not None
@@ -648,14 +710,14 @@ class HostedJobService:
                     )
                     self._save_secret_ref(record.id, secret_ref)
                     dispatch_options = copy.deepcopy(
-                        runtime_spec.backend_options
+                        dispatch_spec.backend_options
                     )
                     dispatch_options["ephemeral_secret_ref"] = secret_ref
                     dispatch_options["ephemeral_secret_keys"] = sorted(
                         validated_secret
                     )
                     dispatch_spec = replace(
-                        runtime_spec, backend_options=dispatch_options
+                        dispatch_spec, backend_options=dispatch_options
                     )
                 provider_submit_attempted = True
                 accepted = adapter.submit(record, dispatch_spec)

@@ -51,7 +51,14 @@ from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.authority.scopes import (
     DEFAULT_TOKEN_STREAM_GRACE_SECS,
 )
+from bespokelabs.sandbox.common.filesets import (
+    FileSetRepository,
+    FileSetService,
+    install_fileset_routes,
+    list_job_outputs_for_store,
+)
 from bespokelabs.sandbox.common.http import reject_per_resource_token
+from bespokelabs.sandbox.common.object_store import ObjectStore
 from bespokelabs.sandbox.common.usage import (
     DEFAULT_USAGE_LIMIT,
     MAX_USAGE_LIMIT,
@@ -61,7 +68,10 @@ from bespokelabs.sandbox.common.usage import (
     decode_usage_cursor,
     encode_usage_cursor,
 )
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
 from bespokelabs.sandbox.types import JobSpec, JobState
 
 from .interfaces import JobRepository
@@ -278,6 +288,7 @@ class _Submission(BaseModel):
     binding_version: int | None = Field(default=None, ge=1)
     spec: _Spec
     ephemeral_secret: dict[str, str] | None = Field(default=None, repr=False)
+    file_set_ids: list[str] = Field(default_factory=list, max_length=64)
 
 
 def _result_response(
@@ -462,6 +473,8 @@ def install_job_routes(
     get_approval_mode: Callable[[str], str] | None = None,
     get_policy: Callable[[str], object] | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
+    object_store: ObjectStore | None = None,
+    file_set_service: FileSetService | None = None,
 ) -> HostedJobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
 
@@ -516,10 +529,22 @@ def install_job_routes(
         secret_prefix=configuration.secret_prefix,
     )
 
+    if (
+        file_set_service is None
+        and object_store is not None
+        and store is not None
+    ):
+        connect = getattr(store, "connect", None)
+        if callable(connect):
+            file_set_service = FileSetService(
+                FileSetRepository(connect), object_store
+            )
+    install_fileset_routes(app, authenticate, file_set_service=file_set_service)
+
     def invoke(operation: Callable):
         try:
             return operation()
-        except ApprovalLimitError:
+        except (ApprovalLimitError, HTTPException):
             raise
         except JobCapExceededError as exc:
             raise HTTPException(
@@ -533,12 +558,34 @@ def install_job_routes(
             raise HTTPException(
                 409, "Hosted-job operation conflicts with current state"
             ) from None
-        except (ValueError, SandboxConfigurationError):
+        except (
+            ValueError,
+            SandboxConfigurationError,
+            FeatureNotSupportedError,
+        ):
             raise HTTPException(422, "Invalid hosted-job request") from None
         except Exception:
             raise HTTPException(
                 502, "Hosted-job operation unavailable"
             ) from None
+
+    def attach_output_files(
+        principal: Principal, job_id: str, result_payload: dict | None
+    ) -> dict | None:
+        if result_payload is None:
+            return None
+        outputs: list[dict] = []
+        if file_set_service is not None:
+            outputs = file_set_service.list_job_output_files(
+                principal.organization_id, job_id
+            )
+        elif object_store is not None:
+            outputs = list_job_outputs_for_store(
+                object_store, principal.organization_id, job_id
+            )
+        if outputs:
+            result_payload["output_files"] = outputs
+        return result_payload
 
     def job_response(principal: Principal, record: HostedJob) -> dict:
         reasons = (
@@ -546,7 +593,14 @@ def install_job_routes(
             if record.phase is JobPhase.TERMINAL
             else DEFAULT_FAILURE_REASONS
         )
-        return _job_response(record, expose_resource, safe_reasons=reasons)
+        payload = _job_response(record, expose_resource, safe_reasons=reasons)
+        if (
+            record.phase is JobPhase.TERMINAL
+            and payload.get("result")
+            and principal.allows("jobs:result")
+        ):
+            attach_output_files(principal, record.id, payload["result"])
+        return payload
 
     @app.post("/v1/jobs", status_code=202)
     async def submit(request: Request):
@@ -733,6 +787,30 @@ def install_job_routes(
                 allowed = False
             if allowed is not True:
                 raise AuthorizationError()
+            file_set_digests: list[tuple[str, str]] | None = None
+            staged_files: list[dict] | None = None
+            if body.file_set_ids:
+                if file_set_service is None:
+                    raise HTTPException(
+                        422,
+                        "Object storage is not configured for file_set_ids.",
+                    )
+                try:
+                    file_set_digests = file_set_service.resolve_for_job(
+                        principal.organization_id, body.file_set_ids
+                    )
+                    stage_ttl = min(max(spec.timeout_secs + 600, 3600), 604800)
+                    staged_files = file_set_service.build_job_staging_manifest(
+                        principal.organization_id,
+                        body.file_set_ids,
+                        expires_in_secs=stage_ttl,
+                    )
+                except NotFoundError as exc:
+                    raise HTTPException(404, str(exc)) from None
+                except ConflictError as exc:
+                    raise HTTPException(409, str(exc)) from None
+                except ValueError as exc:
+                    raise HTTPException(422, str(exc)) from None
             return job_response(
                 principal,
                 service.submit(
@@ -748,6 +826,8 @@ def install_job_routes(
                         approval.limits.max_lifetime_secs if approval else None
                     ),
                     ephemeral_secret=body.ephemeral_secret,
+                    file_set_digests=file_set_digests,
+                    staged_files=staged_files,
                 ),
             )
 
@@ -992,12 +1072,12 @@ def install_job_routes(
             if terminal is None:
                 return {"result": None}
             record = repository.get(principal.organization_id, job_id)
-            return {
-                "result": _result_response(
-                    terminal,
-                    safe_reasons=service.failure_reasons_for(principal, record),
-                )
-            }
+            result_payload = _result_response(
+                terminal,
+                safe_reasons=service.failure_reasons_for(principal, record),
+            )
+            attach_output_files(principal, job_id, result_payload)
+            return {"result": result_payload}
 
         return invoke(read_result)
 

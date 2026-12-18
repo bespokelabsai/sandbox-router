@@ -5,6 +5,36 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+- Added pluggable object storage, staged file sets for hosted jobs, and
+  signed-URL large file export/import for sandboxes:
+  - Added `bespokelabs.sandbox.common.object_store` with the `ObjectStore`
+    protocol (`sign_upload_url`, `sign_download_url`, `stat`, `delete`,
+    `list_prefix`, `compute_sha256`), `InMemoryObjectStore` (for dev/tests), and `GCSObjectStore`
+    (lazy `google.cloud.storage` import, V4 signed URLs with
+    `x-goog-content-length-range`, `Content-Type`,
+    `x-goog-if-generation-match: 0`, and `x-goog-meta-sha256`), enforcing
+    strict per-organization key isolation (`orgs/{organization_id}/...`) and
+    rejecting path traversal.
+  - Added `bespokelabs.sandbox.common.filesets` with its own SQLite migration
+    table (`filesets_schema_migrations`), `FileSetService`, `FileSetLimits`,
+    `sweep_expired(now)`, and HTTP routes (`POST /v1/file-sets`,
+    `POST /v1/file-sets/{file_set_id}/files`,
+    `POST /v1/file-sets/{file_set_id}/seal`, `GET /v1/file-sets/{file_set_id}`,
+    `DELETE /v1/file-sets/{file_set_id}`) guarded by `files:write` and
+    `files:read` and denied for per-resource tokens.
+  - Wired optional `file_set_ids` into `POST /v1/jobs` (refusing missing,
+    cross-org, unsealed, expired, or tampered file sets), included resolved
+    `(file_set_id, content_digest)` pairs in the job idempotency fingerprint
+    (returning HTTP `409` on mismatch), and exposed `output_files` signed
+    download URLs on terminal job results when managed outputs exist.
+  - Added `BackendCapabilities.signed_url_transfer` (default `False`; enabled
+    on command-capable backends with outbound network and gated at runtime by
+    `ObjectStore` configuration and egress policy) and sandbox routes
+    `POST /v1/sandboxes/{sandbox_id}/files/export`,
+    `POST /v1/sandboxes/{sandbox_id}/files/import`, and
+    `POST /v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply`
+    (supporting `.tar.gz` archives with traversal/link checks, SHA-256
+    verification, size limits, and mid-transfer termination handling).
 - Added multi-account placement and service/per-account sandbox capacity caps:
   - Added `AccountCandidate` and `NoBackendCapacityError` in
     `bespokelabs.sandbox.control_plane.router` (re-exported from

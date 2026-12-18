@@ -151,6 +151,7 @@ class NovitaClient:
 
     # Shared validation must not let provider options bypass NetworkPolicy.
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         network_option_keys=frozenset({"network", "allow_internet_access"}),
         expose_port=True,
     )

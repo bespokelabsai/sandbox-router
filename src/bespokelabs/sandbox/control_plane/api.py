@@ -42,6 +42,11 @@ from bespokelabs.sandbox.authority.scopes import (
     DEFAULT_TOKEN_STREAM_GRACE_SECS,
 )
 from bespokelabs.sandbox.authority.tokens import looks_like_jwt
+from bespokelabs.sandbox.common.filesets import (
+    FileSetService,
+    build_sqlite_fileset_service,
+    install_fileset_routes,
+)
 from bespokelabs.sandbox.common.http import (
     add_security_headers,
     audit_outcome,
@@ -53,6 +58,7 @@ from bespokelabs.sandbox.common.http import (
     reject_per_resource_token,
     token_scopes_for_request,
 )
+from bespokelabs.sandbox.common.object_store import ObjectStore
 from bespokelabs.sandbox.common.usage import (
     DEFAULT_USAGE_LIMIT,
     MAX_USAGE_LIMIT,
@@ -87,7 +93,10 @@ from bespokelabs.sandbox.control_plane.service import (
     MAX_KEY_ROTATION_OVERLAP_SECS,
     ControlPlane,
 )
-from bespokelabs.sandbox.exceptions import SandboxConfigurationError
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
 from bespokelabs.sandbox.types import NetworkPolicy
 
 if TYPE_CHECKING:
@@ -384,6 +393,26 @@ def _spreadsheet_safe_csv_rows(
     return safe_rows
 
 
+class SandboxFileExportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(min_length=1, max_length=4096)
+    archive: bool = False
+    max_bytes: int | None = Field(default=None, ge=1)
+    expires_in_secs: int = Field(default=900, ge=60, le=86400)
+
+
+class SandboxFileImportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    path: str = Field(min_length=1, max_length=4096)
+    size_bytes: int = Field(ge=0)
+    sha256: str = Field(min_length=64, max_length=64)
+    is_archive: bool = False
+    content_type: str = Field(
+        default="application/octet-stream", min_length=1, max_length=255
+    )
+    expires_in_secs: int = Field(default=900, ge=60, le=3600)
+
+
 def create_app(
     control_plane: ControlPlane,
     *,
@@ -401,6 +430,8 @@ def create_app(
     token_verifier: TokenVerifier | None = None,
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
     image_service: ImageService | None = None,
+    object_store: ObjectStore | None = None,
+    file_set_service: FileSetService | None = None,
 ) -> FastAPI:
     """Create an HTTP API around an initialized control-plane service."""
     dashboard_dir = Path(__file__).with_name("static")
@@ -479,7 +510,7 @@ def create_app(
         mutation = job_mutation_action(request)
         if mutation is not None:
             return mutation
-        if request.url.path.startswith("/v1/jobs"):
+        if request.url.path.startswith(("/v1/jobs", "/v1/file-sets")):
             return job_route_action(request)
         route = request.scope.get("route")
         template = getattr(route, "path", request.url.path)
@@ -512,6 +543,18 @@ def create_app(
                 "PUT",
                 "/v1/sandboxes/{sandbox_id}/files/content",
             ): "sandbox.write_file",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/files/export",
+            ): "sandbox.export_file",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/files/import",
+            ): "sandbox.import_file",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply",
+            ): "sandbox.import_file_apply",
             (
                 "POST",
                 "/v1/sandboxes/{sandbox_id}/snapshots",
@@ -754,6 +797,31 @@ def create_app(
         authenticate,
     )
 
+    effective_object_store = (
+        object_store if object_store is not None else control_plane.object_store
+    )
+    effective_file_sets = (
+        file_set_service
+        if file_set_service is not None
+        else control_plane.file_set_service
+    )
+    if effective_file_sets is None and effective_object_store is not None:
+        effective_file_sets = build_sqlite_fileset_service(
+            control_plane.store,
+            effective_object_store,
+            clock=lambda: control_plane._now().timestamp(),
+        )
+    if (
+        effective_object_store is not None
+        and control_plane.object_store is None
+    ):
+        control_plane.object_store = effective_object_store
+    if (
+        effective_file_sets is not None
+        and control_plane.file_set_service is None
+    ):
+        control_plane.file_set_service = effective_file_sets
+
     if hosted_job_configuration is not None:
         from bespokelabs.sandbox.jobs.api import install_job_routes
 
@@ -771,7 +839,12 @@ def create_app(
             get_approval_mode=pinned_approval_mode,
             get_policy=control_plane.store.get_policy,
             token_stream_grace_secs=token_stream_grace_secs,
+            object_store=effective_object_store,
+            file_set_service=effective_file_sets,
         )
+    install_fileset_routes(
+        app, authenticate, file_set_service=effective_file_sets
+    )
 
     @app.get("/", include_in_schema=False)
     def root() -> RedirectResponse:
@@ -1632,6 +1705,106 @@ def create_app(
             control_plane.write_file, principal, sandbox_id, path, bytes(data)
         )
         return {"path": path, "size": len(data)}
+
+    @app.post("/v1/sandboxes/{sandbox_id}/files/export")
+    async def export_file(
+        sandbox_id: str,
+        body: SandboxFileExportRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        try:
+            return await run_in_threadpool(
+                control_plane.export_sandbox_file,
+                principal,
+                sandbox_id,
+                body.path,
+                archive=body.archive,
+                max_bytes=body.max_bytes,
+                expires_in_secs=body.expires_in_secs,
+            )
+        except FeatureNotSupportedError as exc:
+            if exc.context.get("http_status") == 501:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "code": "feature_not_supported",
+                        "message": str(exc),
+                    },
+                ) from None
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from None
+        except FileTooLargeError:
+            raise file_too_large() from None
+
+    @app.post(
+        "/v1/sandboxes/{sandbox_id}/files/import",
+        status_code=status.HTTP_201_CREATED,
+    )
+    def initiate_import_file(
+        sandbox_id: str,
+        body: SandboxFileImportRequest,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        try:
+            return control_plane.initiate_sandbox_file_import(
+                principal,
+                sandbox_id,
+                path=body.path,
+                size_bytes=body.size_bytes,
+                sha256=body.sha256,
+                is_archive=body.is_archive,
+                content_type=body.content_type,
+                expires_in_secs=body.expires_in_secs,
+            )
+        except FeatureNotSupportedError as exc:
+            if exc.context.get("http_status") == 501:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "code": "feature_not_supported",
+                        "message": str(exc),
+                    },
+                ) from None
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from None
+        except FileTooLargeError:
+            raise file_too_large() from None
+
+    @app.post("/v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply")
+    async def apply_import_file(
+        sandbox_id: str,
+        transfer_id: str,
+        authorization: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        try:
+            return await run_in_threadpool(
+                control_plane.apply_sandbox_file_import,
+                principal,
+                sandbox_id,
+                transfer_id,
+            )
+        except FeatureNotSupportedError as exc:
+            if exc.context.get("http_status") == 501:
+                raise HTTPException(
+                    status_code=501,
+                    detail={
+                        "code": "feature_not_supported",
+                        "message": str(exc),
+                    },
+                ) from None
+            raise HTTPException(
+                status_code=422,
+                detail=str(exc),
+            ) from None
+        except FileTooLargeError:
+            raise file_too_large() from None
 
     @app.post(
         "/v1/sandboxes/{sandbox_id}/snapshots",

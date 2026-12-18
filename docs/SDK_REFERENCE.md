@@ -128,6 +128,12 @@ isolation on RunPod or `docker=True` on backends without
   that support commands, retries a no-op `true` command with backoff. If
   readiness fails or times out, the newly created sandbox is destroyed before
   re-raising.
+- **`BackendCapabilities.signed_url_transfer`:** Defaults to `False` (for
+  example on `monty` and `gcp_batch`). Set to `True` on command-capable
+  backends with outbound network access. At runtime, the control plane reports
+  effective support as `True` only when an `ObjectStore` is configured and the
+  sandbox allows outbound internet (`allow_internet` is not `False` and
+  `network.mode != "none"`).
 - **`BackendCapabilities.max_timeout_secs` and `BackendCapabilities.disk`:**
   Modal sets `max_timeout_secs=86400` and `disk=False`, raising
   `SandboxConfigurationError` if `timeout_secs > 86400` or if `disk_mb` is

@@ -638,3 +638,11 @@ also requires database writes, supervisor progress, current provider checks,
 reconciliation freshness, absence of failed-cleanup alerts, and expected audit
 events. Escalate growing WAL size, repeated 5xx responses, stale observations,
 or unexplained ledger deltas.
+
+Object storage and import transfers: on SQLite deployments, `ControlPlane`
+automatically creates a durable `FileSetRepository` (backed by its own
+`filesets_schema_migrations` table) when an `ObjectStore` is provided. On
+PostgreSQL deployments, `ControlPlane` does **not** fall back to process-local
+memory for sandbox import transfers; pass an explicit durable
+`file_set_service` or `transfer_store`, otherwise import routes return HTTP
+`501` (`feature_not_supported`).

@@ -115,6 +115,7 @@ class DockerClient:
     # "none" is enforced through the derived allow_internet flag.
     # network_option_keys are containers.run kwargs that would override the policy.
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         dockerfile=True,
         network_modes=frozenset({"public", "none"}),
         network_option_keys=frozenset(

@@ -38,7 +38,7 @@ class SafehouseClient:
     create() only has to set up a per-session working directory.
     """
 
-    capabilities = BackendCapabilities()
+    capabilities = BackendCapabilities(signed_url_transfer=True)
 
     def __init__(self) -> None:
         if platform.system() != "Darwin":

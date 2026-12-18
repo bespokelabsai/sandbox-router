@@ -227,6 +227,7 @@ class KubernetesClient:
     # Built in the cluster and pushed to backend_options["build_registry"].
     # "allowlist" covers CIDRs only; domains raise in create().
     capabilities = BackendCapabilities(
+        signed_url_transfer=True,
         dockerfile=True,
         network_modes=frozenset({"public", "none", "allowlist"}),
         expose_port=True,
