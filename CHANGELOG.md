@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.8.2] - 2026-12-18
+
 ### Added
 
 - Added `SandboxPermissionDeniedError` (subclass of
