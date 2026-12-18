@@ -5,19 +5,6 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
-### Changed
-
-- **Breaking:** Folded `bespokelabs.sandbox.control_plane` directly into
-  `bespokelabs.sandbox.sandboxes` and removed the `control_plane` package and
-  deprecated class aliases (`ControlPlane` -> `SandboxService`,
-  `HostedJobService` -> `JobService`, `RemoteJobClient` -> `JobClient`).
-  Updated console script entry points and package data accordingly; HTTP routes
-  and database tables/migrations are unchanged.
-- `FileTooLargeError` now carries an optional `max_bytes` attribute, and HTTP
-  `413` responses for oversized unpacked transfer archives
-  (`archive_too_large`) report the configured `max_transfer_bytes` limit instead
-  of the default inline file limit.
-
 ### Added
 
 - Enhanced the Kubernetes backend (`KubernetesClient` / `KubernetesSession`):
@@ -55,6 +42,23 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   - Documented the Kubernetes fast-start / snapshot-equivalent workflow
     (BuildKit image caching, DaemonSet pre-pulling, and
     `image_pull_policy="IfNotPresent"`) and Secret RBAC in `docs/BACKENDS.md`.
+
+## [0.8.0] - 2026-12-18
+
+### Changed
+
+- **Breaking:** Folded `bespokelabs.sandbox.control_plane` directly into
+  `bespokelabs.sandbox.sandboxes` and removed the `control_plane` package and
+  deprecated class aliases (`ControlPlane` -> `SandboxService`,
+  `HostedJobService` -> `JobService`, `RemoteJobClient` -> `JobClient`).
+  Updated console script entry points and package data accordingly; HTTP routes
+  and database tables/migrations are unchanged.
+- `FileTooLargeError` now carries an optional `max_bytes` attribute, and HTTP
+  `413` responses for oversized unpacked transfer archives
+  (`archive_too_large`) report the configured `max_transfer_bytes` limit instead
+  of the default inline file limit.
+
+### Added
 
 - Added pluggable object storage, staged file sets for hosted jobs, and
   signed-URL large file export/import for sandboxes:
