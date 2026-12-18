@@ -1382,3 +1382,83 @@ def test_job_usage_listing_via_http_submit_with_signed_approval(tmp_path):
     assert item["running_secs"] >= 4.0
     assert item["estimated_cost_usd"] is not None
     assert float(item["estimated_cost_usd"]) > 0.0
+
+
+def test_job_cost_entry_replaces_fallback_start_with_observed_durable_start(
+    tmp_path,
+):
+    """Fallback start from an early read is replaced when durable started_at arrives."""
+    import sqlite3
+    from contextlib import contextmanager
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    from bespokelabs.sandbox.common.cost_tracking import (
+        CostRecordStore,
+        job_cost_entry,
+    )
+
+    db_path = tmp_path / "cost_fallback.db"
+
+    @contextmanager
+    def _connect():
+        conn = sqlite3.connect(str(db_path))
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        finally:
+            conn.close()
+
+    for cost_store in (
+        CostRecordStore(sqlite_connect=_connect),
+        CostRecordStore(),
+    ):
+        t_created = datetime(2026, 6, 1, 12, 0, 0, tzinfo=timezone.utc)
+        t_fallback_read = datetime(2026, 6, 1, 12, 5, 0, tzinfo=timezone.utc)
+        t_observe = datetime(2026, 6, 1, 12, 6, 0, tzinfo=timezone.utc)
+
+        legacy_running = SimpleNamespace(
+            id="hjob_legacy_1",
+            organization_id="org_1",
+            phase="running",
+            state="running",
+            created_at=t_created.timestamp(),
+            updated_at=t_fallback_read.timestamp(),
+            started_at=None,
+            terminal_result=None,
+            machine_shape={"cpu": 2.0, "memory_mb": 4096},
+            hourly_rate_usd=None,
+            binding=SimpleNamespace(backend="modal"),
+            labels={"env": "test"},
+        )
+        # First read before observation persists the fallback started_at.
+        first = job_cost_entry(
+            legacy_running,
+            store=cost_store,
+            now=t_fallback_read,
+        )
+        assert first["started_at"] == "2026-06-01T12:05:00Z"
+        assert first["cost"]["duration_seconds"] == pytest.approx(0.0)
+
+        # Observation later populates durable record.started_at (earlier than fallback).
+        legacy_running.started_at = "2026-06-01T12:01:00Z"
+        legacy_running.updated_at = t_observe.timestamp()
+        observed = job_cost_entry(
+            legacy_running,
+            store=cost_store,
+            now=t_observe,
+        )
+        assert observed["started_at"] == "2026-06-01T12:01:00Z"
+        assert observed["cost"]["duration_seconds"] == pytest.approx(300.0)
+        assert observed["cost"]["cost_usd"] > 0.0
+
+        # Subsequent read without started_at on the record preserves the durable start.
+        legacy_running.started_at = None
+        subsequent = job_cost_entry(
+            legacy_running,
+            store=cost_store,
+            now=t_observe,
+        )
+        assert subsequent["started_at"] == "2026-06-01T12:01:00Z"
+        assert subsequent["cost"]["duration_seconds"] == pytest.approx(300.0)
