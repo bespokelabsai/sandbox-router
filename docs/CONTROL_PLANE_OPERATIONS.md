@@ -572,6 +572,11 @@ Per-organization hosted-job caps add:
   job specs; counted conservatively as `1` GPU while active until terminal),
   `reserved_spend_usd`, `hourly_rate_usd`, and `cap_released` to `hosted_jobs`,
   plus partial index `hosted_jobs_org_active_caps ON hosted_jobs(organization_id) WHERE phase != 'terminal' AND cap_released = 0`.
+- **SQLite hosted jobs (`hosted_jobs_schema_migrations` v9) and PostgreSQL
+  hosted jobs (`hosted_jobs_schema_migrations` v8):** add nullable
+  `machine_shape_json` and `started_at` columns to `hosted_jobs` so
+  `GET /v1/usage/jobs` reports admitted compute shapes, live running time, and
+  estimated cost.
 
 **Concurrency and commit-order visibility:** In SQLite, `BEGIN IMMEDIATE`
 serializes writers so `change_seq` assignment and commit order always match. In

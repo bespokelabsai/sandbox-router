@@ -877,6 +877,8 @@ def job_cost_entry(
 
     if spec_shape is not None:
         shape = dict(spec_shape)
+    elif getattr(record, "machine_shape", None):
+        shape = dict(record.machine_shape)
     elif existing is not None and existing.get("shape"):
         shape = dict(existing["shape"])
     else:
@@ -911,10 +913,14 @@ def job_cost_entry(
         if existing and existing.get("created_at")
         else now
     )
-    started_dt = _parse_iso(result_dict.get("started_at")) or (
-        _parse_iso(existing["started_at"])
-        if existing and existing.get("started_at")
-        else None
+    started_dt = (
+        _parse_iso(result_dict.get("started_at"))
+        or _parse_iso(getattr(record, "started_at", None))
+        or (
+            _parse_iso(existing["started_at"])
+            if existing and existing.get("started_at")
+            else None
+        )
     )
     if started_dt is None and status.lower() == "running":
         started_dt = (

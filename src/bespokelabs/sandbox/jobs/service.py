@@ -32,6 +32,7 @@ from bespokelabs.sandbox.authority.errors import (
     ControlPlaneError,
 )
 from bespokelabs.sandbox.authority.models import Principal
+from bespokelabs.sandbox.common.cost_tracking import extract_shape
 from bespokelabs.sandbox.common.filesets import (
     FILE_SETS_ENV_VAR,
     check_no_path_conflicts,
@@ -614,6 +615,19 @@ class JobService:
             reserve_kwargs["now"] = self._clock()
         elif total_gpus > 0 and self._reserve_supports_caps:
             reserve_kwargs["reservation"] = JobCapReservation(gpus=total_gpus)
+        if _accepts_kwarg(self.repository.reserve, "machine_shape"):
+            shape_input: dict[str, Any] = {
+                "cpu": runtime_spec.cpu,
+                "memory_mb": runtime_spec.memory_mb,
+                "disk_mb": runtime_spec.disk_mb,
+                "gpu": runtime_spec.gpu,
+            }
+            raw_gpu_count = runtime_spec.backend_options.get("gpu_count")
+            if isinstance(raw_gpu_count, int) and not isinstance(
+                raw_gpu_count, bool
+            ):
+                shape_input["gpu_count"] = raw_gpu_count
+            reserve_kwargs["machine_shape"] = extract_shape(shape_input)
         record = self.repository.reserve(
             principal.organization_id,
             idempotency_key,
@@ -1446,12 +1460,30 @@ class JobService:
             )
             if tasks is not None:
                 result["tasks"] = tasks
+        now_ts = self._clock()
+        observed_started_at: str | None = None
+        if status.started_at is not None:
+            started_dt = (
+                status.started_at.replace(tzinfo=timezone.utc)
+                if status.started_at.tzinfo is None
+                else status.started_at.astimezone(timezone.utc)
+            )
+            observed_started_at = started_dt.isoformat()
+        elif status.state is JobState.RUNNING and record.started_at is None:
+            observed_started_at = datetime.fromtimestamp(
+                now_ts, tz=timezone.utc
+            ).isoformat()
+        complete_kwargs: dict[str, Any] = {
+            "now": now_ts,
+            "uid": observation.uid,
+            "state": status.state.value,
+            "result": result,
+        }
+        if _accepts_kwarg(self.repository.complete_observation, "started_at"):
+            complete_kwargs["started_at"] = observed_started_at
         applied = self.repository.complete_observation(
             record,
-            now=self._clock(),
-            uid=observation.uid,
-            state=status.state.value,
-            result=result,
+            **complete_kwargs,
         )
         if applied and status.state in _TERMINAL:
             self._cleanup_job_secret(record.id)

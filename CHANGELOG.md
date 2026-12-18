@@ -7,6 +7,16 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ### Added
 
+- Completed `GET /v1/usage/jobs` parity with `GET /v1/usage/sandboxes`:
+  - Hosted-job usage items now populate `owner_ref`, `approval_id`, `labels`,
+    and `machine_shape` (`cpu`, `memory_mb`, `gpu`, `gpu_count`) from the
+    durable job record (persisted via SQLite `hosted_jobs_schema_migrations` v9
+    and PostgreSQL `hosted_jobs_schema_migrations` v8).
+  - `started_at` is persisted as soon as a job is observed running (advancing
+    `change_seq` so cursor consumers observe the update), `running_secs` is
+    reported live for running jobs (elapsed time at read) as well as terminal
+    jobs, and `estimated_cost_usd` is populated when the admitted shape has a
+    configured price.
 - Added authoritative compute cost tracking (`bespokelabs.sandbox.common.cost_tracking`):
   - Every sandbox and hosted-job lifecycle HTTP response (`POST /v1/sandboxes`,
     `GET /v1/sandboxes/{id}`, `DELETE /v1/sandboxes/{id}`,

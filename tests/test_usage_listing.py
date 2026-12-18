@@ -989,3 +989,396 @@ def test_signed_token_rejected_with_403_when_token_verifier_configured(
     for path in ("/v1/usage/sandboxes", "/v1/usage/jobs"):
         resp = client.get(path, headers={"Authorization": f"Bearer {token}"})
         assert resp.status_code == 403
+
+
+def test_job_usage_listing_owner_approval_labels_shape_running_and_cost(
+    tmp_path,
+):
+    from bespokelabs.sandbox.jobs.models import JobObservation
+    from bespokelabs.sandbox.types import JobState, JobStatus
+
+    h = _make_harness(tmp_path)
+    job_repo: HostedJobRepository = h["job_repo"]
+    org_a = h["org_a"]
+    client: TestClient = h["client"]
+
+    priced_binding = JobBinding(
+        id="b_modal",
+        version=1,
+        backend="modal",
+        account="acct-1",
+        region="us-east-1",
+    )
+    # Reserve a job with approval metadata, labels, and machine shape.
+    job = job_repo.reserve(
+        org_a,
+        "approved-job-k1",
+        "fp-approved-1",
+        priced_binding,
+        "res-approved-1",
+        "marker-approved-1",
+        owner_ref="team-ml/user-42",
+        approval_id="apr_999",
+        labels={"env": "prod", "project": "train"},
+        machine_shape={
+            "cpu": 4.0,
+            "memory_mb": 16384,
+            "gpu": "L4",
+            "gpu_count": 2,
+        },
+    )
+    assert job.owner_ref == "team-ml/user-42"
+    assert job.approval_id == "apr_999"
+    assert dict(job.labels) == {"env": "prod", "project": "train"}
+    assert dict(job.machine_shape) == {
+        "cpu": 4.0,
+        "memory_mb": 16384,
+        "gpu": "L4",
+        "gpu_count": 2,
+    }
+    assert job.started_at is None
+
+    # Initial usage listing before running: owner/approval/labels/shape present,
+    # started_at and running_secs still None.
+    r0 = client.get("/v1/usage/jobs", headers=_auth(h["key_a_usage"]))
+    assert r0.status_code == 200
+    body0 = r0.json()
+    assert len(body0["items"]) == 1
+    item0 = body0["items"][0]
+    assert item0["id"] == job.id
+    assert item0["owner_ref"] == "team-ml/user-42"
+    assert item0["approval_id"] == "apr_999"
+    assert item0["labels"] == {"env": "prod", "project": "train"}
+    assert item0["machine_shape"] == {
+        "cpu": 4.0,
+        "memory_mb": 16384,
+        "gpu": "L4",
+        "gpu_count": 2,
+    }
+    assert item0["started_at"] is None
+    assert item0["ended_at"] is None
+    assert item0["running_secs"] is None
+    cursor_after_reserve = body0["next_cursor"]
+
+    # Transition to dispatched, then observed running: started_at is set and
+    # change_seq advances so the cursor consumer sees it again.
+    now_ts = time.time()
+    assert job_repo.start_dispatch(job, now=now_ts, duration=60.0)
+    dispatched = job_repo.get(org_a, job.id)
+    claimed = job_repo.claim_observation(dispatched, now=now_ts, duration=30.0)
+    assert claimed is not None
+    start_iso = datetime.fromtimestamp(
+        now_ts - 10.0, tz=timezone.utc
+    ).isoformat()
+    assert job_repo.complete_observation(
+        claimed,
+        now=now_ts,
+        uid="uid-approved-1",
+        state="running",
+        started_at=start_iso,
+        confidence=ObservationConfidence.VERIFIED,
+    )
+    running_job = job_repo.get(org_a, job.id)
+    assert running_job.started_at == start_iso
+    assert running_job.change_seq > dispatched.change_seq
+
+    # Cursor consumer sees the job again with started_at, growing running_secs,
+    # and an estimated cost.
+    r1 = client.get(
+        "/v1/usage/jobs",
+        params={"cursor": cursor_after_reserve},
+        headers=_auth(h["key_a_usage"]),
+    )
+    assert r1.status_code == 200
+    items1 = r1.json()["items"]
+    assert len(items1) == 1
+    item1 = items1[0]
+    assert item1["started_at"] == start_iso
+    assert item1["ended_at"] is None
+    assert item1["state"] == "running"
+    assert item1["final_state"] is None
+    assert item1["running_secs"] is not None
+    assert item1["running_secs"] >= 9.5
+    assert item1["estimated_cost_usd"] is not None
+    assert float(item1["estimated_cost_usd"]) > 0.0
+    cursor_after_running = r1.json()["next_cursor"]
+
+    # Second read a moment later shows growing running_secs.
+    time.sleep(0.05)
+    r2 = client.get("/v1/usage/jobs", headers=_auth(h["key_a_usage"]))
+    assert r2.status_code == 200
+    item2 = r2.json()["items"][0]
+    assert item2["running_secs"] > item1["running_secs"]
+
+    # Updating started_at to a refined provider timestamp bumps change_seq.
+    claimed2 = job_repo.claim_observation(
+        running_job, now=now_ts + 1.0, duration=30.0
+    )
+    assert claimed2 is not None
+    refined_start = datetime.fromtimestamp(
+        now_ts - 12.0, tz=timezone.utc
+    ).isoformat()
+    assert job_repo.complete_observation(
+        claimed2,
+        now=now_ts + 1.0,
+        uid="uid-approved-1",
+        state="running",
+        started_at=refined_start,
+        confidence=ObservationConfidence.VERIFIED,
+    )
+    r_refined = client.get(
+        "/v1/usage/jobs",
+        params={"cursor": cursor_after_running},
+        headers=_auth(h["key_a_usage"]),
+    )
+    assert r_refined.status_code == 200
+    assert len(r_refined.json()["items"]) == 1
+    assert r_refined.json()["items"][0]["started_at"] == refined_start
+
+    # Complete the job: ended_at and fixed running_secs are reported.
+    running_job2 = job_repo.get(org_a, job.id)
+    claimed3 = job_repo.claim_observation(
+        running_job2, now=now_ts + 2.0, duration=30.0
+    )
+    assert claimed3 is not None
+    end_iso = datetime.fromtimestamp(now_ts + 48.0, tz=timezone.utc).isoformat()
+    assert job_repo.complete_observation(
+        claimed3,
+        now=now_ts + 2.0,
+        uid="uid-approved-1",
+        state="succeeded",
+        result={
+            "state": "succeeded",
+            "exit_code": 0,
+            "reason": None,
+            "started_at": refined_start,
+            "finished_at": end_iso,
+        },
+        confidence=ObservationConfidence.VERIFIED,
+    )
+    r_done = client.get("/v1/usage/jobs", headers=_auth(h["key_a_usage"]))
+    assert r_done.status_code == 200
+    done_item = r_done.json()["items"][0]
+    assert done_item["started_at"] == refined_start
+    assert done_item["ended_at"] == end_iso
+    assert done_item["final_state"] == "succeeded"
+    assert done_item["running_secs"] == pytest.approx(60.0)
+    assert done_item["estimated_cost_usd"] is not None
+    assert float(done_item["estimated_cost_usd"]) > 0.0
+
+    # Also verify that _save() sets started_at when state transitions to running
+    # even if status.started_at is omitted by the backend.
+    job_no_ts = job_repo.reserve(
+        org_a,
+        "approved-job-k2",
+        "fp-approved-2",
+        h["binding"],
+        "res-approved-2",
+        "marker-approved-2",
+    )
+    assert job_repo.start_dispatch(job_no_ts, now=now_ts, duration=60.0)
+    dispatched2 = job_repo.get(org_a, job_no_ts.id)
+    claimed_no_ts = job_repo.claim_observation(
+        dispatched2, now=now_ts, duration=30.0
+    )
+    assert claimed_no_ts is not None
+    obs = JobObservation(
+        status=JobStatus(
+            job_id="res-approved-2",
+            state=JobState.RUNNING,
+        ),
+        uid="uid-approved-2",
+    )
+    assert h["app"].state.hosted_jobs._save(claimed_no_ts, obs)
+    saved_no_ts = job_repo.get(org_a, job_no_ts.id)
+    assert saved_no_ts.started_at is not None
+
+
+def test_job_usage_listing_via_http_submit_with_signed_approval(tmp_path):
+    import hashlib
+    from datetime import timedelta as td
+
+    from bespokelabs.sandbox.authority.tokens import (
+        TokenVerifier,
+        TrustedIssuerConfig,
+    )
+    from bespokelabs.sandbox.jobs.models import (
+        ConfiguredJobBinding,
+        JobObservation,
+    )
+    from bespokelabs.sandbox.types import JobState, JobStatus
+
+    try:
+        import jwt
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric import ec
+    except ImportError:
+        pytest.skip("PyJWT/cryptography not installed")
+
+    h = _make_harness(tmp_path)
+    org_a = h["org_a"]
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_pem = priv.public_key().public_bytes(
+        serialization.Encoding.PEM,
+        serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    verifier = TokenVerifier(
+        [
+            TrustedIssuerConfig(
+                issuer="https://issuer.example.test",
+                audience="sandbox-api",
+                algorithms=("ES256",),
+                public_keys={"k1": pub_pem},
+                organization_id=org_a,
+            )
+        ]
+    )
+    submit_key_rec = h["store"].issue_api_key(
+        org_a,
+        name="submitter",
+        scopes=("jobs:submit", "jobs:read", "usage:read"),
+    )
+    submit_key = submit_key_rec.secret
+    h["store"].set_policy(
+        org_a,
+        actor_api_key_id=submit_key_rec.id,
+        max_concurrent_sandboxes=None,
+        hourly_spend_limit_usd=None,
+        daily_spend_limit_usd=None,
+        allowed_backends=None,
+        allowed_gpu_types=None,
+        max_sandbox_lifetime_secs=None,
+        create_approval_mode="accepted",
+        update_create_approval_mode=True,
+    )
+    modal_binding = JobBinding(
+        id="b_http_modal",
+        version=1,
+        backend="modal",
+        account="acct-1",
+        region="us-east-1",
+    )
+
+    class _RunningAdapter:
+
+        def resource_name(self, binding, token):
+            return f"projects/p/locations/us-east-1/jobs/job-{token[:12]}"
+
+        def validate(self, spec, binding):
+            return None
+
+        def place(self, record, spec):
+            return None
+
+        def submit(self, record, spec):
+            return record.resource_name
+
+        def observe(self, record):
+            return JobObservation(
+                status=JobStatus(
+                    job_id=record.resource_name,
+                    state=JobState.RUNNING,
+                    started_at=datetime.now(timezone.utc) - td(seconds=5),
+                ),
+                uid="uid-http-1",
+            )
+
+        def cancel(self, record):
+            return self.observe(record)
+
+        def logs(self, record, tail=1000):
+            return ""
+
+    job_config = HostedJobConfiguration(
+        hmac_secret=_HMAC_SECRET,
+        bindings=(
+            ConfiguredJobBinding(
+                modal_binding,
+                frozenset({org_a}),
+                _RunningAdapter,
+            ),
+        ),
+        submit_bindings={modal_binding.id: modal_binding.version},
+        admit=lambda *_: True,
+    )
+    app = create_app(
+        SandboxService(store=h["store"]),
+        hosted_job_configuration=job_config,
+        job_repository=h["job_repo"],
+        token_verifier=verifier,
+    )
+    client = TestClient(app)
+
+    payload = {
+        "binding_id": modal_binding.id,
+        "spec": {
+            "command": ["echo", "hello"],
+            "image": "ubuntu:22.04",
+            "cpu": 2.0,
+            "memory_mb": 4096,
+            "gpu": "L4",
+            "labels": {"caller": "yes"},
+        },
+    }
+    raw_body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+    now = datetime.now(timezone.utc)
+    approval_jwt = jwt.encode(
+        {
+            "iss": "https://issuer.example.test",
+            "aud": "sandbox-api",
+            "sub": "owner-http-1",
+            "jti": "apr_http_1",
+            "iat": int(now.timestamp()),
+            "exp": int((now + td(minutes=5)).timestamp()),
+            "token_use": "create_approval",
+            "resource_kind": "job",
+            "org_id": org_a,
+            "owner_ref": "owner-http-1",
+            "request_sha256": hashlib.sha256(raw_body).hexdigest(),
+            "labels": {"team": "infra"},
+        },
+        priv,
+        algorithm="ES256",
+        headers={"kid": "k1"},
+    )
+    submit_resp = client.post(
+        "/v1/jobs",
+        content=raw_body,
+        headers={
+            "Authorization": f"Bearer {submit_key}",
+            "Content-Type": "application/json",
+            "X-Create-Approval": approval_jwt,
+        },
+    )
+    assert submit_resp.status_code == 202, submit_resp.text
+    job_payload = submit_resp.json()
+
+    usage_resp = client.get(
+        "/v1/usage/jobs", headers={"Authorization": f"Bearer {submit_key}"}
+    )
+    assert usage_resp.status_code == 200
+    items = usage_resp.json()["items"]
+    assert len(items) == 1
+    item = items[0]
+    assert item["id"] == job_payload["id"]
+    assert item["owner_ref"] == job_payload["owner_ref"] == "owner-http-1"
+    assert item["approval_id"] == job_payload["approval_id"] == "apr_http_1"
+    assert (
+        item["labels"]
+        == job_payload["labels"]
+        == {
+            "caller": "yes",
+            "team": "infra",
+        }
+    )
+    assert item["machine_shape"] == {
+        "cpu": 2.0,
+        "memory_mb": 4096,
+        "gpu": "L4",
+        "gpu_count": 1,
+    }
+    assert item["started_at"] is not None
+    assert item["running_secs"] is not None
+    assert item["running_secs"] >= 4.0
+    assert item["estimated_cost_usd"] is not None
+    assert float(item["estimated_cost_usd"]) > 0.0

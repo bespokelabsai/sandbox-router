@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from enum import Enum
 from types import MappingProxyType
-from typing import Callable, Collection, Protocol
+from typing import Any, Callable, Collection, Protocol
 
 from bespokelabs.sandbox.types import JobSpec, JobStatus
 
@@ -306,6 +306,10 @@ class HostedJob:
     labels: Mapping[str, str] = field(
         default_factory=lambda: MappingProxyType({})
     )
+    machine_shape: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({})
+    )
+    started_at: str | None = None
     reserved_gpus: int = 0
     reserved_spend_usd: str | None = None
     hourly_rate_usd: str | None = None
@@ -316,12 +320,18 @@ class HostedJob:
             object.__setattr__(
                 self, "labels", MappingProxyType(dict(self.labels))
             )
+        if not isinstance(self.machine_shape, MappingProxyType):
+            object.__setattr__(
+                self,
+                "machine_shape",
+                MappingProxyType(dict(self.machine_shape)),
+            )
 
     def __hash__(self) -> int:
         return hash(
             tuple(
-                tuple(sorted(self.labels.items()))
-                if item.name == "labels"
+                tuple(sorted(getattr(self, item.name).items()))
+                if item.name in {"labels", "machine_shape"}
                 else getattr(self, item.name)
                 for item in fields(self)
             )
