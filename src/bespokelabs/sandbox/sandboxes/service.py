@@ -1173,14 +1173,28 @@ class SandboxService:
             raise
 
     @staticmethod
-    def _estimate_hourly_rate(backend: str, config: dict[str, Any]) -> Decimal:
+    def _estimate_hourly_rate(
+        backend: str,
+        config: dict[str, Any],
+        *,
+        gpu_type: str | None = None,
+        gpu_count: int | None = None,
+    ) -> Decimal:
         disk_mb = config.get("disk_mb")
         disk_gib = float(disk_mb) / 1024.0 if disk_mb is not None else None
+        config_gpu = config.get("gpu")
+        effective_gpu = config_gpu if config_gpu else gpu_type
+        effective_gpu_count = (
+            gpu_count
+            if not config_gpu and gpu_type and gpu_count and gpu_count > 0
+            else 1
+        )
         return pricing.cost_per_hour_usd(
             backend,
             vcpu=float(config.get("cpu", 1)),
             ram_gib=float(config.get("memory_mb", 1024)) / 1024.0,
-            gpu=config.get("gpu"),
+            gpu=effective_gpu,
+            gpu_count=effective_gpu_count,
             disk_gib=disk_gib,
             tier="sandbox",
         )
@@ -1691,7 +1705,10 @@ class SandboxService:
         timestamp = self._now().isoformat()
         self._accrue_active(principal, timestamp=timestamp)
         hourly_rate = self._estimate_hourly_rate(
-            decision.selected_backend, config
+            decision.selected_backend,
+            config,
+            gpu_type=coerced_gpu_type,
+            gpu_count=coerced_gpu_count,
         )
         creator_api_key_id = (
             None
@@ -1977,7 +1994,10 @@ class SandboxService:
                             record.id,
                             next_backend=next_backend,
                             next_hourly_rate_usd=self._estimate_hourly_rate(
-                                next_backend, config
+                                next_backend,
+                                config,
+                                gpu_type=coerced_gpu_type,
+                                gpu_count=coerced_gpu_count,
                             ),
                             error=payload,
                             retry_status=retry_status,

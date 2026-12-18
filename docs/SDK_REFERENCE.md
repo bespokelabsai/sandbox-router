@@ -109,6 +109,16 @@ isolation on RunPod or `docker=True` on backends without
   `cpu_limit > cpu`, Modal sets `OMP_NUM_THREADS`, `OPENBLAS_NUM_THREADS`,
   `MKL_NUM_THREADS`, `NUMEXPR_NUM_THREADS`, and `VECLIB_MAXIMUM_THREADS` to
   `str(int(cpu_limit))` via `setdefault` so caller-supplied `env_vars` win.
+- **`estimate_compute_cost` and `bespokelabs.sandbox.pricing`:**
+  `pricing.cost_per_second(backend, vcpu=1.0, ram_gib=1.0, *, gpu=None, gpu_count=1, disk_gib=None, tier="sandbox")`
+  (and `Decimal`-backed `pricing.cost_per_hour_usd(...)`) compute bundled
+  estimates including `tiers[tier]` overrides (such as Modal's sandbox-tier
+  CPU/RAM rates), normalized GPU rates (e.g. `"H100!"`, `"H100:2"`), and disk
+  above `free_disk_gib` (e.g. Daytona's 5 GiB free allowance).
+  `Sandbox.estimate_compute_cost(elapsed_secs)` uses the *requested* `cpu` and
+  `memory_mb` (not `cpu_limit` or `memory_limit_mb`), plus effective `gpu`
+  (including `backend_options["gpu"]` overrides) and `disk_mb` at
+  `tier="sandbox"`.
 - **`gpu_exact`:** Defaults to `True`. On **Modal**, pins ambiguous GPU specs
   to exact cards (`"H100"` → `"H100!"`, `"H100:2"` → `"H100!:2"`, `"A100"` →
   `"A100-40GB"`, `"A100:2"` → `"A100-40GB:2"`) while leaving explicit specs

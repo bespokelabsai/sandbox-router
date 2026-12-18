@@ -164,9 +164,33 @@ class PricingRateCardTests(unittest.TestCase):
             modal_binding,
             JobSpec(command=["echo"], cpu=2, memory_mb=2048, gpu="H100!:2"),
         )
-        self.assertIsNotNone(job_rate)
-        assert job_rate is not None
-        self.assertGreater(job_rate, Decimal("7.8"))
+        self.assertEqual(job_rate, Decimal("8.012"))
+
+        placement_rate = SandboxService._estimate_hourly_rate(
+            "modal",
+            {"cpu": 2, "memory_mb": 2048},
+            gpu_type="H100",
+            gpu_count=2,
+        )
+        self.assertEqual(placement_rate, Decimal("8.230248"))
+
+        sb_override = object.__new__(Sandbox)
+        sb_override._session = mock.MagicMock(spec=[])
+        sb_override._config = SandboxConfig(
+            backend="modal",
+            cpu=1,
+            memory_mb=1024,
+            gpu="T4",
+            backend_options={"gpu": "B200"},
+        )
+        expected_b200 = float(
+            pricing.cost_per_hour_usd(
+                "modal", vcpu=1.0, ram_gib=1.0, gpu="B200", tier="sandbox"
+            )
+        )
+        self.assertAlmostEqual(
+            sb_override.estimate_compute_cost(3600.0), expected_b200, places=12
+        )
 
         unknown_job_rate = default_job_hourly_rate(
             modal_binding, JobSpec(command=["echo"], gpu="NO-SUCH-GPU")
