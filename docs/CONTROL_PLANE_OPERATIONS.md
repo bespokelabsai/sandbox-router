@@ -56,7 +56,7 @@ To accept offline-verified Bearer JWTs alongside API keys, construct a
 
 ```python
 from bespokelabs.sandbox.authority import TokenVerifier, TrustedIssuerConfig
-from bespokelabs.sandbox.control_plane.api import create_app
+from bespokelabs.sandbox.sandboxes.api import create_app
 
 verifier = TokenVerifier(
     [
@@ -116,22 +116,22 @@ pass.
 
 ### Concrete `provider_ops` adapters and stock CLI boundary
 
-`bespokelabs.sandbox.control_plane.provider_ops` ships concrete, lazy-imported
+`bespokelabs.sandbox.sandboxes.provider_ops` ships concrete, lazy-imported
 health-check, reconciliation (listing + direct lookup), and out-of-process
 terminator adapters for five cloud providers (`SUPPORTED_PROVIDERS`):
 **Kubernetes**, **Modal**, **Daytona**, **E2B**, and **Tensorlake**
 (`KubernetesReconciler`, `ModalReconciler`, `DaytonaReconciler`,
 `E2BReconciler`, `TensorlakeReconciler`). Build and wire them with
 `build_provider_ops(...)`, which returns a `ProviderOpsBundle(health_checks,
-reconcilers, terminators)` ready to pass into `ControlPlane(...)`:
+reconcilers, terminators)` ready to pass into `SandboxService(...)`:
 
 ```python
-from bespokelabs.sandbox.control_plane.provider_ops import build_provider_ops
-from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
-from bespokelabs.sandbox.control_plane.service import ControlPlane
+from bespokelabs.sandbox.sandboxes.provider_ops import build_provider_ops
+from bespokelabs.sandbox.sandboxes.provenance import derive_provenance_key
+from bespokelabs.sandbox.sandboxes.service import SandboxService
 
 ops = build_provider_ops(["kubernetes", "modal", "daytona", "e2b", "tensorlake"])
-control_plane = ControlPlane(
+control_plane = SandboxService(
     store,
     allowed_backends=["kubernetes", "modal", "daytona", "e2b", "tensorlake"],
     provider_health_checks=ops.health_checks,
@@ -152,14 +152,14 @@ terminators for every backend in `BESPOKE_ALLOWED_BACKENDS` that belongs to
 `SUPPORTED_PROVIDERS`. For `kubernetes`, it forwards `KUBECONFIG`,
 `KUBERNETES_CONTEXT` (or `KUBE_CONTEXT`), and `KUBERNETES_NAMESPACE` into the
 lazy client factory. Providers outside `SUPPORTED_PROVIDERS` still require
-custom adapters, and you can also construct `ControlPlane` directly in Python
+custom adapters, and you can also construct `SandboxService` directly in Python
 with `build_provider_ops(...)` (or custom adapters) to override defaults.
 
 ### Multi-account capacity caps
 
 Pass `accounts=[AccountCandidate(...), ...]`, `max_total_concurrent_sandboxes`,
 and optional `org_allowed_accounts` (or call `set_org_allowed_accounts`) when
-constructing `ControlPlane` / `SandboxService`. Account credentials are stored
+constructing `SandboxService`. Account credentials are stored
 with `repr=False`, merged into the runtime config only at provisioning time,
 and never written to SQLite or API responses.
 
@@ -215,7 +215,7 @@ means what it does on SQLite; every instance must be given the same
 ```python
 from psycopg_pool import ConnectionPool
 
-from bespokelabs.sandbox.control_plane.app import create_postgres_app
+from bespokelabs.sandbox.sandboxes.app import create_postgres_app
 
 pool = ConnectionPool(database_url, open=True)
 app = create_postgres_app(
@@ -228,14 +228,14 @@ app = create_postgres_app(
 )
 ```
 
-`control_plane_options` are `ControlPlane`'s arguments (backends, provider
+`control_plane_options` are `SandboxService`'s arguments (backends, provider
 settings, supervision and idle timeouts, attachment bindings) and the remaining
 keyword arguments are `create_app`'s. With `hosted_job_configuration` the app
 also serves `/v1/jobs`, from a `PostgresHostedJobRepository` on the same
 connections keyed with that configuration's HMAC secret, so one key issued by
 the service works for both APIs. Nothing is read from the environment. To
 assemble the pieces yourself, `PostgresStore(pool, key_pepper=...)` is the
-store `ControlPlane` takes, and `create_app(control_plane,
+store `SandboxService` takes, and `create_app(control_plane,
 hosted_job_configuration=..., job_repository=...)` accepts a ready job
 repository.
 
@@ -251,14 +251,14 @@ jobs and sandboxes do not collide. There is no tool that copies an existing
 SQLite database into PostgreSQL. Never downgrade a migrated database in place.
 
 `PostgresStore` implements the same `SandboxStore` protocol
-(`control_plane/interfaces.py`) as `SQLiteStore`. The rules are not
+(`sandboxes/interfaces.py`) as `SQLiteStore`. The rules are not
 duplicated: policies (`policy.py`), execution replay (`executions.py`),
 lifecycle cost and reconciliation (`accounting.py`) and cost summaries
 (`costs.py`) are shared modules both stores call. What differs is the locking,
 described next.
 
 Policies are enforced with the same rules as SQLite
-(`control_plane/policy.py`). A creation that enforces policy takes a
+(`sandboxes/policy.py`). A creation that enforces policy takes a
 transaction-scoped advisory lock for its organization before it counts active
 sandboxes, so the concurrent-sandbox limit holds when every instance receives
 creations at once; organizations do not wait for each other. A creation
@@ -267,12 +267,12 @@ again. A denial is recorded even though the creation is refused.
 
 Executions, their usage events and ledger entries, agent usage and resource
 samples are stored with the same replay rules as SQLite
-(`control_plane/executions.py`). A request ID sent to several instances at
+(`sandboxes/executions.py`). A request ID sent to several instances at
 once starts one execution; the others get a conflict while it runs and its
 saved response once it completes. Usage for a request is metered once.
 
 Lifecycle cost and provider reconciliation run the same rules as SQLite
-(`control_plane/accounting.py`); the store supplies only the reads and writes.
+(`sandboxes/accounting.py`); the store supplies only the reads and writes.
 Every accounting transaction first locks the sandbox's row, as every
 lifecycle transition does, so an estimate, a provider observation and a stop
 of one sandbox are applied one after another on whichever instances they
@@ -319,7 +319,7 @@ fence downstream writes against stale leaders.
 
 ### Bounded reconciliation worker and webhook delivery
 
-`ControlPlane` accepts the following keyword arguments (when using
+`SandboxService` accepts the following keyword arguments (when using
 `create_postgres_app(...)`, pass `lease_coordinator` directly and pass the other
 options inside `control_plane_options={...}` — unrecognized top-level kwargs are
 forwarded to `create_app`):
@@ -398,7 +398,7 @@ using them:
   A snapshot already recorded for another organization is not reassigned;
   the call raises a conflict.
 - **Accept every unrecorded ID**: set `BESPOKE_ALLOW_UNRECORDED_SNAPSHOTS=1`
-  (`ControlPlane(allow_unrecorded_snapshots=True)`). Any organization can then
+  (`SandboxService(allow_unrecorded_snapshots=True)`). Any organization can then
   create from any snapshot the provider account can read that the service has
   no record of. Recorded snapshots stay restricted to their owner. Use this
   only when one organization uses the deployment, or while recording legacy
@@ -410,7 +410,7 @@ organizations' data.
 
 ## Managed images and registry credentials
 
-`SQLiteImageStore` (`bespokelabs.sandbox.control_plane.images_store`) uses its
+`SQLiteImageStore` (`bespokelabs.sandbox.sandboxes.images_store`) uses its
 own migration table, `images_schema_migrations` (currently schema version `1`),
 sharing the SQLite connection factory without altering the core control-plane
 tables.
@@ -449,7 +449,7 @@ example from `build_provider_ops`). `GET /v1/reconciliation` reports tenant
 state; an authorized `POST /v1/reconciliation/{backend}` lists provider
 resources, applies status and cost observations, detects missing resources, and
 classifies unrecognized resources using HMAC-SHA256 signed provenance
-(`bespokelabs.sandbox.control_plane.provenance`). Only resources with a valid
+(`bespokelabs.sandbox.sandboxes.provenance`). Only resources with a valid
 signature for the expected tenant and backend are classified as `response_loss`
 or `verified_orphan`; resources with missing, incomplete, or invalid provenance
 are quarantined rather than auto-deleted. Operators inspect quarantined items
@@ -470,7 +470,7 @@ The supervisor can destroy a running sandbox once it has gone unused for a
 configured time, recording `termination_reason=idle_timeout`.
 
 **Idle reaping is off by default** (`BESPOKE_IDLE_TIMEOUT_SECS=0`, or
-`ControlPlane(idle_timeout_secs=None)`), so upgrading does not change what an
+`SandboxService(idle_timeout_secs=None)`), so upgrading does not change what an
 existing deployment destroys. Turning it on is recommended for any deployment
 that bills for runtime: `BESPOKE_IDLE_TIMEOUT_SECS=3600` (one hour) is a
 reasonable starting point; choose a value longer than the longest pause you
@@ -639,10 +639,10 @@ reconciliation freshness, absence of failed-cleanup alerts, and expected audit
 events. Escalate growing WAL size, repeated 5xx responses, stale observations,
 or unexplained ledger deltas.
 
-Object storage and import transfers: on SQLite deployments, `ControlPlane`
+Object storage and import transfers: on SQLite deployments, `SandboxService`
 automatically creates a durable `FileSetRepository` (backed by its own
 `filesets_schema_migrations` table) when an `ObjectStore` is provided. On
-PostgreSQL deployments, `ControlPlane` does **not** fall back to process-local
+PostgreSQL deployments, `SandboxService` does **not** fall back to process-local
 memory for sandbox import transfers; pass an explicit durable
 `file_set_service` or `transfer_store`, otherwise import routes return HTTP
 `501` (`feature_not_supported`).

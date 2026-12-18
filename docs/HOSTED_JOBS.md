@@ -2,12 +2,12 @@
 
 The **Jobs Service** (`/v1/jobs`, `bespokelabs.sandbox.jobs`) is the detached
 batch-job sibling of the **Sandboxes Service** (`/v1/sandboxes`,
-`bespokelabs.sandbox.sandboxes`, legacy path `control_plane/`) under the
+`bespokelabs.sandbox.sandboxes`) under the
 self-hosted **Control Plane** (`bespokelabs-sandbox-server`). Both services
 share `bespokelabs.sandbox.authority` and `bespokelabs.sandbox.common`.
 
 This module provides tenant-scoped persistence and orchestration for native
-provider jobs via `JobService` (canonical sibling alias of `HostedJobService`).
+provider jobs via `JobService`.
 An **explicitly opt-in HTTP plugin** is available through
 `create_app(..., hosted_job_configuration=...)`; default apps expose no job
 routes, import no job plugin or provider SDK, and activate no providers. The
@@ -17,7 +17,7 @@ returns `str`, and `JobSpec` defaults retain their existing meanings.
 To run these routes on their own as a stateless service with several instances,
 see [Deploying the jobs-only service](JOBS_SERVICE_DEPLOYMENT.md).
 
-For the opt-in, provider-free `JobClient` (alias `RemoteJobClient`) in the lean
+For the opt-in, provider-free `JobClient` in the lean
 SDK (`bespokelabs-sandbox`) over these existing HTTP routes, see
 [Remote hosted-job SDK](REMOTE_JOBS.md). It leaves native job methods and
 existing remote sandbox clients unchanged and does not deploy or activate a host.
@@ -98,7 +98,7 @@ no private native-client fields to discover SDK handles or credentials.
 Illustrative integration factory (all arguments supplied by the host):
 
 ```python
-from bespokelabs.sandbox.jobs import JobService  # alias of HostedJobService
+from bespokelabs.sandbox.jobs import JobService
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import GcpBatchHostedAdapter
 from bespokelabs.sandbox.jobs.models import ConfiguredJobBinding
 from bespokelabs.sandbox.jobs.store import HostedJobRepository
@@ -256,7 +256,7 @@ from bespokelabs.sandbox.jobs.store import hosted_job_hmac
 from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
 )
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresAuthorityStore,
 )
 
@@ -285,7 +285,7 @@ sandbox, dashboard-session, attachment, or billing tables, so it cannot back
 the full sandbox control plane or `create_app`. The audit `session_id` column
 is a plain nullable value, not a reference.
 
-`HostedJobService` accepts any `JobRepository`. For HTTP, use
+`JobService` accepts any `JobRepository`. For HTTP, use
 `create_job_app(authority=..., repository=..., configuration=...)` from
 `jobs/app.py`, which serves only the job routes and health endpoints on either
 pair of stores; see
@@ -328,7 +328,7 @@ core does not require FastAPI. No CLI flag, environment-variable activation,
 automatic provider choice, or default credential discovery is added.
 
 ```python
-from bespokelabs.sandbox.control_plane.api import create_app
+from bespokelabs.sandbox.sandboxes.api import create_app
 from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 
 
@@ -532,7 +532,7 @@ billing/quota readiness, or external review approval.
 
 Hosted jobs share the `bespokelabs.sandbox.authority` layer (`Principal`,
 `IssuedAPIKey`, `AuthorityStore`, `SeedableAuthorityStore`, and shared error
-classes) with the control plane rather than importing `control_plane/`
+classes) with the control plane rather than importing `sandboxes/`
 internals. This separation lets the jobs-only service (`create_job_app`) and
 the combined control-plane service share one tenant/API-key/audit database
 without coupling their runtimes (enforced by `tests/test_authority_boundary.py`).
@@ -816,7 +816,7 @@ blocker; a preflight check must not be represented as an atomic provider UID
 precondition. The module does not claim that stronger guarantee.
 
 Observation is demand-driven unless the host runs the sweeper
-(`HostedJobService.sweep_once`, described under
+(`JobService.sweep_once`, described under
 [The sweeper](JOBS_SERVICE_DEPLOYMENT.md#the-sweeper)), which observes jobs
 nobody polled, enforces a host-configured job deadline by cancelling, and
 never dispatches. Configure RPC timeouts appropriate to the lease
@@ -847,7 +847,7 @@ when `authority` provides `get_policy`, and `install_job_routes` with a
   estimated/reconciled spend cap in USD.
 
 Omitting any of these fields on `PUT /v1/policies/current` (or in
-`ControlPlane.set_policy`) preserves the previously stored value; passing an
+`SandboxService.set_policy`) preserves the previously stored value; passing an
 explicit `null` clears that cap. When all four fields are `null`, submission
 behavior is unchanged and unpriced shapes are allowed.
 
@@ -874,7 +874,7 @@ set via a create approval). By default, `default_job_hourly_rate` reads bundled
 `pricing.json` (treating backends with zero placeholder rates for externally
 billed clusters, such as `kubernetes` and `ray`, as unpriced); hosts can supply
 `estimate_hourly_rate(binding, spec)` on `HostedJobConfiguration` or
-`HostedJobService` for custom machine/GPU shapes.
+`JobService` for custom machine/GPU shapes.
 When a spend cap is enabled and the shape has no configured price (returns
 `None`), new submissions are refused with HTTP `422` (`code: "job_shape_unpriced"`).
 
@@ -955,7 +955,7 @@ and at most `16384` bytes / 16 KiB total UTF-8 across keys and values).
   `422`.
 - **Pluggable store (`bespokelabs.sandbox.jobs.secrets`):** Configure
   `secret_store` and optional `secret_prefix` (default `"hosted-job-secret-"`)
-  on `HostedJobConfiguration` / `HostedJobService`. Built-in implementations
+  on `HostedJobConfiguration` / `JobService`. Built-in implementations
   are `InMemorySecretStore` (tests/local) and `GCPSecretManagerStore` (lazy
   `google.cloud.secretmanager` import).
 - **Zero persistence of secret values:** Secret values are never written to

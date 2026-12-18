@@ -22,7 +22,7 @@ from unittest import mock
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
+from bespokelabs.sandbox.sandboxes.store_postgres import PostgresStore
 
 DSN_VARIABLE = "SANDBOX_TEST_POSTGRES_DSN"
 # What only makes sense against the SQLite file or its schema history.

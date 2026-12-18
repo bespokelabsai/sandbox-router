@@ -13,23 +13,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from bespokelabs.sandbox.control_plane import provider_ops
-from bespokelabs.sandbox.control_plane.provider_ops import (
-    SUPPORTED_PROVIDERS,
-    TENANT_ORG_LABEL,
-    TENANT_ORG_LABEL_ALIASES,
-    HealthCheckResult,
-    ProviderOpsBundle,
-    build_provider_ops,
-    map_provider_status,
-)
-from bespokelabs.sandbox.control_plane.reconciliation import (
-    PROVIDER_STATUSES,
-    lookup_resource,
-    normalize_observation,
-)
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     SandboxAuthenticationError,
@@ -39,6 +22,23 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
     SandboxTimeoutError,
 )
+from bespokelabs.sandbox.sandboxes import provider_ops
+from bespokelabs.sandbox.sandboxes.provider_ops import (
+    SUPPORTED_PROVIDERS,
+    TENANT_ORG_LABEL,
+    TENANT_ORG_LABEL_ALIASES,
+    HealthCheckResult,
+    ProviderOpsBundle,
+    build_provider_ops,
+    map_provider_status,
+)
+from bespokelabs.sandbox.sandboxes.reconciliation import (
+    PROVIDER_STATUSES,
+    lookup_resource,
+    normalize_observation,
+)
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 UTC = timezone.utc
@@ -1002,14 +1002,14 @@ def test_control_plane_end_to_end_wiring():
 
     with tempfile.TemporaryDirectory() as tmpdir:
         store = SQLiteStore(Path(tmpdir) / "cp.db", key_pepper="test-pepper")
-        bootstrap_cp = ControlPlane(
+        bootstrap_cp = SandboxService(
             store,
             sandbox_factory=lambda backend, **cfg: _FakeRuntime("d-1"),
             allowed_backends=["daytona"],
             now=lambda: FIXED_NOW,
         )
         org, key = bootstrap_cp.bootstrap_organization("Acme")
-        cp = ControlPlane(
+        cp = SandboxService(
             store,
             sandbox_factory=lambda backend, **cfg: _FakeRuntime("d-1"),
             allowed_backends=["daytona"],
@@ -1470,7 +1470,7 @@ def test_e2b_client_adapter_passes_configured_api_key(monkeypatch) -> None:
     import sys
     import types
 
-    from bespokelabs.sandbox.control_plane.provider_ops import (
+    from bespokelabs.sandbox.sandboxes.provider_ops import (
         _default_e2b_client,
     )
 
@@ -1517,7 +1517,7 @@ def test_e2b_client_adapter_passes_configured_api_key(monkeypatch) -> None:
 
 def test_invoke_terminator_keeps_optional_arg_legacy_on_one_arg_path() -> None:
     """Legacy terminator with an optional second parameter gets only resource_id."""
-    from bespokelabs.sandbox.control_plane.service import _invoke_terminator
+    from bespokelabs.sandbox.sandboxes.service import _invoke_terminator
 
     received: list[tuple[str, float]] = []
 
@@ -1531,7 +1531,7 @@ def test_invoke_terminator_keeps_optional_arg_legacy_on_one_arg_path() -> None:
 def test_env_backed_provider_health_check_runs_without_provider_settings(
     tmp_path,
 ) -> None:
-    """ProviderHealthCheck runs in ControlPlane even when provider_settings is empty."""
+    """ProviderHealthCheck runs in SandboxService even when provider_settings is empty."""
     daytona = _FakeDaytonaClient()
     bundle = build_provider_ops(
         ["daytona"],
@@ -1541,7 +1541,7 @@ def test_env_backed_provider_health_check_runs_without_provider_settings(
     store = SQLiteStore(
         tmp_path / "cp_env_hc.sqlite3", key_pepper="test-pepper"
     )
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         allowed_backends=["daytona"],
         supervision_interval_secs=0,

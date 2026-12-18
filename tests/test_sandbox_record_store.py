@@ -15,16 +15,16 @@ from pathlib import Path
 
 import pytest
 
-from bespokelabs.sandbox.control_plane import service as service_module
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes import service as service_module
+from bespokelabs.sandbox.sandboxes.errors import (
     ConflictError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.interfaces import (
+from bespokelabs.sandbox.sandboxes.interfaces import (
     SandboxRecordStore,
     SandboxStore,
 )
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 

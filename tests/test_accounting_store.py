@@ -11,11 +11,11 @@ from decimal import Decimal
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes.errors import (
     NotFoundError,
     PolicyDeniedError,
 )
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import T0, at
 

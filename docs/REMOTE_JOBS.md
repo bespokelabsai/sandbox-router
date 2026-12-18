@@ -1,6 +1,6 @@
 # Remote hosted-job SDK
 
-`RemoteJobClient` (also exported as the canonical alias `JobClient`) is a
+`JobClient` is a
 synchronous HTTP client for the
 [existing hosted-job API](HOSTED_JOBS.md). It does not enable that API, deploy a
 service, or change `Sandbox`, `SandboxClient`, `RemoteSandboxClient`, native
@@ -12,9 +12,9 @@ the core SDK dependencies, not FastAPI, provider SDKs, or cloud credentials.
 ```python
 import os
 
-from bespokelabs.sandbox import JobSpec, RemoteJobClient, RemoteJobError
+from bespokelabs.sandbox import JobSpec, JobClient, RemoteJobError
 
-client = RemoteJobClient(
+client = JobClient(
     "https://jobs.example.test",
     os.environ["SANDBOX_API_KEY"],
     timeout_secs=60,
@@ -175,7 +175,7 @@ parse as before.
 ## Calling a service with a signed token source
 
 Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
-`RemoteJobClient(base_url, token_source=...)` instead of, or alongside,
+`JobClient(base_url, token_source=...)` instead of, or alongside,
 `api_key`:
 
 - `submit()` serializes the JSON body deterministically once, calls
@@ -228,7 +228,7 @@ never retries, so a call you repeat yourself evaluates it again.
 ```python
 import os
 
-from bespokelabs.sandbox import RemoteJobClient
+from bespokelabs.sandbox import JobClient
 
 
 def platform_headers() -> dict[str, str]:
@@ -238,7 +238,7 @@ def platform_headers() -> dict[str, str]:
     return {"X-Platform-Identity-Token": token}
 
 
-client = RemoteJobClient(
+client = JobClient(
     "https://jobs.example.test",
     os.environ["SANDBOX_API_KEY"],
     extra_headers=platform_headers,

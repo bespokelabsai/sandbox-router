@@ -13,13 +13,13 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.errors import ConflictError
-from bespokelabs.sandbox.control_plane.interfaces import (
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.errors import ConflictError
+from bespokelabs.sandbox.sandboxes.interfaces import (
     SandboxRecordStore,
     SandboxStore,
 )
-from bespokelabs.sandbox.control_plane.provenance import (
+from bespokelabs.sandbox.sandboxes.provenance import (
     INCARNATION_ID_LABEL,
     PROVENANCE_LABEL,
     SANDBOX_ID_LABEL,
@@ -27,21 +27,21 @@ from bespokelabs.sandbox.control_plane.provenance import (
     sign_provenance,
     verify_provenance,
 )
-from bespokelabs.sandbox.control_plane.provider_ops import (
+from bespokelabs.sandbox.sandboxes.provider_ops import (
     TENANT_ORG_LABEL,
     KubernetesReconciler,
     TensorlakeReconciler,
     apply_tenant_ownership,
     build_provider_ops,
 )
-from bespokelabs.sandbox.control_plane.reaper import ReapLimits
-from bespokelabs.sandbox.control_plane.reconciliation import (
+from bespokelabs.sandbox.sandboxes.reaper import ReapLimits
+from bespokelabs.sandbox.sandboxes.reconciliation import (
     ProviderObservation,
     normalize_observation,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import _SCHEMA, SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import _SCHEMA, SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresSandboxRecordStore,
     PostgresStore,
 )
@@ -549,7 +549,7 @@ def test_response_loss_and_ambiguous_resources_are_quarantined_never_deleted(
     ]
 
     terminator = _RecordingTerminator()
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         allowed_backends=("kubernetes",),
         provider_reconcilers={"kubernetes": _FakeReconciler(observations)},
@@ -615,7 +615,7 @@ def test_create_sandbox_stamps_signed_provenance_and_persists_provider_uid(
             config=kwargs,
         )
 
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         sandbox_factory=fake_factory,
         allowed_backends=("kubernetes",),
@@ -660,7 +660,7 @@ def test_operator_quarantine_api_list_resolve_audit_and_tenant_isolation(
 
     clock = _Clock(T0)
     terminator = _RecordingTerminator()
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         allowed_backends=("kubernetes",),
         provider_terminators={"kubernetes": terminator},
@@ -862,7 +862,7 @@ def test_normalize_observation_rejects_non_string_labels():
 def test_legacy_migration_backfills_desired_state_for_terminal_sandboxes(
     tmp_path,
 ):
-    from bespokelabs.sandbox.control_plane.store import _MIGRATIONS
+    from bespokelabs.sandbox.sandboxes.store import _MIGRATIONS
 
     db_path = tmp_path / "legacy_v14_backfill.db"
     with sqlite3.connect(db_path) as conn:
@@ -962,7 +962,7 @@ def test_quarantine_termination_claims_before_rpc_and_releases_on_failure(
         if should_fail[0]:
             raise RuntimeError("transient provider outage")
 
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         allowed_backends=("kubernetes",),
         provider_terminators={"kubernetes": flaky_terminator},
@@ -1002,7 +1002,7 @@ def test_abandoned_quarantine_termination_claim_recovers_after_stale_window(
     clock = _Clock(T0)
     principal = store.authenticate(key.secret)
     terminator = _RecordingTerminator()
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         allowed_backends=("kubernetes",),
         provider_terminators={"kubernetes": terminator},

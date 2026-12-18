@@ -11,8 +11,8 @@ from pydantic import BaseModel
 
 from bespokelabs.sandbox.authority.errors import provider_error_payload
 from bespokelabs.sandbox.authority.models import Principal
-from bespokelabs.sandbox.control_plane.images import ImageService
 from bespokelabs.sandbox.exceptions import FeatureNotSupportedError
+from bespokelabs.sandbox.sandboxes.images import ImageService
 
 
 class RegistryCredentialCreate(BaseModel):

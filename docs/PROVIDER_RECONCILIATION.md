@@ -14,7 +14,7 @@ separate library with its own guards: see the [reaper planner](RESOURCE_REAPER.m
 
 ## Concrete `provider_ops` reconcilers
 
-`bespokelabs.sandbox.control_plane.provider_ops` ships concrete
+`bespokelabs.sandbox.sandboxes.provider_ops` ships concrete
 `ProviderReconciler` + `ProviderResourceLookup` adapters for five providers:
 `KubernetesReconciler`, `ModalReconciler`, `DaytonaReconciler`,
 `E2BReconciler`, and `TensorlakeReconciler`, assembled together with matching
@@ -31,7 +31,7 @@ reuse.
 On **label-supporting backends**—Kubernetes (`labels`), Modal (`tags`), Daytona
 (`labels`), and E2B (`metadata`)—control-plane created sandboxes stamp a
 compact, label-safe 32-hex-char HMAC-SHA256 provenance tag
-(`bespokelabs.sandbox.control_plane.provenance`: `derive_provenance_key`,
+(`bespokelabs.sandbox.sandboxes.provenance`: `derive_provenance_key`,
 `sign_provenance`, `verify_provenance`) over
 `(organization_id, backend, sandbox_id, incarnation_id)` using three labels:
 

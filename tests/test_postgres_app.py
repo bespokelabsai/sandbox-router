@@ -12,9 +12,9 @@ from unittest import mock
 
 import pytest
 
-from bespokelabs.sandbox.control_plane import cli
-from bespokelabs.sandbox.control_plane.interfaces import SandboxStore
-from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
+from bespokelabs.sandbox.sandboxes import cli
+from bespokelabs.sandbox.sandboxes.interfaces import SandboxStore
+from bespokelabs.sandbox.sandboxes.store_postgres import PostgresStore
 from tests import test_accounting_store as accounting_suite
 from tests import test_sandbox_record_store as records_suite
 from tests.test_accounting_store_postgres import (
@@ -29,20 +29,20 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bespokelabs.sandbox.control_plane.app import (  # noqa: E402
+from bespokelabs.sandbox.sandboxes.app import (  # noqa: E402
     create_postgres_app,
 )
 
 
 def test_job_events_reach_the_audit_trail_with_a_ready_repository(tmp_path):
     """Whichever repository holds the jobs, their events are audited."""
-    from bespokelabs.sandbox.control_plane.api import create_app
-    from bespokelabs.sandbox.control_plane.service import ControlPlane
-    from bespokelabs.sandbox.control_plane.store import SQLiteStore
     from bespokelabs.sandbox.jobs import api as jobs_api
+    from bespokelabs.sandbox.sandboxes.api import create_app
+    from bespokelabs.sandbox.sandboxes.service import SandboxService
+    from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
     store = SQLiteStore(tmp_path / "audit.sqlite", key_pepper="pepper")
-    control_plane = ControlPlane(
+    control_plane = SandboxService(
         store, allowed_backends={"local"}, resource_sampling_interval_secs=0
     )
     configuration, repository = mock.sentinel.configuration, mock.sentinel.repo
@@ -382,12 +382,12 @@ def test_the_command_line_selects_postgresql_from_the_environment():
         mock.patch.dict(os.environ, environment, clear=True),
         mock.patch("psycopg_pool.ConnectionPool", Pool),
         mock.patch(
-            "bespokelabs.sandbox.control_plane.store_postgres.PostgresStore",
+            "bespokelabs.sandbox.sandboxes.store_postgres.PostgresStore",
             store,
         ),
-        mock.patch.object(cli, "ControlPlane") as control_plane,
+        mock.patch.object(cli, "SandboxService") as control_plane,
         mock.patch(
-            "bespokelabs.sandbox.control_plane.api.create_app"
+            "bespokelabs.sandbox.sandboxes.api.create_app"
         ) as create_app,
         mock.patch("uvicorn.run"),
     ):

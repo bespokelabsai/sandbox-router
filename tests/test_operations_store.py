@@ -11,11 +11,11 @@ from datetime import timedelta
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthenticationError,
     NotFoundError,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
+from bespokelabs.sandbox.sandboxes.service import SandboxService
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import T0, at
 
@@ -361,7 +361,7 @@ def test_provider_health_keeps_the_latest_check(h):
 def test_a_stale_provider_check_is_dropped_without_an_alert(tmp_path):
     # The service needs the whole store, so this one runs on SQLite only.
     h = Harness(tmp_path / "service.sqlite")
-    service = ControlPlane(
+    service = SandboxService(
         h.store(),
         allowed_backends={"daytona"},
         provider_settings={"daytona": {"token": "configured"}},

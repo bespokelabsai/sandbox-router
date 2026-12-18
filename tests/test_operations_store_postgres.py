@@ -15,8 +15,8 @@ from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.store_postgres import PostgresStore
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.store_postgres import PostgresStore
 from tests import test_operations_store as sqlite_suite
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import at

@@ -25,7 +25,7 @@ Use this guide to deploy the self-hosted service and run a sandbox through its A
 | | Direct SDK (`bespokelabs-sandbox`) | Self-hosted Control Plane (`bespokelabs-sandbox-server`) |
 |---|---|---|
 | Best fit | An application or agent that manages its own sandboxes | A team or platform that needs shared visibility, policies, and hosted jobs |
-| Client | `Sandbox` / `SandboxClient` / `AsyncSandboxClient` | `RemoteSandboxClient` (Sandboxes Service), `JobClient` / `RemoteJobClient` (Jobs Service), or HTTP |
+| Client | `Sandbox` / `SandboxClient` / `AsyncSandboxClient` | `RemoteSandboxClient` (Sandboxes Service), `JobClient` (Jobs Service), or HTTP |
 | Provider credentials | In your application's environment | On the control-plane server |
 | Operational visibility | Execution results, SDK usage, and lifecycle telemetry hooks | Dashboard, persisted usage, scoped access, policies, and audit history |
 | Start here | [Local quickstart](../README.md#quickstart) | [Server setup](#hosted-control-plane) |
@@ -34,10 +34,9 @@ The self-hosted Control Plane (`bespokelabs-sandbox-server`) combines a shared
 platform (`authority/` + `common/`) with two sibling workload services:
 
 - **Sandboxes Service (`/v1/sandboxes`):** interactive sessions via
-  `bespokelabs.sandbox.sandboxes` (`SandboxService`, backed by legacy
-  `bespokelabs.sandbox.control_plane.*`).
+  `bespokelabs.sandbox.sandboxes` (`SandboxService`).
 - **Jobs Service (`/v1/jobs`):** detached batch jobs via
-  `bespokelabs.sandbox.jobs` (`JobService`, legacy alias `HostedJobService`).
+  `bespokelabs.sandbox.jobs` (`JobService`).
 
 The direct SDK works independently of the server; its runs are not automatically
 uploaded to the dashboard. The direct SDK uses explicit backend selection, while
@@ -98,7 +97,7 @@ The control plane is a service **you operate**. Live resource metrics require a
 compatible image; model usage is captured through hosted `run_agent` calls.
 Concrete health-check, reconciliation, and out-of-process termination adapters
 ship in `bespokelabs.sandbox.sandboxes` (`build_provider_ops`, also available at
-`bespokelabs.sandbox.control_plane.provider_ops`) for Kubernetes, Modal,
+`bespokelabs.sandbox.sandboxes.provider_ops`) for Kubernetes, Modal,
 Daytona, E2B, and Tensorlake. Compute budget checks apply
 at creation and do not include model spend. See the
 [setup and operating details](#hosted-control-plane).
@@ -207,9 +206,9 @@ configuration visibility and derives the signed-provenance key from
 live cloud health checkers, reconcilers, or out-of-process terminators
 automatically. Deployments that need verified health, restart recovery, and
 reconciliation should wire `build_provider_ops(...)` from
-`bespokelabs.sandbox.sandboxes` (or `bespokelabs.sandbox.control_plane.provider_ops`,
+`bespokelabs.sandbox.sandboxes` (or `bespokelabs.sandbox.sandboxes.provider_ops`,
 which ships concrete adapters for Kubernetes, Modal, Daytona, E2B, and
-Tensorlake) into `SandboxService(...)` (`ControlPlane(...)`) after testing them
+Tensorlake) into `SandboxService(...)` after testing them
 against staging.
 
 </details>
@@ -305,7 +304,7 @@ also accepts three optional keyword arguments:
   percent-encoding raise `ValueError`.
 - `extra_headers` — optional mapping (copied at construction) or zero-argument
   callable returning a mapping (evaluated per request for short-lived tokens).
-  Follows the same validation rules as `RemoteJobClient`: it cannot set
+  Follows the same validation rules as `JobClient`: it cannot set
   client-owned headers (`Authorization`, `Accept`, `Content-Type`,
   `Idempotency-Key`, `Host`, `Content-Length`, `Transfer-Encoding`,
   `Connection`, `User-Agent`, in any case), and violations raise

@@ -13,15 +13,6 @@ from pathlib import Path
 from threading import Event
 from unittest import mock
 
-from bespokelabs.sandbox.control_plane import store as store_module
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
-from bespokelabs.sandbox.control_plane.reconciliation import (
-    ProviderObservation,
-    normalize_observation,
-    provider_timestamp,
-)
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import (
     ErrorCode,
     ErrorOutcome,
@@ -29,6 +20,15 @@ from bespokelabs.sandbox.exceptions import (
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
+from bespokelabs.sandbox.sandboxes import store as store_module
+from bespokelabs.sandbox.sandboxes.errors import PolicyDeniedError
+from bespokelabs.sandbox.sandboxes.reconciliation import (
+    ProviderObservation,
+    normalize_observation,
+    provider_timestamp,
+)
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 UTC = timezone.utc
@@ -131,7 +131,7 @@ class LifecycleReconciliationTest(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def _service(self, clock: _Clock, factory=None, reconciler=None):
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             sandbox_factory=factory or _Factory(),
             allowed_backends={"daytona"},
@@ -365,7 +365,7 @@ class LifecycleReconciliationTest(unittest.TestCase):
                 restarted_store = SQLiteStore(
                     self.store._path, key_pepper="phase2"
                 )
-                restarted = ControlPlane(
+                restarted = SandboxService(
                     restarted_store,
                     sandbox_factory=_Factory(),
                     allowed_backends={"daytona"},
@@ -649,7 +649,7 @@ class LifecycleReconciliationTest(unittest.TestCase):
         principal = migrated.authenticate(key.secret)
         reconciler = _LookupReconciler()
         clock = _Clock(self.base + timedelta(hours=2))
-        service = ControlPlane(
+        service = SandboxService(
             migrated,
             allowed_backends={"modal"},
             provider_reconcilers={"modal": reconciler},
@@ -1477,7 +1477,7 @@ class LifecycleReconciliationTest(unittest.TestCase):
         self,
     ) -> None:
         reconciler = _Reconciler()
-        service = ControlPlane(
+        service = SandboxService(
             self.store,
             allowed_backends={"local"},
             provider_reconcilers={"daytona": reconciler},
@@ -2328,7 +2328,7 @@ class LifecycleReconciliationTest(unittest.TestCase):
         )
 
     def test_evidence_insertion_failure_rolls_back_lifecycle(self):
-        from bespokelabs.sandbox.control_plane.errors import ConflictError
+        from bespokelabs.sandbox.sandboxes.errors import ConflictError
 
         clock = _Clock(self.base, self.base)
         reconciler = _LookupReconciler()

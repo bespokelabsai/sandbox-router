@@ -7,20 +7,20 @@ from collections.abc import Iterable, Mapping
 from decimal import Decimal
 from typing import Any
 
-from bespokelabs.sandbox.control_plane.images import ImageService
-from bespokelabs.sandbox.control_plane.images_store import (
+from bespokelabs.sandbox.sandboxes.images import ImageService
+from bespokelabs.sandbox.sandboxes.images_store import (
     SQLiteImageStore,
     derive_credential_key,
 )
-from bespokelabs.sandbox.control_plane.provenance import derive_provenance_key
-from bespokelabs.sandbox.control_plane.provider_ops import (
+from bespokelabs.sandbox.sandboxes.provenance import derive_provenance_key
+from bespokelabs.sandbox.sandboxes.provider_ops import (
     DEFAULT_KUBERNETES_NAMESPACE,
     SUPPORTED_PROVIDERS,
     _default_kubernetes_client,
     build_provider_ops,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
 _PROVIDER_ENVIRONMENT = {
     "daytona": ("DAYTONA_API_KEY",),
@@ -120,7 +120,7 @@ def main() -> None:
             "pip install 'bespokelabs-sandbox[server]'"
         ) from exc
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 
     pepper = os.environ.get("BESPOKE_API_KEY_PEPPER")
     admin_token = os.environ.get("BESPOKE_CONTROL_PLANE_ADMIN_TOKEN")
@@ -146,7 +146,7 @@ def main() -> None:
                 "Install PostgreSQL dependencies with: "
                 "pip install 'bespokelabs-sandbox[postgres]'"
             ) from exc
-        from bespokelabs.sandbox.control_plane.store_postgres import (
+        from bespokelabs.sandbox.sandboxes.store_postgres import (
             PostgresStore,
         )
 
@@ -179,7 +179,7 @@ def main() -> None:
                 previous_shutdown()
 
         on_shutdown = _shutdown
-    control_plane = ControlPlane(
+    control_plane = SandboxService(
         store,
         customer_markup=Decimal(os.environ.get("BESPOKE_CUSTOMER_MARKUP", "1")),
         allowed_backends=allowed_backends,

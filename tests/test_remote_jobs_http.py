@@ -10,9 +10,9 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from bespokelabs.sandbox import (
+    JobClient,
     JobSpec,
     JobState,
-    RemoteJobClient,
     RemoteJobError,
 )
 
@@ -52,9 +52,7 @@ def http_jobs(tmp_path):
         worker.start()
         try:
             assert ready.wait(5), "Local HTTP server did not start"
-            client = RemoteJobClient(
-                origin, harness.key.secret, trust_env=False
-            )
+            client = JobClient(origin, harness.key.secret, trust_env=False)
             yield harness, client, origin
         finally:
             server.should_exit = True
@@ -81,7 +79,7 @@ def test_lifecycle_idempotency_audit_and_cached_terminal(http_jobs):
     assert client.logs(job.id) == "runtime output\n"
     assert client.logs(job.id, tail=0) == ""
     # Distributed callers reconnect with the same explicit key, not a local map.
-    another = RemoteJobClient(origin, h.key.secret, trust_env=False)
+    another = JobClient(origin, h.key.secret, trust_env=False)
     assert another.find("synthetic-operation") == client.status(job.id)
     assert another.find("never-submitted") is None
     assert submit(another).id == job.id and h.backend.submits == 1
@@ -118,7 +116,7 @@ def test_concurrent_callers_same_key_dispatch_once(http_jobs):
     h, _, origin = http_jobs
 
     def call(_):
-        return submit(RemoteJobClient(origin, h.key.secret, trust_env=False)).id
+        return submit(JobClient(origin, h.key.secret, trust_env=False)).id
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         ids = list(pool.map(call, range(4)))
@@ -139,7 +137,7 @@ def test_transport_timeout_does_not_resubmit_or_cancel(http_jobs):
             completed.set()
 
     h.backend.submit_job = delayed
-    impatient = RemoteJobClient(
+    impatient = JobClient(
         origin, h.key.secret, timeout_secs=0.1, trust_env=False
     )
     try:
@@ -175,18 +173,18 @@ def test_provider_submit_failure_remains_uncertain(http_jobs):
 
 def test_http_auth_scope_tenant_conflict_and_admission(http_jobs):
     h, client, origin = http_jobs
-    invalid = RemoteJobClient(origin, "invalid-synthetic-key", trust_env=False)
+    invalid = JobClient(origin, "invalid-synthetic-key", trust_env=False)
     with pytest.raises(RemoteJobError) as caught:
         submit(invalid)
     assert caught.value.status_code == 401
     scoped = h.store.issue_api_key(h.org, name="Reader", scopes=("jobs:read",))
-    reader = RemoteJobClient(origin, scoped.secret, trust_env=False)
+    reader = JobClient(origin, scoped.secret, trust_env=False)
     with pytest.raises(RemoteJobError) as caught:
         submit(reader)
     assert caught.value.status_code == 403
     job = submit(client)
     assert reader.status(job.id).id == job.id
-    other = RemoteJobClient(origin, h.other_key.secret, trust_env=False)
+    other = JobClient(origin, h.other_key.secret, trust_env=False)
     with pytest.raises(RemoteJobError) as caught:
         other.status(job.id)
     assert caught.value.status_code == 404

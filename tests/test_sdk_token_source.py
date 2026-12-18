@@ -21,9 +21,9 @@ from bespokelabs.sandbox import (
     AsyncTokenSource,
     CreateApprovalRequest,
     ErrorCode,
+    JobClient,
     JobSpec,
     RemoteJob,
-    RemoteJobClient,
     RemoteJobError,
     RemoteSandbox,
     RemoteSandboxClient,
@@ -232,9 +232,9 @@ def test_client_auth_validation() -> None:
     with pytest.raises(ValueError, match="api_key must not be empty"):
         RemoteSandboxClient("https://sandbox.example", "")
     with pytest.raises(ValueError, match="Either api_key or token_source"):
-        RemoteJobClient("https://jobs.example.test")
+        JobClient("https://jobs.example.test")
     with pytest.raises(ValueError, match="api_key"):
-        RemoteJobClient("https://jobs.example.test", "")
+        JobClient("https://jobs.example.test", "")
     with pytest.raises(ValueError, match="get_create_approval"):
         RemoteSandboxClient("https://sandbox.example", token_source=object())  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="refresh_margin_secs"):
@@ -375,7 +375,7 @@ def test_job_submit_approval_optional_key_and_metadata(monkeypatch) -> None:
         )
     ]
     calls = _patch_job_opener(monkeypatch, queued)
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     st = client.submit(JobSpec(["echo", "hi"]), binding_id="batch")
     assert st.id == "hjob_9"
     assert st.owner_ref == "user-1"
@@ -392,7 +392,7 @@ def test_job_submit_with_api_key_sends_x_create_approval(monkeypatch) -> None:
     src = _RecordingTokenSource(approval_fn=lambda req: "appr_job_hdr")
     queued = [_JsonResponse(_job_status("hjob_10"), status=202)]
     calls = _patch_job_opener(monkeypatch, queued)
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "bsk_live_jobs", token_source=src
     )
     client.submit(
@@ -417,7 +417,7 @@ def test_job_submit_ambiguous_error_exposes_jti_and_explicit_approval_replay(
         _http_error(401, {"detail": {"code": "token_expired"}}),
     ]
     calls = _patch_job_opener(monkeypatch, queued)
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
 
     with pytest.raises(RemoteJobError) as caught:
         client.submit(JobSpec(["echo", "hi"]), binding_id="batch")
@@ -595,7 +595,7 @@ def test_job_401_expired_retries_once_and_does_not_reflect_body(
         _JsonResponse(_job_status("hjob_5")),
     ]
     calls = _patch_job_opener(monkeypatch, queued)
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     assert client.status("hjob_5").id == "hjob_5"
     assert len(calls) == 2
     assert calls[0][0].get_header("Authorization") == "Bearer jtok_1"
@@ -627,7 +627,7 @@ def test_job_stream_reconnects_on_token_expired_with_last_event_id(
     calls = _patch_job_opener(
         monkeypatch, [_SseResponse(stream1), _SseResponse(stream2)]
     )
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     chunks = list(client.stream_logs("hjob_7", tail=50, follow=True))
     assert chunks == ["hello ", "world"]
     assert len(calls) == 2
@@ -647,7 +647,7 @@ def test_job_stream_401_on_open_retries_once(monkeypatch) -> None:
             _SseResponse('data: {"chunk": "ok"}\n\nevent: done\ndata: {}\n\n'),
         ],
     )
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     assert list(client.stream_logs("hjob_8")) == ["ok"]
     assert len(calls) == 2
     assert len(src.resource_requests) == 2
@@ -671,7 +671,7 @@ def test_job_stream_tail_zero_reconnect_never_drops_chunks(monkeypatch) -> None:
     )
     s2 = next_5 + 'event: done\ndata: {"done": true}\n\n'
     calls = _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2)])
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     chunks = list(client.stream_logs("hjob_11", tail=0, follow=True))
     assert chunks == [f"c{i}\n" for i in range(1, 56)]
     assert calls[1][0].get_header("Last-event-id") is None
@@ -697,7 +697,7 @@ def test_job_stream_shifted_tail_deduplicates_without_data_loss(
         'event: done\ndata: {"done": true}\n\n'
     )
     _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2)])
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     assert list(client.stream_logs("hjob_12", tail=10, follow=True)) == [
         "a\n",
         "b\n",
@@ -715,7 +715,7 @@ def test_job_stream_shifted_tail_deduplicates_without_data_loss(
     _patch_job_opener(
         monkeypatch, [_SseResponse(s1), _SseResponse(s2_coalesced)]
     )
-    client2 = RemoteJobClient("https://jobs.example.test", token_source=src2)
+    client2 = JobClient("https://jobs.example.test", token_source=src2)
     assert "".join(client2.stream_logs("hjob_13", tail=10, follow=True)) == (
         "a\nb\nc\nd\n"
     )
@@ -729,7 +729,7 @@ def test_job_stream_shifted_tail_deduplicates_without_data_loss(
         'event: done\ndata: {"done": true}\n\n'
     )
     _patch_job_opener(monkeypatch, [_SseResponse(s1), _SseResponse(s2_new)])
-    client3 = RemoteJobClient("https://jobs.example.test", token_source=src3)
+    client3 = JobClient("https://jobs.example.test", token_source=src3)
     assert "".join(client3.stream_logs("hjob_14", tail=10, follow=True)) == (
         "a\nb\nc\nb\nx\n"
     )
@@ -760,7 +760,7 @@ def test_job_stream_explicit_event_id_forwarded_without_numeric_suppression(
     calls = _patch_job_opener(
         monkeypatch, [_SseResponse(s1), _SseResponse(s2), _SseResponse(s3)]
     )
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     assert list(client.stream_logs("hjob_15", tail=10, follow=True)) == [
         "one\n",
         "two\n",
@@ -786,7 +786,7 @@ def test_job_stream_repeated_empty_token_expired_stops_looping(
     calls = _patch_job_opener(
         monkeypatch, [_SseResponse(expired_only) for _ in range(10)]
     )
-    client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    client = JobClient("https://jobs.example.test", token_source=src)
     with pytest.raises(RemoteJobError) as caught:
         list(client.stream_logs("hjob_9"))
     assert caught.value.code == "token_expired"
@@ -816,7 +816,7 @@ def test_refusing_token_source_raises_token_source_error_without_leaking(
     )
     client = RemoteSandboxClient("https://sandbox.example", token_source=src)
     handle = client.sandbox("sbx_1", backend="e2b")
-    job_client = RemoteJobClient("https://jobs.example.test", token_source=src)
+    job_client = JobClient("https://jobs.example.test", token_source=src)
     job_handle = job_client.job("hjob_1")
 
     with caplog.at_level(logging.DEBUG):
@@ -876,7 +876,7 @@ def test_cached_token_never_appears_in_repr_or_logs(
         ],
     )
     with caplog.at_level(logging.DEBUG):
-        client = RemoteJobClient("https://jobs.example.test", token_source=src)
+        client = JobClient("https://jobs.example.test", token_source=src)
         st = client.submit(JobSpec("true"), binding_id="batch")
         job = client.job(st.id)
         job.status()
@@ -941,7 +941,7 @@ def test_job_handle_delegates_and_org_route_with_api_key(monkeypatch) -> None:
             _JsonResponse(_job_status("hjob_42", cancel_requested=True)),
         ],
     )
-    client = RemoteJobClient(
+    client = JobClient(
         "https://jobs.example.test", "bsk_live_org", token_source=src
     )
     # Org-wide route uses api_key.

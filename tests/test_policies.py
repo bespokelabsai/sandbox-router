@@ -11,22 +11,22 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from bespokelabs.sandbox.control_plane.cli import (
+from bespokelabs.sandbox.sandboxes.cli import (
     _provider_settings_from_environment,
 )
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes.errors import (
     ConflictError,
     PolicyDeniedError,
 )
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
@@ -120,7 +120,7 @@ class PolicyStoreTest(unittest.TestCase):
         self.store = SQLiteStore(self.path, key_pepper="phase4")
         self.clock = MutableClock(datetime(2026, 9, 4, 12, tzinfo=UTC))
         self.factory = PolicyFactory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona", "runpod"},
@@ -234,7 +234,7 @@ class PolicyConcurrencyTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteStore(Path(directory) / "race.db", key_pepper="race")
             factory = PolicyFactory(block_first=True)
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -297,7 +297,7 @@ class SupervisorTest(unittest.TestCase):
                 key_pepper="termination-race",
             )
             factory = PolicyFactory()
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -369,7 +369,7 @@ class SupervisorTest(unittest.TestCase):
                 Path(directory) / "close-mark.db", key_pepper="close-mark"
             )
             factory = PolicyFactory()
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -402,7 +402,7 @@ class SupervisorTest(unittest.TestCase):
                 Path(directory) / "terminate.db", key_pepper="terminate"
             )
             factory = PolicyFactory()
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -433,7 +433,7 @@ class SupervisorTest(unittest.TestCase):
             store = SQLiteStore(path, key_pepper="restart")
             clock = MutableClock(datetime.now(UTC).replace(microsecond=0))
             factory = PolicyFactory()
-            first = ControlPlane(
+            first = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -455,7 +455,7 @@ class SupervisorTest(unittest.TestCase):
                 terminated_event.set()
 
             clock.value += timedelta(seconds=20)
-            restarted = ControlPlane(
+            restarted = SandboxService(
                 store,
                 allowed_backends={"daytona"},
                 provider_terminators={"daytona": terminate},
@@ -486,7 +486,7 @@ class SupervisorTest(unittest.TestCase):
             store = SQLiteStore(path, key_pepper="api-interrupted")
             clock = MutableClock(datetime(2026, 9, 4, 12, tzinfo=UTC))
             factory = PolicyFactory()
-            first = ControlPlane(
+            first = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -521,7 +521,7 @@ class SupervisorTest(unittest.TestCase):
 
             deleted: list[str] = []
             clock.value += timedelta(seconds=61)
-            restarted = ControlPlane(
+            restarted = SandboxService(
                 store,
                 allowed_backends={"daytona"},
                 provider_terminators={"daytona": deleted.append},
@@ -547,7 +547,7 @@ class SupervisorTest(unittest.TestCase):
             store = SQLiteStore(path, key_pepper="interrupted")
             clock = MutableClock(datetime(2026, 9, 4, 12, tzinfo=UTC))
             factory = PolicyFactory()
-            first = ControlPlane(
+            first = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -570,7 +570,7 @@ class SupervisorTest(unittest.TestCase):
 
             deleted: list[str] = []
             clock.value += timedelta(seconds=61)
-            restarted = ControlPlane(
+            restarted = SandboxService(
                 store,
                 allowed_backends={"daytona"},
                 provider_terminators={"daytona": deleted.append},
@@ -592,7 +592,7 @@ class SupervisorTest(unittest.TestCase):
             store = SQLiteStore(
                 Path(directory) / "orphan.db", key_pepper="orphan"
             )
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 allowed_backends={"daytona"},
                 supervision_interval_secs=0,
@@ -635,7 +635,7 @@ class SupervisorTest(unittest.TestCase):
                 Path(directory) / "orphan-crash.db", key_pepper="orphan-crash"
             )
             clock = MutableClock(datetime(2026, 9, 4, tzinfo=UTC))
-            org, _ = ControlPlane(
+            org, _ = SandboxService(
                 store, supervision_interval_secs=0
             ).bootstrap_organization("Orphan crash org")
             reconciler = FakeReconciler()
@@ -652,7 +652,7 @@ class SupervisorTest(unittest.TestCase):
             def crash(_: str) -> None:
                 raise SimulatedProcessCrash
 
-            interrupted = ControlPlane(
+            interrupted = SandboxService(
                 store,
                 allowed_backends={"daytona"},
                 provider_reconcilers={"daytona": reconciler},
@@ -664,7 +664,7 @@ class SupervisorTest(unittest.TestCase):
                 interrupted.run_watchdog_once()
 
             deleted: list[str] = []
-            restarted = ControlPlane(
+            restarted = SandboxService(
                 store,
                 allowed_backends={"daytona"},
                 provider_reconcilers={"daytona": reconciler},
@@ -753,7 +753,7 @@ class RoleAndProviderAPITest(unittest.TestCase):
         def unsafe_check(settings: dict[str, str]) -> bool:
             raise RuntimeError(f"provider rejected {settings['token']}")
 
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona"},
@@ -887,7 +887,7 @@ class RoleAndProviderAPITest(unittest.TestCase):
         path = Path(self.temp_dir.name) / "unchecked.db"
         store = SQLiteStore(path, key_pepper="unchecked")
         secret = "configured-but-not-health-checked-secret"
-        service = ControlPlane(
+        service = SandboxService(
             store,
             allowed_backends={"daytona"},
             provider_settings=_provider_settings_from_environment(

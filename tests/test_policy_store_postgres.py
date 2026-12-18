@@ -17,8 +17,8 @@ from concurrent.futures import ThreadPoolExecutor
 import pytest
 
 from bespokelabs.sandbox.common.postgres import transaction
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
-from bespokelabs.sandbox.control_plane.store_postgres import (
+from bespokelabs.sandbox.sandboxes.errors import PolicyDeniedError
+from bespokelabs.sandbox.sandboxes.store_postgres import (
     PostgresSandboxRecordStore,
     PostgresStore,
 )

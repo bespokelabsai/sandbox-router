@@ -19,12 +19,12 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
-from bespokelabs.sandbox.control_plane.errors import AuthorizationError
-from bespokelabs.sandbox.control_plane.models import Principal
+from bespokelabs.sandbox.sandboxes.errors import AuthorizationError
+from bespokelabs.sandbox.sandboxes.models import Principal
 from bespokelabs.sandbox.types import SandboxSessionState
 
 if TYPE_CHECKING:
-    from bespokelabs.sandbox.control_plane.interfaces import AttachmentStorage
+    from bespokelabs.sandbox.sandboxes.interfaces import AttachmentStorage
 
 _SUPPORTED = frozenset({"modal", "e2b", "daytona", "tensorlake"})
 _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,254}\Z")

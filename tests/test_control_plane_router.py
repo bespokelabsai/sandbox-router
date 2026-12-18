@@ -8,17 +8,6 @@ from decimal import Decimal
 import pytest
 
 from bespokelabs.sandbox.backends import BACKENDS
-from bespokelabs.sandbox.control_plane.errors import PolicyDeniedError
-from bespokelabs.sandbox.control_plane.router import (
-    BackendCandidate,
-    BackendRouter,
-    FailoverAttempt,
-    NoEligibleBackendError,
-    PlacementDecision,
-    PlacementRequest,
-    default_backend_profiles,
-    is_retryable_placement_error,
-)
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     ErrorOutcome,
@@ -29,6 +18,17 @@ from bespokelabs.sandbox.exceptions import (
     SandboxCreationError,
     SandboxNotFoundError,
     SandboxTimeoutError,
+)
+from bespokelabs.sandbox.sandboxes.errors import PolicyDeniedError
+from bespokelabs.sandbox.sandboxes.router import (
+    BackendCandidate,
+    BackendRouter,
+    FailoverAttempt,
+    NoEligibleBackendError,
+    PlacementDecision,
+    PlacementRequest,
+    default_backend_profiles,
+    is_retryable_placement_error,
 )
 
 
@@ -819,12 +819,12 @@ class TestRouterServiceIntegration:
     def test_resolve_placement_passes_network_policy_domains_and_cidrs(
         self, tmp_path
     ) -> None:
-        from bespokelabs.sandbox.control_plane.service import ControlPlane
-        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+        from bespokelabs.sandbox.sandboxes.service import SandboxService
+        from bespokelabs.sandbox.sandboxes.store import SQLiteStore
         from bespokelabs.sandbox.types import NetworkPolicy
 
         store = SQLiteStore(tmp_path / "net.db", key_pepper="test-pepper")
-        cp = ControlPlane(
+        cp = SandboxService(
             store=store,
             allowed_backends=("kubernetes", "modal"),
             supervision_interval_secs=0,
@@ -869,11 +869,11 @@ class TestRouterServiceIntegration:
             cp.close()
 
     def test_snapshot_restore_rejects_auto_routing(self, tmp_path) -> None:
-        from bespokelabs.sandbox.control_plane.service import ControlPlane
-        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+        from bespokelabs.sandbox.sandboxes.service import SandboxService
+        from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
         store = SQLiteStore(tmp_path / "snap.db", key_pepper="test-pepper")
-        cp = ControlPlane(
+        cp = SandboxService(
             store=store,
             allowed_backends=("modal", "tensorlake"),
             supervision_interval_secs=0,
@@ -905,10 +905,10 @@ class TestRouterServiceIntegration:
     def test_control_plane_create_sandbox_auto_routes_and_fails_over_with_idempotency(
         self, tmp_path
     ) -> None:
-        from bespokelabs.sandbox.control_plane.errors import ConflictError
-        from bespokelabs.sandbox.control_plane.service import ControlPlane
-        from bespokelabs.sandbox.control_plane.store import SQLiteStore
         from bespokelabs.sandbox.exceptions import SandboxCapacityError
+        from bespokelabs.sandbox.sandboxes.errors import ConflictError
+        from bespokelabs.sandbox.sandboxes.service import SandboxService
+        from bespokelabs.sandbox.sandboxes.store import SQLiteStore
         from bespokelabs.sandbox.types import SandboxResult
 
         class _FakeRuntime:
@@ -936,7 +936,7 @@ class TestRouterServiceIntegration:
             return _FakeRuntime(backend)
 
         store = SQLiteStore(tmp_path / "router.db", key_pepper="test-pepper")
-        cp = ControlPlane(
+        cp = SandboxService(
             store=store,
             sandbox_factory=factory,
             allowed_backends=("daytona", "modal"),
@@ -1031,12 +1031,12 @@ class TestRouterServiceIntegration:
     ) -> None:
         from fastapi.testclient import TestClient
 
-        from bespokelabs.sandbox.control_plane.api import create_app
-        from bespokelabs.sandbox.control_plane.service import ControlPlane
-        from bespokelabs.sandbox.control_plane.store import SQLiteStore
+        from bespokelabs.sandbox.sandboxes.api import create_app
+        from bespokelabs.sandbox.sandboxes.service import SandboxService
+        from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
         store = SQLiteStore(tmp_path / "api.db", key_pepper="test-pepper")
-        cp = ControlPlane(
+        cp = SandboxService(
             store=store,
             allowed_backends=("docker",),
             supervision_interval_secs=0,

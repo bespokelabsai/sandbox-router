@@ -66,36 +66,36 @@ from bespokelabs.sandbox.common.usage import (
     decode_usage_cursor,
     encode_usage_cursor,
 )
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.exceptions import (
+    FeatureNotSupportedError,
+    SandboxConfigurationError,
+)
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthenticationError,
     FileTooLargeError,
     ImageBuildError,
 )
-from bespokelabs.sandbox.control_plane.images import ImageService
-from bespokelabs.sandbox.control_plane.images_api import install_image_routes
-from bespokelabs.sandbox.control_plane.labels import (
+from bespokelabs.sandbox.sandboxes.images import ImageService
+from bespokelabs.sandbox.sandboxes.images_api import install_image_routes
+from bespokelabs.sandbox.sandboxes.labels import (
     MAX_LABELS,
     parse_label_selector,
     validate_labels,
 )
-from bespokelabs.sandbox.control_plane.metrics import PROMETHEUS_CONTENT_TYPE
-from bespokelabs.sandbox.control_plane.models import Principal, SandboxRecord
-from bespokelabs.sandbox.control_plane.policy import MAX_POLICY_COUNT
-from bespokelabs.sandbox.control_plane.router import (
+from bespokelabs.sandbox.sandboxes.metrics import PROMETHEUS_CONTENT_TYPE
+from bespokelabs.sandbox.sandboxes.models import Principal, SandboxRecord
+from bespokelabs.sandbox.sandboxes.policy import MAX_POLICY_COUNT
+from bespokelabs.sandbox.sandboxes.router import (
     NoBackendCapacityError,
     NoEligibleBackendError,
 )
-from bespokelabs.sandbox.control_plane.security import (
+from bespokelabs.sandbox.sandboxes.security import (
     decode_cursor,
     encode_cursor,
 )
-from bespokelabs.sandbox.control_plane.service import (
+from bespokelabs.sandbox.sandboxes.service import (
     MAX_KEY_ROTATION_OVERLAP_SECS,
-    ControlPlane,
-)
-from bespokelabs.sandbox.exceptions import (
-    FeatureNotSupportedError,
-    SandboxConfigurationError,
+    SandboxService,
 )
 from bespokelabs.sandbox.types import NetworkPolicy
 
@@ -414,7 +414,7 @@ class SandboxFileImportRequest(BaseModel):
 
 
 def create_app(
-    control_plane: ControlPlane,
+    control_plane: SandboxService,
     *,
     admin_token: str | None = None,
     session_cookie_secure: bool = True,
@@ -1649,10 +1649,11 @@ def create_app(
         principal = authenticate(authorization, "sandboxes:execute")
         return control_plane.cancel_execution(principal, sandbox_id, exec_id)
 
-    def file_too_large() -> HTTPException:
+    def file_too_large(limit: int | None = None) -> HTTPException:
+        effective = max_file_bytes if limit is None else limit
         return HTTPException(
             413,
-            f"file exceeds the {max_file_bytes}-byte limit for one hosted "
+            f"file exceeds the {effective}-byte limit for one hosted "
             "file request",
         )
 
@@ -1736,8 +1737,8 @@ def create_app(
                 status_code=422,
                 detail=str(exc),
             ) from None
-        except FileTooLargeError:
-            raise file_too_large() from None
+        except FileTooLargeError as exc:
+            raise file_too_large(exc.max_bytes) from None
 
     @app.post(
         "/v1/sandboxes/{sandbox_id}/files/import",
@@ -1773,8 +1774,8 @@ def create_app(
                 status_code=422,
                 detail=str(exc),
             ) from None
-        except FileTooLargeError:
-            raise file_too_large() from None
+        except FileTooLargeError as exc:
+            raise file_too_large(exc.max_bytes) from None
 
     @app.post("/v1/sandboxes/{sandbox_id}/files/import/{transfer_id}/apply")
     async def apply_import_file(
@@ -1803,8 +1804,8 @@ def create_app(
                 status_code=422,
                 detail=str(exc),
             ) from None
-        except FileTooLargeError:
-            raise file_too_large() from None
+        except FileTooLargeError as exc:
+            raise file_too_large(exc.max_bytes) from None
 
     @app.post(
         "/v1/sandboxes/{sandbox_id}/snapshots",

@@ -282,17 +282,17 @@ class WaitPolicyTests(unittest.TestCase):
 class ControlPlaneDefaultsTests(unittest.TestCase):
 
     def test_job_only_backends_are_not_enabled_by_default(self) -> None:
-        from bespokelabs.sandbox.control_plane.service import ControlPlane
+        from bespokelabs.sandbox.sandboxes.service import SandboxService
 
-        plane = ControlPlane(store=mock.MagicMock())
+        plane = SandboxService(store=mock.MagicMock())
         self.assertNotIn("gcp_batch", plane._allowed_backends)
         self.assertIn("local", plane._allowed_backends)
 
     def test_job_only_backends_are_rejected_when_named(self) -> None:
-        from bespokelabs.sandbox.control_plane.service import ControlPlane
+        from bespokelabs.sandbox.sandboxes.service import SandboxService
 
         with self.assertRaisesRegex(ValueError, "gcp_batch"):
-            ControlPlane(
+            SandboxService(
                 store=mock.MagicMock(), allowed_backends=["local", "gcp_batch"]
             )
 

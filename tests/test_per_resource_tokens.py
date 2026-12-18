@@ -30,12 +30,12 @@ from bespokelabs.sandbox.authority import (
 from bespokelabs.sandbox.authority.errors import ControlPlaneError
 from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.authority.scopes import TokenScopeError
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.jobs.api import HostedJobConfiguration
 from bespokelabs.sandbox.jobs.app import create_job_app
 from bespokelabs.sandbox.jobs.store import HostedJobRepository, hosted_job_hmac
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from tests.test_control_plane import FakeFactory
 from tests.test_hosted_jobs import Harness
 
@@ -137,7 +137,7 @@ class RouteMapContractTest(unittest.TestCase):
         self.store = SQLiteStore(
             str(Path(self.tmpdir.name) / "cp.db"), key_pepper="pepper"
         )
-        self.cp = ControlPlane(self.store, allowed_backends={"local"})
+        self.cp = SandboxService(self.store, allowed_backends={"local"})
 
     def tearDown(self) -> None:
         self.cp.close()
@@ -239,7 +239,7 @@ class PerResourceTokenHttpTest(unittest.TestCase):
             self.store.connect, hosted_job_hmac(self.harness.pepper)
         )
         self.factory = FakeFactory()
-        self.cp = ControlPlane(
+        self.cp = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"local"},
@@ -637,12 +637,12 @@ class PerResourceTokenHttpTest(unittest.TestCase):
             observed_stop.append(stop_event)
             try:
                 yield "line-1\n"
-                stop_event.wait(timeout=3.0)
+                stop_event.wait(timeout=6.0)
             finally:
                 closed_cleanly.set()
 
-        # Token expires in 1 second; grace is 0.05s.
-        short_exp = int(time.time()) + 1
+        # Token expires in ~2-3 seconds; grace is 0.05s.
+        short_exp = int(time.time()) + 3
         headers = self._token(
             self.org_a,
             token_type="resource",

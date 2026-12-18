@@ -15,12 +15,6 @@ from fastapi.testclient import TestClient
 
 from bespokelabs.sandbox.backends.gcp_batch import GcpBatchClient
 from bespokelabs.sandbox.common.http import install_exception_handlers
-from bespokelabs.sandbox.control_plane import (
-    AccountCandidate,
-    ControlPlane,
-    SQLiteStore,
-)
-from bespokelabs.sandbox.control_plane.api import create_app
 from bespokelabs.sandbox.exceptions import (
     ErrorCode,
     ErrorOutcome,
@@ -28,8 +22,8 @@ from bespokelabs.sandbox.exceptions import (
 )
 from bespokelabs.sandbox.jobs import (
     GCPSecretManagerStore,
-    HostedJobService,
     InMemorySecretStore,
+    JobService,
 )
 from bespokelabs.sandbox.jobs.api import (
     HostedJobConfiguration,
@@ -44,6 +38,12 @@ from bespokelabs.sandbox.jobs.models import (
 )
 from bespokelabs.sandbox.jobs.secrets import MAX_EPHEMERAL_SECRET_BYTES
 from bespokelabs.sandbox.jobs.store import HostedJobRepository, hosted_job_hmac
+from bespokelabs.sandbox.sandboxes import (
+    AccountCandidate,
+    SandboxService,
+    SQLiteStore,
+)
+from bespokelabs.sandbox.sandboxes.api import create_app
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
     JobSpec,
@@ -53,7 +53,7 @@ from bespokelabs.sandbox.types import (
 
 
 class _FakeRuntime:
-    """Minimal sandbox runtime double for ControlPlane capacity tests."""
+    """Minimal sandbox runtime double for SandboxService capacity tests."""
 
     def __init__(self, backend: str, kwargs: dict[str, Any]) -> None:
         self.backend = backend
@@ -87,10 +87,10 @@ def _make_cp(
     org_allowed_accounts: dict[str, list[str]] | None = None,
     allowed_backends: tuple[str, ...] = ("modal", "daytona"),
     destroy_on_close: bool = False,
-) -> tuple[ControlPlane, _RecordingFactory]:
+) -> tuple[SandboxService, _RecordingFactory]:
     store = SQLiteStore(db_path, key_pepper="test-pepper-capacity")
     factory = _RecordingFactory()
-    cp = ControlPlane(
+    cp = SandboxService(
         store=store,
         sandbox_factory=factory,  # type: ignore[arg-type]
         allowed_backends=allowed_backends,
@@ -268,7 +268,7 @@ def test_counts_rebuilt_across_restart(tmp_path: Path) -> None:
         assert r1.status_code == 201
         assert r1.json()["account"] == "modal-1"
 
-    # Simulate restart: brand-new ControlPlane against the same SQLite DB.
+    # Simulate restart: brand-new SandboxService against the same SQLite DB.
     cp2, _ = _make_cp(db, accounts=accounts, allowed_backends=("modal",))
     with TestClient(create_app(cp2)) as client2:
         r2 = client2.post("/v1/sandboxes", headers=headers, json={})
@@ -377,12 +377,12 @@ def _make_jobs_app(
     TestClient,
     dict[str, str],
     _FakeJobAdapter,
-    HostedJobService,
+    JobService,
     Path,
 ]:
     db = tmp_path / "jobs.db"
     store = SQLiteStore(db, key_pepper="jobs-pepper-123")
-    cp = ControlPlane(
+    cp = SandboxService(
         store=store,
         supervision_interval_secs=0,
         resource_sampling_interval_secs=0,
@@ -808,7 +808,7 @@ def test_account_cap_enforced_even_when_hook_reports_room(
 
 
 def test_failover_rechecks_target_account_cap(tmp_path: Path) -> None:
-    from bespokelabs.sandbox.control_plane.router import NoBackendCapacityError
+    from bespokelabs.sandbox.sandboxes.router import NoBackendCapacityError
 
     db = tmp_path / "failover_cap.db"
     store = SQLiteStore(db, key_pepper="pepper")
@@ -1146,7 +1146,7 @@ def test_unconfigured_backend_remains_eligible_alongside_accounts(
 
 
 def test_account_name_colliding_with_fallback_backend_preserves_503() -> None:
-    from bespokelabs.sandbox.control_plane.router import (
+    from bespokelabs.sandbox.sandboxes.router import (
         BackendRouter,
         NoBackendCapacityError,
         PlacementRequest,

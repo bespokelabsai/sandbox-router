@@ -13,9 +13,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from bespokelabs.sandbox.control_plane import attachments as attachments_module
-from bespokelabs.sandbox.control_plane import service as service_module
-from bespokelabs.sandbox.control_plane.attachments import (
+from bespokelabs.sandbox.sandboxes import attachments as attachments_module
+from bespokelabs.sandbox.sandboxes import service as service_module
+from bespokelabs.sandbox.sandboxes.attachments import (
     AttachmentConflict,
     AttachmentCoordinator,
     AttachmentDescriptor,
@@ -26,8 +26,8 @@ from bespokelabs.sandbox.control_plane.attachments import (
     ProviderBinding,
     SDKAttachmentAdapter,
 )
-from bespokelabs.sandbox.control_plane.interfaces import AttachmentStorage
-from bespokelabs.sandbox.control_plane.models import Principal
+from bespokelabs.sandbox.sandboxes.interfaces import AttachmentStorage
+from bespokelabs.sandbox.sandboxes.models import Principal
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import at
 

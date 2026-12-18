@@ -11,17 +11,17 @@ import pytest
 from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.backends.modal import ModalClient, ModalSession
 from bespokelabs.sandbox.common.coordination import LocalLeaseCoordinator
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.storage_reaper import (
+from bespokelabs.sandbox.exceptions import FeatureNotSupportedError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.storage_reaper import (
     StorageReapCandidate,
     StorageReaper,
 )
-from bespokelabs.sandbox.control_plane.store import (
+from bespokelabs.sandbox.sandboxes.store import (
     _MIGRATIONS,
     _SCHEMA,
     SQLiteStore,
 )
-from bespokelabs.sandbox.exceptions import FeatureNotSupportedError
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
     SandboxConfig,
@@ -32,7 +32,7 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 from fastapi.testclient import TestClient  # noqa: E402
 
-from bespokelabs.sandbox.control_plane.api import create_app  # noqa: E402
+from bespokelabs.sandbox.sandboxes.api import create_app  # noqa: E402
 
 
 class _Clock:
@@ -100,7 +100,7 @@ def _make_hosted(
         runtimes.append(rt)
         return rt
 
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=factory,
         allowed_backends=allowed_backends
@@ -603,7 +603,7 @@ def test_org_owned_snapshot_list_and_delete(tmp_path) -> None:
 def test_storage_reaper_policies_audit_and_ha_fencing(tmp_path) -> None:
     clock = _Clock()
     store = SQLiteStore(tmp_path / "reap.db", key_pepper="test-pepper")
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=_FakeRuntime,
         allowed_backends={"tensorlake"},
@@ -827,8 +827,8 @@ def test_sqlite_migration_v19_to_v20(tmp_path) -> None:
 def test_review_regressions_reaper_retention_lifecycle_and_sandbox(
     tmp_path,
 ) -> None:
-    from bespokelabs.sandbox.control_plane.service import _sandbox_usage_item
     from bespokelabs.sandbox.sandbox import Sandbox
+    from bespokelabs.sandbox.sandboxes.service import _sandbox_usage_item
 
     # 1. Default run_storage_reap_once wires provider_snapshot_deleters and
     #    scopes references by (backend, snapshot_id) + active snapshot pins.
@@ -990,7 +990,7 @@ def test_reaper_empty_backend_lock_and_atomic_retention(tmp_path) -> None:
     clock = _Clock()
     store = SQLiteStore(tmp_path / "r2.db", key_pepper="test-pepper")
     coordinator = LocalLeaseCoordinator()
-    service = ControlPlane(
+    service = SandboxService(
         store,
         sandbox_factory=_FakeRuntime,
         allowed_backends={"tensorlake"},

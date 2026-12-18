@@ -11,8 +11,8 @@ from decimal import Decimal
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.agent_usage import agent_usage_record
-from bespokelabs.sandbox.control_plane.errors import ConflictError
+from bespokelabs.sandbox.sandboxes.agent_usage import agent_usage_record
+from bespokelabs.sandbox.sandboxes.errors import ConflictError
 from bespokelabs.sandbox.types import AgentRunResult
 from tests import test_sandbox_record_store as records_suite
 from tests.test_sandbox_record_store import at

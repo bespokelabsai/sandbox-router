@@ -21,27 +21,27 @@ from bespokelabs.sandbox.common.usage import (
     DEFAULT_USAGE_LIMIT,
     validate_usage_list_args,
 )
-from bespokelabs.sandbox.control_plane.accounting import LifecycleAccounting
-from bespokelabs.sandbox.control_plane.attachments import AttachmentRepository
-from bespokelabs.sandbox.control_plane.costs import (
+from bespokelabs.sandbox.sandboxes.accounting import LifecycleAccounting
+from bespokelabs.sandbox.sandboxes.attachments import AttachmentRepository
+from bespokelabs.sandbox.sandboxes.costs import (
     sandbox_detail_from_rows,
     summarize_cost_rows,
 )
-from bespokelabs.sandbox.control_plane.errors import (
+from bespokelabs.sandbox.sandboxes.errors import (
     AuthenticationError,
     ConflictError,
     NotFoundError,
     PolicyDeniedError,
 )
-from bespokelabs.sandbox.control_plane.executions import (
+from bespokelabs.sandbox.sandboxes.executions import (
     agent_run_from_row,
     replay_cached_execution,
     replay_claimed_execution,
     summarize_agent_runs,
     validate_agent_grouping,
 )
-from bespokelabs.sandbox.control_plane.labels import labels_match
-from bespokelabs.sandbox.control_plane.models import (
+from bespokelabs.sandbox.sandboxes.labels import labels_match
+from bespokelabs.sandbox.sandboxes.models import (
     AlertConfiguration,
     CostSummary,
     IssuedAPIKey,
@@ -50,15 +50,15 @@ from bespokelabs.sandbox.control_plane.models import (
     RetentionPolicy,
     SandboxRecord,
 )
-from bespokelabs.sandbox.control_plane.policy import (
+from bespokelabs.sandbox.sandboxes.policy import (
     normalized_policy_values,
     policy_from_row,
     policy_violation,
     spend_window_starts,
     sum_amounts,
 )
-from bespokelabs.sandbox.control_plane.router import NoBackendCapacityError
-from bespokelabs.sandbox.control_plane.security import (
+from bespokelabs.sandbox.sandboxes.router import NoBackendCapacityError
+from bespokelabs.sandbox.sandboxes.security import (
     redact_payload,
     sanitize_execution_response,
 )

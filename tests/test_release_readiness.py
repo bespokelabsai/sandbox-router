@@ -13,14 +13,14 @@ from pathlib import Path
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
 
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 UTC = timezone.utc
@@ -88,7 +88,7 @@ class ProductionSessionTest(unittest.TestCase):
         self.store = SQLiteStore(self.path, key_pepper="sessions")
         self.clock = Clock()
         self.factory = Factory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona"},
@@ -513,7 +513,7 @@ class ProductionEndToEndTest(unittest.TestCase):
             clock = Clock()
             factory = Factory()
             reconciler = Reconciler()
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},
@@ -625,7 +625,7 @@ class AlertRetentionAndExportTest(unittest.TestCase):
         self.store = SQLiteStore(self.path, key_pepper="operations")
         self.clock = Clock()
         self.factory = Factory()
-        self.service = ControlPlane(
+        self.service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona"},

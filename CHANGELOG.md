@@ -5,6 +5,21 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Changed
+
+- **Breaking:** Folded `bespokelabs.sandbox.control_plane` directly into
+  `bespokelabs.sandbox.sandboxes` and removed the `control_plane` package and
+  deprecated class aliases (`ControlPlane` -> `SandboxService`,
+  `HostedJobService` -> `JobService`, `RemoteJobClient` -> `JobClient`).
+  Updated console script entry points and package data accordingly; HTTP routes
+  and database tables/migrations are unchanged.
+- `FileTooLargeError` now carries an optional `max_bytes` attribute, and HTTP
+  `413` responses for oversized unpacked transfer archives
+  (`archive_too_large`) report the configured `max_transfer_bytes` limit instead
+  of the default inline file limit.
+
+### Added
+
 - Added pluggable object storage, staged file sets for hosted jobs, and
   signed-URL large file export/import for sandboxes:
   - Added `bespokelabs.sandbox.common.object_store` with the `ObjectStore`

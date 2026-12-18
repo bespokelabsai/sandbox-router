@@ -1281,7 +1281,7 @@ not-installed errors raise at once.
   When `False` (default), `job_status` terminates the sandbox once a terminal
   state (`succeeded`, `failed`, or `process_lost`) is observed.
 
-`RemoteJobClient.submit` omits these fields when left at their defaults and
+`JobClient.submit` omits these fields when left at their defaults and
 raises `ValueError` if any of them is set (hosted jobs do not support them).
 
 **How a Batch job runs.** `SandboxClient("gcp_batch")` runs each job as a Batch
@@ -1714,7 +1714,7 @@ rather than at `AsyncSandboxClient(...)` construction, which does no I/O.
 
 ## Caller-provided token sources
 
-`RemoteSandboxClient` and `RemoteJobClient` (`JobClient`) accept an optional
+`RemoteSandboxClient` and `JobClient` accept an optional
 `token_source` (and `refresh_margin_secs: float = 30.0`) instead of, or
 alongside, `api_key`. The SDK stays issuer-neutral and Pydantic-only: it never
 signs or verifies tokens and reads only the unverified JWT `exp` claim (when no

@@ -15,14 +15,6 @@ from unittest.mock import patch
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.errors import (
-    AuthorizationError,
-    ConflictError,
-    ControlPlaneError,
-    NotFoundError,
-)
-from bespokelabs.sandbox.control_plane.models import Principal
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
 from bespokelabs.sandbox.exceptions import SandboxNotFoundError
 from bespokelabs.sandbox.jobs.adapters.gcp_batch import (
     OWNERSHIP_LABEL,
@@ -37,8 +29,16 @@ from bespokelabs.sandbox.jobs.models import (
     OwnershipConflict,
     ProviderMissing,
 )
-from bespokelabs.sandbox.jobs.service import HostedJobService
+from bespokelabs.sandbox.jobs.service import JobService
 from bespokelabs.sandbox.jobs.store import HostedJobRepository
+from bespokelabs.sandbox.sandboxes.errors import (
+    AuthorizationError,
+    ConflictError,
+    ControlPlaneError,
+    NotFoundError,
+)
+from bespokelabs.sandbox.sandboxes.models import Principal
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import JobSpec, JobState, JobStatus
 
 RACERS = 8
@@ -190,7 +190,7 @@ class Harness:
         return CancelClient()
 
     def service_for(self, repository):
-        return HostedJobService(
+        return JobService(
             repository,
             [self.configured()],
             clock=lambda: self.now,
@@ -423,7 +423,7 @@ def test_submit_scope_and_binding_allowlist(h):
     denied = replace(h.principal, scopes=frozenset({"sandboxes:write"}))
     with pytest.raises(AuthorizationError):
         h.submit(principal=denied)
-    service = HostedJobService(
+    service = JobService(
         h.repository, [replace(h.configured(), organizations=frozenset())]
     )
     with pytest.raises(AuthorizationError):
@@ -619,7 +619,7 @@ def test_binding_identity_changes_fail_closed_before_provider_access(h):
         replace(h.binding, region="us-east1"),
     ):
         configured = h.configured(changed)
-        service = HostedJobService(h.repository, [configured])
+        service = JobService(h.repository, [configured])
         reads = h.backend.reads
         with pytest.raises(ConflictError):
             service.get(h.principal, record.id)
@@ -631,7 +631,7 @@ def test_binding_identity_changes_fail_closed_before_provider_access(h):
 
 def test_cancellation_intent_survives_unavailable_registry(h):
     record = h.submit()
-    service = HostedJobService(h.repo(), [])
+    service = JobService(h.repo(), [])
     with pytest.raises(ConflictError):
         service.cancel(h.principal, record.id)
     assert h.repository.get(h.org, record.id).cancel_requested
@@ -904,7 +904,7 @@ def test_lost_response_and_failed_observation_recover_on_reopen(h):
 def test_binding_version_cannot_reuse_an_existing_submit_key(h):
     record = h.submit()
     changed = replace(h.binding, version=2)
-    service = HostedJobService(h.repository, [h.configured(changed)])
+    service = JobService(h.repository, [h.configured(changed)])
     reads = h.backend.reads
     with pytest.raises(ConflictError):
         service.submit(
@@ -1003,7 +1003,7 @@ def test_server_factory_credentials_are_not_persisted_or_exposed(h):
             h.binding, credential_client_factory
         ),
     )
-    service = HostedJobService(h.repository, [configured])
+    service = JobService(h.repository, [configured])
     record = h.submit(service=service)
     with sqlite3.connect(h.path) as connection:
         assert sentinel not in "\n".join(connection.iterdump())
@@ -1011,7 +1011,7 @@ def test_server_factory_credentials_are_not_persisted_or_exposed(h):
     def failed_factory():
         raise RuntimeError(sentinel)
 
-    failed = HostedJobService(
+    failed = JobService(
         h.repository, [replace(configured, adapter_factory=failed_factory)]
     )
     with pytest.raises(ControlPlaneError) as error:
@@ -1208,7 +1208,7 @@ def test_cancel_unavailable_never_uses_native_cancel_or_delete(h, mode):
         else None,
     )
     configured = replace(h.configured(), adapter_factory=lambda: adapter)
-    service = HostedJobService(h.repository, [configured], clock=lambda: h.now)
+    service = JobService(h.repository, [configured], clock=lambda: h.now)
     current = service.cancel(h.principal, record.id)
     assert current.cancel_requested and current.uid == record.uid
     assert current.phase is JobPhase.UNCERTAIN
@@ -1444,7 +1444,7 @@ def regional(h, free, **adapter_options):
         **adapter_options,
     }
     adapter = GcpBatchHostedAdapter(h.binding, lambda: h.backend, **options)
-    h.service = HostedJobService(
+    h.service = JobService(
         h.repository,
         [replace(h.configured(), adapter_factory=lambda: adapter)],
         clock=lambda: h.now,
@@ -1660,7 +1660,7 @@ def test_invalid_region_configuration_is_rejected_at_construction(h, options):
 def sweeping(h, **options):
     """Rebuild the harness service with an audit sink and service options."""
     h.audits = []
-    h.service = HostedJobService(
+    h.service = JobService(
         h.repository,
         [h.configured()],
         clock=lambda: h.now,

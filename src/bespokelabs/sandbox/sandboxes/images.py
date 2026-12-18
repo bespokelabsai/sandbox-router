@@ -27,19 +27,19 @@ from bespokelabs.sandbox.authority.errors import (
 )
 from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.backends import BACKENDS
-from bespokelabs.sandbox.control_plane.images_store import (
+from bespokelabs.sandbox.exceptions import (
+    BackendNotInstalledError,
+    FeatureNotSupportedError,
+)
+from bespokelabs.sandbox.protocols import get_backend_capabilities
+from bespokelabs.sandbox.sandboxes.images_store import (
     DecryptedRegistryCredential,
     ImageArtifactRecord,
     ImageRecord,
     ImageStore,
     RegistryCredentialRecord,
 )
-from bespokelabs.sandbox.control_plane.security import sanitize_stream_text
-from bespokelabs.sandbox.exceptions import (
-    BackendNotInstalledError,
-    FeatureNotSupportedError,
-)
-from bespokelabs.sandbox.protocols import get_backend_capabilities
+from bespokelabs.sandbox.sandboxes.security import sanitize_stream_text
 
 logger = logging.getLogger(__name__)
 

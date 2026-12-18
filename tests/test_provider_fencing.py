@@ -1,7 +1,7 @@
 """End-to-end provider observation normalization and identity fencing tests.
 
 Exercises all 5 shipped provider ops adapters (kubernetes, modal, daytona, e2b,
-tensorlake) through ``ControlPlane.reconcile(...)`` and
+tensorlake) through ``SandboxService.reconcile(...)`` and
 ``SQLiteStore.reconcile_provider_observation(...)``, plus ``normalize_observation``
 and ``lookup_resource`` boundary invariants.
 """
@@ -18,21 +18,21 @@ from typing import Any
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.provider_ops import (
+from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxNotFoundError
+from bespokelabs.sandbox.sandboxes.provider_ops import (
     SUPPORTED_PROVIDERS,
     TENANT_ORG_LABEL,
     build_provider_ops,
 )
-from bespokelabs.sandbox.control_plane.reconciliation import (
+from bespokelabs.sandbox.sandboxes.reconciliation import (
     PROVIDER_STATUSES,
     ProviderObservation,
     lookup_resource,
     normalize_observation,
     provider_timestamp,
 )
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.exceptions import ErrorOutcome, SandboxNotFoundError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 UTC = timezone.utc
@@ -308,7 +308,7 @@ class _FakeTensorlakeClient:
 
 
 # ---------------------------------------------------------------------------
-# Unified provider harness & fake ControlPlane runtime
+# Unified provider harness & fake SandboxService runtime
 # ---------------------------------------------------------------------------
 
 
@@ -497,7 +497,7 @@ def _build_env(tmp_path: Path, backend: str, *, separate_clocks: bool = False):
     store = SQLiteStore(
         tmp_path / f"{backend}_fencing.sqlite3", key_pepper="fencing-test"
     )
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         sandbox_factory=factory,
         allowed_backends={backend},
@@ -966,7 +966,7 @@ def test_cross_tenant_unlabeled_and_conflicting_labels_fail_closed(
             assert obs is not None
             assert obs.status == "unknown"
 
-        # ControlPlane.reconcile sees zero orphans from org_b/unlabeled/conflict.
+        # SandboxService.reconcile sees zero orphans from org_b/unlabeled/conflict.
         ok_report = env.cp.reconcile(env.principal_a, backend)
         assert ok_report["status"] == "ok"
         assert ok_report["updated"] == 1

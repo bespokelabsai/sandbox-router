@@ -18,16 +18,16 @@ from urllib.parse import quote
 
 import pytest
 
-from bespokelabs.sandbox.control_plane.models import Principal
-from bespokelabs.sandbox.control_plane.store_postgres import (
-    PostgresAuthorityStore,
-)
 from bespokelabs.sandbox.jobs.interfaces import (
     SeedableAuthorityStore,
 )
 from bespokelabs.sandbox.jobs.store import hosted_job_hmac
 from bespokelabs.sandbox.jobs.store_postgres import (
     PostgresHostedJobRepository,
+)
+from bespokelabs.sandbox.sandboxes.models import Principal
+from bespokelabs.sandbox.sandboxes.store_postgres import (
+    PostgresAuthorityStore,
 )
 from bespokelabs.sandbox.types import JobSpec
 from tests import test_job_app as sqlite_suite

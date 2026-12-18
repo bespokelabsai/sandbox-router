@@ -3,7 +3,7 @@ name: Offline attachment SDK contracts
 on:
   pull_request:
     paths:
-      - 'src/bespokelabs/sandbox/control_plane/attachments.py'
+      - 'src/bespokelabs/sandbox/sandboxes/attachments.py'
       - 'src/bespokelabs/sandbox/backends/**'
       - 'src/bespokelabs/sandbox/sandbox.py'
       - 'tests/test_sdk_attachment_contract.py'

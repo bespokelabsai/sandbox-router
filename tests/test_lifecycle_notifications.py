@@ -14,11 +14,11 @@ from unittest import mock
 import pytest
 from fastapi.testclient import TestClient
 
-from bespokelabs.sandbox.control_plane.api import create_app
-from bespokelabs.sandbox.control_plane.reconciliation import ProviderObservation
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import SQLiteStore
-from bespokelabs.sandbox.control_plane.webhooks import (
+from bespokelabs.sandbox.sandboxes.api import create_app
+from bespokelabs.sandbox.sandboxes.reconciliation import ProviderObservation
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
+from bespokelabs.sandbox.sandboxes.webhooks import (
     WEBHOOK_MAX_PAYLOAD_BYTES,
     build_webhook_payload,
     resolve_webhook_target,
@@ -111,7 +111,7 @@ def _make_cp_and_client(
     webhook_sender=None,
 ):
     store = SQLiteStore(tmp_path / "notif.sqlite", key_pepper="notif-pepper")
-    cp = ControlPlane(
+    cp = SandboxService(
         store,
         sandbox_factory=factory or _FakeFactory(),
         allowed_backends=["daytona", "modal"],
@@ -494,7 +494,7 @@ def test_webhook_url_dns_failure_fails_closed_and_ip_pinning():
             self._record["closed"] = True
 
     with mock.patch(
-        "bespokelabs.sandbox.control_plane.webhooks._PinnedHTTPSConnection",
+        "bespokelabs.sandbox.sandboxes.webhooks._PinnedHTTPSConnection",
         _FakePinnedConn,
     ):
         status, err = send_webhook_request(

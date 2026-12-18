@@ -12,15 +12,15 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from bespokelabs.sandbox.control_plane.errors import NotFoundError
-from bespokelabs.sandbox.control_plane.service import ControlPlane
-from bespokelabs.sandbox.control_plane.store import _SCHEMA, SQLiteStore
+from bespokelabs.sandbox.sandboxes.errors import NotFoundError
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import _SCHEMA, SQLiteStore
 from bespokelabs.sandbox.types import SandboxResult
 
 try:
     from fastapi.testclient import TestClient
 
-    from bespokelabs.sandbox.control_plane.api import create_app
+    from bespokelabs.sandbox.sandboxes.api import create_app
 except ImportError:  # pragma: no cover - server extra is optional
     TestClient = None
     create_app = None
@@ -96,7 +96,7 @@ class IdleReapingTest(unittest.TestCase):
         self.store = SQLiteStore(self.path, key_pepper="idle")
         self.clock = MutableClock(datetime(2026, 9, 4, 12, tzinfo=UTC))
         self.factory = IdleFactory()
-        self.services: list[ControlPlane] = []
+        self.services: list[SandboxService] = []
         self.service = self.make_service(idle_timeout_secs=600)
         self.org, self.key = self.service.bootstrap_organization("Idle org")
         self.principal = self.store.authenticate(self.key.secret)
@@ -106,8 +106,8 @@ class IdleReapingTest(unittest.TestCase):
             service.close()
         self.temp_dir.cleanup()
 
-    def make_service(self, **kwargs: object) -> ControlPlane:
-        service = ControlPlane(
+    def make_service(self, **kwargs: object) -> SandboxService:
+        service = SandboxService(
             self.store,
             sandbox_factory=self.factory,
             allowed_backends={"daytona"},
@@ -318,7 +318,7 @@ class IdleReapingTest(unittest.TestCase):
         self.assertEqual(self.factory.created, [])
         for value in (59, -1):
             with self.subTest(default=value), self.assertRaises(ValueError):
-                ControlPlane(self.store, idle_timeout_secs=value)
+                SandboxService(self.store, idle_timeout_secs=value)
 
     def test_failed_destroy_alerts_once_and_is_retried(self) -> None:
         created = self.service.create_sandbox(self.principal, "daytona", {})
@@ -409,7 +409,7 @@ class IdleReapingTest(unittest.TestCase):
         self.clock.advance(601)
         barrier = threading.Barrier(2)
 
-        def run(service: ControlPlane) -> dict[str, int]:
+        def run(service: SandboxService) -> dict[str, int]:
             barrier.wait(timeout=5)
             return service.run_watchdog_once()
 
@@ -530,7 +530,7 @@ class IdleReapingAPITest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteStore(Path(directory) / "api.db", key_pepper="api")
             factory = IdleFactory()
-            service = ControlPlane(
+            service = SandboxService(
                 store,
                 sandbox_factory=factory,
                 allowed_backends={"daytona"},

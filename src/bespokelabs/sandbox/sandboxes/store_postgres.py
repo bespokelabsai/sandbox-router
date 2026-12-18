@@ -2834,7 +2834,7 @@ class PostgresStore(
     It shares the ``organizations``, ``api_keys`` and ``audit_log`` tables
     with the hosted-job repository, which can be built on the same
     connections. On top of the authority and sandbox-record stores it holds
-    everything else in the ``SandboxStore`` protocol, so ``ControlPlane`` runs
+    everything else in the ``SandboxStore`` protocol, so ``SandboxService`` runs
     on it unchanged. The rules it applies (policies, execution replay,
     lifecycle cost, reconciliation, cost summaries) are the shared ones SQLite
     uses; only the SQL and the locking are its own.

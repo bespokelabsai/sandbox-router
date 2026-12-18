@@ -43,11 +43,6 @@ from bespokelabs.sandbox.common.object_store import (  # noqa: E402
     validate_object_key,
     validate_relative_path,
 )
-from bespokelabs.sandbox.control_plane.api import create_app  # noqa: E402
-from bespokelabs.sandbox.control_plane.service import (  # noqa: E402
-    ControlPlane,
-)
-from bespokelabs.sandbox.control_plane.store import SQLiteStore  # noqa: E402
 from bespokelabs.sandbox.jobs.adapters.kubernetes import (  # noqa: E402
     KubernetesHostedJobAdapter,
 )
@@ -59,6 +54,11 @@ from bespokelabs.sandbox.jobs.models import (  # noqa: E402
     ConfiguredJobBinding,
     JobBinding,
 )
+from bespokelabs.sandbox.sandboxes.api import create_app  # noqa: E402
+from bespokelabs.sandbox.sandboxes.service import (  # noqa: E402
+    SandboxService,
+)
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore  # noqa: E402
 from bespokelabs.sandbox.types import (  # noqa: E402
     BackendCapabilities,
     NetworkPolicy,
@@ -1192,7 +1192,7 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             self.runtimes.append(rt)
             return rt
 
-        self.cp = ControlPlane(
+        self.cp = SandboxService(
             self.store,
             sandbox_factory=factory,
             allowed_backends={"local", "monty", "boxd"},
@@ -1467,7 +1467,7 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
         )
 
         # Control plane without ObjectStore refuses with 422.
-        cp_no_store = ControlPlane(
+        cp_no_store = SandboxService(
             self.store,
             sandbox_factory=lambda **kw: _FakeTransferRuntime(
                 tempfile.mkdtemp(dir=self.tmpdir.name), self.object_store
@@ -1775,12 +1775,13 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
         self.object_store.fulfill_upload(
             imp_bomb.json()["upload_url"], bomb_bytes
         )
-        self.assertEqual(
-            self.client.post(
-                f"/v1/sandboxes/{sb_id}/files/import/{imp_bomb.json()['transfer_id']}/apply",
-                headers=self._hdr(self.key_a.secret),
-            ).status_code,
-            413,
+        bomb_resp = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import/{imp_bomb.json()['transfer_id']}/apply",
+            headers=self._hdr(self.key_a.secret),
+        )
+        self.assertEqual(bomb_resp.status_code, 413)
+        self.assertIn(
+            str(self.cp.max_transfer_bytes), str(bomb_resp.json()["detail"])
         )
         self.assertFalse(os.path.exists(os.path.join(rt.workdir, "bomb_out")))
 

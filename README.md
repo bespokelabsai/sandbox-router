@@ -213,7 +213,7 @@ The repository is split cleanly into two distributions:
 
 - **Lean SDK (`bespokelabs-sandbox`):** `Sandbox` / `SandboxClient` /
   `AsyncSandboxClient` for interactive sessions, `RemoteSandboxClient` for
-  remote sandboxes, and `JobClient` (alias `RemoteJobClient`) for remote batch
+  remote sandboxes, and `JobClient` for remote batch
   jobs.
 - **Control Plane (`bespokelabs-sandbox-server` in `packages/server`):**
   - **Shared platform:** `bespokelabs.sandbox.authority` (tenant
@@ -221,10 +221,9 @@ The repository is split cleanly into two distributions:
     (PostgreSQL/SQLite primitives, HTTP helpers, fenced lease coordination).
   - **Sandboxes Service (`/v1/sandboxes` — interactive sessions):**
     `bespokelabs.sandbox.sandboxes` (`SandboxService`, `SandboxStore`,
-    `BackendRouter`, `create_app`, `create_postgres_app`, `build_provider_ops`;
-    backed by `bespokelabs.sandbox.control_plane.*` for backward compatibility).
+    `BackendRouter`, `create_app`, `create_postgres_app`, `build_provider_ops`).
   - **Jobs Service (`/v1/jobs` — detached batch jobs):**
-    `bespokelabs.sandbox.jobs` (`JobService`, legacy alias `HostedJobService`).
+    `bespokelabs.sandbox.jobs` (`JobService`).
 
 Key platform capabilities:
 
@@ -237,14 +236,14 @@ Key platform capabilities:
   `backend="auto"` with `placement` constraints (capabilities, GPU class,
   network mode, `preferred_backends` / `excluded_backends`, and `cost`,
   `preference`, or `balanced` strategies) powered by
-  `bespokelabs.sandbox.sandboxes.BackendRouter` (`control_plane/router.py`),
+  `bespokelabs.sandbox.sandboxes.BackendRouter` (`sandboxes/router.py`),
   retrying only on proven non-mutating transient/capacity errors.
 - **Concrete provider operational adapters:**
   `bespokelabs.sandbox.sandboxes.build_provider_ops`
-  (`control_plane/provider_ops.py`) ships lazy-imported health checks,
+  (`sandboxes/provider_ops.py`) ships lazy-imported health checks,
   reconcilers, and out-of-process terminators for **Kubernetes**, **Modal**,
   **Daytona**, **E2B**, and **Tensorlake**, paired with HMAC-SHA256 signed
-  provenance (`control_plane/provenance.py`) and orphan quarantine.
+  provenance (`sandboxes/provenance.py`) and orphan quarantine.
 - **Hosted native jobs:** Durable, tenant-scoped hosted jobs (`JobService`)
   support both **Google Cloud Batch** (`jobs/adapters/gcp_batch.py`) and
   **Kubernetes `batch/v1` Jobs** (`jobs/adapters/kubernetes.py` —
@@ -256,8 +255,8 @@ Key platform capabilities:
   `PostgresLeaseCoordinator`).
 
 Provider credentials stay on your server; applications connect with
-organization-scoped product keys through `RemoteSandboxClient`, `JobClient`
-(`RemoteJobClient`), or HTTP. Embedded servers can also opt into offline
+organization-scoped product keys through `RemoteSandboxClient`, `JobClient`,
+or HTTP. Embedded servers can also opt into offline
 verification of asymmetrically signed Bearer JWTs from configured trusted
 issuers via `TokenVerifier` (see
 [signed-token authentication](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md#signed-token-authentication-optional),
@@ -266,7 +265,7 @@ and
 [issuer & JWKS rotation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_OPERATIONS.md#trusted-signed-token-issuers-and-jwks-rotation)).
 The direct SDK works independently, and its runs are not automatically uploaded.
 
-When connecting with short-lived, caller-issued signed tokens instead of (or alongside) a static API key, pass a `token_source` implementing `TokenSource` to `RemoteSandboxClient` or `RemoteJobClient`:
+When connecting with short-lived, caller-issued signed tokens instead of (or alongside) a static API key, pass a `token_source` implementing `TokenSource` to `RemoteSandboxClient` or `JobClient`:
 
 ```python
 import hashlib
@@ -329,7 +328,7 @@ before deploying.
 | [Provider reconciliation](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/PROVIDER_RECONCILIATION.md) | Conservative reconciliation, signed provenance, orphan quarantine, billing ledger |
 | [Resource reaper](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/RESOURCE_REAPER.md) | Fail-closed orphan/leak planning and fenced deletion library |
 | [Hosted native jobs](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/HOSTED_JOBS.md) | Durable tenant-scoped Cloud Batch and Kubernetes jobs over shared authority |
-| [Remote hosted-job SDK](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/REMOTE_JOBS.md) | `JobClient` / `RemoteJobClient` for submit, list, wait, SSE log streaming, and cancel |
+| [Remote hosted-job SDK](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/REMOTE_JOBS.md) | `JobClient` for submit, list, wait, SSE log streaming, and cancel |
 | [Jobs-only service deployment](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/JOBS_SERVICE_DEPLOYMENT.md) | Running the hosted-jobs API as a stateless container service on PostgreSQL |
 | [HTTP API contract](https://github.com/bespokelabsai/sandbox-router/blob/main/docs/CONTROL_PLANE_API.md) | Endpoints, authentication, placement, lifecycle overview, webhooks, quarantine resolution, exports |
 | [Changelog](https://github.com/bespokelabsai/sandbox-router/blob/main/CHANGELOG.md) | Release highlights and unreleased user-facing changes |

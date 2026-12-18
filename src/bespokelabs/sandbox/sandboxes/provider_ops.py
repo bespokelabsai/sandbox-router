@@ -22,19 +22,6 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any, TypeVar
 
-from bespokelabs.sandbox.control_plane.errors import normalize_provider_error
-from bespokelabs.sandbox.control_plane.provenance import (
-    INCARNATION_ID_LABEL,
-    PROVENANCE_LABEL,
-    SANDBOX_ID_LABEL,
-)
-from bespokelabs.sandbox.control_plane.reconciliation import (
-    PROVIDER_STATUSES,
-    ProviderObservation,
-    ProviderReconciler,
-    ProviderResourceLookup,
-)
-from bespokelabs.sandbox.control_plane.security import redact_payload
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     ErrorOutcome,
@@ -46,6 +33,19 @@ from bespokelabs.sandbox.exceptions import (
     SandboxNotFoundError,
     SandboxTimeoutError,
 )
+from bespokelabs.sandbox.sandboxes.errors import normalize_provider_error
+from bespokelabs.sandbox.sandboxes.provenance import (
+    INCARNATION_ID_LABEL,
+    PROVENANCE_LABEL,
+    SANDBOX_ID_LABEL,
+)
+from bespokelabs.sandbox.sandboxes.reconciliation import (
+    PROVIDER_STATUSES,
+    ProviderObservation,
+    ProviderReconciler,
+    ProviderResourceLookup,
+)
+from bespokelabs.sandbox.sandboxes.security import redact_payload
 
 TENANT_ORG_LABEL = "bespokelabs.sandbox/organization-id"
 _RESERVED_PROVENANCE_LABELS = frozenset(
@@ -181,7 +181,7 @@ class HealthCheckResult(dict):
     (``healthy`` / ``degraded`` / ``unhealthy``), ``latency_ms``,
     ``checked_at``, and ``error`` (sanitized). Evaluates truthy only when
     ``status == "healthy"``, so it plugs directly into
-    ``ControlPlane(provider_health_checks=...)``.
+    ``SandboxService(provider_health_checks=...)``.
     """
 
     def __bool__(self) -> bool:
@@ -368,7 +368,7 @@ def _require_non_empty(value: str, name: str) -> str:
 def _tenant_label_keys(tenant_label: str = TENANT_ORG_LABEL) -> tuple[str, ...]:
     """Return canonical organization ownership label keys for *tenant_label*.
 
-    When using the default ``TENANT_ORG_LABEL``, all canonical ControlPlane
+    When using the default ``TENANT_ORG_LABEL``, all canonical SandboxService
     ownership labels (``bespokelabs.sandbox/organization-id``,
     ``bespokelabs.ai/organization-id``, and ``organization_id``) are accepted.
     Custom ``tenant_label`` values match strictly on that key alone.
@@ -453,7 +453,7 @@ class ProviderHealthCheck:
     """Bounded credential/connectivity probe for one cloud provider.
 
     Callable both with no arguments (``check()``) and with a settings mapping
-    (``check(settings)``) as invoked by ``ControlPlane.check_provider_health``.
+    (``check(settings)``) as invoked by ``SandboxService.check_provider_health``.
     """
 
     def __init__(
@@ -528,7 +528,7 @@ class ProviderHealthCheck:
 class ProviderReconcilerAdapter(ProviderReconciler, ProviderResourceLookup):
     """Base reconciler implementing listing and direct lookup with fail-closed semantics.
 
-    ControlPlane label visibility contract: provider resources must carry a
+    SandboxService label visibility contract: provider resources must carry a
     canonical organization ownership label (``bespokelabs.sandbox/organization-id``,
     ``bespokelabs.ai/organization-id``, or ``organization_id``) — or the custom
     ``tenant_label`` when configured — for reconciliation and tenant-scoped
@@ -576,7 +576,7 @@ class ProviderTerminator:
     Requires a non-empty tenant ``organization_id`` — either passed explicitly
     as ``terminator(organization_id, provider_resource_id)`` or bound via
     ``default_organization_id`` / :meth:`for_organization` for single-arg
-    callers such as ``ControlPlane``. Calling an unbound terminator without an
+    callers such as ``SandboxService``. Calling an unbound terminator without an
     ``organization_id`` fails closed with ``SandboxConfigurationError``.
     Already-deleted (404 / NotFound) resources succeed idempotently; real
     failures raise a normalized ``SandboxError``.
@@ -2115,7 +2115,7 @@ def apply_tenant_ownership(
 
     Propagates *tenant_label* (and optional signed provenance metadata) into
     provider-native label/tag/metadata options (or name prefix on Tensorlake)
-    so ControlPlane-created resources are visible to ``ProviderReconciler``
+    so SandboxService-created resources are visible to ``ProviderReconciler``
     and verifiable by ``ProviderTerminator``.
     """
     label_key = _validate_tenant_label(tenant_label)
@@ -2167,7 +2167,7 @@ def apply_tenant_ownership(
 
 @dataclass(frozen=True)
 class ProviderOpsBundle:
-    """Ready-to-wire operational adapters for ``ControlPlane``."""
+    """Ready-to-wire operational adapters for ``SandboxService``."""
 
     health_checks: dict[str, ProviderHealthCheck]
     reconcilers: dict[str, ProviderReconcilerAdapter]
@@ -2181,11 +2181,11 @@ class ProviderOpsBundle:
     def as_control_plane_kwargs(
         self, *, organization_id: str | None = None
     ) -> dict[str, Any]:
-        """Return keyword arguments suitable for ``ControlPlane(...)``.
+        """Return keyword arguments suitable for ``SandboxService(...)``.
 
         When *organization_id* is provided, each terminator is bound to that
         tenant via :meth:`ProviderTerminator.for_organization` so single-arg
-        ``ControlPlane`` termination calls still verify tenant ownership.
+        ``SandboxService`` termination calls still verify tenant ownership.
         """
         terminators = (
             {

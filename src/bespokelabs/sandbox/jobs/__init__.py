@@ -9,11 +9,10 @@ from bespokelabs.sandbox.jobs.secrets import (
     InMemorySecretStore,
     SecretStore,
 )
-from bespokelabs.sandbox.jobs.service import HostedJobService, JobService
+from bespokelabs.sandbox.jobs.service import JobService
 
 __all__ = [
     "GCPSecretManagerStore",
-    "HostedJobService",
     "InMemorySecretStore",
     "JobService",
     "SecretStore",
