@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-18
+
 ### Added
 
 - Completed `GET /v1/usage/jobs` parity with `GET /v1/usage/sandboxes`:
