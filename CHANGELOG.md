@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
 ### Changed
 
 - **Breaking:** Folded `bespokelabs.sandbox.control_plane` directly into
