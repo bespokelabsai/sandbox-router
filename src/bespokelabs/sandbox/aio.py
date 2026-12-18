@@ -177,9 +177,16 @@ class AsyncSandbox:
         )
 
     @classmethod
-    async def resume(cls, state: SandboxSessionState) -> AsyncSandbox:
+    async def resume(
+        cls,
+        state: SandboxSessionState,
+        *,
+        exec_timeout: float | int | None = None,
+    ) -> AsyncSandbox:
         """Reattach to a running sandbox from serialized session state."""
-        return await AsyncSandboxClient(state.backend).resume(state)
+        return await AsyncSandboxClient(state.backend).resume(
+            state, exec_timeout=exec_timeout
+        )
 
     # -- Core operations ---------------------------------------------------
 
@@ -352,24 +359,55 @@ class AsyncSandbox:
         """Async version of :meth:`Sandbox.list_files`."""
         return await asyncio.to_thread(self._sandbox.list_files, path)
 
-    async def read_file(self, path: str) -> bytes:
+    async def read_file(
+        self, path: str, *, timeout: float | int | None = None
+    ) -> bytes:
         """Async version of :meth:`Sandbox.read_file`."""
-        return await asyncio.to_thread(self._sandbox.read_file, path)
-
-    async def write_file(self, path: str, content: bytes | str) -> None:
-        """Async version of :meth:`Sandbox.write_file`."""
-        return await asyncio.to_thread(self._sandbox.write_file, path, content)
-
-    async def upload_file(self, local_path: str, remote_path: str) -> None:
-        """Async version of :meth:`Sandbox.upload_file`."""
-        await asyncio.to_thread(
-            self._sandbox.upload_file, local_path, remote_path
+        return await asyncio.to_thread(
+            self._sandbox.read_file, path, timeout=timeout
         )
 
-    async def download_file(self, remote_path: str, local_path: str) -> None:
+    async def write_file(
+        self,
+        path: str,
+        content: bytes | str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
+        """Async version of :meth:`Sandbox.write_file`."""
+        return await asyncio.to_thread(
+            self._sandbox.write_file, path, content, timeout=timeout
+        )
+
+    async def get_end_status(self) -> Any:
+        """Async version of :meth:`Sandbox.get_end_status`."""
+        return await asyncio.to_thread(self._sandbox.get_end_status)
+
+    async def upload_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
+        """Async version of :meth:`Sandbox.upload_file`."""
+        await asyncio.to_thread(
+            self._sandbox.upload_file, local_path, remote_path, timeout=timeout
+        )
+
+    async def download_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Async version of :meth:`Sandbox.download_file`."""
         await asyncio.to_thread(
-            self._sandbox.download_file, remote_path, local_path
+            self._sandbox.download_file,
+            remote_path,
+            local_path,
+            timeout=timeout,
         )
 
     async def upload_dir(
@@ -702,13 +740,55 @@ class AsyncSandboxClient:
         assert sandbox is not None
         return AsyncSandbox(sandbox)
 
-    async def resume(self, state: SandboxSessionState) -> AsyncSandbox:
+    async def resume(
+        self,
+        state: SandboxSessionState,
+        *,
+        exec_timeout: float | int | None = None,
+    ) -> AsyncSandbox:
         """Reattach to a running sandbox from serialized session state."""
         backend_client = await self._get_backend_client()
         sandbox = await asyncio.to_thread(
-            Sandbox._resume_with, self._backend_name, backend_client, state
+            Sandbox._resume_with,
+            self._backend_name,
+            backend_client,
+            state,
+            exec_timeout=exec_timeout,
         )
         return AsyncSandbox(sandbox)
+
+    async def get_end_status(
+        self,
+        sandbox_id: str,
+        *,
+        namespace: str | None = None,
+        context: str | None = None,
+    ) -> Any:
+        """Async version of :meth:`SandboxClient.get_end_status`."""
+        import inspect
+
+        method = await self._get_backend_method(
+            "get_end_status",
+            "get_end_status",
+            f"The '{self._backend_name}' backend does not support "
+            "get_end_status",
+        )
+        sig = inspect.signature(method)
+        kwargs: dict[str, Any] = {}
+        if namespace is not None and "namespace" in sig.parameters:
+            kwargs["namespace"] = namespace
+        if context is not None and "context" in sig.parameters:
+            kwargs["context"] = context
+        return await asyncio.to_thread(method, sandbox_id, **kwargs)
+
+    async def warm_image(self, image: str, **kwargs: Any) -> dict[str, Any]:
+        """Async version of :meth:`SandboxClient.warm_image`."""
+        method = await self._get_backend_method(
+            "warm_image",
+            "warm_image",
+            f"The '{self._backend_name}' backend does not support warm_image",
+        )
+        return await asyncio.to_thread(method, image, **kwargs)
 
     async def list_sandboxes(
         self, labels: Mapping[str, str], *, namespace: str | None = None

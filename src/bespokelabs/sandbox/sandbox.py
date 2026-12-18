@@ -718,25 +718,87 @@ class Sandbox:
         self._check_alive()
         return self._session.list_files(path)
 
-    def read_file(self, path: str) -> bytes:
+    def read_file(
+        self, path: str, *, timeout: float | int | None = None
+    ) -> bytes:
         """Read file contents as bytes."""
         self._check_alive()
-        return self._session.read_file(path)
+        if timeout is None:
+            return self._session.read_file(path)
+        sig = inspect.signature(self._session.read_file)
+        if "timeout" not in sig.parameters:
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "per-call read_file timeouts",
+                backend=self._config.backend,
+                op="read_file",
+            )
+        return self._session.read_file(path, timeout=timeout)
 
-    def write_file(self, path: str, content: bytes | str) -> None:
+    def write_file(
+        self,
+        path: str,
+        content: bytes | str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Write content to a file in the sandbox."""
         self._check_alive()
-        return self._session.write_file(path, content)
+        if timeout is None:
+            return self._session.write_file(path, content)
+        sig = inspect.signature(self._session.write_file)
+        if "timeout" not in sig.parameters:
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "per-call write_file timeouts",
+                backend=self._config.backend,
+                op="write_file",
+            )
+        return self._session.write_file(path, content, timeout=timeout)
 
-    def upload_file(self, local_path: str, remote_path: str) -> None:
+    def upload_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Upload a local file into the sandbox."""
         self._check_alive()
-        self._session.upload_file(local_path, remote_path)
+        if timeout is None:
+            self._session.upload_file(local_path, remote_path)
+            return
+        sig = inspect.signature(self._session.upload_file)
+        if "timeout" not in sig.parameters:
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "per-call upload_file timeouts",
+                backend=self._config.backend,
+                op="upload_file",
+            )
+        self._session.upload_file(local_path, remote_path, timeout=timeout)
 
-    def download_file(self, remote_path: str, local_path: str) -> None:
+    def download_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Download a file from the sandbox to a local path."""
         self._check_alive()
-        self._session.download_file(remote_path, local_path)
+        if timeout is None:
+            self._session.download_file(remote_path, local_path)
+            return
+        sig = inspect.signature(self._session.download_file)
+        if "timeout" not in sig.parameters:
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "per-call download_file timeouts",
+                backend=self._config.backend,
+                op="download_file",
+            )
+        self._session.download_file(remote_path, local_path, timeout=timeout)
 
     def upload_dir(
         self,
@@ -1242,10 +1304,29 @@ class Sandbox:
         """Compatibility wrapper for the former private cost helper."""
         return self.estimate_compute_cost(elapsed_secs)
 
+    def get_end_status(self) -> SandboxEnd | None:
+        """Return normalized termination details for this sandbox, or ``None`` if active."""
+        method = getattr(self._session, "get_end_status", None)
+        if not callable(method):
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "get_end_status",
+                backend=self._config.backend,
+                op="get_end_status",
+            )
+        return method()
+
     @classmethod
-    def resume(cls, state: SandboxSessionState) -> Sandbox:
+    def resume(
+        cls,
+        state: SandboxSessionState,
+        *,
+        exec_timeout: float | int | None = None,
+    ) -> Sandbox:
         """Reattach to a running sandbox from serialized session state."""
-        return SandboxClient(state.backend).resume(state)
+        return SandboxClient(state.backend).resume(
+            state, exec_timeout=exec_timeout
+        )
 
     def destroy(
         self,
@@ -1548,6 +1629,8 @@ class Sandbox:
         backend_name: str,
         backend_client: SandboxBackendClient,
         state: SandboxSessionState,
+        *,
+        exec_timeout: float | int | None = None,
     ) -> Sandbox:
         """Shared resume implementation for the sync and async clients."""
         if state.backend != backend_name:
@@ -1555,7 +1638,20 @@ class Sandbox:
                 f"Session state is for backend '{state.backend}', not '{backend_name}'"
             )
         try:
-            session = backend_client.resume(state.data)
+            if exec_timeout is not None:
+                sig = inspect.signature(backend_client.resume)
+                if "exec_timeout" not in sig.parameters:
+                    raise FeatureNotSupportedError(
+                        f"The '{backend_name}' backend does not support "
+                        "exec_timeout on resume",
+                        backend=backend_name,
+                        op="resume",
+                    )
+                session = backend_client.resume(
+                    state.data, exec_timeout=exec_timeout
+                )
+            else:
+                session = backend_client.resume(state.data)
         except (SandboxError, BackendNotInstalledError):
             raise
         except Exception as exc:
@@ -1701,7 +1797,12 @@ class SandboxClient:
             _backend_client=self._backend_client,
         )
 
-    def resume(self, state: SandboxSessionState) -> Sandbox:
+    def resume(
+        self,
+        state: SandboxSessionState,
+        *,
+        exec_timeout: float | int | None = None,
+    ) -> Sandbox:
         """Reattach to a running sandbox from serialized session state.
 
         The state must come from a sandbox on this client's backend.
@@ -1709,8 +1810,47 @@ class SandboxClient:
         sandbox is returned exactly as it is running.
         """
         return Sandbox._resume_with(
-            self._backend_name, self._backend_client, state
+            self._backend_name,
+            self._backend_client,
+            state,
+            exec_timeout=exec_timeout,
         )
+
+    def get_end_status(
+        self,
+        sandbox_id: str,
+        *,
+        namespace: str | None = None,
+        context: str | None = None,
+    ) -> SandboxEnd | None:
+        """Return normalized termination details for *sandbox_id*, or ``None`` if active."""
+        method = getattr(self._backend_client, "get_end_status", None)
+        if not callable(method):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend does not support "
+                "get_end_status",
+                backend=self._backend_name,
+                op="get_end_status",
+            )
+        sig = inspect.signature(method)
+        kwargs: dict[str, Any] = {}
+        if namespace is not None and "namespace" in sig.parameters:
+            kwargs["namespace"] = namespace
+        if context is not None and "context" in sig.parameters:
+            kwargs["context"] = context
+        return method(sandbox_id, **kwargs)
+
+    def warm_image(self, image: str, **kwargs: Any) -> dict[str, Any]:
+        """Pre-pull / warm *image* on the backend's compute pool."""
+        method = getattr(self._backend_client, "warm_image", None)
+        if not callable(method):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend does not support "
+                "warm_image",
+                backend=self._backend_name,
+                op="warm_image",
+            )
+        return method(image, **kwargs)
 
     def list_sandboxes(
         self, labels: Mapping[str, str], *, namespace: str | None = None

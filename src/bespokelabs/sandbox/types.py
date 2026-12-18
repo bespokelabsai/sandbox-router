@@ -335,12 +335,15 @@ class SandboxResult:
     """Normalized execution result returned by every backend.
 
     ``exit_code`` is ``None`` when the provider does not report one rather
-    than being coerced to ``0``.
+    than being coerced to ``0``. ``timed_out`` is ``True`` when the command
+    exceeded its execution timeout rather than exiting normally (for example,
+    distinguishing a timeout from a command that actually exited with 124).
     """
 
     stdout: str = ""
     stderr: str = ""
     exit_code: int | None = 0
+    timed_out: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)
