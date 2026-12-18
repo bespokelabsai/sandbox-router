@@ -5,6 +5,27 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Added
+
+- Extended `bespokelabs.sandbox.pricing.cost_per_second()` with keyword-only
+  `gpu=None`, `gpu_count=1`, `disk_gib=None`, and `tier="sandbox"` parameters,
+  and added `Decimal`-backed `cost_per_hour_usd()`, `lookup_gpu_hourly_rate()`,
+  and `normalize_gpu_name()`.
+- Added bundled Modal `tiers.sandbox` CPU/RAM rates, Modal `gpu_per_hour_usd`
+  rates (`T4`, `L4`, `A10`, `L40S`, `A100`, `A100-40GB`, `A100-80GB`,
+  `RTX-PRO-6000`, `H100`, `H200`, `B200`, `B300`), and Daytona
+  `disk_gib_per_hour_usd` / `free_disk_gib` (5 GiB free) to `pricing.json`.
+
+### Changed
+
+- Updated `Sandbox.estimate_compute_cost()` to price from the requested `cpu`
+  and `memory_mb` (not `cpu_limit` or `memory_limit_mb`), forwarding `gpu`,
+  `disk_mb`, and `tier="sandbox"`.
+- Updated `SandboxService._estimate_hourly_rate()` to reuse
+  `pricing.cost_per_hour_usd()` (including GPU, disk, and sandbox-tier rates),
+  and updated `default_job_hourly_rate()` to look up normalized GPU names (e.g.
+  `"H100!"`) while continuing to return `None` for unpriced GPU shapes.
+
 ## [0.8.2] - 2026-12-18
 
 ### Added

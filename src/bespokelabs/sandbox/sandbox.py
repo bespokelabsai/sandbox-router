@@ -1202,12 +1202,15 @@ class Sandbox:
         """Estimate this sandbox's compute cost for a measured interval.
 
         Dynamic provider pricing exposed by the live session takes precedence
-        over the package's bundled CPU/RAM estimates. This is also used by the
+        over the package's bundled estimates. Bundled estimates use the
+        requested ``cpu`` and ``memory_mb`` (not ``cpu_limit`` or
+        ``memory_limit_mb``), along with ``gpu``, ``disk_mb``, and the
+        ``"sandbox"`` pricing tier when defined. This is also used by the
         control plane to meter ordinary command and code executions.
         """
         # GPU Pod pricing is selected dynamically from live capacity. Backends
         # that expose the actual hourly rate take precedence over the static
-        # CPU/RAM estimates bundled with this package.
+        # estimates bundled with this package.
         hourly_rate = getattr(self._session, "cost_per_hour", None)
         if isinstance(hourly_rate, (int, float)):
             return hourly_rate / 3600 * elapsed_secs
@@ -1215,6 +1218,13 @@ class Sandbox:
             self._config.backend,
             vcpu=self._config.cpu,
             ram_gib=self._config.memory_mb / 1024,
+            gpu=self._config.gpu,
+            disk_gib=(
+                self._config.disk_mb / 1024
+                if self._config.disk_mb is not None
+                else None
+            ),
+            tier="sandbox",
         )
         return cost_per_sec * elapsed_secs
 

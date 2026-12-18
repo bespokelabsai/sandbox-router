@@ -408,12 +408,21 @@ from bespokelabs.sandbox.pricing import cost_per_second, get_backend_pricing
 
 print(get_backend_pricing("modal"))          # raw bundled pricing metadata
 print(cost_per_second("modal", vcpu=2.0))    # estimated $/sec for a sandbox
+print(cost_per_second("modal", vcpu=4.0, ram_gib=16.0, gpu="H100"))
+print(cost_per_second("daytona", vcpu=2.0, ram_gib=4.0, disk_gib=50.0))
 ```
 
+`cost_per_second(backend, vcpu=1.0, ram_gib=1.0, *, gpu=None, gpu_count=1, disk_gib=None, tier="sandbox")`
+(and `cost_per_hour_usd(...)` returning a `Decimal`) applies `tiers[tier]`
+overrides when defined (for example, Modal's sandbox-tier CPU/RAM rates),
+includes bundled GPU hourly rates (handling specs like `"H100!"` and
+`"H100:2"`), and bills `disk_gib` above any bundled `free_disk_gib`.
 `sb.estimate_compute_cost(elapsed_secs)` estimates a measured interval using
 the live session's hourly rate when available (RunPod), otherwise bundled
-CPU/RAM rates. Bundled estimates omit GPU, disk, network, and other charges;
-an unknown backend also returns zero, which does not establish that it is free.
+estimates from the sandbox's *requested* `cpu` and `memory_mb` (not `cpu_limit`
+or `memory_limit_mb`), plus `gpu` and `disk_mb` at `tier="sandbox"`. Network,
+unlisted GPUs, and other ancillary charges are omitted; an unknown backend
+returns zero, which does not establish that it is free.
 Direct SDK `sb.usage` tracks only `run_agent` calls. Remote execution usage
 tracks each command's runtime, while hosted cost summaries use lifecycle costs
 when available, including idle time, without adding execution costs twice.

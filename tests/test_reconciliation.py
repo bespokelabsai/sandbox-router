@@ -798,7 +798,7 @@ class LifecycleReconciliationTest(unittest.TestCase):
         self.assertEqual(record.cost_state, "estimated")
         self.assertEqual(Decimal(record.hourly_rate_usd), Decimal("0.054"))
         self.assertEqual(record.currency, "USD")
-        self.assertEqual(record.pricing_source, "2026-03-28")
+        self.assertEqual(record.pricing_source, "2026-08-10")
         self.assertEqual(Decimal(summary["runtime_seconds"]), Decimal("600.0"))
         self.assertGreater(Decimal(summary["provider_cost_usd"]), 0)
         with sqlite3.connect(self.store._path) as connection:

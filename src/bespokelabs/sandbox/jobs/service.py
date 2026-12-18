@@ -140,10 +140,12 @@ def default_job_hourly_rate(
         return None
     gpu_type, gpus_per_task = parse_gpu_spec(spec.gpu)
     if gpus_per_task > 0:
-        gpu_rates = info.get("gpu_per_hour_usd")
-        if not isinstance(gpu_rates, dict) or gpu_type not in gpu_rates:
+        unit_gpu_rate = pricing.lookup_gpu_hourly_rate(
+            info, gpu_type, tier="sandbox"
+        )
+        if unit_gpu_rate is None:
             return None
-        gpu_rate = Decimal(str(gpu_rates[gpu_type])) * Decimal(gpus_per_task)
+        gpu_rate = unit_gpu_rate * Decimal(gpus_per_task)
     else:
         gpu_rate = Decimal("0")
     raw_vcpu = Decimal(str(info.get("vcpu_per_hour_usd", 0)))

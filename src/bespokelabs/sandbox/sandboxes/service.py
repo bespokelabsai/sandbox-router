@@ -1174,11 +1174,15 @@ class SandboxService:
 
     @staticmethod
     def _estimate_hourly_rate(backend: str, config: dict[str, Any]) -> Decimal:
-        price = pricing.get_backend_pricing(backend) or {}
-        return Decimal(str(price.get("vcpu_per_hour_usd", 0))) * Decimal(
-            str(config.get("cpu", 1))
-        ) + Decimal(str(price.get("ram_gib_per_hour_usd", 0))) * (
-            Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
+        disk_mb = config.get("disk_mb")
+        disk_gib = float(disk_mb) / 1024.0 if disk_mb is not None else None
+        return pricing.cost_per_hour_usd(
+            backend,
+            vcpu=float(config.get("cpu", 1)),
+            ram_gib=float(config.get("memory_mb", 1024)) / 1024.0,
+            gpu=config.get("gpu"),
+            disk_gib=disk_gib,
+            tier="sandbox",
         )
 
     @contextmanager
