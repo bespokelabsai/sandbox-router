@@ -452,7 +452,8 @@ class DaytonaSnapshotCrudSyncTests(unittest.TestCase):
                     SandboxAuthenticationError,
                 ),
                 (_StatusError("rate limited", 429), SandboxRateLimitError),
-                (_StatusError("gateway timeout", 504), SandboxTimeoutError),
+                (_StatusError("request timeout", 408), SandboxTimeoutError),
+                (_StatusError("gateway timeout", 504), SandboxConnectionError),
                 (_StatusError("internal error", 500), SandboxConnectionError),
             ):
                 with self.subTest(expected=expected.__name__):

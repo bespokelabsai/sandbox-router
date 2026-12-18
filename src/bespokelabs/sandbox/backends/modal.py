@@ -44,12 +44,14 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
     SandboxNotFoundError,
     SandboxPathNotFoundError,
+    SandboxPermissionDeniedError,
     SandboxQuotaError,
     SandboxRateLimitError,
     SandboxTimeoutError,
     _append_provider_message,
     _extract_provider_message,
     _is_missing_sandbox_message,
+    _sandbox_ended_error,
 )
 from bespokelabs.sandbox.types import (
     AppListing,
@@ -224,7 +226,8 @@ def _allow_modal_message_fallback(exc: BaseException, modal_exc: Any) -> bool:
     return False
 
 
-_MODAL_AUTH_TYPES = frozenset({"AuthError", "PermissionDeniedError"})
+_MODAL_AUTH_TYPES = frozenset({"AuthError"})
+_MODAL_PERMISSION_TYPES = frozenset({"PermissionDeniedError"})
 _MODAL_NOT_FOUND_TYPES = frozenset({"NotFoundError"})
 _MODAL_CONFLICT_TYPES = frozenset({"AlreadyExistsError"})
 _MODAL_INVALID_TYPES = frozenset({"InvalidError"})
@@ -289,6 +292,12 @@ def _classify_modal_error(
     # 1. Exact exception type classification.
     if _matches_modal_type(exc, modal_exc, _MODAL_AUTH_TYPES):
         return SandboxAuthenticationError(msg, **common)
+    if _matches_modal_type(exc, modal_exc, _MODAL_PERMISSION_TYPES):
+        perm_context = dict(context)
+        perm_context.setdefault("provider_status", 403)
+        return SandboxPermissionDeniedError(
+            msg, **{**common, "context": perm_context}
+        )
     if (
         sandbox_attached
         and op in _FILE_OPS
@@ -326,11 +335,14 @@ def _classify_modal_error(
     status_upper = (
         provider_status.upper() if isinstance(provider_status, str) else None
     )
-    if provider_status in (401, 403) or status_upper in {
-        "UNAUTHENTICATED",
-        "PERMISSION_DENIED",
-    }:
+    if provider_status == 401 or status_upper == "UNAUTHENTICATED":
         return SandboxAuthenticationError(msg, **common)
+    if provider_status == 403 or status_upper == "PERMISSION_DENIED":
+        perm_context = dict(context)
+        perm_context.setdefault("provider_status", 403)
+        return SandboxPermissionDeniedError(
+            msg, **{**common, "context": perm_context}
+        )
     if provider_status == 404 or status_upper == "NOT_FOUND":
         return _modal_not_found_error(
             msg,
@@ -377,11 +389,7 @@ def _classify_modal_error(
             )
         ):
             return SandboxPathNotFoundError(msg, **common)
-        if (
-            "rate limit" in lower
-            or "too many requests" in lower
-            or "429" in lower
-        ):
+        if "rate limit" in lower or "too many requests" in lower:
             return SandboxRateLimitError(msg, **common)
         if (
             "quota" in lower
@@ -398,21 +406,35 @@ def _classify_modal_error(
             or "resource exhausted" in lower
         ):
             return SandboxCapacityError(msg, **common)
-        if "timed out" in lower or "deadline exceeded" in lower:
-            return SandboxTimeoutError(msg, **common)
         if (
-            "connection reset" in lower
-            or "connection refused" in lower
-            or "connection aborted" in lower
-            or "connection closed" in lower
-            or "503" in lower
-            or "502" in lower
+            "500 internal server error" in lower
+            or "502 bad gateway" in lower
+            or "503 service unavailable" in lower
+            or "504 gateway timeout" in lower
+            or "504 gateway time-out" in lower
         ):
             return SandboxConnectionError(msg, **common)
 
     if op in ("create", "resume"):
         return SandboxCreationError(msg, **common)
     return SandboxExecutionError(msg, **common)
+
+
+def _modal_list_files_fn(sandbox: Any) -> Callable[[str], Any]:
+    """Return the Modal SDK directory-listing callable for *sandbox*."""
+    filesystem = getattr(sandbox, "filesystem", None)
+    fs_list = getattr(filesystem, "list_files", None)
+    if callable(fs_list):
+        return fs_list
+    ls_fn = getattr(sandbox, "ls", None)
+    if callable(ls_fn):
+        return ls_fn
+    raise FeatureNotSupportedError(
+        "This Modal SDK sandbox handle does not expose "
+        "filesystem.list_files or ls",
+        backend="modal",
+        op="list_files",
+    )
 
 
 def _modal_memory_snapshot_method(target: Any) -> Callable[[], Any] | None:
@@ -806,7 +828,8 @@ class ModalClient:
             if remaining_options:
                 create_kwargs.update(remaining_options)
             if (
-                self.capabilities.memory_snapshot
+                config.memory_snapshot
+                and self.capabilities.memory_snapshot
                 and "_experimental_enable_snapshot" not in create_kwargs
                 and _modal_create_accepts_kwarg(
                     modal, "_experimental_enable_snapshot"
@@ -1938,7 +1961,7 @@ class ModalSession:
 
     def list_files(self, path: str = "/") -> list[FileInfo]:
         try:
-            entries = self._sandbox.ls(path)
+            entries = _modal_list_files_fn(self._sandbox)(path)
             return [
                 FileInfo(
                     path=f"{path.rstrip('/')}/{e}"
@@ -2926,7 +2949,7 @@ class AsyncModalControl:
         self, sandbox_id: str, path: str = "/", *, timeout: float = 30.0
     ) -> list[str]:
         async def _action(sandbox: Any) -> list[str]:
-            ls_fn = sandbox.ls
+            ls_fn = _modal_list_files_fn(sandbox)
             ls_aio = getattr(ls_fn, "aio", None)
             entries = await _maybe_await(
                 ls_aio(path) if callable(ls_aio) else ls_fn(path)
@@ -3136,6 +3159,22 @@ class AsyncModalControl:
             else:
                 if result.exit_code == 0:
                     return
+            remaining = deadline - time.monotonic()
+            end_timeout = (
+                min(probe_timeout_val, remaining)
+                if remaining > 0
+                else is_scheduled_timeout_val
+            )
+            try:
+                end_info = await self.end(sandbox_id, timeout=end_timeout)
+            except SandboxNotFoundError:
+                raise
+            except SandboxError:
+                end_info = None
+            if isinstance(end_info, SandboxEnd):
+                raise _sandbox_ended_error(
+                    "modal", "wait_ready", sandbox_id, end_info
+                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break

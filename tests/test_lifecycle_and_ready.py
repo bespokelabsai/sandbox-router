@@ -646,6 +646,93 @@ class CreateReadyTimeoutTests(unittest.TestCase):
             {"timeout": 3.0, "requested_gpu": None},
         )
 
+    def test_modal_wait_ready_fails_fast_when_sandbox_ended(self) -> None:
+        from bespokelabs.sandbox import SandboxEnd
+        from bespokelabs.sandbox.backends.modal import AsyncModalControl
+
+        client, _ = _make_modal_client()
+        ctrl = AsyncModalControl(client)
+        ctrl.execute_command = mock.AsyncMock(  # type: ignore[method-assign]
+            side_effect=SandboxExecutionError("exec failed", backend="modal")
+        )
+        ctrl.end = mock.AsyncMock(  # type: ignore[method-assign]
+            return_value=SandboxEnd(
+                status="OOMKilled",
+                exit_code=137,
+                message="container killed by OOM",
+                oom_suspected=True,
+            )
+        )
+        ctrl.is_scheduled = mock.AsyncMock(return_value=True)  # type: ignore[method-assign]
+
+        with self.assertRaises(SandboxCreationError) as ctx:
+            asyncio.run(
+                ctrl.wait_ready(
+                    "sb-oom",
+                    timeout=30.0,
+                    probe_timeout=1.0,
+                    poll_interval=5.0,
+                )
+            )
+        self.assertEqual(ctrl.execute_command.await_count, 1)
+        self.assertEqual(ctrl.end.await_count, 1)
+        ctrl.is_scheduled.assert_not_called()
+        err = ctx.exception
+        self.assertFalse(err.retryable)
+        self.assertEqual(err.outcome, ErrorOutcome.FAILED)
+        self.assertEqual(err.context["end_status"], "OOMKilled")
+        self.assertEqual(err.context["exit_code"], 137)
+        self.assertTrue(err.context["oom_suspected"])
+        self.assertIn("OOMKilled", str(err))
+        self.assertIn("container killed by OOM", str(err))
+
+    def test_generic_wait_ready_fails_fast_on_control_end(self) -> None:
+        from bespokelabs.sandbox import Sandbox, SandboxEnd
+
+        class _EndedControl:
+
+            def __init__(self) -> None:
+                self.end_calls = 0
+
+            def end(
+                self, sandbox_id: str, *, timeout: float = 5.0
+            ) -> SandboxEnd:
+                self.end_calls += 1
+                return SandboxEnd(
+                    status="Failed",
+                    exit_code=1,
+                    message="bad entrypoint",
+                    oom_suspected=False,
+                )
+
+        class _StubSession:
+            provider_resource_id = "sb-day-1"
+            exec_calls = 0
+
+            def execute_command(self, command: str, args: Any) -> SandboxResult:
+                self.exec_calls += 1
+                raise SandboxExecutionError("not ready", backend="daytona")
+
+            def destroy(self) -> None:
+                pass
+
+        control = _EndedControl()
+        session = _StubSession()
+        backend = mock.MagicMock()
+        backend.create.return_value = session
+        backend.control.return_value = control
+        with mock.patch.dict(
+            "bespokelabs.sandbox.backends.BACKENDS",
+            {"daytona": lambda: backend},
+            clear=False,
+        ):
+            with self.assertRaises(SandboxCreationError) as ctx:
+                Sandbox("daytona", ready_timeout_secs=30.0)
+        self.assertEqual(session.exec_calls, 1)
+        self.assertEqual(control.end_calls, 1)
+        self.assertEqual(ctx.exception.context["end_status"], "Failed")
+        self.assertIn("bad entrypoint", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

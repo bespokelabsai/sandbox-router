@@ -346,7 +346,10 @@ def test_modal_memory_snapshot_experimental_api_mocked() -> None:
         assert "memory" in mc.capabilities.snapshot_kinds
 
         mc.create(SandboxConfig(backend="modal"))
-        assert created_kwargs[0]["_experimental_enable_snapshot"] is True
+        assert created_kwargs[0]["_experimental_enable_snapshot"] is False
+
+        mc.create(SandboxConfig(backend="modal", memory_snapshot=True))
+        assert created_kwargs[1]["_experimental_enable_snapshot"] is True
 
         session = ModalSession(sandbox=fake_live_sb)
         info = session.snapshot("memory")

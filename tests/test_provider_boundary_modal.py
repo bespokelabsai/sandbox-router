@@ -1221,6 +1221,57 @@ class ModalBoundedControlTests(unittest.TestCase):
         self.assertTrue(all(c.closed for c in state["created_clients"]))
         self.assertEqual(state["on_shutdown"], [])
 
+    def test_list_files_uses_filesystem_list_files_without_ls(self) -> None:
+        from bespokelabs.sandbox import FeatureNotSupportedError
+        from bespokelabs.sandbox.backends.modal import ModalSession
+
+        calls: list[str] = []
+
+        async def _fs_list(path: str) -> list[Any]:
+            calls.append(path)
+            return [
+                types.SimpleNamespace(path="/app/a.py", is_dir=False),
+                "b.txt",
+            ]
+
+        class _NewModalSandbox:
+
+            def __init__(self) -> None:
+                self.filesystem = types.SimpleNamespace(
+                    list_files=_AsyncMethod(_fs_list)
+                )
+
+        new_sb = _NewModalSandbox()
+        modules, _ = _install_fake_modal()
+        modules["modal"].Sandbox.from_id = _AsyncMethod(  # type: ignore[attr-defined]
+            lambda sandbox_id, **_: _return_async(new_sb)
+        )
+        with mock.patch.dict(sys.modules, modules):
+            with SandboxClient("modal") as client:
+                entries = client.control().list_files("sb-new", "/app")
+        self.assertEqual(entries, ["/app/a.py", "b.txt"])
+        self.assertEqual(calls, ["/app"])
+
+        sync_sb = types.SimpleNamespace(
+            filesystem=types.SimpleNamespace(
+                list_files=lambda path: [
+                    types.SimpleNamespace(path=f"{path}/x.py", is_dir=False)
+                ]
+            )
+        )
+        session = ModalSession(sandbox=sync_sb)
+        files = session.list_files("/work")
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].path, "/work/x.py")
+
+        broken_session = ModalSession(sandbox=types.SimpleNamespace())
+        with self.assertRaises(FeatureNotSupportedError):
+            broken_session.list_files("/work")
+
+
+async def _return_async(value: Any) -> Any:
+    return value
+
 
 if __name__ == "__main__":
     unittest.main()

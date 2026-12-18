@@ -46,6 +46,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxExecutionError,
     SandboxNotFoundError,
     SandboxTimeoutError,
+    _sandbox_ended_error,
 )
 from bespokelabs.sandbox.presets import (
     PRESETS,
@@ -77,6 +78,7 @@ from bespokelabs.sandbox.types import (
     JobStatus,
     NetworkPolicy,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SandboxSessionState,
@@ -391,6 +393,7 @@ class Sandbox:
     ) -> None:
         """Wait until the newly created sandbox accepts commands."""
         sandbox_id = self.provider_resource_id
+        control: Any = None
         control_factory = getattr(backend_client, "control", None)
         if sandbox_id is not None and callable(control_factory):
             try:
@@ -413,6 +416,13 @@ class Sandbox:
         if not self._capabilities.commands:
             return
 
+        control_end = (
+            getattr(control, "end", None)
+            if control is not None and sandbox_id is not None
+            else None
+        )
+        session_end = getattr(self._session, "get_end_status", None)
+
         deadline = time.monotonic() + timeout
         delay = 0.25
         while True:
@@ -422,6 +432,22 @@ class Sandbox:
             result = self._run_ready_probe(remaining)
             if result is not None and result.exit_code == 0:
                 return
+            remaining = deadline - time.monotonic()
+            end_timeout = min(5.0, remaining) if remaining > 0 else 5.0
+            end_info: Any = None
+            try:
+                if callable(control_end) and sandbox_id is not None:
+                    end_info = control_end(sandbox_id, timeout=end_timeout)
+                elif callable(session_end):
+                    end_info = session_end()
+            except SandboxNotFoundError:
+                raise
+            except SandboxError:
+                end_info = None
+            if isinstance(end_info, SandboxEnd):
+                raise _sandbox_ended_error(
+                    self._config.backend, "create", sandbox_id, end_info
+                )
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
@@ -1727,6 +1753,7 @@ class SandboxClient:
         wait: bool = False,
         timeout_secs: float | None = None,
         poll_interval_secs: float = 2.0,
+        rebuild_on_failure: bool = False,
     ) -> SnapshotInfo:
         """Create a saved snapshot on this backend.
 
@@ -1746,6 +1773,10 @@ class SandboxClient:
         :class:`SandboxTimeoutError` if ``timeout_secs`` elapses first
         (defaults to ``1800.0`` seconds when ``wait=True`` and omitted or
         ``None``).
+        When ``rebuild_on_failure=True`` (requires ``wait=True``), if a build
+        started by this call (not one joined after a conflict) enters a failed
+        state, the failed snapshot is deleted and rebuilt at most once within
+        the same ``timeout_secs`` budget.  A second failure raises.
         """
         if not isinstance(name, str) or not name.strip():
             raise SandboxConfigurationError(
@@ -1758,6 +1789,7 @@ class SandboxClient:
             wait=wait,
             timeout_secs=timeout_secs,
             poll_interval_secs=poll_interval_secs,
+            rebuild_on_failure=rebuild_on_failure,
         )
         creator = self._get_backend_method(
             "create_snapshot",
@@ -1778,52 +1810,91 @@ class SandboxClient:
             )
             if callable(preflight):
                 self._backend_client.check_get_snapshot_supported()
-        try:
-            snapshot = creator(
-                name,
-                image=image,
-                cpu=cpu,
-                memory_mb=memory_mb,
-                disk_mb=disk_mb,
-                entrypoint=entrypoint,
-                backend_options=backend_options,
+        deleter: Callable[[str], None] | None = None
+        if rebuild_on_failure:
+            deleter = self._get_backend_method(
+                "delete_snapshot",
+                "create_snapshot",
+                f"The '{self._backend_name}' backend cannot delete snapshots",
             )
-        except SandboxConflictError:
-            if if_exists != "return":
-                raise
-            assert getter is not None
-            snapshot = getter(name)
 
-        if not wait:
-            return snapshot
-
-        assert getter is not None
-        assert effective_timeout is not None
-        target_id = snapshot.snapshot_id or name
-        deadline = _snapshot_clock() + effective_timeout
-        polled = False
+        rebuilt = False
+        deadline: float | None = (
+            _snapshot_clock() + effective_timeout
+            if wait and effective_timeout is not None
+            else None
+        )
         while True:
-            delay = _snapshot_wait_delay(
-                snapshot,
-                backend=self._backend_name,
-                target_id=target_id,
-                deadline=deadline,
-                timeout_secs=effective_timeout,
-                poll_interval_secs=poll_interval,
-                polled=polled,
-            )
-            if delay is None:
-                return snapshot
-            time.sleep(delay)
-            if deadline - _snapshot_clock() <= 0:
-                raise _snapshot_timeout_error(
-                    backend=self._backend_name,
-                    target_id=target_id,
-                    timeout_secs=effective_timeout,
-                    state=snapshot.state,
+            owned_build = False
+            try:
+                snapshot = creator(
+                    name,
+                    image=image,
+                    cpu=cpu,
+                    memory_mb=memory_mb,
+                    disk_mb=disk_mb,
+                    entrypoint=entrypoint,
+                    backend_options=backend_options,
                 )
-            snapshot = getter(target_id)
-            polled = True
+                owned_build = True
+            except SandboxConflictError:
+                if if_exists != "return":
+                    raise
+                assert getter is not None
+                snapshot = getter(name)
+
+            if not wait:
+                return snapshot
+
+            assert getter is not None
+            assert effective_timeout is not None
+            assert deadline is not None
+            target_id = snapshot.snapshot_id or name
+            polled = False
+            should_rebuild = False
+            while True:
+                try:
+                    delay = _snapshot_wait_delay(
+                        snapshot,
+                        backend=self._backend_name,
+                        target_id=target_id,
+                        deadline=deadline,
+                        timeout_secs=effective_timeout,
+                        poll_interval_secs=poll_interval,
+                        polled=polled,
+                    )
+                except SandboxCreationError:
+                    if (
+                        rebuild_on_failure
+                        and owned_build
+                        and not rebuilt
+                        and deadline - _snapshot_clock() > 0
+                    ):
+                        assert deleter is not None
+                        rebuilt = True
+                        try:
+                            deleter(target_id)
+                        except SandboxNotFoundError:
+                            pass
+                        if deadline - _snapshot_clock() <= 0:
+                            raise
+                        should_rebuild = True
+                        break
+                    raise
+                if delay is None:
+                    return snapshot
+                time.sleep(delay)
+                if deadline - _snapshot_clock() <= 0:
+                    raise _snapshot_timeout_error(
+                        backend=self._backend_name,
+                        target_id=target_id,
+                        timeout_secs=effective_timeout,
+                        state=snapshot.state,
+                    )
+                snapshot = getter(target_id)
+                polled = True
+            if should_rebuild:
+                continue
 
     def get_snapshot(self, snapshot_id: str) -> SnapshotInfo:
         """Fetch metadata for one saved snapshot by id or name.
@@ -2178,6 +2249,7 @@ def _validate_create_snapshot_options(
     wait: Any,
     timeout_secs: Any,
     poll_interval_secs: Any,
+    rebuild_on_failure: Any = False,
 ) -> tuple[float | None, float]:
     """Validate and normalize ``create_snapshot`` orchestration options."""
     if if_exists not in ("raise", "return"):
@@ -2186,6 +2258,12 @@ def _validate_create_snapshot_options(
         )
     if not isinstance(wait, bool):
         raise ValueError(f"wait must be a bool, got {wait!r}")
+    if not isinstance(rebuild_on_failure, bool):
+        raise ValueError(
+            f"rebuild_on_failure must be a bool, got {rebuild_on_failure!r}"
+        )
+    if rebuild_on_failure and not wait:
+        raise ValueError("rebuild_on_failure=True requires wait=True")
     parsed_timeout: float | None = None
     if timeout_secs is not None:
         parsed_timeout = _validate_positive_finite_float(
