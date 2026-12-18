@@ -312,9 +312,10 @@ def _classify_daytona_error(
             retryable=outcome is ErrorOutcome.FAILED,
             **common,
         )
-    if isinstance(
-        exc, (DaytonaTimeoutError, TimeoutError)
-    ) or provider_status in (408, 504):
+    if (
+        isinstance(exc, (DaytonaTimeoutError, TimeoutError))
+        or provider_status == 408
+    ):
         return SandboxTimeoutError(
             _append_provider_message(
                 f"Daytona {op} timed out.", provider_message

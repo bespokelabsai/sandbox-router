@@ -792,6 +792,135 @@ class BackendErrorClassificationTests(unittest.TestCase):
                     )
                     self.assertIsInstance(ctx.exception.__cause__, ValueError)
 
+    def test_daytona_504_and_modal_classification_parity(self) -> None:
+        import sys
+        from types import ModuleType
+        from unittest import mock
+
+        from bespokelabs.sandbox import SandboxPermissionDeniedError
+        from bespokelabs.sandbox.backends.daytona import _classify_daytona_error
+        from bespokelabs.sandbox.backends.modal import _classify_modal_error
+
+        class _DaytonaError(Exception):
+
+            def __init__(self, msg: str, status_code: int | None = None):
+                super().__init__(msg)
+                self.status_code = status_code
+
+        class _DaytonaTimeoutError(_DaytonaError):
+            pass
+
+        daytona_errors = ModuleType("daytona.common.errors")
+        daytona_errors.DaytonaError = _DaytonaError  # type: ignore[attr-defined]
+        daytona_errors.DaytonaAuthenticationError = type(  # type: ignore[attr-defined]
+            "DaytonaAuthenticationError", (_DaytonaError,), {}
+        )
+        daytona_errors.DaytonaForbiddenError = type(  # type: ignore[attr-defined]
+            "DaytonaForbiddenError", (_DaytonaError,), {}
+        )
+        daytona_errors.DaytonaNotFoundError = type(  # type: ignore[attr-defined]
+            "DaytonaNotFoundError", (_DaytonaError,), {}
+        )
+        daytona_errors.DaytonaTimeoutError = _DaytonaTimeoutError  # type: ignore[attr-defined]
+        daytona_errors.DaytonaConnectionError = type(  # type: ignore[attr-defined]
+            "DaytonaConnectionError", (_DaytonaError,), {}
+        )
+        daytona_errors.DaytonaRateLimitError = type(  # type: ignore[attr-defined]
+            "DaytonaRateLimitError", (_DaytonaError,), {}
+        )
+        with mock.patch.dict(
+            sys.modules, {"daytona.common.errors": daytona_errors}
+        ):
+            bare_504 = _classify_daytona_error(
+                _DaytonaError("Gateway Timeout", status_code=504),
+                op="create",
+            )
+            self.assertIs(type(bare_504), SandboxConnectionError)
+            self.assertTrue(bare_504.retryable)
+            self.assertNotIsInstance(bare_504, TimeoutError)
+
+            typed_504 = _classify_daytona_error(
+                _DaytonaTimeoutError("timed out", status_code=504),
+                op="create",
+            )
+            self.assertIs(type(typed_504), SandboxTimeoutError)
+            self.assertTrue(typed_504.retryable)
+
+        class _ModalError(Exception):
+
+            def __init__(self, msg: str, status_code: int | None = None):
+                super().__init__(msg)
+                self.status_code = status_code
+
+        class _PermissionDeniedError(_ModalError):
+            pass
+
+        class _AuthError(_ModalError):
+            pass
+
+        _PermissionDeniedError.__name__ = "PermissionDeniedError"
+        _AuthError.__name__ = "AuthError"
+        _ModalError.__name__ = "Error"
+
+        modal_exc = ModuleType("modal.exception")
+        modal_exc.Error = _ModalError  # type: ignore[attr-defined]
+        modal_exc.AuthError = _AuthError  # type: ignore[attr-defined]
+        modal_exc.PermissionDeniedError = _PermissionDeniedError  # type: ignore[attr-defined]
+        with mock.patch.dict(sys.modules, {"modal.exception": modal_exc}):
+            perm = _classify_modal_error(
+                _PermissionDeniedError("Workspace denies sandbox creation"),
+                op="create",
+                default_msg="create failed",
+            )
+            self.assertIs(type(perm), SandboxPermissionDeniedError)
+            self.assertIsInstance(perm, SandboxAuthenticationError)
+            self.assertEqual(perm.status_code, 403)
+            self.assertEqual(perm.context["provider_status"], 403)
+
+            perm_status = _classify_modal_error(
+                _ModalError("denied", status_code=403),
+                op="create",
+                default_msg="create failed",
+            )
+            self.assertIs(type(perm_status), SandboxPermissionDeniedError)
+            self.assertEqual(perm_status.status_code, 403)
+
+            auth = _classify_modal_error(
+                _AuthError("Token missing"),
+                op="create",
+                default_msg="create failed",
+            )
+            self.assertIs(type(auth), SandboxAuthenticationError)
+            self.assertNotIsInstance(auth, SandboxPermissionDeniedError)
+
+            for text in (
+                "upstream connection reset",
+                "request rejected (429)",
+                "deadline exceeded while scheduling",
+            ):
+                with self.subTest(text=text):
+                    err = _classify_modal_error(
+                        _ModalError(text),
+                        op="create",
+                        default_msg="create failed",
+                    )
+                    self.assertIs(type(err), SandboxCreationError)
+                    self.assertFalse(err.retryable)
+
+            rl = _classify_modal_error(
+                _ModalError("429 Too Many Requests"),
+                op="create",
+                default_msg="create failed",
+            )
+            self.assertIs(type(rl), SandboxRateLimitError)
+
+            unavailable = _classify_modal_error(
+                _ModalError("503 Service Unavailable"),
+                op="create",
+                default_msg="create failed",
+            )
+            self.assertIs(type(unavailable), SandboxConnectionError)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -787,10 +787,15 @@ Points go to the first configured sink (with no extra dependency), in order:
   `gpu_exact=False` to disable pinning. Invalid GPU syntax raises
   `SandboxConfigurationError`.
 - **Readiness:** `ModalControl.wait_ready` and `AsyncModalControl.wait_ready`
-  poll a bounded no-op `true` command until it succeeds or `timeout` elapses,
-  then probe `is_scheduled` on timeout to raise `SandboxCapacityError`
-  (unscheduled) or `SandboxCreationError(outcome=ErrorOutcome.UNKNOWN,
-  retryable=True)` (scheduled or unknown).
+  poll a bounded no-op `true` command until it succeeds or `timeout` elapses.
+  After each unsuccessful probe, they check `end()` (and `Sandbox` readiness
+  waits on other backends check `control.end()` or `session.get_end_status()`
+  when exposed) and fail immediately with `SandboxCreationError` carrying the
+  `SandboxEnd` details (`end_status`, `exit_code`, `oom_suspected`, and
+  optional `end_message`) if the sandbox has already terminated. On timeout,
+  Modal probes `is_scheduled` to raise `SandboxCapacityError` (unscheduled) or
+  `SandboxCreationError(outcome=ErrorOutcome.UNKNOWN, retryable=True)`
+  (scheduled or unknown).
 
 ## Detached jobs on Daytona and Modal
 
@@ -830,7 +835,7 @@ using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
 | Backend | `filesystem_snapshot` | `memory_snapshot` | `suspend_resume` | Notes |
 |---|---|---|---|---|
 | `tensorlake` | Yes | Yes | Yes | Supports filesystem & memory snapshots and suspend/wake |
-| `modal` | Yes | SDK-gated | No | `memory_snapshot=True` when Modal SDK exposes `Sandbox.snapshot_memory` or (`Sandbox.experimental_snapshot` / `Sandbox._experimental_snapshot` with `Sandbox.create(..., _experimental_enable_snapshot=...)`); restore uses `from_memory_snapshot` / `from_snapshot` / `_experimental_from_snapshot` / `create(..., snapshot=...)` |
+| `modal` | Yes | SDK-gated (opt-in) | No | `memory_snapshot=True` capability when Modal SDK exposes `Sandbox.snapshot_memory` or (`Sandbox.experimental_snapshot` / `Sandbox._experimental_snapshot` with `Sandbox.create(..., _experimental_enable_snapshot=...)`). Pass `memory_snapshot=True` at create time (default `False`) to opt in to `_experimental_enable_snapshot=True`; restore uses `from_memory_snapshot` / `from_snapshot` / `_experimental_from_snapshot` / `create(..., snapshot=...)` |
 | `daytona` | No | No | No | `DaytonaSession.snapshot()` is not supported; declarative client-level snapshots are managed via `DaytonaClient.create_snapshot` |
 | `docker` | Yes | No | No | Container commit filesystem snapshot |
 | `boxd` | No | No | No | `BoxdSession.snapshot()` captures memory and disk without a kind parameter; kind-aware snapshot capabilities are not declared |

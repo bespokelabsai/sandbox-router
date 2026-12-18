@@ -208,6 +208,12 @@ class SandboxAuthenticationError(SandboxCreationError):
     code = ErrorCode.AUTHENTICATION
 
 
+class SandboxPermissionDeniedError(SandboxAuthenticationError):
+    """A provider refused an operation for insufficient permissions (HTTP 403)."""
+
+    status_code: int = 403
+
+
 class TokenSourceError(SandboxError):
     """A caller-provided token source refused or failed to issue a token.
 
@@ -404,3 +410,51 @@ def _append_provider_message(summary: str, provider_message: str | None) -> str:
 def _is_missing_sandbox_message(lower_text: str) -> bool:
     """Return True when a lowercased error message refers to a missing sandbox."""
     return bool(_MISSING_SANDBOX_RE.search(lower_text))
+
+
+def _sandbox_ended_error(
+    backend: str,
+    op: str,
+    sandbox_id: str | None,
+    end_info: Any,
+) -> SandboxCreationError:
+    """Build a fail-fast ``SandboxCreationError`` from a ``SandboxEnd`` report."""
+    status = getattr(end_info, "status", None) or "unknown"
+    exit_code = getattr(end_info, "exit_code", None)
+    message = (getattr(end_info, "message", None) or "").strip()
+    oom_suspected = bool(getattr(end_info, "oom_suspected", False))
+    context: dict[str, Any] = {
+        "end_status": status,
+        "exit_code": exit_code,
+        "oom_suspected": oom_suspected,
+    }
+    if sandbox_id is not None:
+        context["sandbox_id"] = sandbox_id
+    if message:
+        context["end_message"] = message
+    label = f" {sandbox_id!r}" if sandbox_id is not None else ""
+    parts = [f"status={status}"]
+    if exit_code is not None:
+        parts.append(f"exit_code={exit_code}")
+    if oom_suspected:
+        parts.append("oom_suspected=True")
+    detail = ", ".join(parts)
+    if message:
+        summary = (
+            f"Sandbox{label} on '{backend}' ended before becoming ready "
+            f"({detail}): {message}"
+        )
+    else:
+        summary = (
+            f"Sandbox{label} on '{backend}' ended before becoming ready "
+            f"({detail})"
+        )
+    return SandboxCreationError(
+        summary,
+        backend=backend,
+        op=op,
+        outcome=ErrorOutcome.FAILED,
+        retryable=False,
+        context=context,
+        provider_message=message or None,
+    )

@@ -5,6 +5,41 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Added
+
+- Added `SandboxPermissionDeniedError` (subclass of
+  `SandboxAuthenticationError` with `status_code=403`) to distinguish HTTP 403
+  / `PERMISSION_DENIED` refusals from 401 authentication errors.
+- Added `rebuild_on_failure=False` to `SandboxClient.create_snapshot()` and
+  `AsyncSandboxClient.create_snapshot()` (requires `wait=True`): when a build
+  started by the caller enters a failed state, the failed snapshot is deleted
+  and rebuilt at most once within the same `timeout_secs` budget without
+  deleting builds owned by other callers after a conflict.
+
+### Changed
+
+- Updated Modal `ModalControl.list_files()`, `AsyncModalControl.list_files()`,
+  and `ModalSession.list_files()` to prefer `sandbox.filesystem.list_files`
+  (required on newer Modal SDKs where `Sandbox.ls` is absent), falling back to
+  `sandbox.ls` when present.
+- Updated `ModalControl.wait_ready()`, `AsyncModalControl.wait_ready()`, and
+  generic `Sandbox` readiness waits to inspect `end()` / `get_end_status()`
+  after each unsuccessful probe and fail immediately with `SandboxCreationError`
+  carrying `SandboxEnd` details when the sandbox has already ended.
+- Made Modal's `_experimental_enable_snapshot=True` opt-in via
+  `memory_snapshot=True` (default `False`) instead of enabling it on every
+  Modal sandbox creation.
+- Tightened Daytona and Modal error classification:
+  - Untyped Daytona HTTP `504` responses now classify as transient
+    `SandboxConnectionError` instead of `SandboxTimeoutError` (typed
+    `DaytonaTimeoutError` / `TimeoutError` and HTTP `408` remain timeouts).
+  - Modal `PermissionDeniedError`, HTTP `403`, and `PERMISSION_DENIED` now
+    classify as `SandboxPermissionDeniedError` (carrying `status_code=403`).
+  - Modal base-error message fallback no longer misclassifies bare `"429"`,
+    `"deadline exceeded"` / `"timed out"`, or bare `"connection reset"` text
+    without a matching exception type, status code, or explicit HTTP reason
+    phrase.
+
 ## [0.8.1] - 2026-12-18
 
 ### Added

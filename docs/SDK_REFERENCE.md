@@ -605,7 +605,9 @@ Subtypes include `SandboxConfigurationError`, `SandboxCreationError`,
 `SandboxExecutionError`, `CommandFailedError` (with `exit_code` / `stdout` /
 `stderr`), `SandboxTimeoutError` (which also inherits from builtin
 `TimeoutError`) and `SandboxConnectionError` (both
-`retryable`), `SandboxAuthenticationError`, `SandboxNotFoundError`,
+`retryable`), `SandboxAuthenticationError`, `SandboxPermissionDeniedError`
+(subclass of `SandboxAuthenticationError` for HTTP 403 / permission denial,
+with `status_code=403`), `SandboxNotFoundError`,
 `SandboxPathNotFoundError`, `SandboxConflictError`, `SandboxQuotaError`,
 `SandboxRateLimitError` (`retryable`), `SandboxCapacityError` (`retryable`),
 `WorkspaceError`, `BackendNotInstalledError`, and `FeatureNotSupportedError`.
@@ -948,7 +950,7 @@ release any client-owned provider transport.
 
 `SandboxClient` and `AsyncSandboxClient` expose snapshot management methods:
 
-- `create_snapshot(name, *, image=..., cpu=..., memory_mb=..., disk_mb=..., entrypoint=..., backend_options=..., if_exists="raise", wait=False, timeout_secs=None, poll_interval_secs=2.0) -> SnapshotInfo` (Daytona)
+- `create_snapshot(name, *, image=..., cpu=..., memory_mb=..., disk_mb=..., entrypoint=..., backend_options=..., if_exists="raise", wait=False, timeout_secs=None, poll_interval_secs=2.0, rebuild_on_failure=False) -> SnapshotInfo` (Daytona)
 - `get_snapshot(snapshot_id) -> SnapshotInfo` (Daytona)
 - `list_snapshots() -> list[SnapshotInfo]` (Daytona, Tensorlake)
 - `delete_snapshot(snapshot_id) -> None` (Daytona, Tensorlake; idempotent when missing)
@@ -988,11 +990,18 @@ with SandboxClient("daytona") as client:
 - `poll_interval_secs`: positive finite polling interval in seconds (default
   `2.0`). `AsyncSandboxClient.create_snapshot()` sleeps asynchronously via
   `asyncio.sleep()`.
+- `rebuild_on_failure`: when `True` (default `False`; requires `wait=True`), if
+  a build started by this call (not one joined after a `SandboxConflictError`
+  with `if_exists="return"`) enters a failed state, the failed snapshot is
+  deleted via `delete_snapshot()` and rebuilt at most once within the same
+  `timeout_secs` budget. A second failure raises `SandboxCreationError`.
 
-Invalid values for `if_exists`, `wait`, `timeout_secs`, or `poll_interval_secs`
+Invalid values for `if_exists`, `wait`, `timeout_secs`, `poll_interval_secs`,
+or `rebuild_on_failure` (including `rebuild_on_failure=True` with `wait=False`)
 raise `ValueError`. If `if_exists="return"` or `wait=True` is requested on a
-backend without `get_snapshot()`, `FeatureNotSupportedError` is raised before
-creating the snapshot.
+backend without `get_snapshot()`, or `rebuild_on_failure=True` is requested on
+a backend without `delete_snapshot()`, `FeatureNotSupportedError` is raised
+before creating the snapshot.
 
 On Daytona, `list_snapshots()` paginates through all pages, `state` is
 normalized to lower case, `details` carries `general`, `updated_at`,
