@@ -34,6 +34,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import math
 import os
 import pathlib
 import tarfile
@@ -60,6 +61,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxTimeoutError,
 )
 from bespokelabs.sandbox.types import (
@@ -70,6 +72,7 @@ from bespokelabs.sandbox.types import (
     JobState,
     JobStatus,
     SandboxConfig,
+    SandboxEnd,
     SandboxListing,
     SandboxResult,
     SandboxSessionState,
@@ -150,6 +153,28 @@ class _Cluster:
             token = (page.get("metadata") or {}).get("continue")
             if not token:
                 return items
+
+
+def _validate_timeout(value: object, *, op: str) -> float | int:
+    valid = False
+    if not isinstance(value, bool) and isinstance(value, (int, float)):
+        try:
+            valid = math.isfinite(float(value)) and value > 0
+        except OverflowError:
+            valid = False
+    if not valid:
+        raise SandboxConfigurationError(
+            "timeout must be a finite number greater than 0, " f"got {value!r}",
+            backend=_BACKEND,
+            op=op,
+        )
+    return value
+
+
+def _is_missing_path_stderr(stderr: bytes) -> bool:
+    return (
+        "no such file or directory" in stderr.decode(errors="replace").lower()
+    )
 
 
 def _status_of(exc: BaseException) -> int | None:
@@ -237,7 +262,14 @@ class KubernetesClient:
         label_value_pattern=ALNUM_EDGE_LABEL_VALUE_PATTERN,
     )
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        namespace: str | None = None,
+        network_policy_labels: dict[str, str] | None = None,
+        gpu_node_selector_key: str | None = None,
+        gpu_type_node_selectors: dict[str, dict[str, str]] | None = None,
+    ) -> None:
         try:
             import kubernetes  # type: ignore[import-untyped]
             import kubernetes.client  # noqa: F401
@@ -251,6 +283,45 @@ class KubernetesClient:
                 "Kubernetes client not installed. Run: "
                 "pip install 'bespokelabs-sandbox[kubernetes]'"
             ) from exc
+        if namespace is not None and (
+            not isinstance(namespace, str) or not namespace.strip()
+        ):
+            raise SandboxConfigurationError(
+                "namespace must be a non-empty string",
+                backend=_BACKEND,
+                op="init",
+            )
+        if gpu_node_selector_key is not None and (
+            not isinstance(gpu_node_selector_key, str)
+            or not gpu_node_selector_key.strip()
+        ):
+            raise SandboxConfigurationError(
+                "gpu_node_selector_key must be a non-empty string",
+                backend=_BACKEND,
+                op="init",
+            )
+        self._default_namespace = (
+            namespace.strip() if namespace is not None else None
+        )
+        self._default_network_policy_labels = (
+            _pod.validate_network_policy_labels(
+                dict(network_policy_labels), op="init"
+            )
+            if network_policy_labels is not None
+            else {}
+        )
+        self._default_gpu_node_selector_key = (
+            gpu_node_selector_key.strip()
+            if gpu_node_selector_key is not None
+            else None
+        )
+        self._default_gpu_type_node_selectors = (
+            _pod.parse_gpu_type_node_selectors(
+                gpu_type_node_selectors, op="init"
+            )
+            if gpu_type_node_selectors is not None
+            else {}
+        )
         self._k8s = kubernetes
         self._websocket = websocket
         self._clusters: dict[str, _Cluster] = {}
@@ -313,26 +384,78 @@ class KubernetesClient:
             exec_lock=threading.Lock(),
         )
 
-    @staticmethod
-    def _namespace(cluster: _Cluster, namespace: str | None) -> str:
+    def _namespace(self, cluster: _Cluster, namespace: str | None) -> str:
         return (
             namespace
+            or self._default_namespace
             or os.environ.get("KUBERNETES_NAMESPACE")
             or cluster.namespace
         )
+
+    def _merge_client_defaults(self, pod_options: dict[str, Any]) -> dict:
+        merged = dict(pod_options)
+        if self._default_network_policy_labels:
+            raw_net = merged.get("network_policy_labels")
+            if raw_net is None:
+                merged["network_policy_labels"] = dict(
+                    self._default_network_policy_labels
+                )
+            elif isinstance(raw_net, dict):
+                merged["network_policy_labels"] = {
+                    **self._default_network_policy_labels,
+                    **raw_net,
+                }
+        if (
+            self._default_gpu_node_selector_key is not None
+            and "gpu_node_selector_key" not in merged
+        ):
+            merged["gpu_node_selector_key"] = (
+                self._default_gpu_node_selector_key
+            )
+        if self._default_gpu_type_node_selectors:
+            raw_map = merged.get("gpu_type_node_selectors")
+            if raw_map is None:
+                merged["gpu_type_node_selectors"] = {
+                    k: dict(v)
+                    for k, v in self._default_gpu_type_node_selectors.items()
+                }
+            elif isinstance(raw_map, dict):
+                merged["gpu_type_node_selectors"] = {
+                    **{
+                        k: dict(v)
+                        for k, v in (
+                            self._default_gpu_type_node_selectors.items()
+                        )
+                    },
+                    **raw_map,
+                }
+        return merged
 
     # -- Sessions -----------------------------------------------------------
 
     def create(self, config: SandboxConfig) -> KubernetesSession:
         build, pod_options = _build.split_options(config.backend_options)
-        options = _pod.parse_options(pod_options)
+        options = _pod.parse_options(self._merge_client_defaults(pod_options))
         name = f"sandbox-{uuid.uuid4().hex[:16]}"
         policy = _pod.network_policy_manifest(
             name, config.network, _pod.network_mode(config)
         )
         policy_name = name if policy else None
+        secret_data = _pod.ephemeral_secret_data(config.env_vars, options)
+        secret_name = _pod.ephemeral_secret_name(name) if secret_data else None
         manifest = _pod.pod_manifest(
-            name, config, options, policy_name=policy_name
+            name,
+            config,
+            options,
+            policy_name=policy_name,
+            secret_name=secret_name,
+        )
+        secret_body = (
+            _pod.secret_manifest(
+                secret_name, name, manifest["metadata"]["labels"], secret_data
+            )
+            if secret_name is not None
+            else None
         )
         archive = image = None
         if config.dockerfile:
@@ -351,30 +474,61 @@ class KubernetesClient:
             namespace=namespace,
             name=name,
             policy_name=policy_name,
+            secret_name=secret_name,
             timeout=config.timeout_secs,
         )
         # The names are ours, so whatever a failed or interrupted create left
         # behind can be deleted even when the create call's reply was lost.
+        step_what = f"create pod {namespace}/{name}"
         try:
             if policy:
                 # Before the pod, so it never runs with egress open.
+                step_what = f"create network policy {namespace}/{name}"
                 cluster.call(
                     cluster.networking.create_namespaced_network_policy,
                     namespace,
                     policy,
                 )
-            cluster.call(
+            if secret_body is not None:
+                step_what = f"create secret {namespace}/{secret_name}"
+                cluster.call(
+                    cluster.core.create_namespaced_secret,
+                    namespace,
+                    secret_body,
+                )
+            step_what = f"create pod {namespace}/{name}"
+            created_pod = cluster.call(
                 cluster.core.create_namespaced_pod, namespace, manifest
             )
+            if secret_name is not None:
+                pod_meta = (
+                    created_pod.get("metadata")
+                    if isinstance(created_pod, dict)
+                    else None
+                ) or {}
+                pod_uid = pod_meta.get("uid")
+                pod_name = str(pod_meta.get("name") or name)
+                if not pod_uid:
+                    raise SandboxCreationError(
+                        f"Kubernetes did not return metadata.uid for pod "
+                        f"{namespace}/{pod_name}",
+                        backend=_BACKEND,
+                        op="create",
+                    )
+                step_what = f"patch secret {namespace}/{secret_name}"
+                cluster.call(
+                    cluster.core.patch_namespaced_secret,
+                    secret_name,
+                    namespace,
+                    _pod.owner_reference_patch(pod_name, str(pod_uid)),
+                )
             session.wait_running(options.create_timeout)
         except Exception as exc:
             cleanup = session.cleanup_after_failed_create()
             error = (
                 exc
                 if isinstance(exc, SandboxError)
-                else _classify(
-                    exc, op="create", what=f"create pod {namespace}/{name}"
-                )
+                else _classify(exc, op="create", what=step_what)
             )
             error.context.update(pod=f"{namespace}/{name}", cleanup=cleanup)
             if cleanup != "deleted":
@@ -538,13 +692,16 @@ class KubernetesClient:
             return ""
         return f"; last output:\n{text.strip()}" if text.strip() else ""
 
-    def resume(self, data: dict) -> KubernetesSession:
+    def resume(
+        self, data: dict, *, exec_timeout: float | int | None = None
+    ) -> KubernetesSession:
         """Reattach to the pod named by a session's ``session_state()``.
 
         Raises ``SandboxNotFoundError`` when the pod is gone.  A pod that
         exists but no longer runs (it finished, failed or hit its deadline)
         is still returned so it can be destroyed; commands on it fail with
-        the pod's phase.
+        the pod's phase.  Pass *exec_timeout* (or include ``"timeout"`` in
+        *data*) to override the default 600s per-command timeout.
         """
         try:
             name = str(data["pod_name"])
@@ -554,6 +711,12 @@ class KubernetesClient:
                 backend=_BACKEND,
                 op="resume",
             ) from exc
+        if exec_timeout is not None:
+            timeout = _validate_timeout(exec_timeout, op="resume")
+        elif data.get("timeout") is not None:
+            timeout = _validate_timeout(data["timeout"], op="resume")
+        else:
+            timeout = _DEFAULT_EXEC_TIMEOUT
         cluster = self._cluster(data.get("context"), "resume")
         namespace = self._namespace(cluster, data.get("namespace"))
         try:
@@ -569,29 +732,61 @@ class KubernetesClient:
             namespace=namespace,
             name=name,
             policy_name=_policy_name(pod),
-            timeout=int(data.get("timeout") or _DEFAULT_EXEC_TIMEOUT),
+            secret_name=_secret_name(pod),
+            timeout=timeout,
         )
 
-    def list_sandboxes(self, labels: dict[str, str]) -> list[SandboxListing]:
+    def get_end_status(
+        self,
+        pod_name: str,
+        *,
+        namespace: str | None = None,
+        context: str | None = None,
+    ) -> SandboxEnd | None:
+        """Return normalized termination details for a pod, or ``None`` if active.
+
+        Accepts either ``"<namespace>/<pod_name>"`` or a bare pod name with an
+        optional *namespace*.  Returns ``SandboxEnd(status="NOT_FOUND", ...)``
+        when the pod no longer exists (HTTP 404).
+        """
+        if "/" in pod_name and namespace is None:
+            namespace, pod_name = pod_name.split("/", 1)
+        cluster = self._cluster(context, "get_end_status")
+        resolved_ns = self._namespace(cluster, namespace)
+        return _read_end_status(cluster, resolved_ns, pod_name)
+
+    def list_sandboxes(
+        self, labels: dict[str, str], *, namespace: str | None = None
+    ) -> list[SandboxListing]:
         """Every sandbox pod, in any phase, that carries all of *labels*.
 
-        Only pods this backend created are listed, from the namespace and
-        context the environment selects.  The label selector is applied by
-        the API server; every page is read, and a failure raises instead of
-        returning part of the list.
+        Only pods this backend created are listed, from *namespace* when given
+        or else the client default / environment / kubeconfig namespace.  The
+        label selector is applied by the API server; every page is read, and a
+        failure raises instead of returning part of the list.
         """
+        if namespace is not None and (
+            not isinstance(namespace, str) or not namespace.strip()
+        ):
+            raise SandboxConfigurationError(
+                "namespace must be a non-empty string",
+                backend=_BACKEND,
+                op="list",
+            )
         selector = _pod.label_selector(labels)
         cluster = self._cluster(None, "list")
-        namespace = self._namespace(cluster, None)
+        resolved_ns = self._namespace(
+            cluster, namespace.strip() if namespace is not None else None
+        )
         try:
             pods = cluster.list_all(
                 cluster.core.list_namespaced_pod,
-                namespace,
+                resolved_ns,
                 label_selector=selector,
             )
         except Exception as exc:
             raise _classify(
-                exc, op="list", what=f"list pods in {namespace}"
+                exc, op="list", what=f"list pods in {resolved_ns}"
             ) from exc
         listings = []
         for pod in pods:
@@ -603,12 +798,12 @@ class KubernetesClient:
                     backend=_BACKEND,
                     op="list",
                 )
-            data = {"namespace": namespace, "pod_name": name}
+            data = {"namespace": resolved_ns, "pod_name": name}
             if cluster.context:
                 data["context"] = cluster.context
             listings.append(
                 SandboxListing(
-                    provider_resource_id=f"{namespace}/{name}",
+                    provider_resource_id=f"{resolved_ns}/{name}",
                     labels=dict(metadata.get("labels") or {}),
                     state=_pod.pod_phase(pod),
                     created_at=_created_at(pod),
@@ -858,6 +1053,30 @@ def _policy_name(pod: dict) -> str | None:
     return annotations.get(_pod.POLICY_ANNOTATION) or None
 
 
+def _secret_name(pod: dict) -> str | None:
+    annotations = (pod.get("metadata") or {}).get("annotations") or {}
+    return annotations.get(_pod.SECRET_ANNOTATION) or None
+
+
+def _read_end_status(
+    cluster: _Cluster, namespace: str, name: str
+) -> SandboxEnd | None:
+    try:
+        pod = cluster.call(cluster.core.read_namespaced_pod, name, namespace)
+    except Exception as exc:
+        if _status_of(exc) == 404:
+            return SandboxEnd(
+                status="NOT_FOUND",
+                exit_code=None,
+                message=f"Pod {namespace}/{name} not found",
+                oom_suspected=False,
+            )
+        raise _classify(
+            exc, op="get_end_status", what=f"read pod {namespace}/{name}"
+        ) from exc
+    return _pod.pod_end_status(pod)
+
+
 class KubernetesSession:
     """One sandbox Pod."""
 
@@ -868,12 +1087,14 @@ class KubernetesSession:
         namespace: str,
         name: str,
         policy_name: str | None,
-        timeout: int,
+        timeout: float | int,
+        secret_name: str | None = None,
     ) -> None:
         self._cluster = cluster
         self._namespace = namespace
         self._name = name
         self._policy_name = policy_name
+        self._secret_name = secret_name
         self._timeout = timeout
         self._destroyed = False
 
@@ -940,8 +1161,35 @@ class KubernetesSession:
         ]
         return f" (events: {'; '.join(lines)})" if lines else ""
 
+    def get_end_status(self) -> SandboxEnd | None:
+        """Return normalized termination details for the pod, or ``None`` if active.
+
+        Returns ``SandboxEnd(status="NOT_FOUND", ...)`` when the pod is gone
+        (HTTP 404).
+        """
+        return _read_end_status(self._cluster, self._namespace, self._name)
+
+    def _delete_secret_best_effort(self) -> None:
+        if self._secret_name is None:
+            return
+        try:
+            self._cluster.call(
+                self._cluster.core.delete_namespaced_secret,
+                self._secret_name,
+                self._namespace,
+            )
+        except Exception as exc:
+            if _status_of(exc) != 404:
+                logger.warning(
+                    "Could not delete secret %s/%s; Kubernetes garbage "
+                    "collection will remove it if owned by the pod.",
+                    self._namespace,
+                    self._secret_name,
+                    exc_info=True,
+                )
+
     def _delete(self) -> None:
-        """Delete the pod, then the NetworkPolicy that confined it.
+        """Delete the pod, its owned Secret (best effort), and NetworkPolicy.
 
         The policy goes only once the pod is gone, so the container is never
         left running with its egress block lifted.  Something already
@@ -949,38 +1197,41 @@ class KubernetesSession:
         """
         call, core = self._cluster.call, self._cluster.core
         try:
-            call(core.delete_namespaced_pod, self._name, self._namespace)
-        except Exception as exc:
-            if _status_of(exc) != 404:
-                raise
-        if self._policy_name is None:
-            return
-        deadline = time.monotonic() + _DELETE_WAIT_SECS
-        while True:
             try:
-                call(core.read_namespaced_pod, self._name, self._namespace)
+                call(core.delete_namespaced_pod, self._name, self._namespace)
             except Exception as exc:
-                if _status_of(exc) == 404:
-                    break
-                raise
-            if time.monotonic() >= deadline:
-                raise SandboxTimeoutError(
-                    f"Pod {self._namespace}/{self._name} is still stopping "
-                    f"after {_DELETE_WAIT_SECS:g}s; NetworkPolicy "
-                    f"{self._policy_name} was left in place",
-                    backend=_BACKEND,
-                    op="destroy",
+                if _status_of(exc) != 404:
+                    raise
+            if self._policy_name is None:
+                return
+            deadline = time.monotonic() + _DELETE_WAIT_SECS
+            while True:
+                try:
+                    call(core.read_namespaced_pod, self._name, self._namespace)
+                except Exception as exc:
+                    if _status_of(exc) == 404:
+                        break
+                    raise
+                if time.monotonic() >= deadline:
+                    raise SandboxTimeoutError(
+                        f"Pod {self._namespace}/{self._name} is still stopping "
+                        f"after {_DELETE_WAIT_SECS:g}s; NetworkPolicy "
+                        f"{self._policy_name} was left in place",
+                        backend=_BACKEND,
+                        op="destroy",
+                    )
+                time.sleep(_POLL_SECS)
+            try:
+                call(
+                    self._cluster.networking.delete_namespaced_network_policy,
+                    self._policy_name,
+                    self._namespace,
                 )
-            time.sleep(_POLL_SECS)
-        try:
-            call(
-                self._cluster.networking.delete_namespaced_network_policy,
-                self._policy_name,
-                self._namespace,
-            )
-        except Exception as exc:
-            if _status_of(exc) != 404:
-                raise
+            except Exception as exc:
+                if _status_of(exc) != 404:
+                    raise
+        finally:
+            self._delete_secret_best_effort()
 
     def cleanup_after_failed_create(self) -> str:
         """Delete what a failed create left; ``deleted`` or what went wrong."""
@@ -1058,23 +1309,38 @@ class KubernetesSession:
     # -- Execution ----------------------------------------------------------
 
     def execute_code(
-        self, code: str, language: str = "python"
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        timeout: float | int | None = None,
     ) -> SandboxResult:
-        return self._run([language, "-c", code])
+        return self._run([language, "-c", code], timeout=timeout)
 
     def execute_command(
-        self, command: str, args: list[str] | None = None
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        timeout: float | int | None = None,
     ) -> SandboxResult:
         if args:
-            return self._run([command] + args)
-        return self._run(["sh", "-c", _SHELL, command])
+            return self._run([command] + args, timeout=timeout)
+        return self._run(["sh", "-c", _SHELL, command], timeout=timeout)
 
-    def _run(self, command: list[str]) -> SandboxResult:
-        stdout, stderr, exit_code = self._exec(command)
+    def _run(
+        self, command: list[str], *, timeout: float | int | None = None
+    ) -> SandboxResult:
+        effective = (
+            self._timeout
+            if timeout is None
+            else _validate_timeout(timeout, op="exec")
+        )
+        stdout, stderr, exit_code = self._exec(command, timeout=effective)
         if exit_code is None:
             return SandboxResult(
                 stdout=stdout.decode(errors="replace"),
-                stderr=f"Execution timed out after {self._timeout}s",
+                stderr=f"Execution timed out after {effective}s",
                 exit_code=124,
             )
         return SandboxResult(
@@ -1084,14 +1350,24 @@ class KubernetesSession:
         )
 
     def _exec(
-        self, command: list[str], stdin: bytes | None = None
+        self,
+        command: list[str],
+        stdin: bytes | None = None,
+        *,
+        timeout: float | int | None = None,
     ) -> tuple[bytes, bytes, int | None]:
         """Run *command* in the container; ``(stdout, stderr, exit code)``.
 
-        The exit code is ``None`` when the command outlived the session
-        timeout.  The connection is then dropped; Kubernetes does not
-        promise to stop the process, so it may keep running in the pod.
+        The exit code is ``None`` when the command outlived *timeout* (or the
+        session timeout when omitted).  The connection is then dropped;
+        Kubernetes does not promise to stop the process, so it may keep
+        running in the pod.
         """
+        effective = (
+            self._timeout
+            if timeout is None
+            else _validate_timeout(timeout, op="exec")
+        )
         cluster = self._cluster
         try:
             with cluster.exec_lock:
@@ -1118,7 +1394,7 @@ class KubernetesSession:
             _STDERR: bytearray(),
             _STATUS: bytearray(),
         }
-        deadline = time.monotonic() + self._timeout
+        deadline = time.monotonic() + effective
         timed_out = False
         try:
             if stdin is not None:
@@ -1216,6 +1492,14 @@ class KubernetesSession:
         # find -printf is missing (e.g. BusyBox): fall back to ls.
         stdout, stderr, exit_code = self._exec(["ls", "-1F", path])
         if exit_code != 0:
+            if exit_code is not None and _is_missing_path_stderr(stderr):
+                raise SandboxPathNotFoundError(
+                    f"Kubernetes list_files: '{path}' not found: "
+                    f"{_failure(stderr, exit_code)}",
+                    backend=_BACKEND,
+                    op="list_files",
+                    context={"path": path},
+                )
             raise SandboxExecutionError(
                 f"Kubernetes list_files failed: ls exited {exit_code}\n"
                 f"stderr={stderr.decode(errors='replace')}",
@@ -1231,6 +1515,14 @@ class KubernetesSession:
             ["tar", "chf", "-", "-C", directory or ".", "--", name]
         )
         if exit_code != 0:
+            if exit_code is not None and _is_missing_path_stderr(stderr):
+                raise SandboxPathNotFoundError(
+                    f"Kubernetes read_file: '{path}' not found: "
+                    f"{_failure(stderr, exit_code)}",
+                    backend=_BACKEND,
+                    op="read_file",
+                    context={"path": path},
+                )
             raise SandboxExecutionError(
                 f"Kubernetes read_file failed for '{path}': "
                 f"{_failure(stderr, exit_code)}",

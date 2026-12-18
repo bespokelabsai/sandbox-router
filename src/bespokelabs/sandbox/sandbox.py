@@ -612,7 +612,11 @@ class Sandbox:
 
     @overload
     def execute_command(
-        self, command: str, args: list[str] | None = None
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        timeout: float | int | None = None,
     ) -> SandboxResult:
         ...
 
@@ -624,6 +628,7 @@ class Sandbox:
         *,
         return_type: type[T],
         inject_schema: bool = ...,
+        timeout: float | int | None = None,
     ) -> T:
         ...
 
@@ -634,20 +639,34 @@ class Sandbox:
         *,
         return_type: type[T] | None = None,
         inject_schema: bool = False,
+        timeout: float | int | None = None,
     ) -> SandboxResult | T:
         """Execute a shell command and return stdout/stderr/exit_code.
 
         If *return_type* is given, stdout is parsed into an instance of
         that type.  Set ``inject_schema=True`` to automatically append
         the JSON schema to the last argument (useful when the last arg
-        is an LLM prompt).
+        is an LLM prompt).  Pass *timeout* (in seconds) to override the
+        session default on backends that support per-call command timeouts.
         """
         self._check_alive()
         if return_type is not None and inject_schema and args:
             args = list(args)
             args[-1] = args[-1] + " " + json_schema(return_type)
         with telemetry.span(telemetry.OP_EXEC, self._config.backend) as sp:
-            result = self._session.execute_command(command, args)
+            if timeout is None:
+                result = self._session.execute_command(command, args)
+            elif _accepts_timeout(self._session.execute_command):
+                result = self._session.execute_command(
+                    command, args, timeout=timeout
+                )
+            else:
+                raise FeatureNotSupportedError(
+                    f"The '{self._config.backend}' backend does not support "
+                    "per-call command timeout",
+                    backend=self._config.backend,
+                    op="exec",
+                )
             sp.set(exit_code=result.exit_code, kind="command")
         if return_type is not None:
             return _parse_result(result, return_type)
@@ -1647,7 +1666,9 @@ class SandboxClient:
             self._backend_name, self._backend_client, state
         )
 
-    def list_sandboxes(self, labels: Mapping[str, str]) -> list[SandboxListing]:
+    def list_sandboxes(
+        self, labels: Mapping[str, str], *, namespace: str | None = None
+    ) -> list[SandboxListing]:
         """List this backend's running sandboxes that carry all of *labels*.
 
         Supported on ``daytona`` (resource labels), ``modal`` (sandbox
@@ -1681,7 +1702,16 @@ class SandboxClient:
                 backend=self._backend_name,
                 op="list",
             )
-        return self._backend_client.list_sandboxes(wanted)
+        if namespace is None:
+            return self._backend_client.list_sandboxes(wanted)
+        if not _accepts_kwarg(self._backend_client.list_sandboxes, "namespace"):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend does not support "
+                "filtering list_sandboxes by namespace",
+                backend=self._backend_name,
+                op="list",
+            )
+        return self._backend_client.list_sandboxes(wanted, namespace=namespace)
 
     def create_snapshot(
         self,
@@ -2617,17 +2647,22 @@ _DESTROY_BACKOFF_BASE_SECS = 0.25
 _DESTROY_BACKOFF_MAX_SECS = 5.0
 
 
-def _accepts_timeout(fn: Callable[..., Any]) -> bool:
-    """Return True if *fn* declares an explicit keyword-capable ``timeout`` parameter."""
+def _accepts_kwarg(fn: Callable[..., Any], name: str) -> bool:
+    """Return True if *fn* declares an explicit keyword-capable *name* parameter."""
     try:
         params = inspect.signature(fn).parameters
     except (TypeError, ValueError):
         return False
-    param = params.get("timeout")
+    param = params.get(name)
     return param is not None and param.kind in (
         inspect.Parameter.POSITIONAL_OR_KEYWORD,
         inspect.Parameter.KEYWORD_ONLY,
     )
+
+
+def _accepts_timeout(fn: Callable[..., Any]) -> bool:
+    """Return True if *fn* declares an explicit keyword-capable ``timeout`` parameter."""
+    return _accepts_kwarg(fn, "timeout")
 
 
 def _validate_destroy_args(timeout_secs: float | None, retries: int) -> None:

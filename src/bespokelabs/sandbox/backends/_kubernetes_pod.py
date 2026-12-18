@@ -7,6 +7,7 @@ cluster.
 
 from __future__ import annotations
 
+import base64
 import ipaddress
 import re
 from dataclasses import dataclass, field
@@ -16,7 +17,12 @@ from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
 )
-from bespokelabs.sandbox.types import JobSpec, NetworkPolicy, SandboxConfig
+from bespokelabs.sandbox.types import (
+    JobSpec,
+    NetworkPolicy,
+    SandboxConfig,
+    SandboxEnd,
+)
 
 BACKEND = "kubernetes"
 DEFAULT_IMAGE = "python:3.12-slim"
@@ -34,6 +40,9 @@ SANDBOX_KIND = "sandbox"
 ID_LABEL = "bespokelabs.sandbox/id"
 # Pod annotation naming the NetworkPolicy that destroy() must delete.
 POLICY_ANNOTATION = "bespokelabs.sandbox/network-policy"
+# Pod annotation naming the ephemeral env Secret that destroy() may delete.
+SECRET_ANNOTATION = "bespokelabs.sandbox/env-secret"
+RESERVED_LABELS = frozenset({MANAGED_BY_LABEL, KIND_LABEL, ID_LABEL})
 
 # Keeps the container alive without depending on a shell or on GNU sleep.
 KEEPALIVE_COMMAND = ["tail", "-f", "/dev/null"]
@@ -54,6 +63,14 @@ OPTION_KEYS = frozenset(
         "privileged",
         "automount_service_account_token",
         "gpu_resource",
+        "gpu_type",
+        "gpu_node_selector_key",
+        "gpu_type_node_selectors",
+        "network_policy_labels",
+        "secret_env_vars",
+        "env_from_secrets",
+        "secret_env",
+        "env_vars_in_secret",
         "create_timeout",
     }
 )
@@ -77,6 +94,25 @@ _LABEL_UNSAFE_RE = re.compile(r"[^A-Za-z0-9_.-]")
 _LABEL_PREFIX_RE = re.compile(
     r"[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*"
 )
+ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_DNS_LABEL = r"[a-z0-9](?:[-a-z0-9]{0,61}[a-z0-9])?"
+SECRET_NAME_RE = re.compile(rf"(?=.{{1,253}}\Z){_DNS_LABEL}(?:\.{_DNS_LABEL})*")
+SECRET_REF_RE = re.compile(
+    rf"(?P<secret>(?=.{{1,253}}/){_DNS_LABEL}(?:\.{_DNS_LABEL})*)"
+    r"/(?P<key>[-._a-zA-Z0-9]{1,253})"
+)
+_OOM_RE = re.compile(
+    r"\b(?:oom|oomkilled|oom_killed|out of memory)\b", re.IGNORECASE
+)
+_DISRUPTION_END_STATUS = {
+    "PreemptionByScheduler": "PREEMPTED",
+    "EvictionByEvictionAPI": "EVICTED",
+    "DeletionByTaintManager": "EVICTED",
+    "TerminationByKubelet": "EVICTED",
+}
+_EVICTED_POD_REASONS = frozenset(
+    {"Evicted", "Preempting", "NodeLost", "Shutdown", "Terminated"}
+)
 
 
 @dataclass(frozen=True)
@@ -97,6 +133,16 @@ class PodOptions:
     privileged: bool = False
     automount_service_account_token: bool = False
     gpu_resource: str = DEFAULT_GPU_RESOURCE
+    gpu_type: str | None = None
+    gpu_node_selector_key: str | None = None
+    gpu_type_node_selectors: dict[str, dict[str, str]] = field(
+        default_factory=dict
+    )
+    network_policy_labels: dict[str, str] = field(default_factory=dict)
+    secret_env_vars: dict[str, dict[str, str]] = field(default_factory=dict)
+    env_from_secrets: list[str] = field(default_factory=list)
+    secret_env: dict[str, str] = field(default_factory=dict, repr=False)
+    env_vars_in_secret: bool = False
     create_timeout: float = DEFAULT_CREATE_TIMEOUT
     privileged_explicit: bool = False
 
@@ -162,6 +208,134 @@ def _create_timeout(options: dict) -> float:
     return timeout
 
 
+def parse_secret_env_vars(
+    secrets: object,
+    env_vars: dict[str, str] | None = None,
+    *,
+    op: str = "create",
+) -> dict[str, dict[str, str]]:
+    """Validate ``secret_env_vars`` as name -> ``secretKeyRef``.
+
+    Matches the ``{"NAME": "<secret name>/<key>"}`` convention shared by
+    sandboxes and jobs.  Invalid references are never echoed in error messages
+    in case a caller accidentally pasted a raw secret value.
+    """
+    if secrets is None:
+        return {}
+    if not isinstance(secrets, dict):
+        raise _bad(
+            "backend_options['secret_env_vars'] must map variable names to "
+            "'<secret name>/<key>'",
+            op,
+        )
+    refs: dict[str, dict[str, str]] = {}
+    plain = env_vars or {}
+    for name, reference in secrets.items():
+        if not isinstance(name, str) or not ENV_NAME_RE.fullmatch(name):
+            raise _bad(
+                f"secret_env_vars name {name!r} is not a valid variable name",
+                op,
+            )
+        if name in plain:
+            raise _bad(f"{name!r} is in both env_vars and secret_env_vars", op)
+        match = (
+            SECRET_REF_RE.fullmatch(reference)
+            if isinstance(reference, str)
+            else None
+        )
+        if match is None:
+            raise _bad(
+                f"secret_env_vars[{name!r}] must look like "
+                "'<secret name>/<key>'",
+                op,
+            )
+        refs[name] = {"name": match["secret"], "key": match["key"]}
+    return refs
+
+
+def parse_env_from_secrets(raw: object, *, op: str = "create") -> list[str]:
+    """Validate ``env_from_secrets`` as a list of RFC 1123 Secret names."""
+    if raw is None:
+        return []
+    if not isinstance(raw, (list, tuple)) or not all(
+        isinstance(item, str) and SECRET_NAME_RE.fullmatch(item) for item in raw
+    ):
+        raise _bad(
+            "backend_options['env_from_secrets'] must be a list of valid "
+            "Kubernetes Secret names",
+            op,
+        )
+    return list(raw)
+
+
+def parse_secret_env(raw: object, *, op: str = "create") -> dict[str, str]:
+    """Validate ``secret_env`` without echoing values in error messages."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise _bad(
+            "backend_options['secret_env'] must map variable names to strings",
+            op,
+        )
+    cleaned: dict[str, str] = {}
+    for name, value in raw.items():
+        if not isinstance(name, str) or not ENV_NAME_RE.fullmatch(name):
+            raise _bad(
+                f"secret_env name {name!r} is not a valid variable name", op
+            )
+        if not isinstance(value, str):
+            raise _bad(f"secret_env[{name!r}] must be a string", op)
+        cleaned[name] = value
+    return cleaned
+
+
+def parse_gpu_type_node_selectors(
+    raw: object, *, op: str = "create"
+) -> dict[str, dict[str, str]]:
+    """Validate ``gpu_type_node_selectors`` (GPU type -> nodeSelector dict)."""
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise _bad(
+            "backend_options['gpu_type_node_selectors'] must map GPU type "
+            "names to node selector dicts",
+            op,
+        )
+    result: dict[str, dict[str, str]] = {}
+    for gpu_name, selector in raw.items():
+        if not isinstance(gpu_name, str) or not gpu_name.strip():
+            raise _bad(
+                "backend_options['gpu_type_node_selectors'] keys must be "
+                "non-empty strings",
+                op,
+            )
+        if not isinstance(selector, dict) or not all(
+            isinstance(k, str) and isinstance(v, str)
+            for k, v in selector.items()
+        ):
+            raise _bad(
+                f"backend_options['gpu_type_node_selectors'][{gpu_name!r}] "
+                "must map strings to strings",
+                op,
+            )
+        result[gpu_name.strip()] = dict(selector)
+    return result
+
+
+def validate_network_policy_labels(
+    labels: dict[str, str], *, op: str = "create"
+) -> dict[str, str]:
+    """Sanitize ``network_policy_labels`` and reject reserved internal keys."""
+    clean = sanitize_labels(labels, op=op)
+    reserved = sorted(set(clean) & RESERVED_LABELS)
+    if reserved:
+        raise _bad(
+            f"network_policy_labels cannot use reserved label(s): {reserved}",
+            op,
+        )
+    return clean
+
+
 def parse_options(backend_options: dict) -> PodOptions:
     """Validate ``backend_options``; unknown keys are an error, not ignored."""
     options = dict(backend_options or {})
@@ -199,6 +373,20 @@ def parse_options(backend_options: dict) -> PodOptions:
             "backend_options['image_pull_policy'] must be one of "
             f"{list(_PULL_POLICIES)}, got {pull_policy!r}"
         )
+    secret_env_vars = parse_secret_env_vars(options.get("secret_env_vars"))
+    env_from_secrets = parse_env_from_secrets(options.get("env_from_secrets"))
+    secret_env = parse_secret_env(options.get("secret_env"))
+    overlap_secret = sorted(set(secret_env) & set(secret_env_vars))
+    if overlap_secret:
+        raise _bad(
+            f"{overlap_secret[0]!r} is in both secret_env and secret_env_vars"
+        )
+    net_policy_labels = validate_network_policy_labels(
+        _text_map(options, "network_policy_labels")
+    )
+    gpu_type_node_selectors = parse_gpu_type_node_selectors(
+        options.get("gpu_type_node_selectors")
+    )
     return PodOptions(
         context=_text(options, "context"),
         namespace=_text(options, "namespace"),
@@ -216,6 +404,14 @@ def parse_options(backend_options: dict) -> PodOptions:
             options, "automount_service_account_token"
         ),
         gpu_resource=_text(options, "gpu_resource") or DEFAULT_GPU_RESOURCE,
+        gpu_type=_text(options, "gpu_type"),
+        gpu_node_selector_key=_text(options, "gpu_node_selector_key"),
+        gpu_type_node_selectors=gpu_type_node_selectors,
+        network_policy_labels=net_policy_labels,
+        secret_env_vars=secret_env_vars,
+        env_from_secrets=env_from_secrets,
+        secret_env=secret_env,
+        env_vars_in_secret=_flag(options, "env_vars_in_secret"),
         create_timeout=_create_timeout(options),
         privileged_explicit="privileged" in options,
     )
@@ -262,10 +458,11 @@ def pod_labels(
     *,
     config_labels: dict[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return the caller's labels plus the ones this backend owns."""
+    """Return the caller's labels plus network-policy and backend-owned ones."""
     merged = {**(config_labels or {}), **options.labels}
     return {
         **sanitize_labels(merged),
+        **options.network_policy_labels,
         MANAGED_BY_LABEL: MANAGED_BY,
         KIND_LABEL: SANDBOX_KIND,
         ID_LABEL: name,
@@ -376,6 +573,114 @@ def network_policy_manifest(
     }
 
 
+def resolve_gpu_node_selector(options: PodOptions) -> dict[str, str]:
+    """Map ``options.gpu_type`` to a nodeSelector dict, or raise if unmapped."""
+    if options.gpu_type is None:
+        return {}
+    if options.gpu_type in options.gpu_type_node_selectors:
+        return dict(options.gpu_type_node_selectors[options.gpu_type])
+    if options.gpu_node_selector_key is not None:
+        return {options.gpu_node_selector_key: options.gpu_type}
+    if options.gpu_type_node_selectors:
+        available = sorted(options.gpu_type_node_selectors)
+        raise _bad(
+            f"Unknown gpu_type {options.gpu_type!r}; configured types: "
+            f"{available} (or set 'gpu_node_selector_key')"
+        )
+    raise _bad(
+        f"gpu_type={options.gpu_type!r} cannot be mapped to a node selector on "
+        "kubernetes: configure 'gpu_type_node_selectors' or "
+        "'gpu_node_selector_key'"
+    )
+
+
+def validate_env_collisions(
+    env_vars: dict[str, str], options: PodOptions, *, op: str = "create"
+) -> None:
+    """Reject duplicate variable names across env_vars and secret options."""
+    plain_keys = set(env_vars)
+    for key in sorted(plain_keys & set(options.secret_env)):
+        raise _bad(f"{key!r} is in both env_vars and secret_env", op)
+    for key in sorted(plain_keys & set(options.secret_env_vars)):
+        raise _bad(f"{key!r} is in both env_vars and secret_env_vars", op)
+    for key in sorted(set(options.secret_env) & set(options.secret_env_vars)):
+        raise _bad(f"{key!r} is in both secret_env and secret_env_vars", op)
+
+
+def ephemeral_secret_data(
+    env_vars: dict[str, str], options: PodOptions
+) -> dict[str, str]:
+    """Return the combined key/value map to store in a pod-owned Secret."""
+    validate_env_collisions(env_vars, options)
+    data: dict[str, str] = {}
+    if options.env_vars_in_secret:
+        for key, value in env_vars.items():
+            name = str(key)
+            if not ENV_NAME_RE.fullmatch(name):
+                raise _bad(
+                    f"env_vars name {name!r} is not a valid variable name "
+                    "for secret injection"
+                )
+            data[name] = str(value)
+    data.update(options.secret_env)
+    return data
+
+
+def ephemeral_secret_name(pod_name: str) -> str:
+    """Return the RFC 1123 Secret name paired with *pod_name*."""
+    name = f"sandbox-env-{pod_name}"
+    if len(name) > 253 or not SECRET_NAME_RE.fullmatch(name):
+        raise _bad(f"Derived Secret name {name!r} is not a valid RFC 1123 name")
+    return name
+
+
+def secret_manifest(
+    secret_name: str,
+    pod_name: str,
+    labels: dict[str, str],
+    data: dict[str, str],
+) -> dict[str, Any]:
+    """Build an ``Opaque`` ``v1/Secret`` holding base64-encoded env values."""
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "type": "Opaque",
+        "metadata": {
+            "name": secret_name,
+            "labels": {
+                **labels,
+                MANAGED_BY_LABEL: MANAGED_BY,
+                KIND_LABEL: SANDBOX_KIND,
+                ID_LABEL: pod_name,
+            },
+        },
+        "data": {
+            key: base64.b64encode(value.encode("utf-8")).decode("ascii")
+            for key, value in data.items()
+        },
+    }
+
+
+def owner_reference_patch(pod_name: str, pod_uid: str) -> list[dict[str, Any]]:
+    """Build a JSON patch attaching a Pod ownerReference to an object."""
+    return [
+        {
+            "op": "add",
+            "path": "/metadata/ownerReferences",
+            "value": [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": pod_name,
+                    "uid": pod_uid,
+                    "controller": True,
+                    "blockOwnerDeletion": False,
+                }
+            ],
+        }
+    ]
+
+
 def pod_spec(
     config: SandboxConfig | JobSpec,
     options: PodOptions,
@@ -383,6 +688,7 @@ def pod_spec(
     container_name: str,
     image: str,
     command: list[str],
+    secret_name: str | None = None,
 ) -> dict:
     """Build the pod spec sandboxes and jobs share: one container, run once."""
     privileged = (
@@ -397,11 +703,27 @@ def pod_spec(
         "resources": resources(config, options),
         "securityContext": {"privileged": privileged},
     }
-    if config.env_vars:
-        container["env"] = [
+    validate_env_collisions(config.env_vars, options)
+    env: list[dict[str, Any]] = []
+    if config.env_vars and not options.env_vars_in_secret:
+        env.extend(
             {"name": str(key), "value": str(value)}
             for key, value in config.env_vars.items()
-        ]
+        )
+    if options.secret_env_vars:
+        env.extend(
+            {"name": key, "valueFrom": {"secretKeyRef": dict(reference)}}
+            for key, reference in options.secret_env_vars.items()
+        )
+    if env:
+        container["env"] = env
+    env_from: list[dict[str, Any]] = [
+        {"secretRef": {"name": name}} for name in options.env_from_secrets
+    ]
+    if secret_name:
+        env_from.append({"secretRef": {"name": secret_name}})
+    if env_from:
+        container["envFrom"] = env_from
     if config.workdir:
         container["workingDir"] = config.workdir
     if options.image_pull_policy:
@@ -417,8 +739,12 @@ def pod_spec(
     }
     if options.service_account:
         spec["serviceAccountName"] = options.service_account
-    if options.node_selector:
-        spec["nodeSelector"] = options.node_selector
+    merged_node_selector = {
+        **options.node_selector,
+        **resolve_gpu_node_selector(options),
+    }
+    if merged_node_selector:
+        spec["nodeSelector"] = merged_node_selector
     if options.tolerations:
         spec["tolerations"] = options.tolerations
     if options.runtime_class:
@@ -436,6 +762,7 @@ def pod_manifest(
     options: PodOptions,
     *,
     policy_name: str | None,
+    secret_name: str | None = None,
 ) -> dict:
     """Build the Pod for one sandbox: one container that stays alive."""
     spec = pod_spec(
@@ -444,6 +771,7 @@ def pod_manifest(
         container_name=CONTAINER_NAME,
         image=config.image or DEFAULT_IMAGE,
         command=options.command or list(KEEPALIVE_COMMAND),
+        secret_name=secret_name,
     )
     spec["terminationGracePeriodSeconds"] = 1
     # timeout_secs becomes a hard wall-clock kill, so only a value the caller
@@ -455,6 +783,10 @@ def pod_manifest(
     annotations = dict(options.annotations)
     if policy_name:
         annotations[POLICY_ANNOTATION] = policy_name
+    if secret_name:
+        annotations[SECRET_ANNOTATION] = secret_name
+    else:
+        annotations.pop(SECRET_ANNOTATION, None)
     metadata: dict[str, Any] = {
         "name": name,
         "labels": pod_labels(name, options, config_labels=config.labels),
@@ -517,3 +849,148 @@ def diagnose(pod: dict) -> tuple[str, str]:
                 f"{condition.get('message') or 'no detail reported'}"
             )
     return "pending", f"phase {phase}"
+
+
+def _container_status(pod: dict) -> dict:
+    statuses = (pod.get("status") or {}).get("containerStatuses") or []
+    for entry in statuses:
+        if entry.get("name") == CONTAINER_NAME:
+            return entry
+    return statuses[0] if statuses else {}
+
+
+def _is_oom(
+    *,
+    exit_code: int | None,
+    term_reason: str,
+    term_message: str,
+    pod_message: str,
+    non_oom_status: bool,
+) -> bool:
+    if term_reason == "OOMKilled":
+        return True
+    if _OOM_RE.search(f"{term_reason} {term_message} {pod_message}"):
+        return True
+    return not non_oom_status and exit_code == 137
+
+
+def pod_end_status(pod: dict) -> SandboxEnd | None:
+    """Extract normalized :class:`SandboxEnd` details from a Pod JSON object.
+
+    Returns ``None`` while the pod is still running or pending with no
+    termination reason or deletion timestamp.
+    """
+    metadata = pod.get("metadata") or {}
+    status_dict = pod.get("status") or {}
+    phase = pod_phase(pod)
+    deletion_ts = metadata.get("deletionTimestamp")
+    pod_reason = str(status_dict.get("reason") or "")
+    pod_message = str(status_dict.get("message") or "").strip()
+
+    disruption_status: str | None = None
+    disruption_message = ""
+    for condition in status_dict.get("conditions") or []:
+        if (
+            condition.get("type") == "DisruptionTarget"
+            and condition.get("status") == "True"
+        ):
+            disruption_status = _DISRUPTION_END_STATUS.get(
+                str(condition.get("reason") or ""), "EVICTED"
+            )
+            disruption_message = str(condition.get("message") or "").strip()
+            break
+
+    cs = _container_status(pod)
+    state = cs.get("state") or {}
+    last_state = cs.get("lastState") or {}
+    state_terminated = state.get("terminated") or {}
+    last_terminated = last_state.get("terminated") or {}
+
+    is_running = phase == "Running" and "running" in state
+    terminated = state_terminated or (last_terminated if not is_running else {})
+    raw_exit = terminated.get("exitCode")
+    exit_code = (
+        int(raw_exit)
+        if isinstance(raw_exit, int) and not isinstance(raw_exit, bool)
+        else None
+    )
+    term_reason = str(terminated.get("reason") or "")
+    term_message = str(terminated.get("message") or "").strip()
+    message = (
+        term_message
+        or disruption_message
+        or pod_message
+        or term_reason
+        or pod_reason
+    )
+
+    if pod_reason == "DeadlineExceeded" or term_reason == "DeadlineExceeded":
+        return SandboxEnd(
+            status="TIMEOUT",
+            exit_code=exit_code,
+            message=message or "DeadlineExceeded",
+            oom_suspected=False,
+        )
+    if pod_reason == "Preempted" or disruption_status == "PREEMPTED":
+        return SandboxEnd(
+            status="PREEMPTED",
+            exit_code=exit_code,
+            message=message or "Preempted",
+            oom_suspected=False,
+        )
+    if pod_reason in _EVICTED_POD_REASONS or disruption_status == "EVICTED":
+        oom = _is_oom(
+            exit_code=exit_code,
+            term_reason=term_reason,
+            term_message=term_message,
+            pod_message=pod_message or disruption_message,
+            non_oom_status=True,
+        )
+        return SandboxEnd(
+            status="EVICTED",
+            exit_code=exit_code,
+            message=message or pod_reason or "Evicted",
+            oom_suspected=oom,
+        )
+    if term_reason == "OOMKilled":
+        return SandboxEnd(
+            status="FAILURE",
+            exit_code=exit_code,
+            message=message or "OOMKilled",
+            oom_suspected=True,
+        )
+    if phase == "Succeeded" or (
+        term_reason == "Completed" and (exit_code is None or exit_code == 0)
+    ):
+        return SandboxEnd(
+            status="SUCCESS",
+            exit_code=0 if exit_code is None else exit_code,
+            message=message,
+            oom_suspected=False,
+        )
+    if (
+        phase == "Failed"
+        or state_terminated
+        or (last_terminated and not is_running)
+    ):
+        oom = _is_oom(
+            exit_code=exit_code,
+            term_reason=term_reason,
+            term_message=term_message,
+            pod_message=pod_message,
+            non_oom_status=bool(deletion_ts),
+        )
+        return SandboxEnd(
+            status="FAILURE",
+            exit_code=exit_code,
+            message=message or phase,
+            oom_suspected=oom,
+        )
+    if deletion_ts:
+        return SandboxEnd(
+            status="DELETED",
+            exit_code=exit_code,
+            message=message or "Pod is marked for deletion",
+            oom_suspected=False,
+        )
+    return None

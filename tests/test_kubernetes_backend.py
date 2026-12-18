@@ -6,6 +6,9 @@ need no extra, no cluster and no kubeconfig, and never call a real API.
 
 from __future__ import annotations
 
+import asyncio
+import base64
+import json
 import os
 import pathlib
 import sys
@@ -13,8 +16,15 @@ import tempfile
 import unittest
 from unittest import mock
 
-from bespokelabs.sandbox import NetworkPolicy, Sandbox, SandboxClient
+from bespokelabs.sandbox import (
+    AsyncSandboxClient,
+    NetworkPolicy,
+    Sandbox,
+    SandboxClient,
+)
 from bespokelabs.sandbox.backends import BACKENDS
+from bespokelabs.sandbox.backends import _kubernetes_job as k8s_job
+from bespokelabs.sandbox.backends import _kubernetes_pod as k8s_pod
 from bespokelabs.sandbox.backends import kubernetes as k8s_backend
 from bespokelabs.sandbox.backends.kubernetes import (
     KubernetesClient,
@@ -29,9 +39,15 @@ from bespokelabs.sandbox.exceptions import (
     SandboxCreationError,
     SandboxExecutionError,
     SandboxNotFoundError,
+    SandboxPathNotFoundError,
     SandboxTimeoutError,
 )
-from bespokelabs.sandbox.types import SandboxConfig, SandboxSessionState
+from bespokelabs.sandbox.types import (
+    JobSpec,
+    SandboxConfig,
+    SandboxEnd,
+    SandboxSessionState,
+)
 from tests import kubernetes_fakes as fakes
 
 
@@ -580,8 +596,23 @@ class FileTests(_KubernetesTest):
         self.assertEqual(target.read_bytes(), data)
 
     def test_reading_a_missing_file_raises(self) -> None:
-        with self.assertRaisesRegex(SandboxExecutionError, "read_file failed"):
+        with self.assertRaises(SandboxPathNotFoundError):
             self.session.read_file(str(self.root / "missing"))
+
+    def test_reading_a_file_with_other_error_raises_execution_error(
+        self,
+    ) -> None:
+        self.cluster.exec_handler = lambda command, stdin: (
+            b"",
+            b"tar: /secret: Cannot open: Permission denied\n",
+            fakes.exit_status(2),
+        )
+        with self.assertRaisesRegex(SandboxExecutionError, "Permission denied"):
+            self.session.read_file("/secret")
+
+    def test_listing_a_missing_directory_raises_path_not_found(self) -> None:
+        with self.assertRaises(SandboxPathNotFoundError):
+            self.session.list_files(str(self.root / "no-such-dir"))
 
     def test_reading_a_directory_raises(self) -> None:
         (self.root / "folder").mkdir()
@@ -975,6 +1006,591 @@ class SandboxApiTests(_KubernetesTest):
         ):
             with self.assertRaises(FeatureNotSupportedError):
                 call()
+
+
+class SecretTests(_KubernetesTest):
+
+    def test_secret_env_vars_and_env_from_secrets(self) -> None:
+        self.create(
+            env_vars={"PLAIN": "1"},
+            backend_options={
+                "secret_env_vars": {"API_KEY": "prod-keys/api.key"},
+                "env_from_secrets": ["shared-env"],
+            },
+        )
+        container = self.container()
+        self.assertEqual(
+            container["env"],
+            [
+                {"name": "PLAIN", "value": "1"},
+                {
+                    "name": "API_KEY",
+                    "valueFrom": {
+                        "secretKeyRef": {"name": "prod-keys", "key": "api.key"}
+                    },
+                },
+            ],
+        )
+        self.assertEqual(
+            container["envFrom"], [{"secretRef": {"name": "shared-env"}}]
+        )
+        self.assertEqual(self.cluster.secrets, {})
+
+    def test_invalid_secret_ref_does_not_echo_value(self) -> None:
+        leaked = "super-secret-token-12345!"
+        with self.assertRaises(SandboxConfigurationError) as ctx:
+            self.create(backend_options={"secret_env_vars": {"KEY": leaked}})
+        self.assertNotIn(leaked, str(ctx.exception))
+
+    def test_ephemeral_secret_lifecycle_and_no_plaintext_leak(self) -> None:
+        secret_value = "tok_live_never_in_pod_spec"
+        session = self.create(
+            env_vars={"MODE": "test"},
+            backend_options={
+                "secret_env": {"API_TOKEN": secret_value},
+                "labels": {"team": "core"},
+            },
+        )
+        pod = self.pod()
+        pod_name = pod["metadata"]["name"]
+        pod_uid = pod["metadata"]["uid"]
+        secret_name = f"sandbox-env-{pod_name}"
+
+        self.assertNotIn(secret_value, json.dumps(pod))
+        self.assertNotIn(secret_value, json.dumps(session.session_state()))
+        self.assertNotIn(secret_value, repr(session))
+        self.assertEqual(
+            self.container()["envFrom"],
+            [{"secretRef": {"name": secret_name}}],
+        )
+        self.assertEqual(
+            self.container()["env"], [{"name": "MODE", "value": "test"}]
+        )
+        self.assertEqual(
+            pod["metadata"]["annotations"][k8s_pod.SECRET_ANNOTATION],
+            secret_name,
+        )
+
+        # Secret was created before the pod and patched with ownerReference.
+        names = self.cluster.names()
+        self.assertLess(names.index("create_secret"), names.index("create_pod"))
+        self.assertLess(names.index("create_pod"), names.index("patch_secret"))
+
+        secret = self.cluster.secrets[("team-a", secret_name)]
+        self.assertEqual(secret["type"], "Opaque")
+        self.assertEqual(
+            base64.b64decode(secret["data"]["API_TOKEN"]).decode(),
+            secret_value,
+        )
+        self.assertEqual(secret["metadata"]["labels"]["team"], "core")
+        self.assertEqual(
+            secret["metadata"]["ownerReferences"],
+            [
+                {
+                    "apiVersion": "v1",
+                    "kind": "Pod",
+                    "name": pod_name,
+                    "uid": pod_uid,
+                    "controller": True,
+                    "blockOwnerDeletion": False,
+                }
+            ],
+        )
+
+        # destroy() deletes the owned secret best-effort and ignores 404.
+        session.destroy()
+        self.assertEqual(self.cluster.secrets, {})
+        self.assertIn("delete_secret", self.cluster.names())
+
+    def test_env_vars_in_secret_moves_plain_env(self) -> None:
+        self.create(
+            env_vars={"DB_PASS": "pw123"},
+            backend_options={"env_vars_in_secret": True},
+        )
+        self.assertNotIn("env", self.container())
+        self.assertNotIn("pw123", json.dumps(self.pod()))
+        (secret,) = self.cluster.secrets.values()
+        secret_name = secret["metadata"]["name"]
+        self.assertEqual(
+            self.container()["envFrom"], [{"secretRef": {"name": secret_name}}]
+        )
+        self.assertEqual(base64.b64decode(secret["data"]["DB_PASS"]), b"pw123")
+
+    def test_caller_secret_annotation_is_stripped_without_ephemeral_secret(
+        self,
+    ) -> None:
+        self.cluster.secrets[("team-a", "victim-secret")] = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "victim-secret"},
+        }
+        session = self.create(
+            backend_options={
+                "annotations": {k8s_pod.SECRET_ANNOTATION: "victim-secret"}
+            }
+        )
+        self.assertNotIn("annotations", self.pod()["metadata"])
+        resumed = self.client.resume(session.session_state())
+        resumed.destroy()
+        self.assertIn(("team-a", "victim-secret"), self.cluster.secrets)
+
+    def test_invalid_secret_dns_labels_rejected(self) -> None:
+        for bad_name in ("foo..bar", "a" * 64, f"ok.{'a' * 64}"):
+            with self.subTest(bad_name=bad_name):
+                with self.assertRaises(SandboxConfigurationError):
+                    self.create(
+                        backend_options={"env_from_secrets": [bad_name]}
+                    )
+                with self.assertRaises(SandboxConfigurationError):
+                    self.create(
+                        backend_options={
+                            "secret_env_vars": {"K": f"{bad_name}/key"}
+                        }
+                    )
+
+    def test_env_vars_in_secret_empty_creates_no_secret(self) -> None:
+        self.create(backend_options={"env_vars_in_secret": True})
+        self.assertEqual(self.cluster.secrets, {})
+
+    def test_env_key_collisions_rejected_before_secret_create(self) -> None:
+        for env_vars, opts in (
+            ({"K": "a"}, {"secret_env": {"K": "b"}}),
+            ({"K": "a"}, {"secret_env_vars": {"K": "s/k"}}),
+            ({}, {"secret_env": {"K": "b"}, "secret_env_vars": {"K": "s/k"}}),
+        ):
+            with self.subTest(env_vars=env_vars, opts=opts):
+                with self.assertRaises(SandboxConfigurationError):
+                    self.create(env_vars=env_vars, backend_options=opts)
+                self.assertEqual(self.cluster.secrets, {})
+                self.assertEqual(self.cluster.calls, [])
+
+    def test_pod_options_repr_hides_secret_env(self) -> None:
+        opts = k8s_pod.parse_options({"secret_env": {"K": "hidden-val"}})
+        self.assertNotIn("hidden-val", repr(opts))
+
+    def test_rollback_secret_when_pod_create_fails(self) -> None:
+        self.cluster.failures["create_pod"] = fakes.ApiException(
+            403, "Forbidden", '{"message": "quota"}'
+        )
+        with self.assertRaises(SandboxAuthenticationError):
+            self.create(backend_options={"secret_env": {"K": "v"}})
+        self.assertEqual(self.cluster.secrets, {})
+        self.assertEqual(self.cluster.pods, {})
+
+    def test_rollback_pod_and_secret_when_owner_ref_patch_fails(self) -> None:
+        self.cluster.failures["patch_secret"] = fakes.ApiException(
+            500, "Internal Server Error", '{"message": "boom"}'
+        )
+        with self.assertRaises(SandboxCreationError):
+            self.create(backend_options={"secret_env": {"K": "v"}})
+        self.assertEqual(self.cluster.secrets, {})
+        self.assertEqual(
+            [p for p in self.cluster.pods.values() if not p.get("deleted")],
+            [],
+        )
+
+    def test_rollback_when_pod_uid_missing(self) -> None:
+        self.cluster.omit_pod_uid = True
+        with self.assertRaisesRegex(SandboxCreationError, "metadata.uid"):
+            self.create(backend_options={"secret_env": {"K": "v"}})
+        self.assertEqual(self.cluster.secrets, {})
+        self.assertEqual(
+            [p for p in self.cluster.pods.values() if not p.get("deleted")],
+            [],
+        )
+
+    def test_destroy_ignores_missing_secret(self) -> None:
+        session = self.create(backend_options={"secret_env": {"K": "v"}})
+        self.cluster.secrets.clear()
+        session.destroy()
+        self.assertIn("delete_secret", self.cluster.names())
+
+    def test_jobs_reject_sandbox_only_options(self) -> None:
+        for key, value in (
+            ("secret_env", {"K": "v"}),
+            ("env_vars_in_secret", True),
+            ("network_policy_labels", {"tier": "isolated"}),
+        ):
+            with self.subTest(key=key):
+                with self.assertRaises(SandboxConfigurationError):
+                    k8s_job.job_manifest(
+                        "job-1",
+                        JobSpec(
+                            command=["echo", "hi"],
+                            image="python:3.12-slim",
+                            backend_options={key: value},
+                        ),
+                    )
+
+
+class ExecTimeoutAndNamespaceTests(_KubernetesTest):
+
+    def test_per_call_exec_timeout_overrides_session_default(self) -> None:
+        session = self.create(timeout_secs=600)
+        self.cluster.exec_hangs = True
+        result = session.execute_command("sleep 60", timeout=0.05)
+        self.assertEqual(result.exit_code, 124)
+        self.assertIn("timed out after 0.05s", result.stderr)
+        self.assertTrue(self.cluster.streams[-1].closed)
+
+    def test_per_call_exec_code_timeout(self) -> None:
+        session = self.create(timeout_secs=600)
+        self.cluster.exec_hangs = True
+        result = session.execute_code(
+            "import time; time.sleep(60)", timeout=0.05
+        )
+        self.assertEqual(result.exit_code, 124)
+
+    def test_invalid_exec_timeout_rejected(self) -> None:
+        session = self.create()
+        for bad in (0, -1, -0.1, False, float("nan"), float("inf"), 10**1000):
+            with self.subTest(bad=bad):
+                with self.assertRaises(SandboxConfigurationError):
+                    session.execute_command("echo hi", timeout=bad)
+
+    def test_resume_accepts_exec_timeout_and_preserves_float(self) -> None:
+        session = self.create(timeout_secs=600)
+        state = {"namespace": "team-a", "pod_name": session._name}
+        resumed = self.client.resume(state, exec_timeout=0.05)
+        self.cluster.exec_hangs = True
+        result = resumed.execute_command("sleep 60")
+        self.assertEqual(result.exit_code, 124)
+        self.assertIn("0.05s", result.stderr)
+
+        resumed_from_data = self.client.resume({**state, "timeout": 0.25})
+        self.assertEqual(resumed_from_data._timeout, 0.25)
+
+    def test_sandbox_execute_command_threads_timeout(self) -> None:
+        sb = Sandbox("kubernetes")
+        self.cluster.exec_hangs = True
+        result = sb.execute_command("sleep 60", timeout=0.05)
+        self.assertEqual(result.exit_code, 124)
+
+    def test_list_sandboxes_accepts_namespace(self) -> None:
+        os.environ["KUBERNETES_NAMESPACE"] = "env-ns"
+        self.create(
+            backend_options={"namespace": "ns-a", "labels": {"run": "1"}}
+        )
+        self.create(
+            backend_options={"namespace": "ns-b", "labels": {"run": "1"}}
+        )
+
+        in_a = self.client.list_sandboxes({"run": "1"}, namespace="ns-a")
+        self.assertEqual(
+            [item.session_state.data["namespace"] for item in in_a], ["ns-a"]
+        )
+
+        in_env = self.client.list_sandboxes({"run": "1"})
+        self.assertEqual(in_env, [])
+
+        with self.assertRaises(SandboxConfigurationError):
+            self.client.list_sandboxes({"run": "1"}, namespace="")
+
+    def test_client_default_namespace_and_public_api_forwarding(self) -> None:
+        scoped = KubernetesClient(namespace="ns-a")
+        scoped.create(_config(backend_options={"labels": {"team": "ml"}}))
+        self.assertEqual(len(scoped.list_sandboxes({"team": "ml"})), 1)
+        self.assertEqual(
+            scoped.list_sandboxes({"team": "ml"}, namespace="ns-b"), []
+        )
+
+        pub = SandboxClient("kubernetes")
+        self.assertEqual(
+            len(pub.list_sandboxes({"team": "ml"}, namespace="ns-a")), 1
+        )
+        async_pub = AsyncSandboxClient("kubernetes")
+        self.assertEqual(
+            len(
+                asyncio.run(
+                    async_pub.list_sandboxes({"team": "ml"}, namespace="ns-a")
+                )
+            ),
+            1,
+        )
+
+
+class NetworkLabelPullPolicyAndGpuTypeTests(_KubernetesTest):
+
+    def test_network_policy_labels_and_client_defaults(self) -> None:
+        client = KubernetesClient(
+            network_policy_labels={"net.example.com/tier": "restricted"}
+        )
+        client.create(
+            _config(
+                network=NetworkPolicy(mode="allowlist", cidrs=["10.0.0.0/8"]),
+                backend_options={
+                    "network_policy_labels": {"egress group": "proxy"},
+                    "labels": {"team": "sec"},
+                },
+            )
+        )
+        labels = self.pod()["metadata"]["labels"]
+        self.assertEqual(labels["net.example.com/tier"], "restricted")
+        self.assertEqual(labels["egress-group"], "proxy")
+        self.assertEqual(labels["team"], "sec")
+        self.assertEqual(len(self.cluster.policies), 1)
+
+    def test_network_policy_labels_reject_reserved_keys(self) -> None:
+        for key in (
+            k8s_pod.MANAGED_BY_LABEL,
+            k8s_pod.KIND_LABEL,
+            k8s_pod.ID_LABEL,
+        ):
+            with self.subTest(key=key):
+                with self.assertRaisesRegex(
+                    SandboxConfigurationError, "reserved"
+                ):
+                    self.create(
+                        backend_options={"network_policy_labels": {key: "x"}}
+                    )
+
+    def test_image_pull_policy_if_not_present_and_never(self) -> None:
+        for policy in ("IfNotPresent", "Never"):
+            self.cluster.pods.clear()
+            self.create(backend_options={"image_pull_policy": policy})
+            self.assertEqual(self.container()["imagePullPolicy"], policy)
+
+    def test_gpu_type_node_selector_key_and_map(self) -> None:
+        client = KubernetesClient(
+            gpu_node_selector_key="accelerator.example.com/type",
+            gpu_type_node_selectors={
+                "l4": {"accelerator.example.com/pool": "gpu-l4"}
+            },
+        )
+        client.create(
+            _config(
+                gpu="1",
+                backend_options={
+                    "gpu_type": "l4",
+                    "node_selector": {"zone": "us-a"},
+                },
+            )
+        )
+        self.assertEqual(
+            self.pod()["spec"]["nodeSelector"],
+            {"zone": "us-a", "accelerator.example.com/pool": "gpu-l4"},
+        )
+        self.cluster.pods.clear()
+        client.create(_config(gpu="2", backend_options={"gpu_type": "a100"}))
+        self.assertEqual(
+            self.pod()["spec"]["nodeSelector"],
+            {"accelerator.example.com/type": "a100"},
+        )
+
+    def test_gpu_type_unmapped_raises(self) -> None:
+        with self.assertRaisesRegex(SandboxConfigurationError, "gpu_type"):
+            self.create(gpu="1", backend_options={"gpu_type": "l4"})
+        with self.assertRaisesRegex(
+            SandboxConfigurationError, "Unknown gpu_type"
+        ):
+            self.create(
+                gpu="1",
+                backend_options={
+                    "gpu_type": "h100",
+                    "gpu_type_node_selectors": {"l4": {"gpu": "l4"}},
+                },
+            )
+        self.assertEqual(self.cluster.calls, [])
+
+
+class EndStatusTests(_KubernetesTest):
+
+    def _set_pod_state(
+        self,
+        session: KubernetesSession,
+        *,
+        status: dict | None = None,
+        deletion_ts: str | None = None,
+    ) -> None:
+        pod = self.cluster.pods[("team-a", session._name)]
+        if status is not None:
+            pod["status"] = status
+        if deletion_ts is not None:
+            pod["metadata"]["deletionTimestamp"] = deletion_ts
+
+    def test_running_and_pending_return_none(self) -> None:
+        session = self.create()
+        self.assertIsNone(session.get_end_status())
+        self._set_pod_state(session, status={"phase": "Pending"})
+        self.assertIsNone(session.get_end_status())
+
+    def test_oom_killed_and_last_state_terminated(self) -> None:
+        session = self.create()
+        self._set_pod_state(
+            session,
+            status={
+                "phase": "Failed",
+                "containerStatuses": [
+                    {
+                        "name": "sandbox",
+                        "state": {
+                            "terminated": {
+                                "reason": "OOMKilled",
+                                "exitCode": 137,
+                                "message": "Container exceeded memory limit",
+                            }
+                        },
+                    }
+                ],
+            },
+        )
+        end = session.get_end_status()
+        self.assertEqual(
+            end,
+            SandboxEnd(
+                status="FAILURE",
+                exit_code=137,
+                message="Container exceeded memory limit",
+                oom_suspected=True,
+            ),
+        )
+
+        # lastState.terminated when container is waiting (not running)
+        self._set_pod_state(
+            session,
+            status={
+                "phase": "Running",
+                "containerStatuses": [
+                    {
+                        "name": "sandbox",
+                        "state": {"waiting": {"reason": "CrashLoopBackOff"}},
+                        "lastState": {
+                            "terminated": {
+                                "reason": "OOMKilled",
+                                "exitCode": 137,
+                            }
+                        },
+                    }
+                ],
+            },
+        )
+        end_last = session.get_end_status()
+        self.assertIsNotNone(end_last)
+        assert end_last is not None
+        self.assertEqual(end_last.status, "FAILURE")
+        self.assertTrue(end_last.oom_suspected)
+
+    def test_evicted_deadline_preempted_completed_error_deleted_and_404(
+        self,
+    ) -> None:
+        session = self.create()
+        cases = [
+            (
+                {"phase": "Failed", "reason": "Evicted", "message": "disk"},
+                None,
+                "EVICTED",
+                None,
+                False,
+            ),
+            (
+                {"phase": "Failed", "reason": "NodeLost", "message": "gone"},
+                None,
+                "EVICTED",
+                None,
+                False,
+            ),
+            (
+                {"phase": "Failed", "reason": "DeadlineExceeded"},
+                None,
+                "TIMEOUT",
+                None,
+                False,
+            ),
+            (
+                {
+                    "phase": "Failed",
+                    "conditions": [
+                        {
+                            "type": "DisruptionTarget",
+                            "status": "True",
+                            "reason": "PreemptionByScheduler",
+                            "message": "preempted",
+                        }
+                    ],
+                },
+                None,
+                "PREEMPTED",
+                None,
+                False,
+            ),
+            (
+                {
+                    "phase": "Succeeded",
+                    "containerStatuses": [
+                        {
+                            "state": {
+                                "terminated": {
+                                    "reason": "Completed",
+                                    "exitCode": 0,
+                                }
+                            }
+                        }
+                    ],
+                },
+                None,
+                "SUCCESS",
+                0,
+                False,
+            ),
+            (
+                {
+                    "phase": "Failed",
+                    "containerStatuses": [
+                        {
+                            "state": {
+                                "terminated": {
+                                    "reason": "Error",
+                                    "exitCode": 2,
+                                    "message": "boom",
+                                }
+                            }
+                        }
+                    ],
+                },
+                None,
+                "FAILURE",
+                2,
+                False,
+            ),
+            (
+                {
+                    "phase": "Running",
+                    "containerStatuses": [{"state": {"running": {}}}],
+                },
+                "2026-12-18T11:00:00Z",
+                "DELETED",
+                None,
+                False,
+            ),
+        ]
+        for status, deletion_ts, exp_status, exp_code, exp_oom in cases:
+            with self.subTest(exp_status=exp_status, status=status):
+                self.cluster.pods[("team-a", session._name)]["metadata"].pop(
+                    "deletionTimestamp", None
+                )
+                self._set_pod_state(
+                    session, status=status, deletion_ts=deletion_ts
+                )
+                end = session.get_end_status()
+                self.assertIsNotNone(end)
+                assert end is not None
+                self.assertEqual(end.status, exp_status)
+                self.assertEqual(end.exit_code, exp_code)
+                self.assertEqual(end.oom_suspected, exp_oom)
+
+        # 404 via session and client
+        self.cluster.pods.clear()
+        end_404 = session.get_end_status()
+        self.assertIsNotNone(end_404)
+        assert end_404 is not None
+        self.assertEqual(end_404.status, "NOT_FOUND")
+        self.assertEqual(
+            self.client.get_end_status(f"team-a/{session._name}"), end_404
+        )
+        self.assertEqual(
+            self.client.get_end_status(session._name, namespace="team-a"),
+            end_404,
+        )
 
 
 if __name__ == "__main__":

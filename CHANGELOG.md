@@ -5,6 +5,44 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Added
+
+- Enhanced the Kubernetes backend (`KubernetesClient` / `KubernetesSession`):
+  - Added secret injection without plain-text Pod environment variables:
+    `secret_env_vars` (`{"NAME": "<secret>/<key>"}` via `secretKeyRef`, reusing
+    the job backend convention), `env_from_secrets` (list of Secret names via
+    `envFrom`), and ephemeral pod-owned `Opaque` Secrets (`secret_env` and
+    `env_vars_in_secret=True`) created before the Pod, patched with a Pod
+    `ownerReference`, rolled back on failed Pod creation/patch, and deleted
+    best-effort on `destroy()`. Key collisions across `env_vars`, `secret_env`,
+    and `secret_env_vars` are rejected before creating any Secret.
+  - Added per-call `timeout` on `KubernetesSession.execute_command` /
+    `execute_code` (and threaded optional `timeout` through
+    `Sandbox.execute_command` / `AsyncSandbox.execute_command`, raising
+    `FeatureNotSupportedError` on backends without support) and `exec_timeout`
+    on `KubernetesClient.resume` (also preserving float `data["timeout"]` and
+    rejecting `timeout <= 0`).
+  - Added optional `namespace` filtering to `KubernetesClient.list_sandboxes`
+    (threaded through `SandboxClient.list_sandboxes` and
+    `AsyncSandboxClient.list_sandboxes`) plus optional client-level defaults on
+    `KubernetesClient(...)` (`namespace`, `network_policy_labels`,
+    `gpu_node_selector_key`, `gpu_type_node_selectors`).
+  - Updated `KubernetesSession.read_file` and `list_files` to raise
+    `SandboxPathNotFoundError` when the target path does not exist, keeping
+    `SandboxExecutionError` for other command failures.
+  - Added `network_policy_labels` for label-based `NetworkPolicy` isolation
+    (sanitized and validated to reject collisions with reserved internal labels).
+  - Added provider-neutral GPU type selection via `gpu_type`,
+    `gpu_node_selector_key`, and `gpu_type_node_selectors`, raising
+    `SandboxConfigurationError` at admission when `gpu_type` cannot be mapped.
+  - Added `get_end_status()` on `KubernetesSession` and `KubernetesClient`,
+    returning normalized `SandboxEnd` details (`OOMKilled`, `Evicted`,
+    `NodeLost`, `DeadlineExceeded`, `Preempted`, `Completed`, `Error`,
+    `deletionTimestamp`, and HTTP `404` `NOT_FOUND`, or `None` while active).
+  - Documented the Kubernetes fast-start / snapshot-equivalent workflow
+    (BuildKit image caching, DaemonSet pre-pulling, and
+    `image_pull_policy="IfNotPresent"`) and Secret RBAC in `docs/BACKENDS.md`.
+
 ## [0.8.0] - 2026-12-18
 
 ### Changed

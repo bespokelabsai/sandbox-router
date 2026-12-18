@@ -179,8 +179,10 @@ class FakeCluster:
     def __init__(self) -> None:
         self.pods: dict[tuple[str, str], dict] = {}
         self.policies: dict[tuple[str, str], dict] = {}
+        self.secrets: dict[tuple[str, str], dict] = {}
         self.jobs: dict[tuple[str, str], dict] = {}
         self.configmaps: dict[tuple[str, str], dict] = {}
+        self.omit_pod_uid = False
         # Given a stored Job, the status a read of it reports (default: the
         # status stored on the Job).
         self.job_status_for: Callable[[dict], dict] | None = None
@@ -233,7 +235,11 @@ class _CoreV1Api:
         self, namespace: str, body: dict, _preload_content: object = True
     ) -> Response:
         self._cluster.record("create_pod", namespace, body)
-        self._cluster.pods[(namespace, body["metadata"]["name"])] = body
+        name = body["metadata"]["name"]
+        if not self._cluster.omit_pod_uid:
+            body = json.loads(json.dumps(body))
+            body["metadata"].setdefault("uid", f"uid-{name}")
+        self._cluster.pods[(namespace, name)] = body
         return _raw(_preload_content, body)
 
     def read_namespaced_pod(
@@ -301,6 +307,65 @@ class _CoreV1Api:
     ) -> Response:
         self._cluster.record("list_events", namespace, kwargs)
         return _raw(_preload_content, {"items": list(self._cluster.events)})
+
+    def create_namespaced_secret(
+        self, namespace: str, body: dict, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("create_secret", namespace, body)
+        name = body["metadata"]["name"]
+        if (namespace, name) in cluster.secrets:
+            raise conflict("secrets", name)
+        cluster.secrets[(namespace, name)] = json.loads(json.dumps(body))
+        return _raw(_preload_content, cluster.secrets[(namespace, name)])
+
+    def patch_namespaced_secret(
+        self,
+        name: str,
+        namespace: str,
+        body: list,
+        _preload_content: object = True,
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("patch_secret", namespace, name, body)
+        secret = cluster.secrets.get((namespace, name))
+        if secret is None:
+            raise not_found("secrets", name)
+        assert isinstance(body, list), "a JSON patch is a list of operations"
+        for operation in body:
+            op = operation["op"]
+            assert op in ("add", "replace")
+            keys = [
+                key.replace("~1", "/").replace("~0", "~")
+                for key in operation["path"].split("/")[1:]
+            ]
+            target = secret
+            for key in keys[:-1]:
+                target = target[key]
+            if op == "replace" and keys[-1] not in target:
+                raise ApiException(
+                    422,
+                    "Unprocessable Entity",
+                    json.dumps(
+                        {
+                            "message": (
+                                f"JSON patch replace target does not exist: "
+                                f"{operation['path']}"
+                            )
+                        }
+                    ),
+                )
+            target[keys[-1]] = operation["value"]
+        return _raw(_preload_content, secret)
+
+    def delete_namespaced_secret(
+        self, name: str, namespace: str, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("delete_secret", namespace, name)
+        if cluster.secrets.pop((namespace, name), None) is None:
+            raise not_found("secrets", name)
+        return _raw(_preload_content, {"kind": "Status", "status": "Success"})
 
     def create_namespaced_config_map(
         self, namespace: str, body: dict, _preload_content: object = True

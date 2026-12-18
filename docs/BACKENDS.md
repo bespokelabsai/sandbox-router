@@ -399,6 +399,14 @@ namespace of the pod or of the kubeconfig context, else `default`.
 | `image_pull_secrets`, `image_pull_policy` | Names of pull Secrets; `Always`, `IfNotPresent` or `Never` |
 | `privileged` | Run the container privileged. Default `False` |
 | `gpu_resource` | Extended resource that `gpu` counts, instead of `nvidia.com/gpu` |
+| `gpu_type` | Provider-neutral GPU class/type name mapped via `gpu_type_node_selectors` or `gpu_node_selector_key` (raises `SandboxConfigurationError` if unmapped) |
+| `gpu_node_selector_key` | Node label key used when `gpu_type` is set (for example `cloud.google.com/gke-accelerator`). Can also be set as a default on `KubernetesClient(gpu_node_selector_key=...)` |
+| `gpu_type_node_selectors` | Mapping of GPU type name to `nodeSelector` dict (takes precedence over `gpu_node_selector_key`). Can also be set on `KubernetesClient(gpu_type_node_selectors=...)` |
+| `network_policy_labels` | Labels applied to the Pod for matching cluster-managed `NetworkPolicy` selectors. Validated/sanitized and cannot collide with reserved `bespokelabs.sandbox/*` or `app.kubernetes.io/managed-by` labels. Can also be set as defaults on `KubernetesClient(network_policy_labels=...)` |
+| `secret_env_vars` | Variables read from pre-existing Kubernetes Secrets in the pod's namespace, as `{"NAME": "<secret name>/<key>"}` (injected via `secretKeyRef`, never plain-text values) |
+| `env_from_secrets` | List of pre-existing Kubernetes Secret names injected via `envFrom` (`secretRef`) |
+| `secret_env` | Mapping of variable names to sensitive string values stored in an ephemeral, pod-owned `Opaque` Secret (`sandbox-env-<pod>`) and injected via `envFrom` so values never appear in the Pod spec |
+| `env_vars_in_secret` | When `True`, moves `env_vars` into the same ephemeral, pod-owned `Opaque` Secret instead of plain-text container `env`. Default `False` |
 | `create_timeout` | Seconds to wait for the pod to run (default 300) |
 
 `host_network` raises `FeatureNotSupportedError`: sandboxes never share the
@@ -414,20 +422,42 @@ latest warning events. Either way the pod (and its NetworkPolicy) is deleted
 before the error is raised. The error's `context["cleanup"]` is `deleted`, or
 says why the delete failed, in which case `outcome` is `unknown`.
 
+**Secrets.** Avoid putting sensitive values in plain-text Pod `env`:
+- Reference pre-existing Secrets with `secret_env_vars={"API_KEY": "my-secret/api-key"}` (`secretKeyRef`) or `env_from_secrets=["my-secret"]` (`envFrom`).
+- Pass `secret_env={"API_KEY": "..."}` (and/or `env_vars_in_secret=True`) to have the backend create a pod-owned `Opaque` Secret (`sandbox-env-<pod>`) before creating the Pod, inject it via `envFrom`, and patch `metadata.ownerReferences` pointing to the Pod's UID. If Pod creation or patching fails, both resources are cleaned up before re-raising. `destroy()` also deletes the Secret best-effort (ignoring 404). Key collisions across `env_vars`, `secret_env`, and `secret_env_vars` are rejected before creating any Secret. Secret values are never stored in `session_state()`, logs, error messages, or `repr()`.
+
+**GPU by type.** Keep defaults provider-neutral by configuring `gpu_type_node_selectors` or `gpu_node_selector_key` on `KubernetesClient(...)` or in `backend_options`:
+
+```python
+client = KubernetesClient(
+    gpu_node_selector_key="cloud.google.com/gke-accelerator",  # example label key
+)
+```
+
+When `backend_options["gpu_type"]` is requested without a matching entry in `gpu_type_node_selectors` and without `gpu_node_selector_key`, `create()` raises `SandboxConfigurationError` instead of silently ignoring the request. Use `node_selector` and `tolerations` for any additional scheduling constraints.
+
 **Commands and files.** `execute_command` and `execute_code` use the exec API
 and return the command's stdout, stderr and exit code. A shell string runs
-under `bash` when the image has it, else `sh`. A command still running after
-`timeout_secs` returns exit code 124; Kubernetes does not promise to stop a
+under `bash` when the image has it, else `sh`. Pass `timeout=<seconds>` on
+`execute_command` (or `KubernetesSession.execute_code`) to override the
+session's default `timeout_secs` for a single call (`timeout <= 0` raises
+`SandboxConfigurationError`). A command still running after its timeout returns
+exit code 124 and closes the websocket; Kubernetes does not promise to stop a
 process whose exec connection closed, so it may keep running in the pod. File
 reads and writes stream a tar archive over exec, so they are binary-safe and
-need `tar`, `sh` and `head` in the image (BusyBox versions work).
+need `tar`, `sh` and `head` in the image (BusyBox versions work). `read_file`
+and `list_files` raise `SandboxPathNotFoundError` when the target path does not
+exist, and `SandboxExecutionError` for other failures.
 
 **Network.** `network=NetworkPolicy(mode="none")` creates a Kubernetes
 NetworkPolicy that selects only that pod and allows no egress; it is created
 before the pod and deleted after the pod is gone. `mode="allowlist"` with
 `cidrs` allows egress to those CIDRs only, so DNS lookups fail too unless a
 CIDR covers the cluster's DNS service; `domains` raise `FeatureNotSupportedError`, because a
-NetworkPolicy cannot name domains. `public` creates no policy. **Enforcement
+NetworkPolicy cannot name domains. `public` creates no policy. You can also attach `network_policy_labels` (per
+sandbox or via `KubernetesClient(network_policy_labels=...)`) to match
+pre-existing cluster-managed `NetworkPolicy` objects alongside or instead of
+the per-pod CIDR `NetworkPolicy`. **Enforcement
 depends on the cluster's network plugin:** a cluster whose CNI does not
 implement NetworkPolicy accepts the object and enforces nothing. Check yours
 before relying on it. `set_network()` is not supported.
@@ -437,14 +467,26 @@ reachable from inside the cluster network only, is not authenticated, and no
 Service, Ingress or load balancer is created. From outside the cluster use
 your own Service or `kubectl port-forward`.
 
-**Resume and listing.** Session state is the namespace and pod name (plus the
+**Resume, listing, and end status.** Session state is the namespace and pod name (plus the
 kubeconfig context, when one was chosen). `resume` raises
-`SandboxNotFoundError` when the pod is gone. A pod that exists but no longer
+`SandboxNotFoundError` when the pod is gone. Pass `exec_timeout=<seconds>` to
+`KubernetesClient.resume(data, exec_timeout=...)` (or set `data["timeout"]`) to
+override the default 600s per-command timeout when resuming (for example from a
+listing entry). A pod that exists but no longer
 runs (it failed or passed its deadline) still resumes, so that it can be
 destroyed; commands on it raise with the pod's phase and reason.
-`list_sandboxes(labels)` lists this backend's sandbox pods in any phase, in
-the namespace and context the environment selects. A pod that reached its
-deadline stays in the cluster as `Failed` until it is destroyed.
+`list_sandboxes(labels, namespace=None)` lists this backend's sandbox pods in
+any phase, in the specified `namespace` or else the client default / environment
+/ kubeconfig namespace. A pod that reached its deadline stays in the cluster as
+`Failed` until it is destroyed.
+
+Call `session.get_end_status()` or `client.get_end_status("<namespace>/<pod>")`
+to inspect why a pod stopped. It returns `None` while the pod is active
+(`Running`/`Pending`), or a `SandboxEnd(status, exit_code, message, oom_suspected)`
+covering `OOMKilled` (`FAILURE`, `oom_suspected=True`), `DeadlineExceeded`
+(`TIMEOUT`), `Preempted` (`PREEMPTED`), `Evicted`/`NodeLost` (`EVICTED`),
+`Completed`/`Succeeded` (`SUCCESS`), `Error`/`Failed` (`FAILURE`),
+`deletionTimestamp` (`DELETED`), and HTTP `404` (`NOT_FOUND`).
 
 `sb.native` is the `kubernetes.client.CoreV1Api` in use; split
 `sb.provider_resource_id` (`<namespace>/<pod name>`) for the arguments its
@@ -459,6 +501,16 @@ calls take.
 | `pods/exec` | `create`, `get` | Commands and file transfer (`get` for the websocket upgrade) |
 | `events` | `list` | Optional: adds warning events to a create-timeout error |
 | `networkpolicies` (`networking.k8s.io`) | `create`, `delete` | Only for `network` modes `none` and `allowlist` |
+| `secrets` | `create`, `patch`, `delete` | Only for ephemeral secrets (`secret_env` or `env_vars_in_secret=True`) |
+
+**Fast start / snapshot-equivalent workflow.** Kubernetes does not support
+live pod snapshots. To minimize cold-start latency:
+1. Build and push content-addressed images using the in-cluster BuildKit helper
+   (`dockerfile=` + `backend_options["build_registry"]`, see below) or CI.
+2. Pre-pull frequently used base images onto sandbox nodes with a `DaemonSet`
+   running an idle pause/sleep container per image.
+3. Set `backend_options={"image_pull_policy": "IfNotPresent"}` so pods reuse
+   cached node images instead of querying the registry on every start.
 
 **Not supported.** Snapshots (taking, listing or deleting them), `suspend()`
 and `wake()`, `set_network()`, and domain allow-lists.
@@ -881,7 +933,7 @@ minimum is **60 seconds**.
 | `daytona` | Local declarative Dockerfile (`build_from_context` requires builder) | No | Yes (Sysbox) | Yes (`public`, `none`, `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No (client CRUD only); Copy: No; Persistent volumes: No | Control-plane `POST /v1/sandboxes/bulk-terminate`; provider default `auto_stop_interval=240` min, control-plane default `0` (off) |
 | `modal` | Local `Image.from_dockerfile` (`build_from_context` requires builder) | Yes (e.g. `L4`, `H100:2`) | No | Yes (`public`, `none`, `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (filesystem); Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate` + native `list_sandboxes` (max 10 tags); control-plane default `0` (off) |
 | `tensorlake` | No (`build_from_context` requires builder) | Yes (e.g. `A10`, `H100:2`) | No | No (`public`, `none` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (filesystem & memory); Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
-| `kubernetes` | In-cluster BuildKit Dockerfile (`build_from_context` requires builder) | Yes (count) | Yes (`privileged` pod) | Yes (`public`, `none`, CIDR `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes (tar over exec); Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate` + native label listing; control-plane default `0` (off) |
+| `kubernetes` | In-cluster BuildKit Dockerfile (`build_from_context` requires builder) | Yes (count + optional `gpu_type` node selector) | Yes (`privileged` pod) | Yes (`public`, `none`, CIDR `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes (tar over exec); Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate` + native label listing; control-plane default `0` (off) |
 | `boxd` | No (`build_from_context` requires builder) | No | No | Yes (`public`, `none`, `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes; Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 | `maritime` | No (`build_from_context` requires builder) | No | No | Yes (`public`, `none`, domain `allowlist`) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (disk); Copy: Yes; Persistent volumes: No | Control-plane `bulk-terminate` + metadata listing; ephemeral default idle 5 min, control-plane default `0` (off) |
 | `docker` | Local Dockerfile (`build_from_context` requires builder) | No | No | No (`public`, `none` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: Yes (`commit`); Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |

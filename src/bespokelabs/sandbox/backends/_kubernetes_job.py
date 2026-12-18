@@ -82,6 +82,9 @@ _SPEC_FIELDS = {
     "command": "JobSpec.command",
     "create_timeout": "wait_job(timeout_secs=...)",
 }
+_SANDBOX_ONLY_KEYS = frozenset(
+    {"secret_env", "env_vars_in_secret", "network_policy_labels"}
+)
 _JOB_NAME_RE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _JOB_ID_RE = re.compile(
     r"(?P<namespace>[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?)"
@@ -139,6 +142,11 @@ def pod_options(spec: JobSpec) -> _pod.PodOptions:
             raise _invalid(
                 f"backend_options[{key!r}] does not apply to jobs; use {field}"
             )
+    for key in sorted(_SANDBOX_ONLY_KEYS & set(options)):
+        raise _invalid(
+            f"backend_options[{key!r}] is only supported for sandboxes, not "
+            "jobs"
+        )
     for key in _JOB_OPTION_KEYS:
         options.pop(key, None)
     try:
@@ -150,35 +158,11 @@ def pod_options(spec: JobSpec) -> _pod.PodOptions:
 
 def secret_env_vars(spec: JobSpec) -> dict[str, dict[str, str]]:
     """Return ``secret_env_vars`` as name -> ``secretKeyRef``."""
-    secrets = spec.backend_options.get("secret_env_vars")
-    if secrets is None:
-        return {}
-    if not isinstance(secrets, dict):
-        raise _invalid(
-            "backend_options['secret_env_vars'] must map variable names to "
-            "'<secret name>/<key>'"
-        )
-    refs = {}
-    for name, reference in secrets.items():
-        if not isinstance(name, str) or not _ENV_NAME_RE.fullmatch(name):
-            raise _invalid(
-                f"secret_env_vars name {name!r} is not a valid variable name"
-            )
-        if name in spec.env_vars:
-            raise _invalid(f"{name!r} is in both env_vars and secret_env_vars")
-        match = (
-            _SECRET_REF_RE.fullmatch(reference)
-            if isinstance(reference, str)
-            else None
-        )
-        # The reference is not echoed: a malformed one may be a pasted value.
-        if match is None:
-            raise _invalid(
-                f"secret_env_vars[{name!r}] must look like "
-                "'<secret name>/<key>'"
-            )
-        refs[name] = {"name": match["secret"], "key": match["key"]}
-    return refs
+    return _pod.parse_secret_env_vars(
+        spec.backend_options.get("secret_env_vars"),
+        spec.env_vars,
+        op="submit_job",
+    )
 
 
 def task_counts(spec: JobSpec) -> tuple[int, int]:

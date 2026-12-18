@@ -1,6 +1,6 @@
 # Durable runtime attachments
 
-`control_plane.attachments` provides opt-in persistence and reconnection hooks,
+`bespokelabs.sandbox.sandboxes.attachments` provides opt-in persistence and reconnection hooks,
 wired into `SandboxService` creation, execution, agents, network updates and an
 explicit hosted-ID attachment endpoint. With no attachment configuration,
 existing creation and restart behavior remains unchanged. Direct SDK session
