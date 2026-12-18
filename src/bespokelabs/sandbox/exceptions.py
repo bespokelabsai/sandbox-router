@@ -219,10 +219,29 @@ class TokenSourceError(SandboxError):
 
     Distinct from service HTTP 401/403 responses so callers can tell an
     issuer-side refusal apart from a rejection by the sandbox or job service.
+    The original issuer exception is preserved on both ``__cause__`` and
+    :attr:`cause` without copying its message into :attr:`message`.
     """
 
     code = ErrorCode.TOKEN_SOURCE
     retryable = False
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        backend: str | None = None,
+        op: str | None = None,
+        context: dict[str, Any] | None = None,
+        cause: BaseException | None = None,
+    ) -> None:
+        super().__init__(
+            message,
+            backend=backend,
+            op=op,
+            context=context,
+        )
+        self.cause: BaseException | None = cause
 
     def __repr__(self) -> str:
         return (

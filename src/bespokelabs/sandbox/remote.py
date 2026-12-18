@@ -447,26 +447,45 @@ class RemoteSandboxClient:
         create_approval: CreateApprovalRequest | None,
         resource_auth: tuple[str, str, tuple[str, ...]] | None,
         force_refresh: bool,
-    ) -> tuple[dict[str, str], str | None]:
+    ) -> tuple[dict[str, str], str | None, bytes | None, str | None]:
         if self._token_manager is None:
             assert self._api_key is not None
-            return {"Authorization": f"Bearer {self._api_key}"}, None
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
         if create_approval is not None:
-            approval = self._token_manager.get_create_approval(create_approval)
+            approval = self._token_manager.get_create_approval(
+                create_approval, force_refresh=force_refresh
+            )
             if self._api_key is None:
-                return {"Authorization": f"Bearer {approval}"}, None
-            return {
-                "Authorization": f"Bearer {self._api_key}",
-                "X-Create-Approval": approval,
-            }, None
+                auth_headers = {"Authorization": f"Bearer {approval.value}"}
+            else:
+                auth_headers = {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "X-Create-Approval": approval.value,
+                }
+            return (
+                auth_headers,
+                approval.value,
+                approval.body,
+                approval.idempotency_key,
+            )
         if resource_auth is not None:
             kind, resource_id, actions = resource_auth
             token = self._token_manager.get_resource_token(
                 kind, resource_id, actions, force_refresh=force_refresh
             )
-            return {"Authorization": f"Bearer {token}"}, token
+            return {"Authorization": f"Bearer {token}"}, token, None, None
         if self._api_key is not None:
-            return {"Authorization": f"Bearer {self._api_key}"}, None
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
         raise RemoteSandboxError(
             "An api_key is required for organization-wide routes; "
             "per-resource tokens cannot access this endpoint.",
@@ -502,14 +521,28 @@ class RemoteSandboxClient:
         )
         for attempt in range(2):
             headers = _resolve_extra_headers(self._extra_headers)
-            auth_headers, used_token = self._auth_headers(
-                create_approval=create_approval,
-                resource_auth=resource_auth,
-                force_refresh=attempt > 0,
+            auth_headers, used_token, override_body, override_key = (
+                self._auth_headers(
+                    create_approval=create_approval,
+                    resource_auth=resource_auth,
+                    force_refresh=attempt > 0,
+                )
             )
+            effective_body = (
+                override_body if override_body is not None else body
+            )
+            effective_key = (
+                override_key if override_key is not None else idempotency_key
+            )
+            if effective_key is not None and not (
+                1 <= len(effective_key) <= 255
+            ):
+                raise ValueError(
+                    "idempotency key must contain 1 to 255 characters"
+                )
             headers.update(auth_headers)
             headers["Accept"] = "application/json"
-            if body is not None:
+            if effective_body is not None:
                 headers["Content-Type"] = (
                     content_type
                     if content_type is not None
@@ -519,11 +552,11 @@ class RemoteSandboxClient:
                         else "application/octet-stream"
                     )
                 )
-            if idempotency_key is not None:
-                headers["Idempotency-Key"] = idempotency_key
+            if effective_key is not None:
+                headers["Idempotency-Key"] = effective_key
             request = urllib.request.Request(
                 self._base_url + self._api_prefix + path,
-                data=body,
+                data=effective_body,
                 headers=headers,
                 method=method,
             )
@@ -535,6 +568,11 @@ class RemoteSandboxClient:
                 )
                 with response_ctx as response:
                     raw = response.read()
+                if (
+                    create_approval is not None
+                    and self._token_manager is not None
+                ):
+                    self._token_manager.consume_create_approval(create_approval)
                 break
             except urllib.error.HTTPError as exc:
                 raw = exc.read()
@@ -549,6 +587,12 @@ class RemoteSandboxClient:
                             resource_auth[0],
                             resource_auth[1],
                             resource_auth[2],
+                            failed_token=used_token,
+                        )
+                    elif create_approval is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate_create_approval(
+                            create_approval,
                             failed_token=used_token,
                         )
                     continue

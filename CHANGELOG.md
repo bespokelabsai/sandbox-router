@@ -7,6 +7,24 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ### Added
 
+- Extended the SDK token-source contract (`bespokelabs.sandbox.token_source`,
+  `remote`, `remote_jobs`, `aio`):
+  - `Token` now accepts optional `body: bytes` and `idempotency_key: str`
+    fields so a create-approval issuer can replace the serialized create body
+    and `Idempotency-Key` header sent by `RemoteSandboxClient.create`,
+    `JobClient.submit`, `AsyncRemoteSandboxClient.create`, and
+    `AsyncJobClient.submit`. Retrying the same create after a lost response
+    reuses the cached approval, body, and key without re-calling the issuer
+    unless expired; successful creates evict the entry.
+  - `TokenSourceError` now preserves the issuer's original exception on both
+    `__cause__` and `.cause` (across initial fetch, proactive refresh, and 401
+    retry) while keeping token text and raw exception text out of `message`,
+    `str()`, `repr()`, and logs.
+  - Added `AsyncRemoteSandboxClient` / `AsyncRemoteSandbox` and
+    `AsyncJobClient` / `AsyncRemoteJob` in `bespokelabs.sandbox.aio` (re-exported
+    from `bespokelabs.sandbox`), accepting either sync `TokenSource` or async
+    `AsyncTokenSource` with the same caching, proactive refresh, 401 retry,
+    body/key override, and error chaining.
 - Added authoritative compute cost tracking (`bespokelabs.sandbox.common.cost_tracking`):
   - Every sandbox and hosted-job lifecycle HTTP response (`POST /v1/sandboxes`,
     `GET /v1/sandboxes/{id}`, `DELETE /v1/sandboxes/{id}`,

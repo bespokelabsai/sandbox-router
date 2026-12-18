@@ -1177,3 +1177,1283 @@ class AsyncSandboxClient:
                         self._backend_config,
                     )
         return self._backend_client
+
+
+# ---------------------------------------------------------------------------
+# Async remote HTTP clients (RemoteSandboxClient / JobClient parity)
+# ---------------------------------------------------------------------------
+
+
+def _sync_http_send(
+    request: Any,
+    *,
+    opener: Any,
+    timeout_secs: float,
+    max_bytes: int | None = None,
+    expected_status: int | None = None,
+) -> tuple[int, bytes]:
+    import urllib.request
+
+    ctx = (
+        urllib.request.urlopen(request, timeout=timeout_secs)
+        if opener is None
+        else opener.open(request, timeout=timeout_secs)
+    )
+    with ctx as response:
+        status = response.status
+        if expected_status is not None and status != expected_status:
+            return status, b""
+        raw = (
+            response.read(max_bytes + 1)
+            if max_bytes is not None
+            else response.read()
+        )
+        return status, raw
+
+
+class AsyncRemoteSandboxClient:
+    """Async HTTP client for the hosted sandboxes API.
+
+    Mirrors :class:`bespokelabs.sandbox.remote.RemoteSandboxClient` and accepts
+    either a synchronous :class:`TokenSource` or an asynchronous
+    :class:`AsyncTokenSource` via ``token_source=``.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None = None,
+        *,
+        token_source: Any | None = None,
+        refresh_margin_secs: float = 30.0,
+        timeout_secs: float = 60.0,
+        api_prefix: str = "/v1",
+        extra_headers: Any | None = None,
+        trust_env: bool = True,
+    ) -> None:
+        import urllib.request
+
+        from bespokelabs.sandbox.remote import (
+            _normalize_api_prefix,
+            _validate_extra_headers,
+        )
+        from bespokelabs.sandbox.token_source import _AsyncTokenManager
+
+        if api_key is None and token_source is None:
+            raise ValueError("Pass api_key, token_source, or both")
+        if api_key is not None and (
+            not isinstance(api_key, str) or not api_key
+        ):
+            raise ValueError("api_key must be a non-empty string")
+        self._base_url = base_url.rstrip("/")
+        self._api_prefix = _normalize_api_prefix(api_prefix)
+        self._api_key = api_key
+        self._token_manager: _AsyncTokenManager | None = (
+            _AsyncTokenManager(
+                token_source, refresh_margin_secs=refresh_margin_secs
+            )
+            if token_source is not None
+            else None
+        )
+        self._timeout_secs = timeout_secs
+        self._extra_headers: Any = extra_headers
+        if extra_headers is not None and not callable(extra_headers):
+            self._extra_headers = _validate_extra_headers(extra_headers)
+        self._opener = (
+            None
+            if trust_env
+            else urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        )
+
+    def __repr__(self) -> str:
+        from bespokelabs.sandbox.remote import _sanitize_url_for_repr
+
+        safe_url = _sanitize_url_for_repr(self._base_url)
+        return (
+            f"AsyncRemoteSandboxClient(base_url={safe_url!r}, "
+            f"api_prefix={self._api_prefix!r})"
+        )
+
+    async def create(
+        self,
+        backend: str,
+        *,
+        idempotency_key: str | None = None,
+        network: NetworkPolicy | None = None,
+        labels: dict[str, str] | None = None,
+        **config: Any,
+    ) -> AsyncRemoteSandbox:
+        import json
+        from dataclasses import asdict
+
+        from bespokelabs.sandbox.token_source import CreateApprovalRequest
+
+        payload: dict[str, Any] = {"backend": backend, **config}
+        if labels:
+            payload["labels"] = dict(labels)
+        if network is not None:
+            if not isinstance(network, NetworkPolicy):
+                raise SandboxConfigurationError(
+                    "network must be a NetworkPolicy"
+                )
+            if config.get("allow_internet") is not None:
+                raise SandboxConfigurationError(
+                    "Pass either network or allow_internet, not both"
+                )
+            payload["network"] = asdict(network)
+        if self._token_manager is not None:
+            body = json.dumps(
+                payload, separators=(",", ":"), sort_keys=True
+            ).encode("utf-8")
+            approval_req = CreateApprovalRequest(
+                resource_kind="sandbox",
+                method="POST",
+                path=self._api_prefix + "/sandboxes",
+                body=body,
+                json_body=payload,
+                idempotency_key=idempotency_key,
+            )
+            record = await self._request(
+                "POST",
+                "/sandboxes",
+                idempotency_key=idempotency_key,
+                data=body,
+                content_type="application/json",
+                create_approval=approval_req,
+            )
+        else:
+            record = await self._request(
+                "POST",
+                "/sandboxes",
+                payload,
+                idempotency_key=idempotency_key,
+            )
+        return AsyncRemoteSandbox(self, record["id"], record["backend"])
+
+    def sandbox(
+        self, sandbox_id: str, *, backend: str = ""
+    ) -> AsyncRemoteSandbox:
+        if not sandbox_id:
+            raise ValueError("sandbox_id must not be empty")
+        return AsyncRemoteSandbox(self, sandbox_id, backend)
+
+    async def get(self, sandbox_id: str) -> dict:
+        return await self._request("GET", f"/sandboxes/{sandbox_id}")
+
+    async def attach(self, sandbox_id: str) -> AsyncRemoteSandbox:
+        record = await self._request("POST", f"/sandboxes/{sandbox_id}/attach")
+        return AsyncRemoteSandbox(self, record["id"], record["backend"])
+
+    async def list(self, *, labels: dict[str, str] | None = None) -> list[dict]:
+        import urllib.parse
+
+        query = urllib.parse.urlencode(
+            [
+                ("label", f"{key}:{value}")
+                for key, value in (labels or {}).items()
+            ]
+        )
+        return await self._request(
+            "GET", f"/sandboxes?{query}" if query else "/sandboxes"
+        )
+
+    async def terminate_by_labels(self, labels: dict[str, str]) -> list[dict]:
+        if not labels:
+            raise ValueError("labels must name at least one label")
+        return (
+            await self._request(
+                "POST", "/sandboxes/terminate", {"labels": dict(labels)}
+            )
+        )["items"]
+
+    async def list_snapshots(self) -> list[dict]:
+        return (await self._request("GET", "/snapshots"))["items"]
+
+    async def delete_snapshot(
+        self, snapshot_id: str, *, backend: str | None = None
+    ) -> None:
+        import urllib.parse
+
+        encoded = urllib.parse.quote(snapshot_id, safe="")
+        path = f"/snapshots/{encoded}"
+        if backend:
+            path = f"{path}?{urllib.parse.urlencode({'backend': backend})}"
+        await self._request("DELETE", path)
+
+    async def costs(
+        self,
+        *,
+        group_by: str = "sandbox",
+        start: str | None = None,
+        end: str | None = None,
+    ) -> dict:
+        import urllib.parse
+
+        query = {"group_by": group_by}
+        if start:
+            query["start"] = start
+        if end:
+            query["end"] = end
+        return await self._request(
+            "GET", f"/costs?{urllib.parse.urlencode(query)}"
+        )
+
+    async def reconciliation(self) -> dict:
+        return await self._request("GET", "/reconciliation")
+
+    async def reconcile(self, backend: str) -> dict:
+        return await self._request("POST", f"/reconciliation/{backend}")
+
+    async def _auth_headers(
+        self,
+        *,
+        create_approval: Any | None,
+        resource_auth: tuple[str, str, tuple[str, ...]] | None,
+        force_refresh: bool,
+    ) -> tuple[dict[str, str], str | None, bytes | None, str | None]:
+        from bespokelabs.sandbox.remote import RemoteSandboxError
+
+        if self._token_manager is None:
+            assert self._api_key is not None
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
+        if create_approval is not None:
+            approval = await self._token_manager.get_create_approval(
+                create_approval, force_refresh=force_refresh
+            )
+            if self._api_key is None:
+                auth_headers = {"Authorization": f"Bearer {approval.value}"}
+            else:
+                auth_headers = {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "X-Create-Approval": approval.value,
+                }
+            return (
+                auth_headers,
+                approval.value,
+                approval.body,
+                approval.idempotency_key,
+            )
+        if resource_auth is not None:
+            kind, resource_id, actions = resource_auth
+            token = await self._token_manager.get_resource_token(
+                kind, resource_id, actions, force_refresh=force_refresh
+            )
+            return {"Authorization": f"Bearer {token}"}, token, None, None
+        if self._api_key is not None:
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
+        raise RemoteSandboxError(
+            "An api_key is required for organization-wide routes; "
+            "per-resource tokens cannot access this endpoint.",
+            code="authentication",
+            op="auth",
+        )
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        payload: dict | None = None,
+        *,
+        idempotency_key: str | None = None,
+        data: bytes | None = None,
+        raw_response: bool = False,
+        content_type: str | None = None,
+        create_approval: Any | None = None,
+    ) -> Any:
+        import json
+        import urllib.error
+        import urllib.request
+
+        from bespokelabs.sandbox.remote import (
+            RemoteSandboxError,
+            _resolve_extra_headers,
+        )
+        from bespokelabs.sandbox.token_source import (
+            is_token_expired_response,
+            resolve_sandbox_route_auth,
+        )
+
+        if idempotency_key is not None and not (
+            1 <= len(idempotency_key) <= 255
+        ):
+            raise ValueError("idempotency key must contain 1 to 255 characters")
+        body = json.dumps(payload).encode() if payload is not None else data
+        resource_auth = (
+            resolve_sandbox_route_auth(method, path)
+            if self._token_manager is not None and create_approval is None
+            else None
+        )
+        can_refresh = self._token_manager is not None and (
+            resource_auth is not None or create_approval is not None
+        )
+        raw = b""
+        for attempt in range(2):
+            headers = _resolve_extra_headers(self._extra_headers)
+            auth_headers, used_token, override_body, override_key = (
+                await self._auth_headers(
+                    create_approval=create_approval,
+                    resource_auth=resource_auth,
+                    force_refresh=attempt > 0,
+                )
+            )
+            effective_body = (
+                override_body if override_body is not None else body
+            )
+            effective_key = (
+                override_key if override_key is not None else idempotency_key
+            )
+            if effective_key is not None and not (
+                1 <= len(effective_key) <= 255
+            ):
+                raise ValueError(
+                    "idempotency key must contain 1 to 255 characters"
+                )
+            headers.update(auth_headers)
+            headers["Accept"] = "application/json"
+            if effective_body is not None:
+                headers["Content-Type"] = (
+                    content_type
+                    if content_type is not None
+                    else (
+                        "application/json"
+                        if payload is not None
+                        else "application/octet-stream"
+                    )
+                )
+            if effective_key is not None:
+                headers["Idempotency-Key"] = effective_key
+            request = urllib.request.Request(
+                self._base_url + self._api_prefix + path,
+                data=effective_body,
+                headers=headers,
+                method=method,
+            )
+            try:
+                _, raw = await asyncio.to_thread(
+                    _sync_http_send,
+                    request,
+                    opener=self._opener,
+                    timeout_secs=self._timeout_secs,
+                )
+                if (
+                    create_approval is not None
+                    and self._token_manager is not None
+                ):
+                    self._token_manager.consume_create_approval(create_approval)
+                break
+            except urllib.error.HTTPError as exc:
+                raw_err = exc.read()
+                if (
+                    attempt == 0
+                    and can_refresh
+                    and is_token_expired_response(exc.code, raw_err)
+                ):
+                    if resource_auth is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate(
+                            resource_auth[0],
+                            resource_auth[1],
+                            resource_auth[2],
+                            failed_token=used_token,
+                        )
+                    elif create_approval is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate_create_approval(
+                            create_approval,
+                            failed_token=used_token,
+                        )
+                    continue
+                try:
+                    detail = json.loads(raw_err).get("detail", raw_err.decode())
+                except (json.JSONDecodeError, UnicodeDecodeError):
+                    detail = str(exc)
+                if isinstance(detail, dict):
+                    raise RemoteSandboxError(
+                        str(
+                            detail.get("message", "Provider operation failed.")
+                        ),
+                        status_code=exc.code,
+                        code=str(detail.get("code", "unknown")),
+                        backend=detail.get("backend"),
+                        op=detail.get("op"),
+                        retryable=bool(detail.get("retryable", False)),
+                        outcome=str(detail.get("outcome", "unknown")),
+                        context=detail.get("context")
+                        if isinstance(detail.get("context"), dict)
+                        else None,
+                    ) from exc
+                raise RemoteSandboxError(
+                    str(detail), status_code=exc.code
+                ) from exc
+            except urllib.error.URLError as exc:
+                raise RemoteSandboxError(
+                    "control plane unavailable",
+                    code="connection",
+                    op="http_request",
+                    retryable=True,
+                    outcome="unknown",
+                ) from exc
+        if raw_response:
+            return raw
+        return json.loads(raw) if raw else None
+
+
+class AsyncRemoteSandbox:
+    """Async handle for a live sandbox addressed through :class:`AsyncRemoteSandboxClient`."""
+
+    def __init__(
+        self, client: AsyncRemoteSandboxClient, sandbox_id: str, backend: str
+    ) -> None:
+        self._client = client
+        self.id = sandbox_id
+        self.backend_name = backend
+        self._destroyed = False
+
+    def __repr__(self) -> str:
+        return (
+            f"AsyncRemoteSandbox(id={self.id!r}, "
+            f"backend={self.backend_name!r}, alive={self.is_alive!r})"
+        )
+
+    async def execute_code(
+        self,
+        code: str,
+        language: str = "python",
+        *,
+        external_functions: ExternalFunctions | None = None,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        if external_functions is not None:
+            raise FeatureNotSupportedError(
+                "external_functions cannot be sent over HTTP; use local Monty",
+                backend=self.backend_name,
+                op="exec",
+            )
+        return await self._execute(
+            {"code": code, "language": language}, idempotency_key
+        )
+
+    async def execute_command(
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        return await self._execute(
+            {"command": command, "args": args}, idempotency_key
+        )
+
+    async def run_agent(
+        self,
+        prompt: str,
+        *,
+        harness: str = "claude-code",
+        model: str | None = None,
+        command: str | None = None,
+        extra_args: list[str] | None = None,
+        resume: bool = False,
+        idempotency_key: str | None = None,
+    ) -> Any:
+        import uuid
+
+        from bespokelabs.sandbox.remote import (
+            RemoteAgentRunResult,
+            RemoteSandboxError,
+        )
+
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        result = await self._client._request(
+            "POST",
+            f"/sandboxes/{self.id}/agent",
+            {
+                "prompt": prompt,
+                "harness": harness,
+                "model": model,
+                "command": command,
+                "extra_args": extra_args,
+                "resume": resume,
+            },
+            idempotency_key=idempotency_key
+            if idempotency_key is not None
+            else f"req_{uuid.uuid4().hex}",
+        )
+        return RemoteAgentRunResult(
+            text=result["text"],
+            stdout=result["stdout"],
+            stderr=result["stderr"],
+            exit_code=result["exit_code"],
+            request_id=result["request_id"],
+            usage=result["usage"],
+            agent_usage=result.get("agent_usage", {}),
+        )
+
+    async def set_network(self, policy: NetworkPolicy) -> None:
+        from dataclasses import asdict
+
+        from bespokelabs.sandbox.remote import RemoteSandboxError
+
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        if not isinstance(policy, NetworkPolicy):
+            raise SandboxConfigurationError(
+                "set_network() takes a NetworkPolicy",
+                backend=self.backend_name,
+                op="set_network",
+            )
+        await self._client._request(
+            "PUT", f"/sandboxes/{self.id}/network", asdict(policy)
+        )
+
+    async def list_files(self, path: str = "/") -> list[FileInfo]:
+        from bespokelabs.sandbox.remote import _path_query
+
+        result = await self._call("GET", f"files?{_path_query(path)}")
+        return [FileInfo(**item) for item in result["items"]]
+
+    async def read_file(self, path: str) -> bytes:
+        from bespokelabs.sandbox.remote import _path_query
+
+        return await self._call(
+            "GET", f"files/content?{_path_query(path)}", raw_response=True
+        )
+
+    async def write_file(self, path: str, content: bytes | str) -> None:
+        from bespokelabs.sandbox.remote import _path_query
+
+        data = content.encode() if isinstance(content, str) else bytes(content)
+        await self._call("PUT", f"files/content?{_path_query(path)}", data=data)
+
+    async def upload_file(self, local_path: str, remote_path: str) -> None:
+        data = await asyncio.to_thread(Path(local_path).read_bytes)
+        await self.write_file(remote_path, data)
+
+    async def download_file(self, remote_path: str, local_path: str) -> None:
+        data = await self.read_file(remote_path)
+        await asyncio.to_thread(Path(local_path).write_bytes, data)
+
+    async def snapshot(
+        self, kind: SnapshotKind | None = None, *, memory: bool | None = None
+    ) -> SnapshotInfo:
+        payload: dict[str, Any] = {}
+        if kind is not None:
+            payload["kind"] = kind
+        if memory is not None:
+            payload["memory"] = memory
+        return SnapshotInfo(**(await self._call("POST", "snapshots", payload)))
+
+    async def suspend(self) -> None:
+        await self._call("POST", "suspend")
+
+    async def wake(self) -> None:
+        await self._call("POST", "wake")
+
+    async def resume(self) -> None:
+        await self._call("POST", "resume")
+
+    async def expose_port(self, port: int) -> ExposedPort:
+        result = await self._call("POST", "ports", {"port": port})
+        return ExposedPort(
+            port=result["port"],
+            url=result["url"],
+            headers=result.get("headers") or {},
+        )
+
+    async def _call(
+        self, method: str, suffix: str, *args: Any, **kwargs: Any
+    ) -> Any:
+        from bespokelabs.sandbox.remote import RemoteSandboxError
+
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        return await self._client._request(
+            method, f"/sandboxes/{self.id}/{suffix}", *args, **kwargs
+        )
+
+    async def destroy(self) -> None:
+        if not self._destroyed:
+            await self._client._request("DELETE", f"/sandboxes/{self.id}")
+            self._destroyed = True
+
+    @property
+    def is_alive(self) -> bool:
+        return not self._destroyed
+
+    async def __aenter__(self) -> AsyncRemoteSandbox:
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        await self.destroy()
+
+    async def _execute(self, payload: dict, idempotency_key: str | None) -> Any:
+        import uuid
+
+        from bespokelabs.sandbox.remote import (
+            RemoteSandboxError,
+            RemoteSandboxResult,
+        )
+
+        if self._destroyed:
+            raise RemoteSandboxError("sandbox has been destroyed")
+        request_id = (
+            idempotency_key
+            if idempotency_key is not None
+            else f"req_{uuid.uuid4().hex}"
+        )
+        result = await self._client._request(
+            "POST",
+            f"/sandboxes/{self.id}/execute",
+            payload,
+            idempotency_key=request_id,
+        )
+        return RemoteSandboxResult(
+            stdout=result["stdout"],
+            stderr=result["stderr"],
+            exit_code=result["exit_code"],
+            request_id=result["request_id"],
+            usage=result["usage"],
+        )
+
+
+_ASYNC_JOB_MISSING: Any = object()
+
+
+class AsyncJobClient:
+    """Async HTTP client for the hosted jobs API.
+
+    Mirrors :class:`bespokelabs.sandbox.remote_jobs.JobClient` and accepts
+    either a synchronous :class:`TokenSource` or an asynchronous
+    :class:`AsyncTokenSource` via ``token_source=``.
+    """
+
+    def __init__(
+        self,
+        base_url: str,
+        api_key: str | None = None,
+        *,
+        token_source: Any | None = None,
+        refresh_margin_secs: float = 30.0,
+        timeout_secs: float = 30.0,
+        api_prefix: str = "/v1",
+        extra_headers: Any | None = None,
+        trust_env: bool = True,
+    ) -> None:
+        import math
+        import urllib.request
+
+        from bespokelabs.sandbox.remote import (
+            _normalize_api_prefix,
+            _validate_extra_headers,
+        )
+        from bespokelabs.sandbox.remote_jobs import (
+            _base_url,
+            _header,
+            _NoRedirect,
+        )
+        from bespokelabs.sandbox.token_source import _AsyncTokenManager
+
+        if api_key is None and token_source is None:
+            raise ValueError("Pass api_key, token_source, or both")
+        if (
+            isinstance(timeout_secs, bool)
+            or not isinstance(timeout_secs, (int, float))
+            or not math.isfinite(timeout_secs)
+            or timeout_secs <= 0
+        ):
+            raise ValueError("timeout_secs must be a positive finite number")
+        self._base_url = _base_url(base_url)
+        self._api_prefix = _normalize_api_prefix(api_prefix)
+        self._api_key = (
+            _header(api_key, "api_key", 4096) if api_key is not None else None
+        )
+        self._token_manager: _AsyncTokenManager | None = (
+            _AsyncTokenManager(
+                token_source, refresh_margin_secs=refresh_margin_secs
+            )
+            if token_source is not None
+            else None
+        )
+        self._timeout_secs = float(timeout_secs)
+        self._extra_headers: Any = extra_headers
+        if extra_headers is not None and not callable(extra_headers):
+            self._extra_headers = _validate_extra_headers(extra_headers)
+        handlers: list[Any] = [_NoRedirect()]
+        if not trust_env:
+            handlers.append(urllib.request.ProxyHandler({}))
+        self._opener = urllib.request.build_opener(*handlers)
+
+    def __repr__(self) -> str:
+        from bespokelabs.sandbox.remote import _sanitize_url_for_repr
+
+        safe_url = _sanitize_url_for_repr(self._base_url)
+        return (
+            f"AsyncJobClient(base_url={safe_url!r}, "
+            f"api_prefix={self._api_prefix!r})"
+        )
+
+    def job(self, job_id: str) -> AsyncRemoteJob:
+        return AsyncRemoteJob(self, job_id)
+
+    async def submit(
+        self,
+        spec: JobSpec,
+        *,
+        binding_id: str,
+        idempotency_key: str | None = _ASYNC_JOB_MISSING,
+        binding_version: int | None = None,
+        approval: Any | None = None,
+    ) -> Any:
+        import json
+        from dataclasses import asdict
+
+        from bespokelabs.sandbox.remote_jobs import (
+            _MAX_REQUEST_BYTES,
+            RemoteJobStatus,
+            _header,
+        )
+        from bespokelabs.sandbox.token_source import (
+            CreateApprovalRequest,
+            _normalize_create_approval,
+        )
+
+        explicit_approval_tok = (
+            _normalize_create_approval(approval, op="submit")
+            if approval is not None
+            else None
+        )
+        uses_approval = (
+            self._token_manager is not None or explicit_approval_tok is not None
+        )
+        if not uses_approval:
+            if idempotency_key is _ASYNC_JOB_MISSING:
+                raise TypeError(
+                    "AsyncJobClient.submit() missing 1 required keyword-only "
+                    "argument: 'idempotency_key'"
+                )
+            key: str | None = _header(idempotency_key, "idempotency_key", 512)  # type: ignore[arg-type]
+        elif idempotency_key is _ASYNC_JOB_MISSING or idempotency_key is None:
+            key = None
+        else:
+            key = _header(idempotency_key, "idempotency_key", 512)
+        if not isinstance(binding_id, str) or not 1 <= len(binding_id) <= 255:
+            raise ValueError("binding_id must contain 1 to 255 characters")
+        if binding_version is not None and (
+            type(binding_version) is not int or binding_version < 1
+        ):
+            raise ValueError("binding_version must be a positive integer")
+        if not isinstance(spec, JobSpec):
+            raise ValueError("spec must be a JobSpec")
+        spec_payload = asdict(spec)
+        if spec_payload.pop("snapshot_id", None) is not None:
+            raise ValueError("Hosted jobs do not support JobSpec.snapshot_id")
+        if spec_payload.pop("files", None) is not None:
+            raise ValueError("Hosted jobs do not support JobSpec.files")
+        if spec_payload.pop("keep_after_exit", False):
+            raise ValueError(
+                "Hosted jobs do not support JobSpec.keep_after_exit"
+            )
+        payload: dict[str, object] = {
+            "binding_id": binding_id,
+            "spec": spec_payload,
+        }
+        if binding_version is not None:
+            payload["binding_version"] = binding_version
+        try:
+            if uses_approval:
+                body = json.dumps(
+                    payload,
+                    allow_nan=False,
+                    separators=(",", ":"),
+                    sort_keys=True,
+                ).encode("utf-8")
+            else:
+                body = json.dumps(payload, allow_nan=False).encode("utf-8")
+        except (TypeError, ValueError, OverflowError, RecursionError):
+            raise ValueError("spec must contain finite JSON values") from None
+        if len(body) > _MAX_REQUEST_BYTES:
+            raise ValueError("Hosted-job request exceeds 64 KiB")
+        approval_req = (
+            CreateApprovalRequest(
+                resource_kind="job",
+                method="POST",
+                path=self._api_prefix + "/jobs",
+                body=body,
+                json_body=payload,
+                idempotency_key=key,
+            )
+            if self._token_manager is not None and explicit_approval_tok is None
+            else None
+        )
+        return await self._request(
+            "POST",
+            "/jobs",
+            RemoteJobStatus,
+            body=body,
+            key=key,
+            expected=202,
+            create_approval=approval_req,
+            explicit_approval=explicit_approval_tok,
+        )
+
+    async def list(
+        self,
+        *,
+        phase: str | None = None,
+        state: str | Any | None = None,
+        backend: str | None = None,
+        limit: int = 50,
+        cursor: str | None = None,
+    ) -> Any:
+        import urllib.parse
+
+        from bespokelabs.sandbox.remote_jobs import (
+            _VALID_PHASES,
+            RemoteJobList,
+        )
+        from bespokelabs.sandbox.types import JobState
+
+        if (
+            isinstance(limit, bool)
+            or not isinstance(limit, int)
+            or not (1 <= limit <= 200)
+        ):
+            raise ValueError("limit must be an integer between 1 and 200")
+        params: list[tuple[str, str]] = [("limit", str(limit))]
+        if phase is not None:
+            if not isinstance(phase, str) or phase not in _VALID_PHASES:
+                raise ValueError(f"Invalid hosted-job phase: {phase!r}")
+            params.append(("phase", phase))
+        if state is not None:
+            state_val = state.value if isinstance(state, JobState) else state
+            if not isinstance(state_val, str) or state_val not in {
+                s.value for s in JobState
+            }:
+                raise ValueError(f"Invalid hosted-job state: {state!r}")
+            params.append(("state", state_val))
+        if backend is not None:
+            if not isinstance(backend, str) or not 1 <= len(backend) <= 255:
+                raise ValueError("backend must contain 1 to 255 characters")
+            params.append(("backend", backend))
+        if cursor is not None:
+            if not isinstance(cursor, str) or not 1 <= len(cursor) <= 512:
+                raise ValueError("cursor must contain 1 to 512 characters")
+            params.append(("cursor", cursor))
+        query = urllib.parse.urlencode(params)
+        return await self._request("GET", f"/jobs?{query}", RemoteJobList)
+
+    async def find(self, idempotency_key: str) -> Any:
+        from bespokelabs.sandbox.remote_jobs import RemoteJobStatus, _header
+
+        return await self._request(
+            "GET",
+            "/jobs",
+            RemoteJobStatus,
+            key=_header(idempotency_key, "idempotency_key", 512),
+        )
+
+    async def status(self, job_id: str) -> Any:
+        from bespokelabs.sandbox.remote_jobs import (
+            RemoteJobStatus,
+            _identifier,
+        )
+
+        return await self._request(
+            "GET", f"/jobs/{_identifier(job_id)}", RemoteJobStatus
+        )
+
+    async def result(self, job_id: str) -> Any:
+        from bespokelabs.sandbox.remote_jobs import (
+            _identifier,
+            _ResultResponse,
+        )
+
+        return (
+            await self._request(
+                "GET", f"/jobs/{_identifier(job_id)}/result", _ResultResponse
+            )
+        ).result
+
+    async def logs(self, job_id: str, *, tail: int = 1000) -> str:
+        import urllib.parse
+
+        from bespokelabs.sandbox.remote_jobs import _identifier, _LogsResponse
+
+        if isinstance(tail, bool) or not isinstance(tail, int) or tail < 0:
+            raise ValueError("tail must be a nonnegative integer")
+        query = urllib.parse.urlencode({"tail": tail})
+        return (
+            await self._request(
+                "GET",
+                f"/jobs/{_identifier(job_id)}/logs?{query}",
+                _LogsResponse,
+            )
+        ).logs
+
+    async def wait(
+        self,
+        job_id: str,
+        *,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 1.0,
+        request_wait_secs: float = 30.0,
+    ) -> Any:
+        import math
+        import time
+        import urllib.parse
+
+        from bespokelabs.sandbox.remote_jobs import (
+            RemoteJobStatus,
+            _identifier,
+        )
+
+        job_id = _identifier(job_id)
+        if timeout_secs is not None and (
+            isinstance(timeout_secs, bool)
+            or not isinstance(timeout_secs, (int, float))
+            or not math.isfinite(timeout_secs)
+            or timeout_secs < 0
+        ):
+            raise ValueError("timeout_secs must be nonnegative and finite")
+        if (
+            isinstance(poll_interval_secs, bool)
+            or not isinstance(poll_interval_secs, (int, float))
+            or not math.isfinite(poll_interval_secs)
+            or not 0.1 <= poll_interval_secs <= 10.0
+        ):
+            raise ValueError("poll_interval_secs must be between 0.1 and 10.0")
+        if (
+            isinstance(request_wait_secs, bool)
+            or not isinstance(request_wait_secs, (int, float))
+            or not math.isfinite(request_wait_secs)
+            or not 0 < request_wait_secs <= 60.0
+        ):
+            raise ValueError("request_wait_secs must be between 0 and 60.0")
+        deadline = (
+            None if timeout_secs is None else time.monotonic() + timeout_secs
+        )
+        while True:
+            if deadline is not None:
+                remaining = max(0.0, deadline - time.monotonic())
+                wait_for = min(float(request_wait_secs), remaining)
+            else:
+                wait_for = float(request_wait_secs)
+            query = urllib.parse.urlencode(
+                {
+                    "timeout_secs": f"{wait_for:g}",
+                    "poll_interval_secs": f"{float(poll_interval_secs):g}",
+                }
+            )
+            status = await self._request(
+                "GET",
+                f"/jobs/{job_id}/wait?{query}",
+                RemoteJobStatus,
+                timeout_secs=max(self._timeout_secs, wait_for + 15.0),
+            )
+            if status.phase == "terminal":
+                return status
+            if deadline is not None and time.monotonic() >= deadline:
+                return status
+
+    async def cancel(self, job_id: str) -> Any:
+        from bespokelabs.sandbox.remote_jobs import (
+            RemoteJobStatus,
+            _identifier,
+        )
+
+        return await self._request(
+            "POST", f"/jobs/{_identifier(job_id)}/cancel", RemoteJobStatus
+        )
+
+    async def _auth_headers(
+        self,
+        *,
+        create_approval: Any | None,
+        resource_auth: tuple[str, str, tuple[str, ...]] | None,
+        force_refresh: bool,
+        explicit_approval: Any | None = None,
+    ) -> tuple[dict[str, str], str | None, bytes | None, str | None]:
+        from bespokelabs.sandbox.remote_jobs import RemoteJobError
+
+        if explicit_approval is not None:
+            if self._api_key is None:
+                auth_headers = {
+                    "Authorization": f"Bearer {explicit_approval.value}"
+                }
+            else:
+                auth_headers = {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "X-Create-Approval": explicit_approval.value,
+                }
+            return (
+                auth_headers,
+                explicit_approval.value,
+                explicit_approval.body,
+                explicit_approval.idempotency_key,
+            )
+        if self._token_manager is None:
+            assert self._api_key is not None
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
+        if create_approval is not None:
+            approval = await self._token_manager.get_create_approval(
+                create_approval, force_refresh=force_refresh
+            )
+            if self._api_key is None:
+                auth_headers = {"Authorization": f"Bearer {approval.value}"}
+            else:
+                auth_headers = {
+                    "Authorization": f"Bearer {self._api_key}",
+                    "X-Create-Approval": approval.value,
+                }
+            return (
+                auth_headers,
+                approval.value,
+                approval.body,
+                approval.idempotency_key,
+            )
+        if resource_auth is not None:
+            kind, resource_id, actions = resource_auth
+            token = await self._token_manager.get_resource_token(
+                kind, resource_id, actions, force_refresh=force_refresh
+            )
+            return {"Authorization": f"Bearer {token}"}, token, None, None
+        if self._api_key is not None:
+            return (
+                {"Authorization": f"Bearer {self._api_key}"},
+                None,
+                None,
+                None,
+            )
+        raise RemoteJobError(
+            "An api_key is required for organization-wide routes; "
+            "per-resource tokens cannot access this endpoint.",
+            code="authentication",
+            op="auth",
+        )
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        model: type[Any],
+        *,
+        body: bytes | None = None,
+        key: str | None = None,
+        expected: int = 200,
+        timeout_secs: float | None = None,
+        create_approval: Any | None = None,
+        explicit_approval: Any | None = None,
+    ) -> Any:
+        import http.client
+        import urllib.error
+        import urllib.request
+
+        from bespokelabs.sandbox.remote import _resolve_extra_headers
+        from bespokelabs.sandbox.remote_jobs import (
+            _MAX_ERROR_BYTES,
+            _MAX_REQUEST_BYTES,
+            _MAX_RESPONSE_BYTES,
+            RemoteJobError,
+            RemoteJobList,
+            _approval_error_context,
+            _header,
+            _LogsResponse,
+        )
+        from bespokelabs.sandbox.token_source import (
+            is_token_expired_response,
+            resolve_job_route_auth,
+        )
+
+        is_approval_call = (
+            create_approval is not None or explicit_approval is not None
+        )
+        resource_auth = (
+            resolve_job_route_auth(method, path)
+            if self._token_manager is not None and not is_approval_call
+            else None
+        )
+        can_refresh = (
+            self._token_manager is not None
+            and explicit_approval is None
+            and (resource_auth is not None or create_approval is not None)
+        )
+        request_timeout = (
+            self._timeout_secs if timeout_secs is None else timeout_secs
+        )
+        limit = (
+            _MAX_RESPONSE_BYTES
+            if model in {_LogsResponse, RemoteJobList}
+            else _MAX_REQUEST_BYTES
+        )
+        raw = b""
+        for attempt in range(2):
+            headers = _resolve_extra_headers(
+                self._extra_headers, error_cls=RemoteJobError
+            )
+            auth_headers, used_token, override_body, override_key = (
+                await self._auth_headers(
+                    create_approval=create_approval,
+                    resource_auth=resource_auth,
+                    force_refresh=attempt > 0,
+                    explicit_approval=explicit_approval,
+                )
+            )
+            effective_body = (
+                override_body if override_body is not None else body
+            )
+            effective_key = (
+                _header(override_key, "idempotency_key", 512)
+                if override_key is not None
+                else key
+            )
+            approval_ctx = (
+                _approval_error_context(used_token)
+                if is_approval_call
+                else None
+            )
+            if effective_key is not None and is_approval_call:
+                approval_ctx = dict(approval_ctx or {})
+                approval_ctx["idempotency_key"] = effective_key
+            headers.update(auth_headers)
+            headers["Accept"] = "application/json"
+            if effective_body is not None:
+                headers["Content-Type"] = "application/json"
+            if effective_key is not None:
+                headers["Idempotency-Key"] = effective_key
+            request = urllib.request.Request(
+                self._base_url + self._api_prefix + path,
+                data=effective_body,
+                headers=headers,
+                method=method,
+            )
+            try:
+                status, raw = await asyncio.to_thread(
+                    _sync_http_send,
+                    request,
+                    opener=self._opener,
+                    timeout_secs=request_timeout,
+                    max_bytes=limit,
+                    expected_status=expected,
+                )
+                if status != expected:
+                    raise RemoteJobError(
+                        "Unexpected hosted-job HTTP status",
+                        status_code=status,
+                        code="http_status",
+                        op="http_request",
+                        context=approval_ctx,
+                    )
+                if (
+                    create_approval is not None
+                    and self._token_manager is not None
+                ):
+                    self._token_manager.consume_create_approval(create_approval)
+                break
+            except urllib.error.HTTPError as exc:
+                status = exc.code
+                err_body = b""
+                try:
+                    err_body = exc.read(_MAX_ERROR_BYTES)
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    exc.close()
+                if (
+                    attempt == 0
+                    and can_refresh
+                    and is_token_expired_response(status, err_body)
+                ):
+                    if resource_auth is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate(
+                            resource_auth[0],
+                            resource_auth[1],
+                            resource_auth[2],
+                            failed_token=used_token,
+                        )
+                    elif create_approval is not None:
+                        assert self._token_manager is not None
+                        self._token_manager.invalidate_create_approval(
+                            create_approval,
+                            failed_token=used_token,
+                        )
+                    continue
+                raise RemoteJobError(
+                    "Hosted-job HTTP request rejected",
+                    status_code=status,
+                    code="http_status",
+                    op="http_request",
+                    context=approval_ctx if status >= 500 else None,
+                ) from None
+            except (OSError, urllib.error.URLError, http.client.HTTPException):
+                raise RemoteJobError(
+                    "Hosted-job transport unavailable; remote outcome unknown",
+                    code="connection",
+                    op="http_request",
+                    retryable=True,
+                    context=approval_ctx,
+                ) from None
+        try:
+            if len(raw) > limit:
+                raise ValueError()
+            return model.model_validate_json(raw)
+        except (ValueError, RecursionError):
+            raise RemoteJobError(
+                "Invalid or oversized hosted-job response; remote outcome unknown",
+                code="invalid_response",
+                op="http_request",
+            ) from None
+
+
+class AsyncRemoteJob:
+    """Async handle for a single hosted job addressed through :class:`AsyncJobClient`."""
+
+    def __init__(self, client: AsyncJobClient, job_id: str) -> None:
+        from bespokelabs.sandbox.remote_jobs import _identifier
+
+        self._client = client
+        self.id = _identifier(job_id)
+
+    def __repr__(self) -> str:
+        return f"AsyncRemoteJob(id={self.id!r})"
+
+    async def status(self) -> Any:
+        return await self._client.status(self.id)
+
+    async def result(self) -> Any:
+        return await self._client.result(self.id)
+
+    async def logs(self, *, tail: int = 1000) -> str:
+        return await self._client.logs(self.id, tail=tail)
+
+    async def wait(
+        self,
+        *,
+        timeout_secs: float | None = None,
+        poll_interval_secs: float = 1.0,
+        request_wait_secs: float = 30.0,
+    ) -> Any:
+        return await self._client.wait(
+            self.id,
+            timeout_secs=timeout_secs,
+            poll_interval_secs=poll_interval_secs,
+            request_wait_secs=request_wait_secs,
+        )
+
+    async def cancel(self) -> Any:
+        return await self._client.cancel(self.id)

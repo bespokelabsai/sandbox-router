@@ -8,8 +8,10 @@ unverified ``exp`` claim of JWT-shaped strings to schedule proactive refreshes.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import binascii
+import inspect
 import json
 import math
 import re
@@ -27,21 +29,30 @@ ResourceKind = Literal["sandbox", "job"]
 DEFAULT_REFRESH_MARGIN_SECS: float = 30.0
 _MAX_TOKEN_CHARS = 16384
 _TOKEN_VALUE_RE = re.compile(rf"[\x21-\x7e]{{1,{_MAX_TOKEN_CHARS}}}")
+_IDEMPOTENCY_KEY_RE = re.compile(r"[\x21-\x7e]{1,512}")
 _BASE64URL_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _NON_JWT_PREFIXES = ("bsk_live_", "bss_")
 
 
 @dataclass(frozen=True)
 class Token:
-    """Optional wrapper carrying a raw credential string and optional expiry.
+    """Optional wrapper carrying a raw credential string and optional metadata.
 
     ``value`` is always redacted in :func:`repr` and :func:`str`. When
     ``expires_at`` is omitted (``None``), the client attempts to read the
     unverified ``exp`` claim if ``value`` has a three-segment JWT shape.
+
+    For create approvals returned by :meth:`TokenSource.get_create_approval` or
+    :meth:`AsyncTokenSource.get_create_approval`, ``body`` and
+    ``idempotency_key`` may also be provided to replace the SDK's serialized
+    request body and ``Idempotency-Key`` header with the exact payload and key
+    approved by the issuer.
     """
 
     value: str = field(repr=False)
     expires_at: float | None = None
+    body: bytes | None = field(default=None, repr=False)
+    idempotency_key: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.value, str) or not _TOKEN_VALUE_RE.fullmatch(
@@ -59,9 +70,24 @@ class Token:
             ):
                 raise ValueError("Token expires_at must be a finite number")
             object.__setattr__(self, "expires_at", float(self.expires_at))
+        if self.body is not None and not isinstance(self.body, bytes):
+            raise ValueError("Token body must be bytes")
+        if self.idempotency_key is not None and (
+            not isinstance(self.idempotency_key, str)
+            or not _IDEMPOTENCY_KEY_RE.fullmatch(self.idempotency_key)
+        ):
+            raise ValueError(
+                "Token idempotency_key must contain 1 to 512 visible ASCII "
+                "characters"
+            )
 
     def __repr__(self) -> str:
-        return f"Token(value='[REDACTED]', expires_at={self.expires_at!r})"
+        parts = ["value='[REDACTED]'", f"expires_at={self.expires_at!r}"]
+        if self.body is not None:
+            parts.append(f"body=<{len(self.body)} bytes>")
+        if self.idempotency_key is not None:
+            parts.append(f"idempotency_key={self.idempotency_key!r}")
+        return f"Token({', '.join(parts)})"
 
     def __str__(self) -> str:
         return self.__repr__()
@@ -252,6 +278,45 @@ def _normalize_token(
     )
 
 
+def _normalize_create_approval(raw: object, *, op: str) -> Token:
+    if isinstance(raw, Token):
+        expires_at = (
+            raw.expires_at
+            if raw.expires_at is not None
+            else extract_jwt_exp(raw.value)
+        )
+        return Token(
+            value=raw.value,
+            expires_at=expires_at,
+            body=raw.body,
+            idempotency_key=raw.idempotency_key,
+        )
+    if isinstance(raw, str):
+        if not _TOKEN_VALUE_RE.fullmatch(raw):
+            raise TokenSourceError(
+                "Token source returned an invalid create approval",
+                op=op,
+            )
+        return Token(value=raw, expires_at=extract_jwt_exp(raw))
+    raise TokenSourceError(
+        "Token source returned an unsupported create approval type "
+        f"({type(raw).__name__})",
+        op=op,
+    )
+
+
+def _approval_cache_key(
+    request: CreateApprovalRequest,
+) -> tuple[str, str, str, bytes, str | None]:
+    return (
+        request.resource_kind,
+        request.method,
+        request.path,
+        request.body,
+        request.idempotency_key,
+    )
+
+
 class _TokenManager:
     """Thread-safe cache and refresh wrapper around a synchronous TokenSource."""
 
@@ -270,6 +335,9 @@ class _TokenManager:
         self._cache: dict[
             tuple[str, str, frozenset[str]], tuple[str, float | None]
         ] = {}
+        self._approval_cache: dict[
+            tuple[str, str, str, bytes, str | None], Token
+        ] = {}
 
     def __repr__(self) -> str:
         return (
@@ -277,8 +345,25 @@ class _TokenManager:
             f"refresh_margin_secs={self._refresh_margin_secs!r})"
         )
 
-    def get_create_approval(self, request: CreateApprovalRequest) -> str:
-        """Fetch a single-use create approval (never cached)."""
+    def _is_fresh(self, expires_at: float | None) -> bool:
+        return (
+            expires_at is None
+            or expires_at - self._clock() > self._refresh_margin_secs
+        )
+
+    def get_create_approval(
+        self,
+        request: CreateApprovalRequest,
+        *,
+        force_refresh: bool = False,
+    ) -> Token:
+        """Fetch a create approval, reusing an unconsumed non-expired one on retry."""
+        key = _approval_cache_key(request)
+        if not force_refresh:
+            with self._lock:
+                cached = self._approval_cache.get(key)
+                if cached is not None and self._is_fresh(cached.expires_at):
+                    return cached
         try:
             raw = self._source.get_create_approval(request)
         except Exception as exc:
@@ -287,11 +372,34 @@ class _TokenManager:
                 "Token source failed to provide a create approval "
                 f"({type(exc).__name__})",
                 op="get_create_approval",
-            ) from None
-        value, _ = _normalize_token(
-            raw, kind="create approval", op="get_create_approval"
-        )
-        return value
+                cause=exc,
+            ) from exc
+        token = _normalize_create_approval(raw, op="get_create_approval")
+        with self._lock:
+            self._approval_cache[key] = token
+        return token
+
+    def consume_create_approval(self, request: CreateApprovalRequest) -> None:
+        """Drop a cached create approval once the create request succeeded."""
+        key = _approval_cache_key(request)
+        with self._lock:
+            self._approval_cache.pop(key, None)
+
+    def invalidate_create_approval(
+        self,
+        request: CreateApprovalRequest,
+        *,
+        failed_token: str | None = None,
+    ) -> None:
+        """Evict a cached create approval (e.g. after 401 ``token_expired``)."""
+        key = _approval_cache_key(request)
+        with self._lock:
+            if failed_token is None:
+                self._approval_cache.pop(key, None)
+                return
+            entry = self._approval_cache.get(key)
+            if entry is not None and entry.value == failed_token:
+                self._approval_cache.pop(key, None)
 
     def get_resource_token(
         self,
@@ -309,11 +417,7 @@ class _TokenManager:
                 entry = self._cache.get(key)
                 if entry is not None:
                     value, expires_at = entry
-                    if (
-                        expires_at is None
-                        or expires_at - self._clock()
-                        > self._refresh_margin_secs
-                    ):
+                    if self._is_fresh(expires_at):
                         return value
         try:
             raw = self._source.get_resource_token(
@@ -325,7 +429,8 @@ class _TokenManager:
                 "Token source failed to provide a resource token "
                 f"({type(exc).__name__})",
                 op="get_resource_token",
-            ) from None
+                cause=exc,
+            ) from exc
         value, expires_at = _normalize_token(
             raw, kind="resource token", op="get_resource_token"
         )
@@ -342,6 +447,154 @@ class _TokenManager:
         failed_token: str | None = None,
     ) -> None:
         """Evict a cached token, optionally only if it still matches ``failed_token``."""
+        key = (resource_kind, resource_id, frozenset(actions))
+        with self._lock:
+            if failed_token is None:
+                self._cache.pop(key, None)
+                return
+            entry = self._cache.get(key)
+            if entry is not None and entry[0] == failed_token:
+                self._cache.pop(key, None)
+
+
+async def _invoke_source(fn: Callable[..., Any], *args: Any) -> Any:
+    if inspect.iscoroutinefunction(fn):
+        return await fn(*args)
+    result = await asyncio.to_thread(fn, *args)
+    if inspect.isawaitable(result):
+        return await result
+    return result
+
+
+class _AsyncTokenManager:
+    """Async cache and refresh wrapper accepting sync or async token sources."""
+
+    def __init__(
+        self,
+        source: TokenSource | AsyncTokenSource,
+        *,
+        refresh_margin_secs: float = DEFAULT_REFRESH_MARGIN_SECS,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        validate_token_source(source)
+        self._source = source
+        self._refresh_margin_secs = validate_refresh_margin(refresh_margin_secs)
+        self._clock = clock or time.time
+        self._lock = threading.Lock()
+        self._cache: dict[
+            tuple[str, str, frozenset[str]], tuple[str, float | None]
+        ] = {}
+        self._approval_cache: dict[
+            tuple[str, str, str, bytes, str | None], Token
+        ] = {}
+
+    def __repr__(self) -> str:
+        return (
+            "_AsyncTokenManager(source=[REDACTED], "
+            f"refresh_margin_secs={self._refresh_margin_secs!r})"
+        )
+
+    def _is_fresh(self, expires_at: float | None) -> bool:
+        return (
+            expires_at is None
+            or expires_at - self._clock() > self._refresh_margin_secs
+        )
+
+    async def get_create_approval(
+        self,
+        request: CreateApprovalRequest,
+        *,
+        force_refresh: bool = False,
+    ) -> Token:
+        """Fetch a create approval, reusing an unconsumed non-expired one on retry."""
+        key = _approval_cache_key(request)
+        if not force_refresh:
+            with self._lock:
+                cached = self._approval_cache.get(key)
+                if cached is not None and self._is_fresh(cached.expires_at):
+                    return cached
+        try:
+            raw = await _invoke_source(
+                self._source.get_create_approval, request
+            )
+        except Exception as exc:
+            raise TokenSourceError(
+                "Token source failed to provide a create approval "
+                f"({type(exc).__name__})",
+                op="get_create_approval",
+                cause=exc,
+            ) from exc
+        token = _normalize_create_approval(raw, op="get_create_approval")
+        with self._lock:
+            self._approval_cache[key] = token
+        return token
+
+    def consume_create_approval(self, request: CreateApprovalRequest) -> None:
+        key = _approval_cache_key(request)
+        with self._lock:
+            self._approval_cache.pop(key, None)
+
+    def invalidate_create_approval(
+        self,
+        request: CreateApprovalRequest,
+        *,
+        failed_token: str | None = None,
+    ) -> None:
+        key = _approval_cache_key(request)
+        with self._lock:
+            if failed_token is None:
+                self._approval_cache.pop(key, None)
+                return
+            entry = self._approval_cache.get(key)
+            if entry is not None and entry.value == failed_token:
+                self._approval_cache.pop(key, None)
+
+    async def get_resource_token(
+        self,
+        resource_kind: str,
+        resource_id: str,
+        actions: Iterable[str],
+        *,
+        force_refresh: bool = False,
+    ) -> str:
+        action_set = frozenset(actions)
+        key = (resource_kind, resource_id, action_set)
+        if not force_refresh:
+            with self._lock:
+                entry = self._cache.get(key)
+                if entry is not None:
+                    value, expires_at = entry
+                    if self._is_fresh(expires_at):
+                        return value
+        try:
+            raw = await _invoke_source(
+                self._source.get_resource_token,
+                resource_kind,
+                resource_id,
+                action_set,
+            )
+        except Exception as exc:
+            raise TokenSourceError(
+                "Token source failed to provide a resource token "
+                f"({type(exc).__name__})",
+                op="get_resource_token",
+                cause=exc,
+            ) from exc
+        value, expires_at = _normalize_token(
+            raw, kind="resource token", op="get_resource_token"
+        )
+        with self._lock:
+            self._cache[key] = (value, expires_at)
+        return value
+
+    def invalidate(
+        self,
+        resource_kind: str,
+        resource_id: str,
+        actions: Iterable[str],
+        *,
+        failed_token: str | None = None,
+    ) -> None:
         key = (resource_kind, resource_id, frozenset(actions))
         with self._lock:
             if failed_token is None:

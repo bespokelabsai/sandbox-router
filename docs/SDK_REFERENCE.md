@@ -1743,9 +1743,11 @@ rather than at `AsyncSandboxClient(...)` construction, which does no I/O.
 
 ## Caller-provided token sources
 
-`RemoteSandboxClient` and `JobClient` accept an optional
-`token_source` (and `refresh_margin_secs: float = 30.0`) instead of, or
-alongside, `api_key`. The SDK stays issuer-neutral and Pydantic-only: it never
+`RemoteSandboxClient`, `JobClient`, `AsyncRemoteSandboxClient`, and
+`AsyncJobClient` accept an optional `token_source` (and
+`refresh_margin_secs: float = 30.0`) instead of, or alongside, `api_key`. The
+async clients accept either a synchronous `TokenSource` or an asynchronous
+`AsyncTokenSource`. The SDK stays issuer-neutral and Pydantic-only: it never
 signs or verifies tokens and reads only the unverified JWT `exp` claim (when no
 explicit `Token.expires_at` is given) to schedule proactive refreshes.
 
@@ -1758,20 +1760,35 @@ Exported symbols from `bespokelabs.sandbox`:
   `body` is the exact deterministically serialized UTF-8 request body the SDK
   is about to send so issuers can bind `request_sha256` directly to
   `hashlib.sha256(request.body).hexdigest()`.
-- `Token(value, expires_at=None)` — optional wrapper whose `repr()` and `str()`
-  always redact `value` to `'[REDACTED]'`.
+- `Token(value, expires_at=None, body=None, idempotency_key=None)` — optional
+  wrapper whose `repr()` and `str()` always redact `value` to `'[REDACTED]'`
+  and never include raw `body` bytes. For create approvals, `body: bytes`
+  replaces the SDK's serialized request body and `idempotency_key: str`
+  replaces the caller's `Idempotency-Key` header.
 - `TokenSourceError` — `SandboxError` subclass (`ErrorCode.TOKEN_SOURCE`) raised
   when `token_source` raises or returns an invalid token, keeping issuer-side
-  refusals distinct from service HTTP `401`/`403` responses without reflecting
-  exception messages or raw credentials.
+  refusals distinct from service HTTP `401`/`403` responses. The original
+  issuer exception is chained on both `__cause__` and `.cause` (preserving
+  custom attributes such as budget limits or retry-after values) across initial
+  fetches, proactive refreshes, and 401 retries, while `message`, `str()`, and
+  `repr()` never include token text or raw exception messages.
+- `AsyncRemoteSandboxClient` / `AsyncRemoteSandbox` and `AsyncJobClient` /
+  `AsyncRemoteJob` — async counterparts to `RemoteSandboxClient` /
+  `RemoteSandbox` and `JobClient` / `RemoteJob`.
 
 Header and refresh behavior:
 
 - **Create requests (`POST /v1/sandboxes`, `POST /v1/jobs`):** The body is
-  serialized once and passed to `get_create_approval(...)`. The approval is sent
+  serialized once and passed to `get_create_approval(...)`. If the returned
+  `Token` supplies `body` and/or `idempotency_key`, the client sends those in
+  place of its own serialized body and `Idempotency-Key`. The approval is sent
   as `Authorization: Bearer <approval>` when `api_key` is omitted, or as
   `X-Create-Approval: <approval>` alongside `Authorization: Bearer <api_key>`
-  when both are provided. Approvals are never cached.
+  when both are provided. An unconsumed approval is cached for retries of the
+  same create request (reusing the exact same approval token, replacement
+  `body`, and replacement `idempotency_key` after a lost response or 5xx
+  without asking the issuer again unless expired), and evicted once the create
+  succeeds.
 - **Per-resource requests:** Tokens are fetched via
   `get_resource_token(resource_kind, resource_id, actions)` using the action
   names from `ROUTE_ACTION_MAP` and cached per

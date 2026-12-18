@@ -175,20 +175,25 @@ parse as before.
 ## Calling a service with a signed token source
 
 Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
-`JobClient(base_url, token_source=...)` instead of, or alongside,
-`api_key`:
+`JobClient(base_url, token_source=...)` or
+`AsyncJobClient(base_url, token_source=...)` (accepting sync `TokenSource` or
+async `AsyncTokenSource`) instead of, or alongside, `api_key`:
 
 - `submit()` serializes the JSON body deterministically once, calls
   `token_source.get_create_approval(CreateApprovalRequest(...))`, and sends the
   approval as `Authorization: Bearer <approval>` (or `X-Create-Approval` when
-  `api_key` is also passed). `idempotency_key` may be omitted so the approval's
-  `jti` (`approval:<jti>`) acts as the idempotency key. On an ambiguous
-  transport or 5xx failure, `RemoteJobError.context` includes `approval_id` and
-  `idempotency_key` (`approval:<jti>`) when the approval is a JWT carrying
-  `jti`; pass the same explicit `approval=` token (or reuse the same
-  `idempotency_key` with a caching `token_source`) to replay safely without
-  minting a new approval, or recover with `find(idempotency_key)` when using an
-  API key.
+  `api_key` is also passed). If the returned `Token` sets `body` and/or
+  `idempotency_key`, the client sends those in place of its own body and
+  `Idempotency-Key` header. Retrying the same `submit()` after a lost response
+  reuses the cached approval, replacement `body`, and replacement
+  `idempotency_key` without asking the issuer again unless the approval has
+  expired (evicted once the create succeeds). `idempotency_key` may be omitted
+  so the approval's `jti` (`approval:<jti>`) acts as the idempotency key. On an
+  ambiguous transport or 5xx failure, `RemoteJobError.context` includes
+  `approval_id` and `idempotency_key` (reflecting any issuer-supplied override
+  or `approval:<jti>`); pass the same explicit `approval=` token or retry
+  `submit()` to replay safely without minting a new approval, or recover with
+  `find(idempotency_key)` when using an API key.
 - Per-job methods (`status`, `wait`, `result`, `logs`, `stream_logs`, `cancel`)
   request cached, short-lived per-resource tokens matching `ROUTE_ACTION_MAP`
   (`read_status`, `read_result`, `read_logs`, `stream_logs`, `cancel`).

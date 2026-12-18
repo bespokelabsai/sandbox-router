@@ -26,7 +26,14 @@ from bespokelabs.sandbox.agents import (
     InsideAgentSpec,
     OutsideAgentSpec,
 )
-from bespokelabs.sandbox.aio import AsyncSandbox, AsyncSandboxClient
+from bespokelabs.sandbox.aio import (
+    AsyncJobClient,
+    AsyncRemoteJob,
+    AsyncRemoteSandbox,
+    AsyncRemoteSandboxClient,
+    AsyncSandbox,
+    AsyncSandboxClient,
+)
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     CommandFailedError,
@@ -126,6 +133,10 @@ __all__ = [
     "RemoteSandboxResult",
     "AsyncSandbox",
     "AsyncSandboxClient",
+    "AsyncRemoteSandbox",
+    "AsyncRemoteSandboxClient",
+    "AsyncJobClient",
+    "AsyncRemoteJob",
     "AgentSpec",
     "AgentSession",
     "AgentContext",

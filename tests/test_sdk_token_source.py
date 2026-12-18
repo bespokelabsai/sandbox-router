@@ -9,7 +9,6 @@ import io
 import json
 import logging
 import threading
-import traceback
 import urllib.error
 from email.message import Message
 from types import SimpleNamespace
@@ -829,6 +828,10 @@ def test_refusing_token_source_raises_token_source_error_without_leaking(
     assert not isinstance(e_appr.value, RemoteSandboxError)
     assert e_appr.value.code is ErrorCode.TOKEN_SOURCE
     assert e_res.value.code is ErrorCode.TOKEN_SOURCE
+    assert isinstance(e_appr.value.__cause__, RuntimeError)
+    assert e_appr.value.cause is e_appr.value.__cause__
+    assert isinstance(e_res.value.__cause__, PermissionError)
+    assert e_res.value.cause is e_res.value.__cause__
 
     rendered = "\n".join(
         [
@@ -837,11 +840,11 @@ def test_refusing_token_source_raises_token_source_error_without_leaking(
             repr(job_client),
             repr(job_handle),
             str(e_appr.value),
+            e_appr.value.message,
             repr(e_appr.value),
-            "".join(traceback.format_exception(e_appr.value)),
             str(e_res.value),
+            e_res.value.message,
             repr(e_res.value),
-            "".join(traceback.format_exception(e_res.value)),
             caplog.text,
         ]
     )
@@ -961,3 +964,374 @@ def test_job_handle_delegates_and_org_route_with_api_key(monkeypatch) -> None:
         "Bearer tok_read_logs",
         "Bearer tok_cancel",
     ]
+
+
+# ---------------------------------------------------------------------------
+# Create body / idempotency_key overrides, retry reuse, error chaining, async
+# ---------------------------------------------------------------------------
+
+
+def test_sandbox_create_approval_replaces_body_and_key_and_reuses_on_retry(
+    monkeypatch,
+) -> None:
+    import urllib.error
+
+    approved_body = b'{"backend":"e2b","labels":{"approved":"true"}}'
+    approved_key = "approval:jti-sbx-1"
+    clock = [1000.0]
+
+    src = _RecordingTokenSource(
+        approval_fn=lambda req: Token(
+            value=f"appr_sbx_{len(src.approval_requests)}",
+            expires_at=clock[0] + 120.0,
+            body=approved_body,
+            idempotency_key=approved_key,
+        )
+    )
+    sent: list[object] = []
+    outcomes = iter(
+        [
+            urllib.error.URLError("connection reset"),
+            _JsonResponse({"id": "sbx_ov_1", "backend": "e2b"}),
+            _JsonResponse({"id": "sbx_ov_2", "backend": "e2b"}),
+        ]
+    )
+
+    def fake_urlopen(request, timeout=None):
+        sent.append(request)
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = RemoteSandboxClient(
+        "https://sandbox.example", token_source=src, refresh_margin_secs=10.0
+    )
+    client._token_manager._clock = lambda: clock[0]
+
+    # First attempt loses connection after approval was issued.
+    with pytest.raises(RemoteSandboxError) as err:
+        client.create("e2b", idempotency_key="caller-key-1")
+    assert err.value.retryable is True
+    assert len(src.approval_requests) == 1
+    assert sent[0].data == approved_body
+    assert sent[0].get_header("Idempotency-key") == approved_key
+    assert sent[0].get_header("Authorization") == "Bearer appr_sbx_1"
+
+    # Retry of the same create reuses the cached approval, body, and key
+    # without calling the issuer again.
+    sb = client.create("e2b", idempotency_key="caller-key-1")
+    assert sb.id == "sbx_ov_1"
+    assert len(src.approval_requests) == 1
+    assert sent[1].data == approved_body
+    assert sent[1].get_header("Idempotency-key") == approved_key
+    assert sent[1].get_header("Authorization") == "Bearer appr_sbx_1"
+
+    # After 2xx success, the approval is consumed; a new create asks issuer again.
+    sb2 = client.create("e2b", idempotency_key="caller-key-1")
+    assert sb2.id == "sbx_ov_2"
+    assert len(src.approval_requests) == 2
+    assert sent[2].get_header("Authorization") == "Bearer appr_sbx_2"
+
+
+def test_sandbox_create_retry_reasks_issuer_after_approval_expiry(
+    monkeypatch,
+) -> None:
+    import urllib.error
+
+    clock = [1000.0]
+    src = _RecordingTokenSource(
+        approval_fn=lambda req: Token(
+            value=f"appr_exp_{len(src.approval_requests)}",
+            expires_at=clock[0] + 60.0,
+            body=f'{{"n":{len(src.approval_requests)}}}'.encode("utf-8"),
+            idempotency_key=f"approval:jti-{len(src.approval_requests)}",
+        )
+    )
+    sent: list[object] = []
+    outcomes = iter(
+        [
+            urllib.error.URLError("timeout"),
+            _JsonResponse({"id": "sbx_after_exp", "backend": "e2b"}),
+        ]
+    )
+
+    def fake_urlopen(request, timeout=None):
+        sent.append(request)
+        outcome = next(outcomes)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen)
+    client = RemoteSandboxClient(
+        "https://sandbox.example", token_source=src, refresh_margin_secs=10.0
+    )
+    client._token_manager._clock = lambda: clock[0]
+
+    with pytest.raises(RemoteSandboxError):
+        client.create("e2b", idempotency_key="k-exp")
+    assert len(src.approval_requests) == 1
+
+    # Advance clock past expiry margin -> retry must ask issuer again.
+    clock[0] += 55.0
+    sb = client.create("e2b", idempotency_key="k-exp")
+    assert sb.id == "sbx_after_exp"
+    assert len(src.approval_requests) == 2
+    assert sent[1].data == b'{"n":2}'
+    assert sent[1].get_header("Idempotency-key") == "approval:jti-2"
+
+
+def test_job_submit_approval_replaces_body_and_key_and_reuses_on_retry(
+    monkeypatch,
+) -> None:
+    import urllib.error
+
+    approved_body = (
+        b'{"binding_id":"b1","spec":{"command":["echo","approved"]}}'
+    )
+    approved_key = "approval:jti-job-1"
+    clock = [1000.0]
+
+    src = _RecordingTokenSource(
+        approval_fn=lambda req: Token(
+            value="appr_job_1",
+            expires_at=clock[0] + 120.0,
+            body=approved_body,
+            idempotency_key=approved_key,
+        )
+    )
+    calls = _patch_job_opener(
+        monkeypatch,
+        [
+            urllib.error.URLError("connection lost"),
+            _JsonResponse(_job_status("hjob_ov_1"), status=202),
+        ],
+    )
+    client = JobClient("https://jobs.example.test", token_source=src)
+    client._token_manager._clock = lambda: clock[0]
+    spec = JobSpec(command=["echo", "original"])
+
+    with pytest.raises(RemoteJobError) as err:
+        client.submit(spec, binding_id="b1", idempotency_key="caller-job-key")
+    assert err.value.context is not None
+    assert err.value.context.get("idempotency_key") == approved_key
+    assert len(src.approval_requests) == 1
+    assert calls[0][0].data == approved_body
+    assert calls[0][0].get_header("Idempotency-key") == approved_key
+
+    status = client.submit(
+        spec, binding_id="b1", idempotency_key="caller-job-key"
+    )
+    assert status.id == "hjob_ov_1"
+    assert len(src.approval_requests) == 1
+    assert calls[1][0].data == approved_body
+    assert calls[1][0].get_header("Idempotency-key") == approved_key
+
+
+def test_token_source_error_preserves_cause_on_initial_proactive_and_401_refresh(
+    monkeypatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    class BudgetExceededError(Exception):
+
+        def __init__(self, msg: str, *, limit_usd: float, retry_after: int):
+            super().__init__(msg)
+            self.limit_usd = limit_usd
+            self.retry_after = retry_after
+
+    clock = [1000.0]
+    secret_hint = "tok_never_leak_999"
+    phase = ["ok"]
+
+    def res_fn(kind, rid, actions):
+        if phase[0] == "ok":
+            return Token(value=secret_hint, expires_at=clock[0] + 60.0)
+        raise BudgetExceededError(
+            f"over budget for {secret_hint}",
+            limit_usd=50.0,
+            retry_after=120,
+        )
+
+    src = _RecordingTokenSource(resource_fn=res_fn)
+    monkeypatch.setattr(
+        "urllib.request.urlopen",
+        lambda req, timeout=None: _JsonResponse({"id": "sbx_1"}),
+    )
+    client = RemoteSandboxClient(
+        "https://sandbox.example", token_source=src, refresh_margin_secs=10.0
+    )
+    client._token_manager._clock = lambda: clock[0]
+
+    # Initial success populates cache.
+    assert client.get("sbx_1")["id"] == "sbx_1"
+
+    # Proactive refresh fails -> preserves BudgetExceededError as cause & __cause__.
+    phase[0] = "fail"
+    clock[0] += 55.0
+    with caplog.at_level(logging.DEBUG):
+        with pytest.raises(TokenSourceError) as caught_proactive:
+            client.get("sbx_1")
+    assert isinstance(caught_proactive.value.__cause__, BudgetExceededError)
+    assert caught_proactive.value.cause is caught_proactive.value.__cause__
+    assert caught_proactive.value.cause.limit_usd == 50.0
+    assert caught_proactive.value.cause.retry_after == 120
+    assert secret_hint not in str(caught_proactive.value)
+    assert secret_hint not in repr(caught_proactive.value)
+    assert secret_hint not in caplog.text
+
+    # 401 token_expired refresh fails -> preserves BudgetExceededError as cause.
+    phase[0] = "ok"
+    clock[0] = 2000.0
+    client._token_manager._cache.clear()
+    responses = iter([_http_error(401, {"detail": {"code": "token_expired"}})])
+
+    def fake_urlopen_401(req, timeout=None):
+        phase[0] = "fail"
+        raise next(responses)
+
+    monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_401)
+    with pytest.raises(TokenSourceError) as caught_401:
+        client.get("sbx_1")
+    assert isinstance(caught_401.value.__cause__, BudgetExceededError)
+    assert caught_401.value.cause is caught_401.value.__cause__
+    assert caught_401.value.cause.retry_after == 120
+    assert secret_hint not in str(caught_401.value)
+
+
+def test_async_remote_sandbox_and_job_clients_with_async_and_sync_token_sources(
+    monkeypatch,
+) -> None:
+    import asyncio
+    import urllib.error
+
+    from bespokelabs.sandbox import AsyncJobClient, AsyncRemoteSandboxClient
+
+    class QuotaRefusal(Exception):
+
+        def __init__(self, retry_after: int):
+            super().__init__("quota exceeded secret_tok_abc")
+            self.retry_after = retry_after
+
+    async def _run() -> None:
+        clock = [1000.0]
+        sbx_body = b'{"backend":"e2b","labels":{"from":"async_issuer"}}'
+        sbx_key = "approval:jti-async-sbx"
+        approval_count = 0
+        resource_count = 0
+
+        class _AsyncSource:
+
+            async def get_create_approval(self, req: CreateApprovalRequest):
+                nonlocal approval_count
+                await asyncio.sleep(0)
+                approval_count += 1
+                return Token(
+                    value=f"async_appr_{approval_count}",
+                    expires_at=clock[0] + 120.0,
+                    body=sbx_body,
+                    idempotency_key=sbx_key,
+                )
+
+            async def get_resource_token(self, kind, rid, actions):
+                nonlocal resource_count
+                await asyncio.sleep(0)
+                resource_count += 1
+                if rid == "sbx_refuse":
+                    raise QuotaRefusal(retry_after=45)
+                return Token(
+                    value=f"async_tok_{resource_count}",
+                    expires_at=clock[0] + 60.0,
+                )
+
+        sent_sbx: list[object] = []
+        sbx_outcomes = iter(
+            [
+                urllib.error.URLError("dropped"),
+                _JsonResponse({"id": "sbx_async_1", "backend": "e2b"}),
+                _JsonResponse({"id": "sbx_async_1"}),
+                _JsonResponse({"id": "sbx_async_1"}),
+                _http_error(401, {"detail": {"code": "token_expired"}}),
+                _JsonResponse({"id": "sbx_async_1"}),
+            ]
+        )
+
+        def fake_sbx_open(req, timeout=None):
+            sent_sbx.append(req)
+            out = next(sbx_outcomes)
+            if isinstance(out, BaseException):
+                raise out
+            return out
+
+        monkeypatch.setattr("urllib.request.urlopen", fake_sbx_open)
+        aclient = AsyncRemoteSandboxClient(
+            "https://sandbox.example",
+            token_source=_AsyncSource(),
+            refresh_margin_secs=10.0,
+        )
+        aclient._token_manager._clock = lambda: clock[0]
+
+        # Lost response then retry reuses exact approval, body, and key.
+        with pytest.raises(RemoteSandboxError):
+            await aclient.create("e2b", idempotency_key="orig-key")
+        sb = await aclient.create("e2b", idempotency_key="orig-key")
+        assert sb.id == "sbx_async_1"
+        assert approval_count == 1
+        assert sent_sbx[0].data == sbx_body
+        assert sent_sbx[1].data == sbx_body
+        assert sent_sbx[0].get_header("Idempotency-key") == sbx_key
+        assert sent_sbx[1].get_header("Idempotency-key") == sbx_key
+
+        # Resource token caching + proactive refresh + 401 retry.
+        await aclient.get("sbx_async_1")
+        assert resource_count == 1
+        await aclient.get("sbx_async_1")
+        assert resource_count == 1  # cached
+        clock[0] += 55.0  # within refresh margin -> proactive refresh
+        await aclient.get("sbx_async_1")
+        assert resource_count == 3  # proactive (2) -> 401 -> retry (3)
+
+        # Error chaining preserves custom attributes without leaking text.
+        with pytest.raises(TokenSourceError) as err:
+            await aclient.get("sbx_refuse")
+        assert isinstance(err.value.__cause__, QuotaRefusal)
+        assert err.value.cause is err.value.__cause__
+        assert err.value.cause.retry_after == 45
+        assert "secret_tok_abc" not in str(err.value)
+
+        # AsyncJobClient with sync TokenSource AND body/key replacement.
+        job_body = b'{"binding_id":"b1","spec":{"command":["true"]}}'
+        job_key = "approval:jti-async-job"
+        sync_src = _RecordingTokenSource(
+            approval_fn=lambda req: Token(
+                value="sync_appr_job",
+                expires_at=clock[0] + 120.0,
+                body=job_body,
+                idempotency_key=job_key,
+            ),
+            resource_fn=lambda k, r, a: "sync_res_job",
+        )
+        job_calls = _patch_job_opener(
+            monkeypatch,
+            [
+                _JsonResponse(_job_status("hjob_async_1"), status=202),
+                _JsonResponse(_job_status("hjob_async_1")),
+            ],
+        )
+        ajob_client = AsyncJobClient(
+            "https://jobs.example.test", token_source=sync_src
+        )
+        ajob_client._token_manager._clock = lambda: clock[0]
+        submitted = await ajob_client.submit(
+            JobSpec(command=["echo", "orig"]), binding_id="b1"
+        )
+        assert submitted.id == "hjob_async_1"
+        assert job_calls[0][0].data == job_body
+        assert job_calls[0][0].get_header("Idempotency-key") == job_key
+        handle = ajob_client.job("hjob_async_1")
+        assert (await handle.status()).id == "hjob_async_1"
+        assert (
+            job_calls[1][0].get_header("Authorization") == "Bearer sync_res_job"
+        )
+
+    asyncio.run(_run())
