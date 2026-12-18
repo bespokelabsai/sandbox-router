@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
@@ -72,6 +73,7 @@ OPTION_KEYS = frozenset(
         "secret_env",
         "env_vars_in_secret",
         "create_timeout",
+        "exec_timeout",
     }
 )
 _PULL_POLICIES = ("Always", "IfNotPresent", "Never")
@@ -144,6 +146,7 @@ class PodOptions:
     secret_env: dict[str, str] = field(default_factory=dict, repr=False)
     env_vars_in_secret: bool = False
     create_timeout: float = DEFAULT_CREATE_TIMEOUT
+    exec_timeout: float | None = None
     privileged_explicit: bool = False
 
 
@@ -387,6 +390,20 @@ def parse_options(backend_options: dict) -> PodOptions:
     gpu_type_node_selectors = parse_gpu_type_node_selectors(
         options.get("gpu_type_node_selectors")
     )
+    exec_timeout_raw = options.get("exec_timeout")
+    exec_timeout: float | None = None
+    if exec_timeout_raw is not None:
+        if (
+            isinstance(exec_timeout_raw, bool)
+            or not isinstance(exec_timeout_raw, (int, float))
+            or not math.isfinite(float(exec_timeout_raw))
+            or float(exec_timeout_raw) <= 0
+        ):
+            raise _bad(
+                "backend_options['exec_timeout'] must be a finite number "
+                f"greater than 0, got {exec_timeout_raw!r}"
+            )
+        exec_timeout = float(exec_timeout_raw)
     return PodOptions(
         context=_text(options, "context"),
         namespace=_text(options, "namespace"),
@@ -413,6 +430,7 @@ def parse_options(backend_options: dict) -> PodOptions:
         secret_env=secret_env,
         env_vars_in_secret=_flag(options, "env_vars_in_secret"),
         create_timeout=_create_timeout(options),
+        exec_timeout=exec_timeout,
         privileged_explicit="privileged" in options,
     )
 
@@ -639,24 +657,115 @@ def secret_manifest(
     pod_name: str,
     labels: dict[str, str],
     data: dict[str, str],
+    *,
+    owner_uid: str | None = None,
 ) -> dict[str, Any]:
-    """Build an ``Opaque`` ``v1/Secret`` holding base64-encoded env values."""
+    """Build an ``Opaque`` ``v1/Secret`` holding base64-encoded env values.
+
+    When *owner_uid* is provided, ``ownerReferences`` is embedded atomically
+    at creation time so the Secret can never be orphaned without a Pod owner.
+    """
+    metadata: dict[str, Any] = {
+        "name": secret_name,
+        "labels": {
+            **labels,
+            MANAGED_BY_LABEL: MANAGED_BY,
+            KIND_LABEL: SANDBOX_KIND,
+            ID_LABEL: pod_name,
+        },
+    }
+    if owner_uid is not None:
+        metadata["ownerReferences"] = [
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "name": pod_name,
+                "uid": owner_uid,
+                "controller": True,
+                "blockOwnerDeletion": False,
+            }
+        ]
     return {
         "apiVersion": "v1",
         "kind": "Secret",
         "type": "Opaque",
-        "metadata": {
-            "name": secret_name,
-            "labels": {
-                **labels,
-                MANAGED_BY_LABEL: MANAGED_BY,
-                KIND_LABEL: SANDBOX_KIND,
-                ID_LABEL: pod_name,
-            },
-        },
+        "metadata": metadata,
         "data": {
             key: base64.b64encode(value.encode("utf-8")).decode("ascii")
             for key, value in data.items()
+        },
+    }
+
+
+def pre_pull_daemonset_manifest(
+    name: str,
+    image: str,
+    *,
+    node_selector: dict[str, str] | None = None,
+    tolerations: list[dict[str, Any]] | None = None,
+    image_pull_secrets: list[str] | None = None,
+    image_pull_policy: str | None = None,
+    service_account: str | None = None,
+    runtime_class: str | None = None,
+) -> dict[str, Any]:
+    """Build an ``apps/v1`` DaemonSet that pre-pulls *image* onto matching nodes."""
+    labels = {
+        MANAGED_BY_LABEL: MANAGED_BY,
+        KIND_LABEL: "image-prepull",
+        ID_LABEL: name,
+    }
+    pull_container: dict[str, Any] = {
+        "name": "prepull",
+        "image": image,
+        "command": ["sh", "-c", "true"],
+        "resources": {
+            "requests": {"cpu": "10m", "memory": "16Mi"},
+            "limits": {"cpu": "100m", "memory": "64Mi"},
+        },
+    }
+    if image_pull_policy:
+        pull_container["imagePullPolicy"] = image_pull_policy
+    keepalive_container: dict[str, Any] = {
+        "name": "pause",
+        "image": image,
+        "command": list(KEEPALIVE_COMMAND),
+        "resources": {
+            "requests": {"cpu": "10m", "memory": "16Mi"},
+            "limits": {"cpu": "100m", "memory": "64Mi"},
+        },
+    }
+    if image_pull_policy:
+        keepalive_container["imagePullPolicy"] = image_pull_policy
+    pod_spec_dict: dict[str, Any] = {
+        "automountServiceAccountToken": False,
+        "initContainers": [pull_container],
+        "containers": [keepalive_container],
+    }
+    if node_selector:
+        pod_spec_dict["nodeSelector"] = dict(node_selector)
+    if tolerations:
+        pod_spec_dict["tolerations"] = [dict(t) for t in tolerations]
+    if image_pull_secrets:
+        pod_spec_dict["imagePullSecrets"] = [
+            {"name": s} for s in image_pull_secrets
+        ]
+    if service_account:
+        pod_spec_dict["serviceAccountName"] = service_account
+    if runtime_class:
+        pod_spec_dict["runtimeClassName"] = runtime_class
+    return {
+        "apiVersion": "apps/v1",
+        "kind": "DaemonSet",
+        "metadata": {
+            "name": name,
+            "labels": labels,
+        },
+        "spec": {
+            "selector": {"matchLabels": labels},
+            "template": {
+                "metadata": {"labels": labels},
+                "spec": pod_spec_dict,
+            },
         },
     }
 

@@ -1071,10 +1071,11 @@ class SecretTests(_KubernetesTest):
             secret_name,
         )
 
-        # Secret was created before the pod and patched with ownerReference.
+        # Pod is created first so the Secret is created atomically with
+        # ownerReferences already set (never an unowned Secret window).
         names = self.cluster.names()
-        self.assertLess(names.index("create_secret"), names.index("create_pod"))
-        self.assertLess(names.index("create_pod"), names.index("patch_secret"))
+        self.assertLess(names.index("create_pod"), names.index("create_secret"))
+        self.assertNotIn("patch_secret", names)
 
         secret = self.cluster.secrets[("team-a", secret_name)]
         self.assertEqual(secret["type"], "Opaque")
@@ -1177,8 +1178,8 @@ class SecretTests(_KubernetesTest):
         self.assertEqual(self.cluster.secrets, {})
         self.assertEqual(self.cluster.pods, {})
 
-    def test_rollback_pod_and_secret_when_owner_ref_patch_fails(self) -> None:
-        self.cluster.failures["patch_secret"] = fakes.ApiException(
+    def test_rollback_pod_when_secret_create_fails(self) -> None:
+        self.cluster.failures["create_secret"] = fakes.ApiException(
             500, "Internal Server Error", '{"message": "boom"}'
         )
         with self.assertRaises(SandboxCreationError):
@@ -1591,6 +1592,232 @@ class EndStatusTests(_KubernetesTest):
             self.client.get_end_status(session._name, namespace="team-a"),
             end_404,
         )
+
+
+class Post081GapTests(_KubernetesTest):
+    """Coverage for end status, file timeouts, warm_image, and resume options."""
+
+    def test_ended_pod_exec_error_carries_end_status_and_public_api(
+        self,
+    ) -> None:
+        import asyncio
+
+        from bespokelabs.sandbox import AsyncSandboxClient, SandboxClient
+
+        client = SandboxClient(
+            "kubernetes", backend_config={"namespace": "team-a"}
+        )
+        sb = client.create(image="python:3.12-slim")
+        pod_name = sb._session._name
+        # Active pod -> None via public Sandbox and SandboxClient.
+        self.assertIsNone(sb.get_end_status())
+        self.assertIsNone(client.get_end_status(pod_name, namespace="team-a"))
+
+        # Simulate OOMKill on pod and failed exec.
+        self.cluster.pods[("team-a", pod_name)]["status"] = {
+            "phase": "Failed",
+            "containerStatuses": [
+                {
+                    "state": {
+                        "terminated": {
+                            "reason": "OOMKilled",
+                            "exitCode": 137,
+                            "message": "container ran out of memory",
+                        }
+                    }
+                }
+            ],
+        }
+        self.cluster.failures["exec"] = RuntimeError("websocket closed")
+        with self.assertRaises(SandboxExecutionError) as caught:
+            sb.execute_command("echo hi")
+        self.assertEqual(caught.exception.context["end_status"], "FAILURE")
+        self.assertTrue(caught.exception.context["oom_suspected"])
+        self.assertEqual(caught.exception.context["exit_code"], 137)
+        self.assertEqual(caught.exception.context["end"].status, "FAILURE")
+
+        # Public get_end_status on Sandbox and SandboxClient (sync & async).
+        end = sb.get_end_status()
+        self.assertIsNotNone(end)
+        assert end is not None
+        self.assertEqual(end.status, "FAILURE")
+        self.assertTrue(end.oom_suspected)
+        self.assertEqual(
+            client.get_end_status(f"team-a/{pod_name}"),
+            end,
+        )
+
+        async def _check_async() -> None:
+            ac = AsyncSandboxClient(
+                "kubernetes", backend_config={"namespace": "team-a"}
+            )
+            aend = await ac.get_end_status(f"team-a/{pod_name}")
+            self.assertEqual(aend, end)
+
+        asyncio.run(_check_async())
+
+        # 404 pod also attaches NOT_FOUND end status to SandboxNotFoundError.
+        self.cluster.pods.clear()
+        with self.assertRaises(SandboxNotFoundError) as caught_404:
+            sb.execute_command("echo hi")
+        self.assertEqual(
+            caught_404.exception.context["end_status"], "NOT_FOUND"
+        )
+
+    def test_timed_out_command_sets_structured_flag_vs_real_124(self) -> None:
+        session = self.create()
+        self.cluster.exec_hangs = True
+        timed_out = session.execute_command("sleep 99", timeout=0.02)
+        self.assertEqual(timed_out.exit_code, 124)
+        self.assertTrue(timed_out.timed_out)
+
+        # A command that genuinely exits 124 has timed_out=False.
+        self.cluster.exec_hangs = False
+        self.cluster.exec_handler = lambda cmd, stdin: (
+            b"",
+            b"real 124",
+            fakes.exit_status(124),
+        )
+        real_124 = session.execute_command("exit 124", timeout=5.0)
+        self.assertEqual(real_124.exit_code, 124)
+        self.assertFalse(real_124.timed_out)
+
+    def test_file_transfer_timeouts_and_separate_exec_timeout(self) -> None:
+        from bespokelabs.sandbox import SandboxClient
+
+        client = SandboxClient(
+            "kubernetes",
+            backend_config={"namespace": "team-a", "exec_timeout": 0.05},
+        )
+        # Pod deadline is 3600s, but session exec timeout is 0.05s.
+        sb = client.create(image="python:3.12-slim", timeout_secs=3600)
+        self.assertEqual(sb._session._timeout, 0.05)
+        self.assertEqual(self.pod()["spec"]["activeDeadlineSeconds"], 3600)
+
+        self.cluster.exec_hangs = True
+        with self.assertRaises(SandboxTimeoutError):
+            sb.read_file("/etc/hosts", timeout=0.02)
+        with self.assertRaises(SandboxTimeoutError):
+            sb.write_file("/tmp/a.txt", b"data", timeout=0.02)
+        with self.assertRaises(SandboxTimeoutError):
+            sb._session.list_files("/", timeout=0.02)
+
+    def test_cleanup_orphaned_secrets(self) -> None:
+        session = self.create(backend_options={"secret_env": {"LIVE": "1"}})
+        live_secret = f"sandbox-env-{session._name}"
+        # Plant an orphaned managed secret whose pod is gone, plus an unrelated secret.
+        self.cluster.secrets[("team-a", "sandbox-env-sandbox-deadbeef")] = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {
+                "name": "sandbox-env-sandbox-deadbeef",
+                "labels": {
+                    k8s_pod.MANAGED_BY_LABEL: k8s_pod.MANAGED_BY,
+                    k8s_pod.KIND_LABEL: k8s_pod.SANDBOX_KIND,
+                    k8s_pod.ID_LABEL: "sandbox-deadbeef",
+                },
+            },
+        }
+        self.cluster.secrets[("team-a", "user-secret")] = {
+            "apiVersion": "v1",
+            "kind": "Secret",
+            "metadata": {"name": "user-secret", "labels": {}},
+        }
+        deleted = self.client.cleanup_orphaned_secrets(namespace="team-a")
+        self.assertEqual(deleted, ["sandbox-env-sandbox-deadbeef"])
+        self.assertIn(("team-a", live_secret), self.cluster.secrets)
+        self.assertIn(("team-a", "user-secret"), self.cluster.secrets)
+        self.assertNotIn(
+            ("team-a", "sandbox-env-sandbox-deadbeef"), self.cluster.secrets
+        )
+
+    def test_warm_image_prepull_daemonset_and_public_client(self) -> None:
+        import asyncio
+
+        from bespokelabs.sandbox import AsyncSandboxClient, SandboxClient
+
+        client = SandboxClient(
+            "kubernetes", backend_config={"namespace": "team-a"}
+        )
+        res = client.warm_image(
+            "ghcr.io/example/worker:v1",
+            node_selector={"pool": "sandbox"},
+            image_pull_secrets=["regcred"],
+            cleanup=True,
+        )
+        self.assertEqual(res["image"], "ghcr.io/example/worker:v1")
+        self.assertEqual(res["desired_nodes"], 2)
+        self.assertEqual(res["ready_nodes"], 2)
+        self.assertTrue(res["cleaned_up"])
+        # Cleaned up after becoming ready.
+        self.assertEqual(self.cluster.daemonsets, {})
+
+        # With cleanup=False, DaemonSet stays active for newly scaled nodes.
+        res_keep = client.warm_image(
+            "ghcr.io/example/worker:v1",
+            cleanup=False,
+        )
+        self.assertFalse(res_keep["cleaned_up"])
+        self.assertIn(
+            ("team-a", res_keep["daemonset"]), self.cluster.daemonsets
+        )
+
+        # AsyncSandboxClient.warm_image also works.
+        async def _run_async() -> None:
+            ac = AsyncSandboxClient(
+                "kubernetes", backend_config={"namespace": "team-a"}
+            )
+            ares = await ac.warm_image(
+                "ghcr.io/example/worker:v2", cleanup=True
+            )
+            self.assertEqual(ares["ready_nodes"], 2)
+
+        asyncio.run(_run_async())
+
+        # Timeout cleans up DaemonSet and raises SandboxTimeoutError.
+        self.cluster.ds_status_for = lambda ds: {
+            "observedGeneration": 1,
+            "desiredNumberScheduled": 3,
+            "numberReady": 1,
+        }
+        with self.assertRaises(SandboxTimeoutError):
+            client.warm_image(
+                "ghcr.io/example/slow:v1", timeout=0.02, cleanup=True
+            )
+        self.assertNotIn(
+            "ghcr.io/example/slow:v1",
+            json.dumps(list(self.cluster.daemonsets.values())),
+        )
+
+    def test_public_resume_threads_exec_timeout(self) -> None:
+        import asyncio
+
+        from bespokelabs.sandbox import (
+            AsyncSandboxClient,
+            Sandbox,
+            SandboxClient,
+        )
+
+        client = SandboxClient(
+            "kubernetes", backend_config={"namespace": "team-a"}
+        )
+        sb = client.create(image="python:3.12-slim", timeout_secs=3600)
+        state = sb.session_state()
+
+        resumed = client.resume(state, exec_timeout=15)
+        self.assertEqual(resumed._session._timeout, 15)
+
+        resumed_cls = Sandbox.resume(state, exec_timeout=22)
+        self.assertEqual(resumed_cls._session._timeout, 22)
+
+        async def _run_async() -> None:
+            ac = AsyncSandboxClient(
+                "kubernetes", backend_config={"namespace": "team-a"}
+            )
+            aresumed = await ac.resume(state, exec_timeout=33)
+            self.assertEqual(aresumed._sandbox._session._timeout, 33)
+
+        asyncio.run(_run_async())
 
 
 if __name__ == "__main__":

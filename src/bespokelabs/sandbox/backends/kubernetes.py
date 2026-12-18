@@ -31,6 +31,7 @@ Configuration (``backend_options`` wins over the environment):
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import logging
@@ -125,6 +126,7 @@ class _Cluster:
     namespace: str
     context: str | None
     exec_lock: threading.Lock
+    apps: Any = None
 
     @staticmethod
     def call(method: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
@@ -269,6 +271,7 @@ class KubernetesClient:
         network_policy_labels: dict[str, str] | None = None,
         gpu_node_selector_key: str | None = None,
         gpu_type_node_selectors: dict[str, dict[str, str]] | None = None,
+        exec_timeout: float | int | None = None,
     ) -> None:
         try:
             import kubernetes  # type: ignore[import-untyped]
@@ -322,6 +325,11 @@ class KubernetesClient:
             if gpu_type_node_selectors is not None
             else {}
         )
+        self._default_exec_timeout = (
+            float(_validate_timeout(exec_timeout, op="init"))
+            if exec_timeout is not None
+            else None
+        )
         self._k8s = kubernetes
         self._websocket = websocket
         self._clusters: dict[str, _Cluster] = {}
@@ -372,10 +380,12 @@ class KubernetesClient:
                 op=op,
             ) from exc
         api_client = k8s.client.ApiClient(configuration)
+        apps_cls = getattr(k8s.client, "AppsV1Api", None)
         return _Cluster(
             core=k8s.client.CoreV1Api(api_client),
             networking=k8s.client.NetworkingV1Api(api_client),
             batch=k8s.client.BatchV1Api(api_client),
+            apps=apps_cls(api_client) if apps_cls is not None else None,
             exec_core=k8s.client.CoreV1Api(k8s.client.ApiClient(configuration)),
             stream=k8s.stream.stream,
             ws_timeout=self._websocket.WebSocketTimeoutException,
@@ -429,6 +439,11 @@ class KubernetesClient:
                     },
                     **raw_map,
                 }
+        if (
+            self._default_exec_timeout is not None
+            and "exec_timeout" not in merged
+        ):
+            merged["exec_timeout"] = self._default_exec_timeout
         return merged
 
     # -- Sessions -----------------------------------------------------------
@@ -450,13 +465,6 @@ class KubernetesClient:
             policy_name=policy_name,
             secret_name=secret_name,
         )
-        secret_body = (
-            _pod.secret_manifest(
-                secret_name, name, manifest["metadata"]["labels"], secret_data
-            )
-            if secret_name is not None
-            else None
-        )
         archive = image = None
         if config.dockerfile:
             archive, digest = _build.pack_context(
@@ -475,7 +483,11 @@ class KubernetesClient:
             name=name,
             policy_name=policy_name,
             secret_name=secret_name,
-            timeout=config.timeout_secs,
+            timeout=(
+                options.exec_timeout
+                if options.exec_timeout is not None
+                else config.timeout_secs
+            ),
         )
         # The names are ours, so whatever a failed or interrupted create left
         # behind can be deleted even when the create call's reply was lost.
@@ -488,13 +500,6 @@ class KubernetesClient:
                     cluster.networking.create_namespaced_network_policy,
                     namespace,
                     policy,
-                )
-            if secret_body is not None:
-                step_what = f"create secret {namespace}/{secret_name}"
-                cluster.call(
-                    cluster.core.create_namespaced_secret,
-                    namespace,
-                    secret_body,
                 )
             step_what = f"create pod {namespace}/{name}"
             created_pod = cluster.call(
@@ -515,12 +520,18 @@ class KubernetesClient:
                         backend=_BACKEND,
                         op="create",
                     )
-                step_what = f"patch secret {namespace}/{secret_name}"
-                cluster.call(
-                    cluster.core.patch_namespaced_secret,
+                secret_body = _pod.secret_manifest(
                     secret_name,
+                    pod_name,
+                    manifest["metadata"]["labels"],
+                    secret_data,
+                    owner_uid=str(pod_uid),
+                )
+                step_what = f"create secret {namespace}/{secret_name}"
+                cluster.call(
+                    cluster.core.create_namespaced_secret,
                     namespace,
-                    _pod.owner_reference_patch(pod_name, str(pod_uid)),
+                    secret_body,
                 )
             session.wait_running(options.create_timeout)
         except Exception as exc:
@@ -754,6 +765,215 @@ class KubernetesClient:
         cluster = self._cluster(context, "get_end_status")
         resolved_ns = self._namespace(cluster, namespace)
         return _read_end_status(cluster, resolved_ns, pod_name)
+
+    def cleanup_orphaned_secrets(
+        self,
+        *,
+        namespace: str | None = None,
+        context: str | None = None,
+    ) -> list[str]:
+        """Delete managed ``sandbox-env-*`` Secrets whose pod no longer exists.
+
+        Returns the names of deleted Secrets. Useful for sweeping Secrets left
+        behind by older releases or external pod deletion.
+        """
+        cluster = self._cluster(context, "cleanup_orphaned_secrets")
+        resolved_ns = self._namespace(cluster, namespace)
+        selector = (
+            f"{_pod.MANAGED_BY_LABEL}={_pod.MANAGED_BY},"
+            f"{_pod.KIND_LABEL}={_pod.SANDBOX_KIND}"
+        )
+        try:
+            secrets = cluster.list_all(
+                cluster.core.list_namespaced_secret,
+                resolved_ns,
+                label_selector=selector,
+            )
+            pods = cluster.list_all(
+                cluster.core.list_namespaced_pod,
+                resolved_ns,
+                label_selector=selector,
+            )
+        except Exception as exc:
+            raise _classify(
+                exc,
+                op="cleanup_orphaned_secrets",
+                what=f"list secrets/pods in {resolved_ns}",
+            ) from exc
+        live_pods = {
+            (pod.get("metadata") or {}).get("name")
+            for pod in pods
+            if isinstance(pod, dict)
+        }
+        deleted: list[str] = []
+        for secret in secrets:
+            meta = secret.get("metadata") or {}
+            sec_name = str(meta.get("name") or "")
+            if not sec_name.startswith("sandbox-env-"):
+                continue
+            pod_id = (meta.get("labels") or {}).get(_pod.ID_LABEL)
+            if pod_id and pod_id in live_pods:
+                continue
+            try:
+                cluster.call(
+                    cluster.core.delete_namespaced_secret,
+                    sec_name,
+                    resolved_ns,
+                )
+                deleted.append(sec_name)
+            except Exception as exc:
+                if _status_of(exc) != 404:
+                    raise _classify(
+                        exc,
+                        op="cleanup_orphaned_secrets",
+                        what=f"delete orphaned secret {resolved_ns}/{sec_name}",
+                    ) from exc
+        return deleted
+
+    def warm_image(
+        self,
+        image: str,
+        *,
+        namespace: str | None = None,
+        context: str | None = None,
+        node_selector: dict[str, str] | None = None,
+        tolerations: list[dict[str, Any]] | None = None,
+        image_pull_secrets: list[str] | None = None,
+        image_pull_policy: str | None = None,
+        service_account: str | None = None,
+        runtime_class: str | None = None,
+        timeout: float = 300.0,
+        cleanup: bool = True,
+    ) -> dict[str, Any]:
+        """Pre-pull *image* onto matching sandbox nodes via a managed DaemonSet.
+
+        Creates (or adopts) a deterministic ``sandbox-prepull-<hash>``
+        ``apps/v1`` DaemonSet targeting *node_selector* / *tolerations*, waits
+        until all scheduled nodes report ready (within *timeout* seconds), and
+        deletes the DaemonSet when *cleanup* is ``True``. Pass
+        ``cleanup=False`` to keep the DaemonSet active so newly scaled nodes
+        also pre-pull the image.
+        """
+        if not isinstance(image, str) or not image.strip():
+            raise SandboxConfigurationError(
+                "image must be a non-empty string",
+                backend=_BACKEND,
+                op="warm_image",
+            )
+        image = image.strip()
+        effective_timeout = float(_validate_timeout(timeout, op="warm_image"))
+        cluster = self._cluster(context, "warm_image")
+        if cluster.apps is None:
+            raise FeatureNotSupportedError(
+                "Kubernetes AppsV1Api is not available in this cluster client",
+                backend=_BACKEND,
+                op="warm_image",
+            )
+        resolved_ns = self._namespace(cluster, namespace)
+        digest = hashlib.sha256(image.encode("utf-8")).hexdigest()[:12]
+        ds_name = f"sandbox-prepull-{digest}"
+        manifest = _pod.pre_pull_daemonset_manifest(
+            ds_name,
+            image,
+            node_selector=node_selector,
+            tolerations=tolerations,
+            image_pull_secrets=image_pull_secrets,
+            image_pull_policy=image_pull_policy,
+            service_account=service_account,
+            runtime_class=runtime_class,
+        )
+        try:
+            try:
+                ds = cluster.call(
+                    cluster.apps.create_namespaced_daemon_set,
+                    resolved_ns,
+                    manifest,
+                )
+            except Exception as exc:
+                if _status_of(exc) != 409:
+                    raise
+                ds = cluster.call(
+                    cluster.apps.read_namespaced_daemon_set,
+                    ds_name,
+                    resolved_ns,
+                )
+            deadline = time.monotonic() + effective_timeout
+            while True:
+                status = ds.get("status") or {}
+                desired = int(status.get("desiredNumberScheduled") or 0)
+                ready = int(status.get("numberReady") or 0)
+                gen = int((ds.get("metadata") or {}).get("generation") or 0)
+                obs_gen = int(status.get("observedGeneration") or 0)
+                if obs_gen >= gen and ready >= desired:
+                    break
+                if time.monotonic() >= deadline:
+                    raise SandboxTimeoutError(
+                        f"Pre-pull DaemonSet {resolved_ns}/{ds_name} for "
+                        f"{image!r} did not become ready within "
+                        f"{effective_timeout:g}s ({ready}/{desired} nodes)",
+                        backend=_BACKEND,
+                        op="warm_image",
+                        context={
+                            "image": image,
+                            "daemonset": ds_name,
+                            "desired_nodes": desired,
+                            "ready_nodes": ready,
+                        },
+                    )
+                time.sleep(_POLL_SECS)
+                ds = cluster.call(
+                    cluster.apps.read_namespaced_daemon_set,
+                    ds_name,
+                    resolved_ns,
+                )
+        except SandboxError:
+            if cleanup:
+                self._delete_daemonset_best_effort(
+                    cluster, resolved_ns, ds_name
+                )
+            raise
+        except Exception as exc:
+            if cleanup:
+                self._delete_daemonset_best_effort(
+                    cluster, resolved_ns, ds_name
+                )
+            raise _classify(
+                exc,
+                op="warm_image",
+                what=f"pre-pull image {image} in {resolved_ns}",
+            ) from exc
+        if cleanup:
+            self._delete_daemonset_best_effort(cluster, resolved_ns, ds_name)
+        return {
+            "image": image,
+            "daemonset": ds_name,
+            "namespace": resolved_ns,
+            "desired_nodes": desired,
+            "ready_nodes": ready,
+            "cleaned_up": cleanup,
+        }
+
+    @staticmethod
+    def _delete_daemonset_best_effort(
+        cluster: _Cluster, namespace: str, name: str
+    ) -> None:
+        if cluster.apps is None:
+            return
+        try:
+            cluster.call(
+                cluster.apps.delete_namespaced_daemon_set,
+                name,
+                namespace,
+                propagation_policy="Background",
+            )
+        except Exception as exc:
+            if _status_of(exc) != 404:
+                logger.warning(
+                    "Could not delete pre-pull DaemonSet %s/%s: %s",
+                    namespace,
+                    name,
+                    exc,
+                )
 
     def list_sandboxes(
         self, labels: dict[str, str], *, namespace: str | None = None
@@ -1342,6 +1562,7 @@ class KubernetesSession:
                 stdout=stdout.decode(errors="replace"),
                 stderr=f"Execution timed out after {effective}s",
                 exit_code=124,
+                timed_out=True,
             )
         return SandboxResult(
             stdout=stdout.decode(errors="replace"),
@@ -1465,34 +1686,83 @@ class KubernetesSession:
             pod = self._read_pod()
         except Exception as read_exc:
             if _status_of(read_exc) == 404:
+                end = SandboxEnd(
+                    status="NOT_FOUND",
+                    exit_code=None,
+                    message=f"Pod {self._namespace}/{self._name} not found",
+                    oom_suspected=False,
+                )
                 return SandboxNotFoundError(
                     f"Kubernetes {where} no longer exists",
                     backend=_BACKEND,
                     op="exec",
+                    context={
+                        "end_status": end.status,
+                        "oom_suspected": end.oom_suspected,
+                        "exit_code": end.exit_code,
+                        "end_message": end.message,
+                        "end": end,
+                    },
                 )
             return _classify(exc, op="exec", what=f"exec in {where}")
         state, why = _pod.diagnose(pod)
         if state != "running":
+            end = _pod.pod_end_status(pod)
+            ctx: dict[str, Any] = {"phase": _pod.pod_phase(pod)}
+            if end is not None:
+                ctx.update(
+                    {
+                        "end_status": end.status,
+                        "oom_suspected": end.oom_suspected,
+                        "exit_code": end.exit_code,
+                        "end_message": end.message,
+                        "end": end,
+                    }
+                )
             return SandboxExecutionError(
                 f"Kubernetes {where} is not running: {why}",
                 backend=_BACKEND,
                 op="exec",
-                context={"phase": _pod.pod_phase(pod)},
+                context=ctx,
             )
         return _classify(exc, op="exec", what=f"exec in {where}")
 
     # -- Files --------------------------------------------------------------
 
-    def list_files(self, path: str = "/") -> list[FileInfo]:
-        stdout, stderr, exit_code = self._exec(
-            ["find", path, "-maxdepth", "1", "-printf", "%y %s %P\n"]
+    def list_files(
+        self, path: str = "/", *, timeout: float | int | None = None
+    ) -> list[FileInfo]:
+        effective = (
+            self._timeout
+            if timeout is None
+            else _validate_timeout(timeout, op="list_files")
         )
+        stdout, stderr, exit_code = self._exec(
+            ["find", path, "-maxdepth", "1", "-printf", "%y %s %P\n"],
+            timeout=effective,
+        )
+        if exit_code is None:
+            raise SandboxTimeoutError(
+                f"Kubernetes list_files timed out after {effective}s",
+                backend=_BACKEND,
+                op="list_files",
+                context={"path": path},
+            )
         if exit_code == 0:
             return _parse_find(path, stdout.decode(errors="replace"))
         # find -printf is missing (e.g. BusyBox): fall back to ls.
-        stdout, stderr, exit_code = self._exec(["ls", "-1F", path])
+        stdout, stderr, exit_code = self._exec(
+            ["ls", "-1F", path], timeout=effective
+        )
+        if exit_code is None:
+            raise SandboxTimeoutError(
+                f"Kubernetes list_files timed out after {effective}s",
+                backend=_BACKEND,
+                op="list_files",
+                context={"path": path},
+            )
         if exit_code != 0:
-            if exit_code is not None and _is_missing_path_stderr(stderr):
+            if _is_missing_path_stderr(stderr):
                 raise SandboxPathNotFoundError(
                     f"Kubernetes list_files: '{path}' not found: "
                     f"{_failure(stderr, exit_code)}",
@@ -1508,14 +1778,30 @@ class KubernetesSession:
             )
         return _parse_ls(path, stdout.decode(errors="replace"))
 
-    def read_file(self, path: str) -> bytes:
+    def read_file(
+        self, path: str, *, timeout: float | int | None = None
+    ) -> bytes:
+        effective = (
+            self._timeout
+            if timeout is None
+            else _validate_timeout(timeout, op="read_file")
+        )
         directory, name = os.path.split(path.rstrip("/") or "/")
         # -h follows a symlink, so the archive holds the file it points at.
         stdout, stderr, exit_code = self._exec(
-            ["tar", "chf", "-", "-C", directory or ".", "--", name]
+            ["tar", "chf", "-", "-C", directory or ".", "--", name],
+            timeout=effective,
         )
+        if exit_code is None:
+            raise SandboxTimeoutError(
+                f"Kubernetes read_file timed out after {effective}s for "
+                f"'{path}'",
+                backend=_BACKEND,
+                op="read_file",
+                context={"path": path},
+            )
         if exit_code != 0:
-            if exit_code is not None and _is_missing_path_stderr(stderr):
+            if _is_missing_path_stderr(stderr):
                 raise SandboxPathNotFoundError(
                     f"Kubernetes read_file: '{path}' not found: "
                     f"{_failure(stderr, exit_code)}",
@@ -1549,7 +1835,18 @@ class KubernetesSession:
                 op="read_file",
             ) from exc
 
-    def write_file(self, path: str, content: bytes | str) -> None:
+    def write_file(
+        self,
+        path: str,
+        content: bytes | str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
+        effective = (
+            self._timeout
+            if timeout is None
+            else _validate_timeout(timeout, op="write_file")
+        )
         data = content if isinstance(content, bytes) else content.encode()
         directory, name = os.path.split(path)
         if not name:
@@ -1569,7 +1866,16 @@ class KubernetesSession:
         _, stderr, exit_code = self._exec(
             ["sh", "-c", _UNTAR, "sh", directory or ".", str(len(archive))],
             stdin=archive,
+            timeout=effective,
         )
+        if exit_code is None:
+            raise SandboxTimeoutError(
+                f"Kubernetes write_file timed out after {effective}s for "
+                f"'{path}'",
+                backend=_BACKEND,
+                op="write_file",
+                context={"path": path},
+            )
         if exit_code != 0:
             raise SandboxExecutionError(
                 f"Kubernetes write_file failed for '{path}': "
@@ -1578,7 +1884,13 @@ class KubernetesSession:
                 op="write_file",
             )
 
-    def upload_file(self, local_path: str, remote_path: str) -> None:
+    def upload_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         try:
             data = pathlib.Path(local_path).read_bytes()
         except OSError as exc:
@@ -1587,10 +1899,16 @@ class KubernetesSession:
                 backend=_BACKEND,
                 op="upload_file",
             ) from exc
-        self.write_file(remote_path, data)
+        self.write_file(remote_path, data, timeout=timeout)
 
-    def download_file(self, remote_path: str, local_path: str) -> None:
-        content = self.read_file(remote_path)
+    def download_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
+        content = self.read_file(remote_path, timeout=timeout)
         try:
             pathlib.Path(local_path).write_bytes(content)
         except OSError as exc:
