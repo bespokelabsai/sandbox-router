@@ -181,6 +181,8 @@ class FakeCluster:
         self.policies: dict[tuple[str, str], dict] = {}
         self.secrets: dict[tuple[str, str], dict] = {}
         self.jobs: dict[tuple[str, str], dict] = {}
+        self.daemonsets: dict[tuple[str, str], dict] = {}
+        self.ds_status_for: Callable[[dict], dict] | None = None
         self.configmaps: dict[tuple[str, str], dict] = {}
         self.omit_pod_uid = False
         # Given a stored Job, the status a read of it reports (default: the
@@ -318,6 +320,32 @@ class _CoreV1Api:
             raise conflict("secrets", name)
         cluster.secrets[(namespace, name)] = json.loads(json.dumps(body))
         return _raw(_preload_content, cluster.secrets[(namespace, name)])
+
+    def list_namespaced_secret(
+        self,
+        namespace: str,
+        _preload_content: object = True,
+        **kwargs: object,
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("list_secrets", namespace, kwargs)
+        wanted = dict(
+            part.split("=", 1)
+            for part in str(kwargs.get("label_selector") or "").split(",")
+            if "=" in part
+        )
+        found = [
+            secret
+            for (ns, _), secret in sorted(cluster.secrets.items())
+            if ns == namespace
+            and all(
+                (secret.get("metadata") or {}).get("labels", {}).get(k) == v
+                for k, v in wanted.items()
+            )
+        ]
+        return _raw(
+            _preload_content, {"items": found, "metadata": {"continue": ""}}
+        )
 
     def patch_namespaced_secret(
         self,
@@ -522,6 +550,60 @@ class _BatchV1Api:
         return _raw(_preload_content, job)
 
 
+class _AppsV1Api:
+
+    def __init__(self, cluster: FakeCluster):
+        self._cluster = cluster
+
+    def create_namespaced_daemon_set(
+        self, namespace: str, body: dict, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("create_daemonset", namespace, body)
+        name = body["metadata"]["name"]
+        if (namespace, name) in cluster.daemonsets:
+            raise conflict("daemonsets.apps", name)
+        stored = json.loads(json.dumps(body))
+        stored.setdefault("metadata", {})["generation"] = 1
+        stored.setdefault(
+            "status",
+            {
+                "observedGeneration": 1,
+                "desiredNumberScheduled": 2,
+                "numberReady": 2,
+            },
+        )
+        cluster.daemonsets[(namespace, name)] = stored
+        if cluster.ds_status_for is not None:
+            stored = {**stored, "status": cluster.ds_status_for(stored)}
+        return _raw(_preload_content, stored)
+
+    def read_namespaced_daemon_set(
+        self, name: str, namespace: str, _preload_content: object = True
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("read_daemonset", namespace, name)
+        ds = cluster.daemonsets.get((namespace, name))
+        if ds is None:
+            raise not_found("daemonsets.apps", name)
+        if cluster.ds_status_for is not None:
+            ds = {**ds, "status": cluster.ds_status_for(ds)}
+        return _raw(_preload_content, ds)
+
+    def delete_namespaced_daemon_set(
+        self,
+        name: str,
+        namespace: str,
+        _preload_content: object = True,
+        **kwargs: object,
+    ) -> Response:
+        cluster = self._cluster
+        cluster.record("delete_daemonset", namespace, name, kwargs)
+        if cluster.daemonsets.pop((namespace, name), None) is None:
+            raise not_found("daemonsets.apps", name)
+        return _raw(_preload_content, {"kind": "Status", "status": "Success"})
+
+
 class _ApiClient:
 
     def __init__(self, configuration: object = None):
@@ -573,6 +655,7 @@ def fake_module(cluster: FakeCluster) -> dict[str, types.ModuleType]:
         cluster
     )
     root.client.BatchV1Api = lambda api_client=None: _BatchV1Api(cluster)
+    root.client.AppsV1Api = lambda api_client=None: _AppsV1Api(cluster)
     root.config.ConfigException = ConfigException
     root.config.load_incluster_config = load_incluster_config
     root.config.load_kube_config = load_kube_config

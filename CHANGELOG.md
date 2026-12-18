@@ -27,6 +27,40 @@ All notable user-facing changes to `bespokelabs-sandbox` and
     accepting either sync `TokenSource` or async `AsyncTokenSource` with the
     same caching, proactive refresh, 401 retry, body/key override, and error
     handling.
+- Closed Kubernetes backend and public SDK gaps:
+  - Exposed `get_end_status()` on `Sandbox`, `AsyncSandbox`, `SandboxClient`,
+    and `AsyncSandboxClient`, and attached normalized `SandboxEnd` details
+    (`end_status`, `oom_suspected`, `exit_code`, `end_message`, `end`) to
+    `error.context` when exec fails on an ended or missing Kubernetes pod.
+  - Added per-call `timeout=` support to `read_file`, `write_file`,
+    `list_files`, `upload_file`, and `download_file` (raising
+    `SandboxTimeoutError` on timeout), plus `exec_timeout` on
+    `KubernetesClient` / `backend_options` separate from the pod's
+    `timeout_secs` (`activeDeadlineSeconds`).
+  - Added structured `SandboxResult.timed_out: bool = False` (set `True` when a
+    Kubernetes exec times out, distinguishing timeouts from a command that
+    genuinely exits 124).
+  - Made ephemeral env Secret ownership atomic by creating the Pod first and
+    embedding `ownerReferences` directly in `create_namespaced_secret` (removing
+    the unowned-Secret crash window), and added
+    `KubernetesClient.cleanup_orphaned_secrets()` to sweep any orphaned
+    `sandbox-env-*` Secrets whose pod is gone.
+  - Added `warm_image()` on `KubernetesClient`, `SandboxClient`, and
+    `AsyncSandboxClient` to pre-pull images onto matching sandbox node pools
+    via a managed `apps/v1` DaemonSet (`cleanup=True` removes it once ready;
+    `cleanup=False` keeps it for newly scaled nodes).
+  - Threaded `exec_timeout=` through `Sandbox.resume`, `SandboxClient.resume`,
+    `AsyncSandbox.resume`, and `AsyncSandboxClient.resume`.
+- Completed `GET /v1/usage/jobs` parity with `GET /v1/usage/sandboxes`:
+  - Hosted-job usage items now populate `owner_ref`, `approval_id`, `labels`,
+    and `machine_shape` (`cpu`, `memory_mb`, `gpu`, `gpu_count`) from the
+    durable job record (persisted via SQLite `hosted_jobs_schema_migrations` v9
+    and PostgreSQL `hosted_jobs_schema_migrations` v8).
+  - `started_at` is persisted as soon as a job is observed running (advancing
+    `change_seq` so cursor consumers observe the update), `running_secs` is
+    reported live for running jobs (elapsed time at read) as well as terminal
+    jobs, and `estimated_cost_usd` is populated when the admitted shape has a
+    configured price.
 
 ### Fixed
 

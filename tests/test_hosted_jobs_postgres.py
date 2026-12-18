@@ -224,7 +224,16 @@ def test_job_routes_require_exactly_one_storage_source(tmp_path):
 
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT version FROM hosted_jobs_schema_migrations ORDER BY 1"
-    assert pg.rows(journal) == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
+    assert pg.rows(journal) == [
+        (1,),
+        (2,),
+        (3,),
+        (4,),
+        (5,),
+        (6,),
+        (7,),
+        (8,),
+    ]
     assert pg.rows("SELECT version FROM authority_schema_migrations") == [(1,)]
     applied = pg.rows("SELECT * FROM hosted_jobs_schema_migrations")
     record = pg.submit()
@@ -276,7 +285,7 @@ def test_instances_starting_together_migrate_once(pg):
                 ("authority_schema_migrations", [(1,)]),
                 (
                     "hosted_jobs_schema_migrations",
-                    [(1,), (2,), (3,), (4,), (5,), (6,), (7,)],
+                    [(1,), (2,), (3,), (4,), (5,), (6,), (7,), (8,)],
                 ),
             ):
                 assert (
@@ -793,3 +802,64 @@ def test_postgres_list_ordering_filters_pagination_and_tenant_isolation(pg):
     # Tenant isolation: other org only sees its own job.
     other_items, other_next = pg.repository.list(pg.other_org)
     assert [r.id for r in other_items] == [other_job.id] and other_next is None
+
+
+def test_postgres_usage_fields_shape_started_at_and_change_seq(pg):
+    reserved = pg.repository.reserve(
+        pg.org,
+        "pg-usage-k1",
+        "fp-usage-1",
+        pg.binding,
+        "res-usage-1",
+        "marker-usage-1",
+        owner_ref="owner-pg-1",
+        approval_id="apr-pg-1",
+        labels={"env": "staging"},
+        machine_shape={
+            "cpu": 4.0,
+            "memory_mb": 8192,
+            "gpu": "L4",
+            "gpu_count": 1,
+        },
+    )
+    assert reserved.owner_ref == "owner-pg-1"
+    assert reserved.approval_id == "apr-pg-1"
+    assert dict(reserved.labels) == {"env": "staging"}
+    assert dict(reserved.machine_shape) == {
+        "cpu": 4.0,
+        "memory_mb": 8192,
+        "gpu": "L4",
+        "gpu_count": 1,
+    }
+    assert reserved.started_at is None
+    assert pg.repository.start_dispatch(reserved, now=100.0, duration=60.0)
+    dispatched = pg.repository.get(pg.org, reserved.id)
+    claimed = pg.repository.claim_observation(
+        dispatched, now=105.0, duration=30.0
+    )
+    assert claimed is not None
+    assert pg.repository.complete_observation(
+        claimed,
+        now=105.0,
+        uid="uid-pg-usage-1",
+        state="running",
+        started_at="2026-12-18T10:00:00+00:00",
+    )
+    running = pg.repository.get(pg.org, reserved.id)
+    assert running.started_at == "2026-12-18T10:00:00+00:00"
+    assert running.change_seq > dispatched.change_seq
+    items, _, has_more = pg.repository.list_changes(
+        pg.org, cursor=(dispatched.change_seq, dispatched.id)
+    )
+    assert has_more is False
+    assert [item.id for item in items] == [reserved.id]
+    assert items[0].owner_ref == "owner-pg-1"
+    assert items[0].approval_id == "apr-pg-1"
+    assert dict(items[0].labels) == {"env": "staging"}
+    assert dict(items[0].machine_shape) == {
+        "cpu": 4.0,
+        "memory_mb": 8192,
+        "gpu": "L4",
+        "gpu_count": 1,
+    }
+    assert items[0].started_at == "2026-12-18T10:00:00+00:00"

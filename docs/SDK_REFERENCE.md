@@ -309,7 +309,9 @@ argument and call their Python code endpoints. Other adapters invoke an
 installed interpreter as `<language> -c <code>`; for runtimes with different
 flags, use `execute_command` explicitly.
 
-By default, inspect `exit_code` (`int | None`) on the returned `SandboxResult`;
+By default, inspect `exit_code` (`int | None`) and `timed_out` (`bool`,
+default `False`) on the returned `SandboxResult`; `timed_out=True` distinguishes
+an execution timeout from a command that genuinely exited with code 124.
 a nonzero exit is not uniformly converted into an exception. When a provider
 does not report an exit code (such as `DaytonaSession.execute_code`,
 `DaytonaSession.execute_command`, `DaytonaControl.execute_command`, or
@@ -459,14 +461,14 @@ files = sb.list_files("/home")
 for f in files:
     print(f.path, f.is_dir, f.size)
 
-# Read / write in-memory content
+# Read / write in-memory content (optional per-call timeout= on backends that support it)
 sb.write_file("/tmp/config.json", '{"key": "value"}')
 data = sb.read_file("/tmp/config.json")  # returns bytes
 
-# Upload a local file into the sandbox
+# Upload a local file into the sandbox (optional timeout= on supported backends)
 sb.upload_file("./local_data.csv", "/home/user/data.csv")
 
-# Download a file from the sandbox to local disk
+# Download a file from the sandbox to local disk (optional timeout= on supported backends)
 sb.download_file("/home/user/results.json", "./results.json")
 
 # Move a whole directory tree in or out (preserves structure + executable bits).
@@ -835,6 +837,15 @@ print(sb2.read_file("/tmp/work.txt"))   # b"hi\n"
 ```
 
 `SandboxClient("e2b").resume(state)` is equivalent; an existing client can
+also pass `exec_timeout=<seconds>` on backends that support it (such as
+Kubernetes). `Sandbox.get_end_status()` and
+`SandboxClient.get_end_status(sandbox_id, ...)` (plus their `Async*` mirrors)
+expose normalized `SandboxEnd` termination details when supported, and
+`SandboxClient.warm_image(image, ...)` / `AsyncSandboxClient.warm_image(...)`
+pre-pulls an image onto the backend's compute pool (such as a Kubernetes node
+pool). `Sandbox.read_file(path, *, timeout=None)` and
+`Sandbox.write_file(path, content, *, timeout=None)` (and their `AsyncSandbox`
+mirrors) forward an optional per-call timeout on backends that support it.
 reuse its provider connection.
 Resume skips preset setup and workspace materialization. Provider credentials
 must be available in the resuming process; host-directory sessions require the

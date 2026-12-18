@@ -7,7 +7,8 @@ database driver.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from collections.abc import Mapping
+from typing import Any, Protocol, runtime_checkable
 
 from bespokelabs.sandbox.authority.interfaces import (
     AuthorityStore as AuthorityStore,
@@ -90,6 +91,7 @@ class JobRepository(Protocol):
         owner_ref: str | None = None,
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
+        machine_shape: Mapping[str, Any] | None = None,
         caps: JobCapLimits | None = None,
         reservation: JobCapReservation | None = None,
         now: float | None = None,
@@ -129,6 +131,7 @@ class JobRepository(Protocol):
         uid: str | None = None,
         state: str | None = None,
         result: dict | None = None,
+        started_at: str | None = None,
         confidence: ObservationConfidence = ObservationConfidence.VERIFIED,
         error_code: str | None = None,
     ) -> bool:

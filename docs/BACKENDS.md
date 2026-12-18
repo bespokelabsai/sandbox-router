@@ -424,7 +424,7 @@ says why the delete failed, in which case `outcome` is `unknown`.
 
 **Secrets.** Avoid putting sensitive values in plain-text Pod `env`:
 - Reference pre-existing Secrets with `secret_env_vars={"API_KEY": "my-secret/api-key"}` (`secretKeyRef`) or `env_from_secrets=["my-secret"]` (`envFrom`).
-- Pass `secret_env={"API_KEY": "..."}` (and/or `env_vars_in_secret=True`) to have the backend create a pod-owned `Opaque` Secret (`sandbox-env-<pod>`) before creating the Pod, inject it via `envFrom`, and patch `metadata.ownerReferences` pointing to the Pod's UID. If Pod creation or patching fails, both resources are cleaned up before re-raising. `destroy()` also deletes the Secret best-effort (ignoring 404). Key collisions across `env_vars`, `secret_env`, and `secret_env_vars` are rejected before creating any Secret. Secret values are never stored in `session_state()`, logs, error messages, or `repr()`.
+- Pass `secret_env={"API_KEY": "..."}` (and/or `env_vars_in_secret=True`) to have the backend create the Pod first and then atomically create a pod-owned `Opaque` Secret (`sandbox-env-<pod>`) with `metadata.ownerReferences` pointing to the Pod's UID from creation (injected via `envFrom`). Because ownership is set at Secret creation time, a crash at any point during `create()` cannot leave behind an unowned Secret. If Secret creation fails, the Pod is deleted before re-raising. `destroy()` also deletes the Secret best-effort (ignoring 404), and `KubernetesClient.cleanup_orphaned_secrets(namespace=...)` sweeps any legacy `sandbox-env-*` Secrets whose Pod is gone. Key collisions across `env_vars`, `secret_env`, and `secret_env_vars` are rejected before creating any resources. Secret values are never stored in `session_state()`, logs, error messages, or `repr()`.
 
 **GPU by type.** Keep defaults provider-neutral by configuring `gpu_type_node_selectors` or `gpu_node_selector_key` on `KubernetesClient(...)` or in `backend_options`:
 
@@ -438,16 +438,22 @@ When `backend_options["gpu_type"]` is requested without a matching entry in `gpu
 
 **Commands and files.** `execute_command` and `execute_code` use the exec API
 and return the command's stdout, stderr and exit code. A shell string runs
-under `bash` when the image has it, else `sh`. Pass `timeout=<seconds>` on
-`execute_command` (or `KubernetesSession.execute_code`) to override the
-session's default `timeout_secs` for a single call (`timeout <= 0` raises
-`SandboxConfigurationError`). A command still running after its timeout returns
-exit code 124 and closes the websocket; Kubernetes does not promise to stop a
+under `bash` when the image has it, else `sh`. Set
+`backend_options={"exec_timeout": <seconds>}` (or
+`KubernetesClient(exec_timeout=...)`) to bound session exec/file operations
+separately from the pod's `timeout_secs` (`activeDeadlineSeconds`), or pass
+`timeout=<seconds>` on `execute_command`, `KubernetesSession.execute_code`,
+`read_file`, `write_file`, `list_files`, `upload_file`, or `download_file`
+(`timeout <= 0` raises `SandboxConfigurationError`). A command still running
+after its timeout returns `SandboxResult(..., exit_code=124, timed_out=True)`
+and closes the websocket (distinguishable from a command that genuinely exited
+124, which has `timed_out=False`); Kubernetes does not promise to stop a
 process whose exec connection closed, so it may keep running in the pod. File
 reads and writes stream a tar archive over exec, so they are binary-safe and
-need `tar`, `sh` and `head` in the image (BusyBox versions work). `read_file`
-and `list_files` raise `SandboxPathNotFoundError` when the target path does not
-exist, and `SandboxExecutionError` for other failures.
+need `tar`, `sh` and `head` in the image (BusyBox versions work). A timed-out
+file operation raises `SandboxTimeoutError`; `read_file` and `list_files` raise
+`SandboxPathNotFoundError` when the target path does not exist, and
+`SandboxExecutionError` for other failures.
 
 **Network.** `network=NetworkPolicy(mode="none")` creates a Kubernetes
 NetworkPolicy that selects only that pod and allows no egress; it is created
@@ -470,18 +476,24 @@ your own Service or `kubectl port-forward`.
 **Resume, listing, and end status.** Session state is the namespace and pod name (plus the
 kubeconfig context, when one was chosen). `resume` raises
 `SandboxNotFoundError` when the pod is gone. Pass `exec_timeout=<seconds>` to
+`SandboxClient.resume(state, exec_timeout=...)`,
+`AsyncSandboxClient.resume(state, exec_timeout=...)`,
+`Sandbox.resume(state, exec_timeout=...)`, or
 `KubernetesClient.resume(data, exec_timeout=...)` (or set `data["timeout"]`) to
 override the default 600s per-command timeout when resuming (for example from a
-listing entry). A pod that exists but no longer
-runs (it failed or passed its deadline) still resumes, so that it can be
-destroyed; commands on it raise with the pod's phase and reason.
+listing entry). A pod that exists but no longer runs (it failed or passed its
+deadline) still resumes, so that it can be destroyed; commands on it raise with
+the pod's phase and normalized `SandboxEnd` details attached to
+`error.context` (`end_status`, `oom_suspected`, `exit_code`, `end_message`,
+`end`).
 `list_sandboxes(labels, namespace=None)` lists this backend's sandbox pods in
 any phase, in the specified `namespace` or else the client default / environment
 / kubeconfig namespace. A pod that reached its deadline stays in the cluster as
 `Failed` until it is destroyed.
 
-Call `session.get_end_status()` or `client.get_end_status("<namespace>/<pod>")`
-to inspect why a pod stopped. It returns `None` while the pod is active
+Call `sb.get_end_status()`, `client.get_end_status("<namespace>/<pod>")`
+(also on `AsyncSandbox` / `AsyncSandboxClient`), or the backend session/client
+directly to inspect why a pod stopped. It returns `None` while the pod is active
 (`Running`/`Pending`), or a `SandboxEnd(status, exit_code, message, oom_suspected)`
 covering `OOMKilled` (`FAILURE`, `oom_suspected=True`), `DeadlineExceeded`
 (`TIMEOUT`), `Preempted` (`PREEMPTED`), `Evicted`/`NodeLost` (`EVICTED`),
@@ -501,14 +513,21 @@ calls take.
 | `pods/exec` | `create`, `get` | Commands and file transfer (`get` for the websocket upgrade) |
 | `events` | `list` | Optional: adds warning events to a create-timeout error |
 | `networkpolicies` (`networking.k8s.io`) | `create`, `delete` | Only for `network` modes `none` and `allowlist` |
-| `secrets` | `create`, `patch`, `delete` | Only for ephemeral secrets (`secret_env` or `env_vars_in_secret=True`) |
+| `secrets` | `create`, `list`, `delete` | Only for ephemeral secrets (`secret_env` or `env_vars_in_secret=True`) and `cleanup_orphaned_secrets()` |
+| `daemonsets` (`apps`) | `create`, `get`, `delete` | Only for `warm_image()` image pre-pulling |
 
-**Fast start / snapshot-equivalent workflow.** Kubernetes does not support
-live pod snapshots. To minimize cold-start latency:
+**Fast start / pre-pull workflow.** Kubernetes does not support live pod
+snapshots. To minimize cold-start latency:
 1. Build and push content-addressed images using the in-cluster BuildKit helper
    (`dockerfile=` + `backend_options["build_registry"]`, see below) or CI.
-2. Pre-pull frequently used base images onto sandbox nodes with a `DaemonSet`
-   running an idle pause/sleep container per image.
+2. Call `client.warm_image(image, node_selector=..., tolerations=..., image_pull_secrets=..., bootstrap_image="busybox:1.36", pause_image="registry.k8s.io/pause:3.10", timeout=300.0, cleanup=True)`
+   (available on `SandboxClient`, `AsyncSandboxClient`, and `KubernetesClient`)
+   to pre-pull the image onto matching sandbox nodes via a managed `apps/v1`
+   DaemonSet (`sandbox-prepull-<hash>`, keyed by image and effective scheduling
+   and pull options). The DaemonSet does not require `sh` or `tail` inside the
+   target image (it works on distroless and `scratch` images). Pass
+   `cleanup=False` to keep the DaemonSet running so newly scaled nodes also
+   pre-pull the image.
 3. Set `backend_options={"image_pull_policy": "IfNotPresent"}` so pods reuse
    cached node images instead of querying the registry on every start.
 
