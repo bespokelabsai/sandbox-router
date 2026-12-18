@@ -654,9 +654,13 @@ base64url JSON cursor (`{"seq": <int>, "id": <str>}`) and `limit` (default `100`
 range `1`–`500`). It rejects unknown query parameters and malformed cursors with
 `422`, and rejects per-resource tokens with `403`. Observation-lease-only updates
 (`claim_observation`, `release_observation`, `claim_stale`) do not advance
-`change_seq`. Because the repository does not retain submitted `JobSpec`
-payloads, usage items report `labels: {}`, `null` `machine_shape` fields, and
-`task_count: 1` unless a verified terminal multi-task summary is present.
+`change_seq`. Each usage item carries `owner_ref`, `approval_id`, `labels`, and
+`machine_shape` from the admitted job record, sets `started_at` as soon as the
+job is observed running (advancing `change_seq`), reports live `running_secs`
+measured at read time while running (or `ended_at - started_at` once terminal),
+and includes `estimated_cost_usd` when the admitted shape has a configured
+price. `task_count` defaults to `1` unless a multi-task summary or recorded
+task count is present.
 
 ## Ownership, observation, and results
 

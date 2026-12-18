@@ -922,9 +922,19 @@ Cursor and mutation rules:
   `estimated_cost_usd` reflects the latest `lifecycle_costs` row (or `null` when
   unavailable), and `suspended_secs` is currently `0.0` (separate suspended
   intervals are not persisted on `sandboxes`).
-- For hosted jobs, the durable repository does not retain the full `JobSpec`, so
-  `labels` is `{}` and `machine_shape` fields are `null`; `task_count` is taken
-  from the verified terminal task summary when present (default `1`).
+- For hosted jobs, each item carries `owner_ref`, `approval_id`, and `labels`
+  from the durable job record (matching `GET /v1/jobs/{id}`), and
+  `machine_shape` (`cpu`, `memory_mb`, `gpu`, `gpu_count`) from the admitted
+  job spec. `started_at` is populated as soon as the job is observed running
+  (using the provider's start time when available, or the observation timestamp
+  when first seen running), and recording or updating `started_at` advances
+  `change_seq`. For running jobs, `running_secs` is the elapsed time from
+  `started_at` to the moment of the read; for terminal jobs, it is the elapsed
+  time from `started_at` to `ended_at`. `estimated_cost_usd` follows the
+  compute-pricing estimate/finalized cost when the admitted shape has a
+  configured price (or `null` when unpriced or when no shape was recorded on a
+  pre-migration row). `task_count` is taken from the verified terminal task
+  summary (or recorded cost entry) when present, defaulting to `1`.
 
 ## Alert and retention payloads
 

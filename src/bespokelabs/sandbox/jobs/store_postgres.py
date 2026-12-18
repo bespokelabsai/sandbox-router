@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import time
 import uuid
+from collections.abc import Mapping
 from decimal import Decimal
 from typing import Any, Callable
 
@@ -149,6 +150,14 @@ _MIGRATIONS = (
             "CREATE INDEX IF NOT EXISTS hosted_jobs_org_active_caps "
             "ON hosted_jobs(organization_id) "
             "WHERE phase != 'terminal' AND cap_released = 0",
+        ),
+    ),
+    (
+        8,
+        (
+            "ALTER TABLE hosted_jobs "
+            "ADD COLUMN IF NOT EXISTS machine_shape_json TEXT",
+            "ALTER TABLE hosted_jobs ADD COLUMN IF NOT EXISTS started_at TEXT",
         ),
     ),
 )
@@ -315,6 +324,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
         owner_ref: str | None = None,
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
+        machine_shape: Mapping[str, Any] | None = None,
         caps: JobCapLimits | None = None,
         reservation: JobCapReservation | None = None,
         now: float | None = None,
@@ -402,9 +412,10 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name,
                  ownership_marker, phase, created_at, updated_at, change_seq,
-                 owner_ref, approval_id, labels_json, reserved_gpus,
-                 reserved_spend_usd, hourly_rate_usd, cap_released)
-                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
+                 owner_ref, approval_id, labels_json, machine_shape_json,
+                 reserved_gpus, reserved_spend_usd, hourly_rate_usd,
+                 cap_released)
+                VALUES (%s, %s, 'submit', %s, %s, %s, %s, %s, %s, %s, 'reserved', %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 0)
                 ON CONFLICT (organization_id, operation, key_digest)
                 DO NOTHING""",
                 (
@@ -423,6 +434,7 @@ class PostgresHostedJobRepository(HostedJobRepositoryBase):
                     owner_ref,
                     approval_id,
                     canonical(dict(labels)) if labels else None,
+                    canonical(dict(machine_shape)) if machine_shape else None,
                     effective_res.gpus,
                     effective_res.estimated_spend_usd,
                     effective_res.hourly_rate_usd,

@@ -81,6 +81,8 @@ _SCHEMA = (
         owner_ref TEXT,
         approval_id TEXT,
         labels_json TEXT,
+        machine_shape_json TEXT,
+        started_at TEXT,
         reserved_gpus INTEGER NOT NULL DEFAULT 0,
         reserved_spend_usd TEXT,
         hourly_rate_usd TEXT,
@@ -356,6 +358,9 @@ class HostedJobRepositoryBase:
     def _decode(row: Mapping[str, Any]) -> HostedJob:
         keys = set(row.keys())
         raw_labels = row["labels_json"] if "labels_json" in keys else None
+        raw_shape = (
+            row["machine_shape_json"] if "machine_shape_json" in keys else None
+        )
         return HostedJob(
             id=row["id"],
             organization_id=row["organization_id"],
@@ -385,6 +390,8 @@ class HostedJobRepositoryBase:
             owner_ref=row["owner_ref"] if "owner_ref" in keys else None,
             approval_id=row["approval_id"] if "approval_id" in keys else None,
             labels=json.loads(raw_labels) if raw_labels else {},
+            machine_shape=json.loads(raw_shape) if raw_shape else {},
+            started_at=row["started_at"] if "started_at" in keys else None,
             reserved_gpus=int(row["reserved_gpus"])
             if "reserved_gpus" in keys and row["reserved_gpus"] is not None
             else 0,
@@ -498,6 +505,7 @@ class HostedJobRepositoryBase:
         uid: str | None = None,
         state: str | None = None,
         result: dict | None = None,
+        started_at: str | None = None,
         confidence: ObservationConfidence = ObservationConfidence.VERIFIED,
         error_code: str | None = None,
     ) -> bool:
@@ -528,10 +536,27 @@ class HostedJobRepositoryBase:
             else JobPhase.UNCERTAIN.value
         )
         next_uid = uid or record.uid
+        next_state = state or record.state
+        effective_started_at = started_at
+        if (
+            effective_started_at is None
+            and isinstance(result, dict)
+            and isinstance(result.get("started_at"), str)
+            and result["started_at"]
+        ):
+            effective_started_at = result["started_at"]
+        if (
+            effective_started_at is None
+            and record.started_at is None
+            and next_state == "running"
+        ):
+            effective_started_at = datetime.fromtimestamp(
+                now, tz=timezone.utc
+            ).isoformat()
         changes: dict[str, Any] = {
             "phase": next_phase,
             "uid": next_uid,
-            "state": state or record.state,
+            "state": next_state,
             "terminal_result": canonical(result)
             if result is not None
             else None,
@@ -542,6 +567,11 @@ class HostedJobRepositoryBase:
             "lease_token": None,
             "lease_until": None,
         }
+        if (
+            effective_started_at is not None
+            and effective_started_at != record.started_at
+        ):
+            changes["started_at"] = effective_started_at
         if next_phase == JobPhase.TERMINAL.value and not record.cap_released:
             changes["cap_released"] = 1
             if record.reserved_spend_usd is not None:
@@ -674,6 +704,14 @@ class HostedJobRepository(HostedJobRepositoryBase):
             connection.execute(_ACTIVE_CAPS_INDEX)
             connection.execute(
                 "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (8, CURRENT_TIMESTAMP)"
+            )
+            for column in ("machine_shape_json", "started_at"):
+                if column not in columns:
+                    connection.execute(
+                        f"ALTER TABLE hosted_jobs ADD COLUMN {column} TEXT"
+                    )
+            connection.execute(
+                "INSERT OR IGNORE INTO hosted_jobs_schema_migrations VALUES (9, CURRENT_TIMESTAMP)"
             )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS hosted_job_secrets (
@@ -819,6 +857,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
         owner_ref: str | None = None,
         approval_id: str | None = None,
         labels: dict[str, str] | None = None,
+        machine_shape: Mapping[str, Any] | None = None,
         caps: JobCapLimits | None = None,
         reservation: JobCapReservation | None = None,
         now: float | None = None,
@@ -888,9 +927,9 @@ class HostedJobRepository(HostedJobRepositoryBase):
                 (id, organization_id, operation, key_digest, fingerprint,
                  binding_json, backend, account, resource_name, ownership_marker,
                  phase, created_at, updated_at, change_seq, owner_ref,
-                 approval_id, labels_json, reserved_gpus, reserved_spend_usd,
-                 hourly_rate_usd, cap_released)
-                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
+                 approval_id, labels_json, machine_shape_json, reserved_gpus,
+                 reserved_spend_usd, hourly_rate_usd, cap_released)
+                VALUES (?, ?, 'submit', ?, ?, ?, ?, ?, ?, ?, 'reserved', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)""",
                 (
                     job_id,
                     organization_id,
@@ -907,6 +946,7 @@ class HostedJobRepository(HostedJobRepositoryBase):
                     owner_ref,
                     approval_id,
                     canonical(dict(labels)) if labels else None,
+                    canonical(dict(machine_shape)) if machine_shape else None,
                     effective_res.gpus,
                     effective_res.estimated_spend_usd,
                     effective_res.hourly_rate_usd,

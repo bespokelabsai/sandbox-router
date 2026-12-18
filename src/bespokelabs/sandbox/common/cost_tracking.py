@@ -619,6 +619,7 @@ class CostRecordStore:
         updated_at: str,
         finalized_at: str | None,
         cost: Mapping[str, Any],
+        override_started_at: bool = False,
     ) -> dict[str, Any]:
         """Insert or update a cost snapshot, never overwriting a finalized row."""
         labels_json = json.dumps(dict(labels), sort_keys=True)
@@ -659,13 +660,16 @@ class CostRecordStore:
                             ELSE resource_cost_records.shape_json
                         END,
                         task_count = excluded.task_count,
-                        started_at = COALESCE(resource_cost_records.started_at, excluded.started_at),
+                        started_at = CASE
+                            WHEN ? AND excluded.started_at IS NOT NULL THEN excluded.started_at
+                            ELSE COALESCE(resource_cost_records.started_at, excluded.started_at)
+                        END,
                         finished_at = COALESCE(excluded.finished_at, resource_cost_records.finished_at),
                         updated_at = excluded.updated_at,
                         finalized_at = excluded.finalized_at,
                         cost_json = excluded.cost_json
                     WHERE resource_cost_records.finalized_at IS NULL""",
-                    params,
+                    (*params, 1 if override_started_at else 0),
                 )
             stored = self.get(organization_id, kind, resource_id)
             assert stored is not None
@@ -689,13 +693,16 @@ class CostRecordStore:
                             ELSE resource_cost_records.shape_json
                         END,
                         task_count = EXCLUDED.task_count,
-                        started_at = COALESCE(resource_cost_records.started_at, EXCLUDED.started_at),
+                        started_at = CASE
+                            WHEN %s AND EXCLUDED.started_at IS NOT NULL THEN EXCLUDED.started_at
+                            ELSE COALESCE(resource_cost_records.started_at, EXCLUDED.started_at)
+                        END,
                         finished_at = COALESCE(EXCLUDED.finished_at, resource_cost_records.finished_at),
                         updated_at = EXCLUDED.updated_at,
                         finalized_at = EXCLUDED.finalized_at,
                         cost_json = EXCLUDED.cost_json
                     WHERE resource_cost_records.finalized_at IS NULL""",
-                    params,
+                    (*params, bool(override_started_at)),
                 )
             stored = self.get(organization_id, kind, resource_id)
             assert stored is not None
@@ -718,9 +725,12 @@ class CostRecordStore:
                 if shape
                 else (dict(existing["shape"]) if existing else {})
             )
-            merged_start = (
-                existing["started_at"] if existing else None
-            ) or started_at
+            if override_started_at and started_at is not None:
+                merged_start = started_at
+            else:
+                merged_start = (
+                    existing["started_at"] if existing else None
+                ) or started_at
             merged_end = finished_at or (
                 existing["finished_at"] if existing else None
             )
@@ -877,6 +887,8 @@ def job_cost_entry(
 
     if spec_shape is not None:
         shape = dict(spec_shape)
+    elif getattr(record, "machine_shape", None):
+        shape = dict(record.machine_shape)
     elif existing is not None and existing.get("shape"):
         shape = dict(existing["shape"])
     else:
@@ -911,7 +923,10 @@ def job_cost_entry(
         if existing and existing.get("created_at")
         else now
     )
-    started_dt = _parse_iso(result_dict.get("started_at")) or (
+    authoritative_started_dt = _parse_iso(
+        result_dict.get("started_at")
+    ) or _parse_iso(getattr(record, "started_at", None))
+    started_dt = authoritative_started_dt or (
         _parse_iso(existing["started_at"])
         if existing and existing.get("started_at")
         else None
@@ -979,6 +994,7 @@ def job_cost_entry(
         ),
         finalized_at=finalized_at,
         cost=cost,
+        override_started_at=authoritative_started_dt is not None,
     )
 
 

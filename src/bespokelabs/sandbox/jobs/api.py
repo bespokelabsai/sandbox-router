@@ -53,6 +53,7 @@ from bespokelabs.sandbox.authority.scopes import (
 )
 from bespokelabs.sandbox.common.cost_tracking import (
     CostRecordStore,
+    compute_resource_cost,
     extract_shape,
     job_cost_entry,
 )
@@ -391,18 +392,55 @@ def _epoch_to_iso(value: float | None) -> str | None:
     return datetime.fromtimestamp(value, tz=timezone.utc).isoformat()
 
 
+def _parse_iso_utc(value: str | None) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def _format_cost_usd(value: float | int | Decimal | str | None) -> str | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = Decimal(str(value))
+    except Exception:
+        return None
+    if not dec.is_finite():
+        return None
+    if dec == 0:
+        return "0"
+    return format(dec.normalize(), "f")
+
+
 def _job_usage_item(
     record: HostedJob,
     *,
     safe_reasons: Collection[str] = DEFAULT_FAILURE_REASONS,
+    cost_record: dict | None = None,
+    now: datetime | None = None,
 ) -> UsageChangeItem:
+    read_now = now if now is not None else datetime.now(timezone.utc)
     result = (
         _result_response(record.terminal_result, safe_reasons=safe_reasons)
         if record.phase is JobPhase.TERMINAL
         else None
     )
     created_at = _epoch_to_iso(record.created_at)
-    started_at = result.get("started_at") if result else None
+    started_at = (
+        (result.get("started_at") if result else None)
+        or record.started_at
+        or (
+            cost_record.get("started_at")
+            if isinstance(cost_record, dict)
+            else None
+        )
+    )
     ended_at = result.get("finished_at") if result else None
     updated_at = (
         _epoch_to_iso(record.updated_at)
@@ -410,22 +448,80 @@ def _job_usage_item(
         or _epoch_to_iso(record.checked_at)
         or created_at
     )
+    start_dt = _parse_iso_utc(started_at)
+    end_dt = _parse_iso_utc(ended_at)
     running_secs: float | None = None
-    if started_at is not None and ended_at is not None:
-        try:
-            delta = (
-                datetime.fromisoformat(ended_at)
-                - datetime.fromisoformat(started_at)
-            ).total_seconds()
-            running_secs = max(0.0, delta)
-        except ValueError:
-            running_secs = None
+    if start_dt is not None:
+        if end_dt is not None:
+            running_secs = max(0.0, (end_dt - start_dt).total_seconds())
+        elif record.phase is not JobPhase.TERMINAL:
+            running_secs = max(0.0, (read_now - start_dt).total_seconds())
     tasks = result.get("tasks") if result else None
-    task_count = (
-        tasks["count"]
-        if isinstance(tasks, dict) and type(tasks.get("count")) is int
-        else 1
+    if isinstance(tasks, dict) and type(tasks.get("count")) is int:
+        task_count = tasks["count"]
+    elif (
+        isinstance(cost_record, dict)
+        and type(cost_record.get("task_count")) is int
+        and cost_record["task_count"] > 0
+    ):
+        task_count = cost_record["task_count"]
+    else:
+        task_count = 1
+    raw_shape: dict = {}
+    if record.machine_shape:
+        raw_shape = dict(record.machine_shape)
+    elif isinstance(cost_record, dict) and isinstance(
+        cost_record.get("shape"), dict
+    ):
+        raw_shape = dict(cost_record["shape"])
+    raw_cpu = raw_shape.get("cpu")
+    raw_mem = raw_shape.get("memory_mb")
+    raw_gpu = raw_shape.get("gpu")
+    raw_gpu_count = raw_shape.get("gpu_count")
+    machine_shape = MachineShape(
+        cpu=float(raw_cpu)
+        if isinstance(raw_cpu, (int, float)) and not isinstance(raw_cpu, bool)
+        else None,
+        memory_mb=int(raw_mem)
+        if isinstance(raw_mem, (int, float)) and not isinstance(raw_mem, bool)
+        else None,
+        gpu=raw_gpu if isinstance(raw_gpu, str) and raw_gpu else None,
+        gpu_count=int(raw_gpu_count)
+        if isinstance(raw_gpu_count, int)
+        and not isinstance(raw_gpu_count, bool)
+        and raw_gpu_count > 0
+        else None,
     )
+    estimated_cost_usd: str | None = None
+    if (
+        isinstance(cost_record, dict)
+        and cost_record.get("finalized_at") is not None
+    ):
+        cost_payload = cost_record.get("cost")
+        if isinstance(cost_payload, dict):
+            estimated_cost_usd = _format_cost_usd(cost_payload.get("cost_usd"))
+    elif raw_shape or record.hourly_rate_usd is not None:
+        live_rate: Decimal | None = None
+        if not raw_shape and record.hourly_rate_usd is not None:
+            try:
+                live_rate = Decimal(str(record.hourly_rate_usd))
+            except Exception:
+                live_rate = None
+        created_dt = _parse_iso_utc(created_at) or read_now
+        computed_cost, _, _ = compute_resource_cost(
+            kind="job",
+            backend=record.binding.backend,
+            shape=raw_shape or {"cpu": 1.0, "memory_mb": 1024},
+            terminal=record.phase is JobPhase.TERMINAL,
+            created_at=created_dt,
+            started_at=start_dt,
+            finished_at=end_dt,
+            now=read_now,
+            task_count=task_count,
+            live_hourly_rate_usd=live_rate,
+            allow_deferred_finalization=False,
+        )
+        estimated_cost_usd = _format_cost_usd(computed_cost.get("cost_usd"))
     state = (
         record.state if record.state in _VALID_STATES else record.phase.value
     )
@@ -444,12 +540,12 @@ def _job_usage_item(
         id=record.id,
         kind="job",
         organization_id=record.organization_id,
-        owner_ref=None,
-        approval_id=None,
-        labels={},
+        owner_ref=record.owner_ref,
+        approval_id=record.approval_id,
+        labels=dict(record.labels),
         backend=record.binding.backend,
         region=region,
-        machine_shape=MachineShape(),
+        machine_shape=machine_shape,
         task_count=task_count,
         created_at=created_at,
         started_at=started_at,
@@ -460,7 +556,7 @@ def _job_usage_item(
         reason=reason,
         running_secs=running_secs,
         suspended_secs=None,
-        estimated_cost_usd=None,
+        estimated_cost_usd=estimated_cost_usd,
         version=record.version,
         change_seq=record.change_seq,
     )
@@ -1178,6 +1274,7 @@ def install_job_routes(
             items, next_keyset, has_more = service.list_usage_changes(
                 principal, limit=limit, cursor=keyset
             )
+            now = datetime.now(timezone.utc)
             usage_items = [
                 _job_usage_item(
                     rec,
@@ -1186,6 +1283,10 @@ def install_job_routes(
                         if rec.phase is JobPhase.TERMINAL
                         else DEFAULT_FAILURE_REASONS
                     ),
+                    cost_record=effective_cost_store.get(
+                        principal.organization_id, "job", rec.id
+                    ),
+                    now=now,
                 )
                 for rec in items
             ]
