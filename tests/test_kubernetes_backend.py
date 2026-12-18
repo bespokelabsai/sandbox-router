@@ -2092,7 +2092,7 @@ class Post081GapTests(_KubernetesTest):
                     {
                         "name": "scratch-blk",
                         "device_path": "/dev/xvdb",
-                        "size": "20Gi",
+                        "size": "1.5Gi",
                         "access_modes": ["ReadWriteOncePod"],
                     },
                 ],
@@ -2132,7 +2132,7 @@ class Post081GapTests(_KubernetesTest):
                             "spec": {
                                 "accessModes": ["ReadWriteOncePod"],
                                 "volumeMode": "Block",
-                                "resources": {"requests": {"storage": "20Gi"}},
+                                "resources": {"requests": {"storage": "1.5Gi"}},
                             }
                         }
                     },
@@ -2140,17 +2140,23 @@ class Post081GapTests(_KubernetesTest):
             ],
         )
 
-        # Client-level default is applied when not passed per-sandbox.
+        # Client-level default is snapshotted deeply so caller mutations
+        # after init cannot alter later pods.
+        modes = ["ReadWriteOnce"]
+        default_vols = [
+            {
+                "name": "default-blk",
+                "device_path": "/dev/xvdc",
+                "size_gb": 30,
+                "access_modes": modes,
+            }
+        ]
         default_client = KubernetesClient(
             namespace="team-a",
-            ephemeral_block_volumes=[
-                {
-                    "name": "default-blk",
-                    "device_path": "/dev/xvdc",
-                    "size_gb": 30,
-                }
-            ],
+            ephemeral_block_volumes=default_vols,
         )
+        modes.append("InvalidModeAfterInit")
+        default_vols.clear()
         default_client.create(
             SandboxConfig(backend="kubernetes", image="python:3.12-slim")
         )
@@ -2158,6 +2164,12 @@ class Post081GapTests(_KubernetesTest):
         self.assertEqual(
             pods[-1]["spec"]["containers"][0]["volumeDevices"],
             [{"name": "default-blk", "devicePath": "/dev/xvdc"}],
+        )
+        self.assertEqual(
+            pods[-1]["spec"]["volumes"][0]["ephemeral"]["volumeClaimTemplate"][
+                "spec"
+            ]["accessModes"],
+            ["ReadWriteOnce"],
         )
 
     def test_ephemeral_block_volumes_validation_errors(self) -> None:
@@ -2187,6 +2199,17 @@ class Post081GapTests(_KubernetesTest):
             [{"name": "a", "device_path": "/dev/xvda", "size_gb": 0}],
             [{"name": "a", "device_path": "/dev/xvda", "size_gb": True}],
             [{"name": "a", "device_path": "/dev/xvda", "size": "not-a-size"}],
+            [{"name": "a", "device_path": "/dev/xvda", "size": "0Gi"}],
+            [{"name": "a", "device_path": "/dev/xvda", "size": "0.0Gi"}],
+            [
+                {
+                    "name": "a",
+                    "device_path": "/dev/xvda",
+                    "size_gb": 10,
+                    "extra": 1,
+                    123: "mixed-key",
+                }
+            ],
             [
                 {
                     "name": "a",

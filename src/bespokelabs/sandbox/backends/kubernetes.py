@@ -31,6 +31,7 @@ Configuration (``backend_options`` wins over the environment):
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import io
 import json
@@ -337,7 +338,7 @@ class KubernetesClient:
                 ephemeral_block_volumes, op="init"
             )
         self._default_ephemeral_block_volumes = (
-            [dict(v) for v in ephemeral_block_volumes]
+            copy.deepcopy(list(ephemeral_block_volumes))
             if ephemeral_block_volumes is not None
             else None
         )
@@ -459,9 +460,9 @@ class KubernetesClient:
             self._default_ephemeral_block_volumes is not None
             and "ephemeral_block_volumes" not in merged
         ):
-            merged["ephemeral_block_volumes"] = [
-                dict(v) for v in self._default_ephemeral_block_volumes
-            ]
+            merged["ephemeral_block_volumes"] = copy.deepcopy(
+                self._default_ephemeral_block_volumes
+            )
         return merged
 
     # -- Sessions -----------------------------------------------------------

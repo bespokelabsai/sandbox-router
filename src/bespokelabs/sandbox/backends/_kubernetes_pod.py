@@ -87,7 +87,7 @@ _ACCESS_MODES = frozenset(
 _BLOCK_VOL_KEYS = frozenset(
     {"name", "device_path", "size_gb", "size", "storage_class", "access_modes"}
 )
-_STORAGE_QUANTITY_RE = re.compile(r"^[1-9][0-9]*(?:[EPTGMK]i?)?$")
+_STORAGE_QUANTITY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(?:[EPTGMK]i?)?$")
 _DEVICE_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 # Container waiting reasons that will not fix themselves: fail the create
@@ -370,7 +370,7 @@ def parse_ephemeral_block_volumes(
     for idx, item in enumerate(raw):
         if not isinstance(item, dict):
             raise _bad(f"ephemeral_block_volumes[{idx}] must be a dict", op)
-        unknown = sorted(set(item) - _BLOCK_VOL_KEYS)
+        unknown = sorted(set(item) - _BLOCK_VOL_KEYS, key=repr)
         if unknown:
             raise _bad(
                 f"Unknown ephemeral_block_volumes[{idx}] keys {unknown}; "
@@ -430,12 +430,16 @@ def parse_ephemeral_block_volumes(
             storage = f"{size_gb}Gi"
         else:
             size = item["size"]
-            if not isinstance(size, str) or not _STORAGE_QUANTITY_RE.fullmatch(
-                size.strip()
-            ):
+            match = (
+                _STORAGE_QUANTITY_RE.fullmatch(size.strip())
+                if isinstance(size, str)
+                else None
+            )
+            if match is None or float(match.group(1)) <= 0:
                 raise _bad(
                     f"ephemeral_block_volumes[{idx}]['size'] must be a valid "
-                    f"Kubernetes storage quantity (e.g. '50Gi'), got {size!r}",
+                    f"positive Kubernetes storage quantity (e.g. '50Gi'), "
+                    f"got {size!r}",
                     op,
                 )
             storage = size.strip()
