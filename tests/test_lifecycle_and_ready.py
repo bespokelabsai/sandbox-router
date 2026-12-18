@@ -447,6 +447,8 @@ class ModalWaitReadyTests(unittest.TestCase):
         err = ctx.exception
         self.assertTrue(err.retryable)
         self.assertEqual(err.context["requested_gpu"], "H100")
+        call_kwargs = ctrl.is_scheduled.call_args.kwargs
+        self.assertGreater(call_kwargs["timeout"], call_kwargs["probe_timeout"])
 
     def test_scheduled_unresponsive_raises_creation_error_unknown(self) -> None:
         ctrl = self._control()
