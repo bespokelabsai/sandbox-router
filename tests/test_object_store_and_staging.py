@@ -1008,8 +1008,9 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
         self.assertEqual(rn.status_code, 422)
 
         # File set expiring before the job staging window completes is rejected (422).
+        # 1800s sits strictly between the 900s default download TTL and 4200s staging TTL.
         fs_expiring = self._create_and_seal(
-            self.key_a.secret, {"soon.txt": b"x"}, ttl_secs=120
+            self.key_a.secret, {"soon.txt": b"x"}, ttl_secs=1800
         )
         r_exp = self.client.post(
             "/v1/jobs",
@@ -1022,6 +1023,22 @@ class FileSetsAndHostedJobsTest(unittest.TestCase):
         )
         self.assertEqual(r_exp.status_code, 422)
         self.assertIn("file_set_expiring_soon", r_exp.json()["detail"])
+
+        # Exact boundary (expires_at == now + ttl) is also rejected (inclusive sweeper cutoff).
+        fs_boundary = self._create_and_seal(
+            self.key_a.secret, {"edge.txt": b"x"}, ttl_secs=4200
+        )
+        r_edge = self.client.post(
+            "/v1/jobs",
+            headers=self._hdr(self.key_a.secret, "stage-expiring-edge"),
+            json={
+                "binding_id": self.harness.binding.id,
+                "spec": {"command": "echo ok", "timeout_secs": 3600},
+                "file_set_ids": [fs_boundary],
+            },
+        )
+        self.assertEqual(r_edge.status_code, 422)
+        self.assertIn("file_set_expiring_soon", r_edge.json()["detail"])
 
     def test_ancestor_descendant_paths_and_script_job_and_output_scope(
         self,
@@ -1572,7 +1589,11 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             info.size = 3
             tf.addfile(info, io.BytesIO(b"bad"))
         arc_bytes = arc_buf.getvalue()
-        for sym_path in ("/link_target", "/link_parent/nested"):
+        for sym_path in (
+            "/link_target",
+            "/link_parent/nested",
+            "/link_parent/../escaped",
+        ):
             imp_sym = self.client.post(
                 f"/v1/sandboxes/{sb_id}/files/import",
                 headers=self._hdr(self.key_a.secret),
@@ -1592,6 +1613,7 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             )
             self.assertEqual(res_sym.status_code, 409, sym_path)
             self.assertEqual(os.listdir(outside_dir), [], sym_path)
+        self.assertFalse(os.path.exists(os.path.join(rt.workdir, "escaped")))
 
         # 2. Missing python3 (exit code 127) -> 422.
         with patch.object(
