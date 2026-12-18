@@ -1184,20 +1184,24 @@ class SandboxService:
         disk_gib = float(disk_mb) / 1024.0 if disk_mb is not None else None
         config_gpu = config.get("gpu")
         effective_gpu = config_gpu if config_gpu else gpu_type
-        has_count_suffix = (
-            isinstance(effective_gpu, str)
-            and ":" in effective_gpu
-            and effective_gpu.split(":", 1)[1].strip().isdigit()
+        base_gpu = effective_gpu
+        suffix_count = 0
+        if isinstance(effective_gpu, str) and ":" in effective_gpu:
+            head, tail = effective_gpu.split(":", 1)
+            if tail.strip().isdigit():
+                base_gpu = head
+                suffix_count = int(tail.strip())
+        placement_count = (
+            gpu_count if gpu_count is not None and gpu_count > 0 else 0
         )
-        if not has_count_suffix and gpu_count is not None and gpu_count > 0:
-            effective_gpu_count = gpu_count
-        else:
-            effective_gpu_count = 1
+        effective_gpu_count = max(suffix_count, placement_count) or (
+            1 if base_gpu else 0
+        )
         return pricing.cost_per_hour_usd(
             backend,
             vcpu=float(config.get("cpu", 1)),
             ram_gib=float(config.get("memory_mb", 1024)) / 1024.0,
-            gpu=effective_gpu,
+            gpu=base_gpu,
             gpu_count=effective_gpu_count,
             disk_gib=disk_gib,
             tier="sandbox",

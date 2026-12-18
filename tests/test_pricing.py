@@ -191,6 +191,14 @@ class PricingRateCardTests(unittest.TestCase):
             ),
             Decimal("8.230248"),
         )
+        self.assertEqual(
+            SandboxService._estimate_hourly_rate(
+                "modal",
+                {"cpu": 2, "memory_mb": 2048, "gpu": "H100:1"},
+                gpu_count=2,
+            ),
+            Decimal("8.230248"),
+        )
 
         # Explicit None GPU override disables GPU pricing.
         sb_no_gpu = object.__new__(Sandbox)
