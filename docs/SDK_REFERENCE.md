@@ -403,7 +403,12 @@ without API keys or model charges. See also Monty's
 ```python
 result = sb.execute_command("ls -la /tmp")
 result = sb.execute_command("grep", args=["-r", "TODO", "/app"])
+result = sb.execute_command("sleep 10", timeout=2.0)  # optional per-call override where supported
 ```
+
+Pass `timeout` (keyword-only, in seconds) to override the session timeout on
+backends that support per-call command timeouts (such as Kubernetes); backends
+that do not accept `timeout` raise `FeatureNotSupportedError`.
 
 ### Structured output
 
@@ -842,9 +847,12 @@ destroying either affects the other.
 
 ### Listing sandboxes by label
 
-`SandboxClient.list_sandboxes(labels)` returns the sandboxes that carry *all*
+`SandboxClient.list_sandboxes(labels, *, namespace=None)` returns the sandboxes that carry *all*
 of the given labels, on Daytona (resource labels), Modal (sandbox tags),
 Maritime (sandbox metadata), and Kubernetes (pod labels).
+On Kubernetes, pass `namespace="..."` to list a specific namespace instead of
+the client default, environment, or kubeconfig namespace; passing `namespace`
+on a backend that does not support it raises `FeatureNotSupportedError`.
 Each `SandboxListing` has the provider id, the sandbox's own labels, the raw
 provider state, the creation time when the provider reports one (`None` on
 Modal), and a `session_state` to pass to `resume()`, for example to destroy a

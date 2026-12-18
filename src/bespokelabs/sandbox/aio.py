@@ -243,7 +243,11 @@ class AsyncSandbox:
 
     @overload
     async def execute_command(
-        self, command: str, args: list[str] | None = None
+        self,
+        command: str,
+        args: list[str] | None = None,
+        *,
+        timeout: float | int | None = None,
     ) -> SandboxResult:
         ...
 
@@ -255,6 +259,7 @@ class AsyncSandbox:
         *,
         return_type: type[T],
         inject_schema: bool = ...,
+        timeout: float | int | None = None,
     ) -> T:
         ...
 
@@ -265,6 +270,7 @@ class AsyncSandbox:
         *,
         return_type: type[T] | None = None,
         inject_schema: bool = False,
+        timeout: float | int | None = None,
     ) -> SandboxResult | T:
         """Async version of :meth:`Sandbox.execute_command`."""
         return await asyncio.to_thread(
@@ -273,6 +279,7 @@ class AsyncSandbox:
             args,
             return_type=return_type,
             inject_schema=inject_schema,
+            timeout=timeout,
         )
 
     @staticmethod
@@ -702,7 +709,7 @@ class AsyncSandboxClient:
         return AsyncSandbox(sandbox)
 
     async def list_sandboxes(
-        self, labels: Mapping[str, str]
+        self, labels: Mapping[str, str], *, namespace: str | None = None
     ) -> list[SandboxListing]:
         """Async version of :meth:`SandboxClient.list_sandboxes`."""
         raw_labels = dict(labels or {})
@@ -722,7 +729,20 @@ class AsyncSandboxClient:
             f"The '{self._backend_name}' backend cannot list sandboxes by"
             " label",
         )
-        return await asyncio.to_thread(lister, wanted)
+        if namespace is None:
+            return await asyncio.to_thread(lister, wanted)
+        from bespokelabs.sandbox.sandbox import _accepts_kwarg
+
+        if not _accepts_kwarg(lister, "namespace"):
+            raise FeatureNotSupportedError(
+                f"The '{self._backend_name}' backend does not support "
+                "filtering list_sandboxes by namespace",
+                backend=self._backend_name,
+                op="list",
+            )
+        return await asyncio.to_thread(
+            lambda: lister(wanted, namespace=namespace)
+        )
 
     async def create_snapshot(
         self,

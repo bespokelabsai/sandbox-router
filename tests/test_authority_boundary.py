@@ -108,6 +108,8 @@ def test_common_has_no_runtime_sandboxes_imports() -> None:
         (
             "bespokelabs.sandbox.sandboxes",
             "sandboxes",
+            "bespokelabs.sandbox.control_plane",
+            "control_plane",
         ),
     )
     assert violations == []
@@ -119,6 +121,8 @@ def test_jobs_has_no_runtime_sandboxes_imports() -> None:
         (
             "bespokelabs.sandbox.sandboxes",
             "sandboxes",
+            "bespokelabs.sandbox.control_plane",
+            "control_plane",
         ),
     )
     assert violations == []
@@ -129,9 +133,11 @@ def test_authority_has_no_upward_package_imports() -> None:
         _PACKAGE_ROOT / "authority",
         (
             "bespokelabs.sandbox.sandboxes",
+            "bespokelabs.sandbox.control_plane",
             "bespokelabs.sandbox.jobs",
             "bespokelabs.sandbox.common",
             "sandboxes",
+            "control_plane",
             "jobs",
             "common",
         ),
