@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.8.1] - 2026-12-18
+
 ### Added
 
 - Enhanced the Kubernetes backend (`KubernetesClient` / `KubernetesSession`):
