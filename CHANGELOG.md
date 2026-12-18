@@ -5,6 +5,21 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed HTTP 500 `FOREIGN KEY constraint failed` when calling
+  `DELETE /v1/sandboxes/{id}` (or writing audit/lifecycle records) authenticated
+  with a signed JWT per-resource token (`tok:...` synthetic principal). Both
+  `SQLiteStore` and `PostgresStore` now store `NULL` in `api_keys(id)` foreign
+  key columns (`terminated_by_api_key_id`, `creator_api_key_id`, `api_key_id`)
+  for JWT principals, preserve `actor_token_id` in audit log `details`, and
+  cleanly finalize the sandbox's compute cost record.
+- Fixed `bespokelabs-sandbox-api --help` (and added `--version`) so help prints
+  and exits `0` without requiring `BESPOKE_API_KEY_PEPPER` to be set.
+- Exported `bespokelabs.sandbox.__version__` and included the HTTP status code
+  (e.g. `(HTTP 403)`) in `RemoteJobError` messages while continuing to avoid
+  reflecting raw response bodies.
+
 ### Added
 
 - Extended the SDK token-source contract (`bespokelabs.sandbox.token_source`,

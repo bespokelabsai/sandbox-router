@@ -319,6 +319,14 @@ class PostgresAuthorityStore:
         """Append a redacted audit record; no update API is exposed."""
         audit_id = _id("aud")
         safe_details = redact_payload(details or {})
+        fk_key_id = (
+            None
+            if api_key_id is None or api_key_id.startswith("tok:")
+            else api_key_id
+        )
+        if api_key_id is not None and fk_key_id is None:
+            safe_details = dict(safe_details)
+            safe_details.setdefault("actor_token_id", api_key_id)
         with transaction(self._connections) as cursor:
             cursor.execute(
                 """INSERT INTO audit_log(
@@ -329,7 +337,7 @@ class PostgresAuthorityStore:
                 (
                     audit_id,
                     organization_id,
-                    api_key_id,
+                    fk_key_id,
                     session_id,
                     action,
                     resource_type,
@@ -1041,7 +1049,10 @@ class PostgresSandboxRecordStore:
                         str(hourly_rate_usd),
                         currency,
                         pricing_source,
-                        creator_api_key_id,
+                        None
+                        if creator_api_key_id is None
+                        or creator_api_key_id.startswith("tok:")
+                        else creator_api_key_id,
                         expires_at,
                         timestamp,
                         int(idle_timeout_secs)
@@ -1739,7 +1750,10 @@ class PostgresSandboxRecordStore:
                     stopping_or_destroyed,
                     terminal,
                     destroyed,
-                    actor_api_key_id,
+                    None
+                    if actor_api_key_id is None
+                    or actor_api_key_id.startswith("tok:")
+                    else actor_api_key_id,
                     destroyed,
                     reason,
                     change_seq,

@@ -260,6 +260,55 @@ class ControlPlaneCliKubernetesTests(unittest.TestCase):
                 "privileged",
             )
 
+    def test_cli_help_and_version_exit_zero_without_env_vars(self) -> None:
+        import io
+        import os
+        from contextlib import redirect_stdout
+
+        import bespokelabs.sandbox as sandbox_pkg
+        from bespokelabs.sandbox.sandboxes import cli
+
+        self.assertIsInstance(sandbox_pkg.__version__, str)
+        self.assertTrue(sandbox_pkg.__version__)
+
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(buf):
+            with self.assertRaises(SystemExit) as caught:
+                cli.main(["--help"])
+        self.assertEqual(caught.exception.code, 0)
+        help_text = buf.getvalue()
+        self.assertIn("BESPOKE_API_KEY_PEPPER", help_text)
+        self.assertIn("BESPOKE_ALLOWED_BACKENDS", help_text)
+
+        vbuf = io.StringIO()
+        with mock.patch.dict(os.environ, {}, clear=True), redirect_stdout(vbuf):
+            with self.assertRaises(SystemExit) as vcaught:
+                cli.main(["--version"])
+        self.assertEqual(vcaught.exception.code, 0)
+        self.assertIn(sandbox_pkg.__version__, vbuf.getvalue())
+
+    def test_remote_job_error_includes_http_status_in_message(self) -> None:
+        import io
+        import urllib.error
+        from email.message import Message
+
+        from bespokelabs.sandbox import JobClient, RemoteJobError
+
+        client = JobClient("https://jobs.example.test", "bsk_live_test")
+        err_resp = urllib.error.HTTPError(
+            "https://jobs.example.test/v1/jobs/hjob_1",
+            403,
+            "Forbidden",
+            Message(),
+            io.BytesIO(b'{"detail": "secret-internal-text"}'),
+        )
+        with mock.patch.object(client._opener, "open", side_effect=err_resp):
+            with self.assertRaises(RemoteJobError) as caught:
+                client.status("hjob_1")
+        self.assertEqual(caught.exception.status_code, 403)
+        self.assertIn("HTTP 403", str(caught.exception))
+        self.assertNotIn("secret-internal-text", str(caught.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ Usage:
         print(result.stdout)
 """
 
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as _pkg_version
+
 from bespokelabs.sandbox import telemetry
 from bespokelabs.sandbox._metrics import set_metrics_sink
 from bespokelabs.sandbox._transfer import build_files_map
@@ -114,7 +117,13 @@ from bespokelabs.sandbox.workspace import (
     WorkspaceEntry,
 )
 
+try:
+    __version__ = _pkg_version("bespokelabs-sandbox")
+except PackageNotFoundError:
+    __version__ = "0.8.3"
+
 __all__ = [
+    "__version__",
     "set_metrics_sink",
     "telemetry",
     "Sandbox",
