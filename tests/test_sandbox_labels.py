@@ -219,16 +219,15 @@ class SandboxLabelsAPITest(unittest.TestCase):
         response = self.terminate({"run": "1"})
 
         self.assertEqual(response.status_code, 200, response.text)
+        items = response.json()["items"]
+        self.assertEqual(len(items), 1)
+        self.assertIn("cost", items[0])
         self.assertEqual(
-            response.json(),
+            {k: v for k, v in items[0].items() if k != "cost"},
             {
-                "items": [
-                    {
-                        "id": matched,
-                        "outcome": "terminated",
-                        "status": "destroyed",
-                    }
-                ]
+                "id": matched,
+                "outcome": "terminated",
+                "status": "destroyed",
             },
         )
         self.assertEqual(
@@ -278,9 +277,12 @@ class SandboxLabelsAPITest(unittest.TestCase):
         failing.fail_destroy = False
         self.service._runtimes[bad] = failing
         second = self.terminate({"run": "1"})
+        second_items = second.json()["items"]
+        self.assertEqual(len(second_items), 1)
+        self.assertIn("cost", second_items[0])
         self.assertEqual(
-            second.json()["items"],
-            [{"id": bad, "outcome": "terminated", "status": "destroyed"}],
+            {k: v for k, v in second_items[0].items() if k != "cost"},
+            {"id": bad, "outcome": "terminated", "status": "destroyed"},
         )
 
     def test_bulk_terminate_reports_conflicts_per_sandbox(self) -> None:

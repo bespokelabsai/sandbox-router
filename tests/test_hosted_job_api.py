@@ -125,6 +125,7 @@ def test_real_routes_restart_one_dispatch_no_payload_persistence(h):
         "cancel_requested",
         "error_code",
         "result",
+        "cost",
     }
     assert job["phase"] == "active" and job["state"] == "running"
     assert h.backend.submits == 1
@@ -1103,7 +1104,7 @@ def test_chosen_region_is_returned_and_the_choice_is_audited(h):
     assert response.status_code == 202, response.text
     job = response.json()
     # One more key than a single-region job, and only the region's name.
-    assert job["region"] == "us-west1" and len(job) == 9
+    assert job["region"] == "us-west1" and len(job) == 10
     read = client.get(f"/v1/jobs/{job['id']}", headers=h.headers).json()
     assert read["region"] == "us-west1" and read["phase"] == "active"
     widened = h.post(
@@ -1158,7 +1159,7 @@ def test_chosen_region_is_returned_and_the_choice_is_audited(h):
 def test_provider_resource_id_is_returned_only_when_enabled(h):
     # Off by default: the response is the same as before for this job.
     hidden = h.post(key="hidden").json()
-    assert "provider_resource_id" not in hidden and len(hidden) == 8
+    assert "provider_resource_id" not in hidden and len(hidden) == 9
     adapter = regional(
         h,
         {
