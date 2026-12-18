@@ -1214,16 +1214,16 @@ class Sandbox:
         hourly_rate = getattr(self._session, "cost_per_hour", None)
         if isinstance(hourly_rate, (int, float)):
             return hourly_rate / 3600 * elapsed_secs
-        override_gpu = (
-            self._config.backend_options.get("gpu")
-            if isinstance(self._config.backend_options, dict)
-            else None
-        )
-        effective_gpu = (
-            override_gpu
-            if isinstance(override_gpu, str) and override_gpu.strip()
-            else self._config.gpu
-        )
+        opts = self._config.backend_options
+        if isinstance(opts, dict) and "gpu" in opts:
+            override_gpu = opts["gpu"]
+            effective_gpu = (
+                override_gpu
+                if isinstance(override_gpu, str) and override_gpu.strip()
+                else None
+            )
+        else:
+            effective_gpu = self._config.gpu
         cost_per_sec = pricing.cost_per_second(
             self._config.backend,
             vcpu=self._config.cpu,

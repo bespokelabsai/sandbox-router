@@ -174,6 +174,38 @@ class PricingRateCardTests(unittest.TestCase):
         )
         self.assertEqual(placement_rate, Decimal("8.230248"))
 
+        # config.gpu paired with placement gpu_count (no suffix -> multiply; with suffix -> no double-count)
+        self.assertEqual(
+            SandboxService._estimate_hourly_rate(
+                "modal",
+                {"cpu": 2, "memory_mb": 2048, "gpu": "H100"},
+                gpu_count=2,
+            ),
+            Decimal("8.230248"),
+        )
+        self.assertEqual(
+            SandboxService._estimate_hourly_rate(
+                "modal",
+                {"cpu": 2, "memory_mb": 2048, "gpu": "H100:2"},
+                gpu_count=2,
+            ),
+            Decimal("8.230248"),
+        )
+
+        # Explicit None GPU override disables GPU pricing.
+        sb_no_gpu = object.__new__(Sandbox)
+        sb_no_gpu._session = mock.MagicMock(spec=[])
+        sb_no_gpu._config = SandboxConfig(
+            backend="modal",
+            cpu=1,
+            memory_mb=1024,
+            gpu="H100",
+            backend_options={"gpu": None},
+        )
+        self.assertAlmostEqual(
+            sb_no_gpu.estimate_compute_cost(3600.0), 0.165924, places=12
+        )
+
         sb_override = object.__new__(Sandbox)
         sb_override._session = mock.MagicMock(spec=[])
         sb_override._config = SandboxConfig(

@@ -1184,11 +1184,15 @@ class SandboxService:
         disk_gib = float(disk_mb) / 1024.0 if disk_mb is not None else None
         config_gpu = config.get("gpu")
         effective_gpu = config_gpu if config_gpu else gpu_type
-        effective_gpu_count = (
-            gpu_count
-            if not config_gpu and gpu_type and gpu_count and gpu_count > 0
-            else 1
+        has_count_suffix = (
+            isinstance(effective_gpu, str)
+            and ":" in effective_gpu
+            and effective_gpu.split(":", 1)[1].strip().isdigit()
         )
+        if not has_count_suffix and gpu_count is not None and gpu_count > 0:
+            effective_gpu_count = gpu_count
+        else:
+            effective_gpu_count = 1
         return pricing.cost_per_hour_usd(
             backend,
             vcpu=float(config.get("cpu", 1)),
@@ -1361,8 +1365,14 @@ class SandboxService:
             raise ValueError(f"unsupported sandbox configuration: {names}")
 
         config = dict(config)
-        coerced_gpu_count: int | None = None
-        coerced_gpu_type: str | None = None
+        opts = placement if isinstance(placement, dict) else {}
+        raw_gpu_type = opts.get("gpu_class")
+        if raw_gpu_type is not None and not isinstance(raw_gpu_type, str):
+            raise ValueError("placement.gpu_class must be a string")
+        coerced_gpu_type: str | None = raw_gpu_type
+        coerced_gpu_count: int | None = self._coerce_placement_gpu_count(
+            opts.get("gpu_count")
+        )
         coerced_machine_type: str | None = None
         if approval is not None:
             effective_key = approval.idempotency_key
@@ -1374,20 +1384,12 @@ class SandboxService:
                     "idempotency key conflicts with create approval identifier"
                 )
             idempotency_key = effective_key
-            opts = placement if isinstance(placement, dict) else {}
             raw_machine_type = opts.get("machine_type")
             if raw_machine_type is not None and not isinstance(
                 raw_machine_type, str
             ):
                 raise ValueError("placement.machine_type must be a string")
             coerced_machine_type = raw_machine_type
-            raw_gpu_type = opts.get("gpu_class")
-            if raw_gpu_type is not None and not isinstance(raw_gpu_type, str):
-                raise ValueError("placement.gpu_class must be a string")
-            coerced_gpu_type = raw_gpu_type
-            coerced_gpu_count = self._coerce_placement_gpu_count(
-                opts.get("gpu_count")
-            )
             if (
                 approval.limits.max_lifetime_secs is not None
                 and config.get("timeout_secs") is None
