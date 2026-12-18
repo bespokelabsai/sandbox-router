@@ -11,9 +11,11 @@ from __future__ import annotations
 
 import base64
 import json
+import sqlite3
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -200,7 +202,7 @@ def extract_shape(config: Mapping[str, Any] | None) -> dict[str, Any]:
             and not isinstance(raw_gpu_count, bool)
             and raw_gpu_count > 0
         ):
-            gpu_count = raw_gpu_count
+            gpu_count = max(raw_gpu_count, parsed_count)
         else:
             gpu_count = parsed_count
 
@@ -552,6 +554,24 @@ class CostRecordStore:
         connect = getattr(store, "connect", None)
         if callable(connect):
             return cls(sqlite_connect=connect)
+        conn_factory = getattr(store, "_connection_factory", None)
+        if callable(conn_factory):
+
+            @contextmanager
+            def _wrapped() -> Iterator[Any]:
+                conn = conn_factory()
+                try:
+                    if isinstance(conn, sqlite3.Connection):
+                        conn.row_factory = sqlite3.Row
+                    yield conn
+                    conn.commit()
+                except BaseException:
+                    conn.rollback()
+                    raise
+                finally:
+                    conn.close()
+
+            return cls(sqlite_connect=_wrapped)
         return cls()
 
     def get(

@@ -168,6 +168,7 @@ def test_job_round_trip_with_headers(h):
         "cancel_requested",
         "error_code",
         "result",
+        "cost",
     }
     assert job["phase"] == "active" and h.backend.submits == 1
     assert h.post().json()["id"] == job["id"] and h.backend.submits == 1
@@ -257,7 +258,12 @@ def test_job_is_found_by_its_idempotency_key(h):
         )
 
     found = find("lookup-key-secret")
-    assert found.status_code == 200 and found.json() == job
+    assert found.status_code == 200
+    found_body = found.json()
+    assert "cost" in found_body
+    assert {k: v for k, v in found_body.items() if k != "cost"} == {
+        k: v for k, v in job.items() if k != "cost"
+    }
     assert found.headers["cache-control"] == "no-store"
     # Another organization's use of the same key is another job, or none.
     assert find("lookup-key-secret", h.bearer(h.other_key)).status_code == 404

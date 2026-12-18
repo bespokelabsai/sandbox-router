@@ -264,7 +264,14 @@ class ControlPlaneAPILifecycleTest(unittest.TestCase):
 
         self.assertEqual(first.status_code, 201)
         self.assertEqual(second.status_code, 201)
-        self.assertEqual(first.json(), second.json())
+        first_body = first.json()
+        second_body = second.json()
+        self.assertIn("cost", first_body)
+        self.assertIn("cost", second_body)
+        self.assertEqual(
+            {k: v for k, v in first_body.items() if k != "cost"},
+            {k: v for k, v in second_body.items() if k != "cost"},
+        )
         self.assertEqual(len(self.factory.created), 1)
         self.assertEqual(first.json()["attempt_count"], 1)
         self.assertEqual(first.json()["retry_status"], "not_applicable")

@@ -296,6 +296,8 @@ def test_failed_update_preserves_record_and_structured_errors(
     ).json()
     # An attempted update is still use of the sandbox; nothing else changes.
     assert after.pop("last_activity_at") >= record.pop("last_activity_at")
+    after.pop("cost", None)
+    record.pop("cost", None)
     assert after == record
 
 

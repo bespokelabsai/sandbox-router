@@ -843,7 +843,16 @@ def install_job_routes(
                     raise HTTPException(422, str(exc)) from None
             spec_dump = body.spec.model_dump()
             spec_shape = extract_shape(spec_dump)
-            raw_tasks = spec_dump.get("tasks") or spec_dump.get("task_count")
+            backend_opts = spec_dump.get("backend_options")
+            raw_tasks = (
+                backend_opts.get("task_count")
+                if isinstance(backend_opts, dict)
+                else None
+            )
+            if raw_tasks is None:
+                raw_tasks = spec_dump.get("tasks") or spec_dump.get(
+                    "task_count"
+                )
             spec_task_count = (
                 int(raw_tasks)
                 if isinstance(raw_tasks, int)

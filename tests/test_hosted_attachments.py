@@ -1864,10 +1864,14 @@ def test_http_attach_contract_auth_csrf_audit_and_no_provider_payload(setup):
     assert "rejected-value" not in rejected.text
     response = client.post(url, headers=headers)
     assert response.status_code == 200
-    assert (
-        response.json()
-        == client.get(f"/v1/sandboxes/{record.id}", headers=headers).json()
-    )
+    attached_body = response.json()
+    fetched_body = client.get(
+        f"/v1/sandboxes/{record.id}", headers=headers
+    ).json()
+    assert "cost" in attached_body and "cost" in fetched_body
+    assert {k: v for k, v in attached_body.items() if k != "cost"} == {
+        k: v for k, v in fetched_body.items() if k != "cost"
+    }
     assert "fake-credential" not in response.text
     assert adapter.reconnected == 1
     schema = client.get("/openapi.json").json()

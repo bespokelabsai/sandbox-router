@@ -845,7 +845,10 @@ class ControlPlaneTL1109APITests(unittest.TestCase):
         )
         self.assertEqual(terminated.status_code, 200, terminated.text)
         self.assertEqual(
-            terminated.json()["items"],
+            [
+                {k: v for k, v in item.items() if k != "cost"}
+                for item in terminated.json()["items"]
+            ],
             [
                 {
                     "id": record.id,

@@ -213,6 +213,29 @@ class CostTrackingInvariantTests(unittest.TestCase):
             self.assertEqual(second["cost"], first["cost"])
             self.assertEqual(second["status"], "destroyed")
 
+            # Directly exercise SQLite WHERE finalized_at IS NULL upsert guard.
+            direct = store.upsert(
+                organization_id="org-1",
+                kind="sandbox",
+                resource_id="sb-1",
+                backend="modal",
+                status="running",
+                labels={"owner": "w1"},
+                shape={"cpu": 99, "memory_mb": 99999},
+                task_count=1,
+                created_at=self.base.isoformat(),
+                started_at=self.base.isoformat(),
+                finished_at=None,
+                updated_at=(self.base + timedelta(seconds=9999)).isoformat(),
+                finalized_at=None,
+                cost={
+                    "cost_usd": 999.0,
+                    "estimated": True,
+                    "finalized_at": None,
+                },
+            )
+            self.assertEqual(direct["cost"], first["cost"])
+
     def test_query_costs_filters_bounds_unpriced_and_retains_deleted(
         self,
     ) -> None:
@@ -260,7 +283,7 @@ class CostTrackingInvariantTests(unittest.TestCase):
             for i in range(MAX_UNPRICED_PER_SHAPE + 2)
         ]
 
-        # Different owner (must be filtered out)
+        # Different owner and same-owner pipeline/run_id decoys (must be filtered out)
         other = SandboxRecord(
             id="sb-other",
             organization_id="org-1",
@@ -271,11 +294,37 @@ class CostTrackingInvariantTests(unittest.TestCase):
             running_at=self.base.isoformat(),
             labels={"owner": "w2", "pipeline": "p1", "run_id": "r2"},
         )
+        wrong_pipeline = SandboxRecord(
+            id="sb-wrong-pipe",
+            organization_id="org-1",
+            backend="daytona",
+            status="running",
+            config={"cpu": 1, "memory_mb": 1024},
+            created_at=self.base.isoformat(),
+            running_at=self.base.isoformat(),
+            labels={"owner": "w1", "pipeline": "p-other", "run_id": "r1"},
+        )
+        wrong_run = SandboxRecord(
+            id="sb-wrong-run",
+            organization_id="org-1",
+            backend="daytona",
+            status="running",
+            config={"cpu": 1, "memory_mb": 1024},
+            created_at=self.base.isoformat(),
+            running_at=self.base.isoformat(),
+            labels={"owner": "w1", "pipeline": "p1", "run_id": "r-other"},
+        )
 
         res = query_costs(
             organization_id="org-1",
             store=store,
-            sandboxes=[running, *unpriced_list, other],
+            sandboxes=[
+                running,
+                *unpriced_list,
+                other,
+                wrong_pipeline,
+                wrong_run,
+            ],
             jobs=[],
             now=self.base + timedelta(seconds=3600),
             owner="w1",
@@ -394,7 +443,12 @@ class CostTrackingInvariantTests(unittest.TestCase):
             # Legacy grouped dashboard query still works.
             grouped = client.get("/v1/costs?group_by=backend", headers=headers)
             self.assertEqual(grouped.status_code, 200)
-            self.assertEqual(grouped.json()["group_by"], "backend")
+            gdata = grouped.json()
+            self.assertEqual(gdata["group_by"], "backend")
+            self.assertIsInstance(gdata["items"], list)
+            self.assertTrue(
+                any(item["key"] == "daytona" for item in gdata["items"])
+            )
 
     def test_extract_shape_and_label(self) -> None:
         shape = extract_shape(
