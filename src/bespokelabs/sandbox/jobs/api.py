@@ -51,6 +51,11 @@ from bespokelabs.sandbox.authority.models import Principal
 from bespokelabs.sandbox.authority.scopes import (
     DEFAULT_TOKEN_STREAM_GRACE_SECS,
 )
+from bespokelabs.sandbox.common.cost_tracking import (
+    CostRecordStore,
+    extract_shape,
+    job_cost_entry,
+)
 from bespokelabs.sandbox.common.filesets import (
     FileSetRepository,
     FileSetService,
@@ -475,6 +480,7 @@ def install_job_routes(
     token_stream_grace_secs: float = DEFAULT_TOKEN_STREAM_GRACE_SECS,
     object_store: ObjectStore | None = None,
     file_set_service: FileSetService | None = None,
+    cost_store: CostRecordStore | None = None,
 ) -> JobService:
     """Install routes sharing the host's existing auth, CSRF, audit, and DB.
 
@@ -587,7 +593,22 @@ def install_job_routes(
             result_payload["output_files"] = outputs
         return result_payload
 
-    def job_response(principal: Principal, record: HostedJob) -> dict:
+    effective_cost_store = (
+        cost_store
+        if cost_store is not None
+        else CostRecordStore.from_control_plane_store(store or repository)
+    )
+    app.state.hosted_job_repository = repository
+    app.state.cost_store = effective_cost_store
+
+    def job_response(
+        principal: Principal,
+        record: HostedJob,
+        *,
+        spec_shape: dict | None = None,
+        task_count: int | None = None,
+        allow_deferred_finalization: bool = False,
+    ) -> dict:
         reasons = (
             service.failure_reasons_for(principal, record)
             if record.phase is JobPhase.TERMINAL
@@ -600,6 +621,15 @@ def install_job_routes(
             and principal.allows("jobs:result")
         ):
             attach_output_files(principal, record.id, payload["result"])
+        entry = job_cost_entry(
+            record,
+            store=effective_cost_store,
+            now=datetime.now(timezone.utc),
+            spec_shape=spec_shape,
+            task_count=task_count,
+            allow_deferred_finalization=allow_deferred_finalization,
+        )
+        payload["cost"] = entry["cost"]
         return payload
 
     @app.post("/v1/jobs", status_code=202)
@@ -811,6 +841,16 @@ def install_job_routes(
                     raise HTTPException(409, str(exc)) from None
                 except ValueError as exc:
                     raise HTTPException(422, str(exc)) from None
+            spec_dump = body.spec.model_dump()
+            spec_shape = extract_shape(spec_dump)
+            raw_tasks = spec_dump.get("tasks") or spec_dump.get("task_count")
+            spec_task_count = (
+                int(raw_tasks)
+                if isinstance(raw_tasks, int)
+                and not isinstance(raw_tasks, bool)
+                and raw_tasks > 0
+                else 1
+            )
             return job_response(
                 principal,
                 service.submit(
@@ -829,6 +869,9 @@ def install_job_routes(
                     file_set_digests=file_set_digests,
                     staged_files=staged_files,
                 ),
+                spec_shape=spec_shape,
+                task_count=spec_task_count,
+                allow_deferred_finalization=True,
             )
 
         return await run_in_threadpool(invoke, dispatch)

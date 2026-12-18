@@ -7,6 +7,31 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ### Added
 
+- Added authoritative compute cost tracking (`bespokelabs.sandbox.common.cost_tracking`):
+  - Every sandbox and hosted-job lifecycle HTTP response (`POST /v1/sandboxes`,
+    `GET /v1/sandboxes/{id}`, `DELETE /v1/sandboxes/{id}`,
+    `POST /v1/sandboxes/terminate`, `POST /v1/jobs`, `GET /v1/jobs/{id}`,
+    `POST /v1/jobs/{id}/cancel`, plus list/detail/lifecycle mutation responses)
+    now includes a server-owned `cost` object (`cost_usd`, `duration_seconds`,
+    `hourly_rate_usd`, `estimated`, `is_estimate`, `source`, `currency`,
+    `basis`, `shape_label`, `finalized_at`).
+  - Preserves `null`-vs-`0` semantics (`cost_usd: null` / `hourly_rate_usd: null`
+    for unpriceable backends or GPUs vs. `0.0` for free local backends or
+    terminal-without-start resources), single-clock immutable finalization
+    persisted in `resource_cost_records` (SQLite and PostgreSQL), deferred
+    finalization when a create response is already terminal without
+    `started_at`, running accrual from creation for sandboxes, and ignores
+    caller-supplied `cost` / `cost_usd` fields.
+  - Extended `GET /v1/costs` (when `group_by` is omitted) to return filtered
+    window totals (`total_cost_usd`, `finalized_cost_usd`,
+    `estimated_running_cost_usd`), bounded unpriced-shape metadata
+    (`unpriced_count`, up to 5 `unpriced_jobs` per `shape_label`,
+    `unpriced_shapes_truncated`), and cursor-paginated `items` across sandboxes
+    and jobs (including durable finalized records for deleted resources), with
+    `owner`, `pipeline`, `run_id`, `workload_id`, `project`, `stage`, `backend`,
+    `kind`, `status`, `active_only`, `since`, `until`, `updated_after`, and
+    `finalized_after` filters. Passing `group_by=sandbox|backend|day` retains
+    the grouped ledger summary format.
 - Extended `bespokelabs.sandbox.pricing.cost_per_second()` with keyword-only
   `gpu=None`, `gpu_count=1`, `disk_gib=None`, and `tier="sandbox"` parameters,
   and added `Decimal`-backed `cost_per_hour_usd()`, `lookup_gpu_hourly_rate()`,

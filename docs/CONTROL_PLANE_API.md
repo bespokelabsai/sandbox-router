@@ -382,7 +382,7 @@ snapshot (`sandboxes:snapshot`).
 | `DELETE /v1/sandboxes/{id}` | `sandboxes:terminate` | Idempotent termination; optional revision `If-Match` |
 | `GET /v1/usage/sandboxes` | `usage:read` | Cursor-paginated sandbox changes ordered by `(change_seq ASC, id ASC)` |
 | `GET /v1/usage/jobs` | `usage:read` | Cursor-paginated hosted-job changes ordered by `(change_seq ASC, id ASC)` (when hosted jobs are enabled) |
-| `GET /v1/costs` | `usage:read` | Group by `sandbox`, `backend`, or `day` |
+| `GET /v1/costs` | `usage:read` | Authoritative sandbox/job cost aggregation (`total_cost_usd`, `finalized_cost_usd`, `estimated_running_cost_usd`, `unpriced_count`, `unpriced_jobs`, `unpriced_shapes_truncated`, paginated `items`) with filters (`owner`, `pipeline`, `run_id`, `workload_id`, `project`, `stage`, `backend`, `kind`, `status`, `active_only`, `since`, `until`, `updated_after`, `finalized_after`, `include_items`, `limit`, `cursor`). Pass `group_by=sandbox|backend|day` (with optional `start`/`end`) for grouped ledger summaries. |
 | `GET/PUT /v1/policies/current` | policy scope | Tenant guardrails (including optional `max_concurrent_jobs`, `max_concurrent_job_gpus`, `max_job_spend_hourly_usd`, `max_job_spend_daily_usd`; omitted fields are preserved on `PUT`, explicit `null` clears them) |
 | `GET /v1/policy-summary` | policy + usage read | Limits, utilization, denials |
 | `GET /v1/providers` | `providers:read` | Redacted configuration/health |

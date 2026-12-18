@@ -42,6 +42,13 @@ from bespokelabs.sandbox.authority.scopes import (
     DEFAULT_TOKEN_STREAM_GRACE_SECS,
 )
 from bespokelabs.sandbox.authority.tokens import looks_like_jwt
+from bespokelabs.sandbox.common.cost_tracking import (
+    DEFAULT_COST_LIMIT,
+    MAX_COST_LIMIT,
+    CostRecordStore,
+    query_costs,
+    sandbox_cost_entry,
+)
 from bespokelabs.sandbox.common.filesets import (
     FileSetService,
     build_sqlite_fileset_service,
@@ -822,6 +829,22 @@ def create_app(
     ):
         control_plane.file_set_service = effective_file_sets
 
+    cost_store = CostRecordStore.from_control_plane_store(control_plane.store)
+    app.state.cost_store = cost_store
+
+    def sandbox_payload(
+        record: SandboxRecord, *, allow_deferred_finalization: bool = False
+    ) -> dict[str, Any]:
+        payload = _sandbox_response(record)
+        entry = sandbox_cost_entry(
+            record,
+            store=cost_store,
+            now=control_plane._now(),
+            allow_deferred_finalization=allow_deferred_finalization,
+        )
+        payload["cost"] = entry["cost"]
+        return payload
+
     if hosted_job_configuration is not None:
         from bespokelabs.sandbox.jobs.api import install_job_routes
 
@@ -841,6 +864,7 @@ def create_app(
             token_stream_grace_secs=token_stream_grace_secs,
             object_store=effective_object_store,
             file_set_service=effective_file_sets,
+            cost_store=cost_store,
         )
     install_fileset_routes(
         app, authenticate, file_set_service=effective_file_sets
@@ -1452,7 +1476,7 @@ def create_app(
             approval=approval,
             raw_body=raw_body,
         )
-        return _sandbox_response(record)
+        return sandbox_payload(record, allow_deferred_finalization=True)
 
     @app.get("/v1/sandboxes")
     def list_sandboxes(
@@ -1461,7 +1485,7 @@ def create_app(
     ) -> list[dict]:
         principal = authenticate(authorization, "sandboxes:read")
         return [
-            _sandbox_response(item)
+            sandbox_payload(item)
             for item in control_plane.list_sandboxes(
                 principal, labels=parse_label_selector(label)
             )
@@ -1473,11 +1497,22 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:terminate")
-        return {
-            "items": control_plane.terminate_sandboxes_by_labels(
-                principal, body.labels
+        outcomes = control_plane.terminate_sandboxes_by_labels(
+            principal, body.labels
+        )
+        now = control_plane._now()
+        enriched = []
+        for item in outcomes:
+            entry_item = dict(item)
+            rec = control_plane.store.get_sandbox(
+                principal.organization_id, item["id"]
             )
-        }
+            if rec is not None:
+                entry_item["cost"] = sandbox_cost_entry(
+                    rec, store=cost_store, now=now
+                )["cost"]
+            enriched.append(entry_item)
+        return {"items": enriched}
 
     @app.post("/v1/sandboxes/bulk-terminate")
     def bulk_terminate_sandboxes(
@@ -1529,7 +1564,7 @@ def create_app(
             approval=approval,
             raw_body=raw_body,
         )
-        return _sandbox_response(record)
+        return sandbox_payload(record)
 
     @app.get("/v1/sandboxes/{sandbox_id}")
     def get_sandbox(
@@ -1537,9 +1572,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:read")
-        return _sandbox_response(
-            control_plane.get_sandbox(principal, sandbox_id)
-        )
+        return sandbox_payload(control_plane.get_sandbox(principal, sandbox_id))
 
     @app.get("/v1/sandboxes/{sandbox_id}/detail")
     def sandbox_detail(
@@ -1548,7 +1581,7 @@ def create_app(
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:read")
         detail = control_plane.sandbox_detail(principal, sandbox_id)
-        detail["sandbox"] = _sandbox_response(detail["sandbox"])
+        detail["sandbox"] = sandbox_payload(detail["sandbox"])
         for attempt in detail["attempts"]:
             attempt.pop("error_json", None)
         for execution in detail["executions"]:
@@ -1570,7 +1603,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:network")
-        return _sandbox_response(
+        return sandbox_payload(
             control_plane.set_network(principal, sandbox_id, body.to_policy())
         )
 
@@ -1591,7 +1624,7 @@ def create_app(
         record = await run_in_threadpool(
             control_plane.attach_sandbox, principal, sandbox_id
         )
-        return _sandbox_response(record)
+        return sandbox_payload(record)
 
     @app.post("/v1/sandboxes/{sandbox_id}/heartbeat")
     def heartbeat_sandbox(
@@ -1599,7 +1632,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:execute")
-        return _sandbox_response(
+        return sandbox_payload(
             control_plane.heartbeat_sandbox(principal, sandbox_id)
         )
 
@@ -1848,7 +1881,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:execute")
-        return _sandbox_response(
+        return sandbox_payload(
             control_plane.suspend_sandbox(principal, sandbox_id)
         )
 
@@ -1858,7 +1891,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:execute")
-        return _sandbox_response(
+        return sandbox_payload(
             control_plane.wake_sandbox(principal, sandbox_id)
         )
 
@@ -1868,7 +1901,7 @@ def create_app(
         authorization: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:execute")
-        return _sandbox_response(
+        return sandbox_payload(
             control_plane.resume_sandbox(principal, sandbox_id)
         )
 
@@ -1907,7 +1940,7 @@ def create_app(
         if_match: Annotated[str | None, Header()] = None,
     ) -> dict:
         principal = authenticate(authorization, "sandboxes:terminate")
-        return _sandbox_response(
+        return sandbox_payload(
             control_plane.destroy_sandbox(
                 principal,
                 sandbox_id,
@@ -1946,16 +1979,82 @@ def create_app(
     def costs(
         authorization: Annotated[str | None, Header()] = None,
         group_by: Annotated[
-            str, Query(pattern="^(sandbox|backend|day)$")
-        ] = "sandbox",
+            str | None, Query(pattern="^(sandbox|backend|day)$")
+        ] = None,
         start: str | None = None,
         end: str | None = None,
+        owner: str | None = None,
+        pipeline: str | None = None,
+        run_id: str | None = None,
+        workload_id: str | None = None,
+        project: str | None = None,
+        stage: str | None = None,
+        backend: str | None = None,
+        kind: Annotated[str | None, Query(pattern="^(sandbox|job)$")] = None,
+        status: str | None = None,
+        active_only: bool = False,
+        since: str | None = None,
+        until: str | None = None,
+        updated_after: str | None = None,
+        finalized_after: str | None = None,
+        include_items: bool = True,
+        limit: Annotated[
+            int, Query(ge=1, le=MAX_COST_LIMIT)
+        ] = DEFAULT_COST_LIMIT,
+        cursor: str | None = None,
     ) -> dict:
         principal = authenticate(authorization, "usage:read")
-        items = control_plane.cost_summary(
-            principal, group_by=group_by, start=start, end=end
+        if group_by is not None:
+            items = control_plane.cost_summary(
+                principal,
+                group_by=group_by,
+                start=start or since,
+                end=end or until,
+            )
+            return {"group_by": group_by, "items": items}
+        sandboxes = control_plane.store.list_sandboxes(
+            principal.organization_id
         )
-        return {"group_by": group_by, "items": items}
+        all_jobs: list[Any] = []
+        active_job_repo = getattr(app.state, "hosted_job_repository", None)
+        if active_job_repo is None:
+            active_job_repo = job_repository
+        if active_job_repo is not None:
+            job_cursor = None
+            while True:
+                page, job_cursor = active_job_repo.list(
+                    principal.organization_id, limit=200, cursor=job_cursor
+                )
+                all_jobs.extend(page)
+                if job_cursor is None or not page:
+                    break
+        try:
+            return query_costs(
+                organization_id=principal.organization_id,
+                store=cost_store,
+                sandboxes=sandboxes,
+                jobs=all_jobs,
+                now=control_plane._now(),
+                owner=owner,
+                pipeline=pipeline,
+                run_id=run_id,
+                workload_id=workload_id,
+                project=project,
+                stage=stage,
+                backend=backend,
+                kind=kind,
+                status=status,
+                active_only=active_only,
+                since=since or start,
+                until=until or end,
+                updated_after=updated_after,
+                finalized_after=finalized_after,
+                include_items=include_items,
+                limit=limit,
+                cursor=cursor,
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
 
     @app.get("/v1/reconciliation")
     def reconciliation_summary(
