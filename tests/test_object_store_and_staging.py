@@ -1615,6 +1615,112 @@ class SandboxSignedUrlTransferTest(unittest.TestCase):
             self.assertEqual(os.listdir(outside_dir), [], sym_path)
         self.assertFalse(os.path.exists(os.path.join(rt.workdir, "escaped")))
 
+        # 1c. Two-pass archive validation: good.txt followed by ../escape.txt leaves nothing written.
+        mixed_buf = io.BytesIO()
+        with tarfile.open(fileobj=mixed_buf, mode="w:gz") as tf:
+            g_info = tarfile.TarInfo(name="good.txt")
+            g_info.size = 2
+            tf.addfile(g_info, io.BytesIO(b"ok"))
+            b_info = tarfile.TarInfo(name="../escape.txt")
+            b_info.size = 3
+            tf.addfile(b_info, io.BytesIO(b"bad"))
+        mixed_bytes = mixed_buf.getvalue()
+        imp_mixed = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/mixed_out",
+                "size_bytes": len(mixed_bytes),
+                "sha256": _sha256(mixed_bytes),
+                "is_archive": True,
+            },
+        )
+        self.object_store.fulfill_upload(
+            imp_mixed.json()["upload_url"], mixed_bytes
+        )
+        res_mixed = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import/{imp_mixed.json()['transfer_id']}/apply",
+            headers=self._hdr(self.key_a.secret),
+        )
+        self.assertEqual(res_mixed.status_code, 409)
+        self.assertFalse(os.path.exists(os.path.join(rt.workdir, "mixed_out")))
+        self.assertFalse(os.path.exists(os.path.join(rt.workdir, "escape.txt")))
+
+        # 1d. Existing FIFO rejected with 409 without blocking (single-file and archive member).
+        fifo_path = os.path.join(rt.workdir, "pipe")
+        os.mkfifo(fifo_path)
+        imp_fifo = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/pipe",
+                "size_bytes": len(payload),
+                "sha256": _sha256(payload),
+            },
+        )
+        self.object_store.fulfill_upload(imp_fifo.json()["upload_url"], payload)
+        self.assertEqual(
+            self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import/{imp_fifo.json()['transfer_id']}/apply",
+                headers=self._hdr(self.key_a.secret),
+            ).status_code,
+            409,
+        )
+        arc_fifo_dir = os.path.join(rt.workdir, "fifo_dir")
+        os.makedirs(arc_fifo_dir, exist_ok=True)
+        os.mkfifo(os.path.join(arc_fifo_dir, "member_pipe"))
+        f_buf = io.BytesIO()
+        with tarfile.open(fileobj=f_buf, mode="w:gz") as tf:
+            m_info = tarfile.TarInfo(name="member_pipe")
+            m_info.size = 2
+            tf.addfile(m_info, io.BytesIO(b"hi"))
+        f_bytes = f_buf.getvalue()
+        imp_af = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/fifo_dir",
+                "size_bytes": len(f_bytes),
+                "sha256": _sha256(f_bytes),
+                "is_archive": True,
+            },
+        )
+        self.object_store.fulfill_upload(imp_af.json()["upload_url"], f_bytes)
+        self.assertEqual(
+            self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import/{imp_af.json()['transfer_id']}/apply",
+                headers=self._hdr(self.key_a.secret),
+            ).status_code,
+            409,
+        )
+
+        # 1e. Atomic single-file replace preserves existing file on write failure and cleans temp file.
+        import shutil
+
+        rt.write_file("/atomic/keep.txt", b"original")
+        imp_at = self.client.post(
+            f"/v1/sandboxes/{sb_id}/files/import",
+            headers=self._hdr(self.key_a.secret),
+            json={
+                "path": "/atomic/keep.txt",
+                "size_bytes": len(payload),
+                "sha256": _sha256(payload),
+            },
+        )
+        self.object_store.fulfill_upload(imp_at.json()["upload_url"], payload)
+        with patch.object(
+            shutil, "copyfileobj", side_effect=OSError("disk full")
+        ):
+            r_at = self.client.post(
+                f"/v1/sandboxes/{sb_id}/files/import/{imp_at.json()['transfer_id']}/apply",
+                headers=self._hdr(self.key_a.secret),
+            )
+        self.assertEqual(r_at.status_code, 502)
+        self.assertEqual(rt.read_file("/atomic/keep.txt"), b"original")
+        self.assertEqual(
+            os.listdir(os.path.join(rt.workdir, "atomic")), ["keep.txt"]
+        )
+
         # 2. Missing python3 (exit code 127) -> 422.
         with patch.object(
             rt,

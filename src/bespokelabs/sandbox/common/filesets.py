@@ -1377,7 +1377,7 @@ finally:
 """.strip()
 
 IMPORT_APPLY_SCRIPT = """
-import base64, errno, hashlib, json, os, shutil, sys, tarfile, tempfile, urllib.request
+import base64, errno, hashlib, json, os, secrets, shutil, stat, sys, tarfile, tempfile, urllib.request
 target = sys.argv[1]
 cfg = json.loads(base64.b64decode(sys.argv[2]).decode("utf-8"))
 url = cfg["url"]
@@ -1385,6 +1385,10 @@ expected_size = int(cfg["size_bytes"])
 expected_sha = str(cfg["sha256"]).lower()
 is_archive = bool(cfg.get("is_archive"))
 timeout = int(cfg.get("timeout_secs", 300))
+
+def _fail(code):
+    print(json.dumps({"error": code}))
+    sys.exit(0)
 
 def _open_dir_nofollow(base_fd, parts, create=True):
     cur_fd = os.dup(base_fd)
@@ -1410,12 +1414,66 @@ def _open_dir_nofollow(base_fd, parts, create=True):
         os.close(cur_fd)
         raise
 
+def _write_file_atomic_nofollow(parent_fd, name, src_fp, mode):
+    try:
+        st = os.lstat(name, dir_fd=parent_fd)
+    except FileNotFoundError:
+        st = None
+    if st is not None:
+        if stat.S_ISDIR(st.st_mode):
+            _fail("target_is_directory")
+        if stat.S_ISLNK(st.st_mode):
+            _fail("target_is_symlink")
+        if not stat.S_ISREG(st.st_mode):
+            _fail("unsafe_target")
+    tmp_name = None
+    tmp_fd = None
+    for _ in range(16):
+        candidate = f".sandbox-import-tmp-{os.getpid()}-{secrets.token_hex(8)}"
+        try:
+            tmp_fd = os.open(
+                candidate,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                mode,
+                dir_fd=parent_fd,
+            )
+            tmp_name = candidate
+            break
+        except FileExistsError:
+            continue
+    if tmp_fd is None or tmp_name is None:
+        raise RuntimeError("Could not create temporary sibling file")
+    try:
+        with os.fdopen(tmp_fd, "wb") as dst:
+            tmp_fd = None
+            if src_fp is not None:
+                shutil.copyfileobj(src_fp, dst, 1024 * 1024)
+        try:
+            os.replace(tmp_name, name, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+        except IsADirectoryError:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+            _fail("target_is_directory")
+        tmp_name = None
+    except BaseException:
+        if tmp_fd is not None:
+            try:
+                os.close(tmp_fd)
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name, dir_fd=parent_fd)
+            except OSError:
+                pass
+        raise
+
 if "\\\\" in target or any(p == ".." for p in target.split("/") if p):
-    print(json.dumps({"error": "target_is_symlink"}))
-    sys.exit(0)
+    _fail("target_is_symlink")
 if target.endswith("/") and not is_archive:
-    print(json.dumps({"error": "target_is_directory"}))
-    sys.exit(0)
+    _fail("target_is_directory")
 
 fd, tmp = tempfile.mkstemp(prefix=".bsk-import-")
 os.close(fd)
@@ -1434,104 +1492,104 @@ try:
                     break
                 total += len(chunk)
                 if total > expected_size:
-                    print(json.dumps({"error": "size_mismatch"}))
-                    sys.exit(0)
+                    _fail("size_mismatch")
                 h.update(chunk)
                 out.write(chunk)
     if total != expected_size:
-        print(json.dumps({"error": "size_mismatch"}))
-        sys.exit(0)
+        _fail("size_mismatch")
     if h.hexdigest() != expected_sha:
-        print(json.dumps({"error": "sha256_mismatch"}))
-        sys.exit(0)
+        _fail("sha256_mismatch")
     parts = [p for p in target.split("/") if p and p != "."]
     base_fd = os.open(
         "/" if target.startswith("/") else ".", os.O_RDONLY | os.O_DIRECTORY
     )
     if is_archive:
-        try:
-            target_fd = _open_dir_nofollow(base_fd, parts, create=True)
-        except OSError as exc:
-            if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                print(json.dumps({"error": "target_is_symlink"}))
-                sys.exit(0)
-            raise
         with tarfile.open(tmp, "r:gz") as tf:
-            for member in tf.getmembers():
+            members = tf.getmembers()
+            # Pass 1: validate every member before touching the filesystem.
+            validated = []
+            seen_files = set()
+            seen_dirs = set()
+            total_unpacked = 0
+            for member in members:
                 if (
                     member.name.startswith("/")
                     or "\\\\" in member.name
                     or ".." in member.name.split("/")
                 ):
-                    print(json.dumps({"error": "unsafe_archive_path"}))
-                    sys.exit(0)
+                    _fail("unsafe_archive_path")
                 if member.issym() or member.islnk():
-                    print(json.dumps({"error": "unsafe_archive_link"}))
-                    sys.exit(0)
+                    _fail("unsafe_archive_link")
                 m_parts = [p for p in member.name.split("/") if p and p != "."]
                 if not m_parts:
                     continue
+                if not (member.isdir() or member.isfile()):
+                    _fail("unsafe_archive_path")
+                rel_key = "/".join(m_parts)
+                for i in range(1, len(m_parts)):
+                    anc = "/".join(m_parts[:i])
+                    if anc in seen_files:
+                        _fail("unsafe_archive_path")
+                if member.isdir():
+                    if rel_key in seen_files:
+                        _fail("unsafe_archive_path")
+                    seen_dirs.add(rel_key)
+                else:
+                    if rel_key in seen_dirs:
+                        _fail("unsafe_archive_path")
+                    if member.size < 0:
+                        _fail("unsafe_archive_path")
+                    total_unpacked += member.size
+                    seen_files.add(rel_key)
+                validated.append((member, m_parts))
+            # Pass 2: open target dir and extract validated members.
+            try:
+                target_fd = _open_dir_nofollow(base_fd, parts, create=True)
+            except OSError as exc:
+                if exc.errno in (errno.ELOOP, errno.ENOTDIR):
+                    _fail("target_is_symlink")
+                raise
+            for member, m_parts in validated:
                 if member.isdir():
                     try:
                         d_fd = _open_dir_nofollow(target_fd, m_parts, create=True)
                         os.close(d_fd)
                     except OSError as exc:
                         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                            print(json.dumps({"error": "target_is_symlink"}))
-                            sys.exit(0)
+                            _fail("target_is_symlink")
                         raise
-                elif member.isfile():
+                else:
                     m_parent_fd = None
                     try:
                         m_parent_fd = _open_dir_nofollow(
                             target_fd, m_parts[:-1], create=True
                         )
                         mode = (member.mode & 0o777) or 0o644
-                        f_fd = os.open(
-                            m_parts[-1],
-                            os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-                            mode,
-                            dir_fd=m_parent_fd,
-                        )
                         extracted = tf.extractfile(member)
-                        with os.fdopen(f_fd, "wb") as dst:
+                        try:
+                            _write_file_atomic_nofollow(
+                                m_parent_fd, m_parts[-1], extracted, mode
+                            )
+                        finally:
                             if extracted is not None:
-                                shutil.copyfileobj(extracted, dst, 1024 * 1024)
+                                extracted.close()
                     except OSError as exc:
                         if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                            print(json.dumps({"error": "target_is_symlink"}))
-                            sys.exit(0)
-                        if exc.errno == errno.EISDIR:
-                            print(json.dumps({"error": "target_is_directory"}))
-                            sys.exit(0)
+                            _fail("target_is_symlink")
                         raise
                     finally:
                         if m_parent_fd is not None:
                             os.close(m_parent_fd)
-                else:
-                    print(json.dumps({"error": "unsafe_archive_path"}))
-                    sys.exit(0)
     else:
         if not parts:
-            print(json.dumps({"error": "target_is_directory"}))
-            sys.exit(0)
+            _fail("target_is_directory")
         try:
             parent_fd = _open_dir_nofollow(base_fd, parts[:-1], create=True)
-            f_fd = os.open(
-                parts[-1],
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
-                0o644,
-                dir_fd=parent_fd,
-            )
-            with open(tmp, "rb") as src, os.fdopen(f_fd, "wb") as dst:
-                shutil.copyfileobj(src, dst, 1024 * 1024)
+            with open(tmp, "rb") as src:
+                _write_file_atomic_nofollow(parent_fd, parts[-1], src, 0o644)
         except OSError as exc:
-            if exc.errno == errno.EISDIR:
-                print(json.dumps({"error": "target_is_directory"}))
-                sys.exit(0)
             if exc.errno in (errno.ELOOP, errno.ENOTDIR):
-                print(json.dumps({"error": "target_is_symlink"}))
-                sys.exit(0)
+                _fail("target_is_symlink")
             raise
     print(json.dumps({"ok": True}))
 except Exception as exc:

@@ -3414,6 +3414,7 @@ class ControlPlane:
             "unsafe_archive_link",
             "target_is_directory",
             "target_is_symlink",
+            "unsafe_target",
         }:
             raise ConflictError(f"Sandbox import rejected: {err}")
         if not parsed.get("ok"):
