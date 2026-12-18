@@ -727,3 +727,55 @@ class PerResourceTokenHttpTest(unittest.TestCase):
                 self.assertEqual(pulls, 1)
             with self.assertRaises(ControlPlaneError):
                 next(stream)
+
+    def test_delete_sandbox_with_per_resource_jwt_succeeds_and_finalizes_cost(
+        self,
+    ) -> None:
+        sbx = self._create_sandbox(self.key_a.secret)
+        sbx_id = sbx["id"]
+        delete_tok = _sign(
+            self.priv,
+            org_id=self.org_a,
+            resource=sbx_id,
+            actions=["delete"],
+            jti="jwt-delete-fk-1",
+        )
+        resp = self.client.delete(
+            f"/v1/sandboxes/{sbx_id}",
+            headers={"Authorization": f"Bearer {delete_tok}"},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        body = resp.json()
+        self.assertEqual(body["status"], "destroyed")
+
+        # DB row is terminal, terminated_by_api_key_id is None (no FK violation).
+        record = self.store.get_sandbox(self.org_a, sbx_id)
+        self.assertEqual(record.status, "destroyed")
+        self.assertIsNone(record.terminated_by_api_key_id)
+
+        # Compute cost record is finalized.
+        cost_entry = self.app.state.cost_store.get(
+            self.org_a, "sandbox", sbx_id
+        )
+        self.assertIsNotNone(cost_entry)
+        assert cost_entry is not None
+        self.assertIsNotNone(cost_entry["finalized_at"])
+
+        # Audit log succeeds for synthetic tok: principal and preserves actor_token_id.
+        audit_id = self.store.record_audit(
+            self.org_a,
+            action="sandbox.delete",
+            outcome="success",
+            created_at="2026-12-18T23:00:00+00:00",
+            api_key_id="tok:jwt-delete-fk-1",
+            resource_type="sandbox",
+            resource_id=sbx_id,
+        )
+        self.assertTrue(audit_id.startswith("aud_"))
+        audit_rows, _ = self.store.list_audit(self.org_a, offset=0, limit=20)
+        matching = [r for r in audit_rows if r["id"] == audit_id]
+        self.assertEqual(len(matching), 1)
+        self.assertIsNone(matching[0]["api_key_id"])
+        self.assertEqual(
+            matching[0]["details"]["actor_token_id"], "tok:jwt-delete-fk-1"
+        )

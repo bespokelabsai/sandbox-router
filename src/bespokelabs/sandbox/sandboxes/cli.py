@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import argparse
 import os
-from collections.abc import Iterable, Mapping
+import sys
+from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
 from typing import Any
 
@@ -110,8 +112,44 @@ def _allowed_backends_from_environment(
     return backends
 
 
-def main() -> None:
+def _build_parser() -> argparse.ArgumentParser:
+    from bespokelabs.sandbox import __version__
+
+    parser = argparse.ArgumentParser(
+        prog="bespokelabs-sandbox-api",
+        description=(
+            "Run the bespokelabs-sandbox HTTP control plane using "
+            "environment-based configuration."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=(
+            "Required environment variables:\n"
+            "  BESPOKE_API_KEY_PEPPER             Secret pepper for API key hashing\n"
+            "  BESPOKE_CONTROL_PLANE_ADMIN_TOKEN  Bearer token for admin routes\n"
+            "  BESPOKE_ALLOWED_BACKENDS           Comma-separated enabled backends\n"
+            "\n"
+            "Common optional environment variables:\n"
+            "  BESPOKE_CONTROL_PLANE_DB           SQLite DB path (default: ./bespoke-control-plane.db)\n"
+            "  BESPOKE_CONTROL_PLANE_DATABASE_URL PostgreSQL DSN (uses Postgres instead of SQLite)\n"
+            "  BESPOKE_CONTROL_PLANE_HOST         Bind host (default: 127.0.0.1)\n"
+            "  BESPOKE_CONTROL_PLANE_PORT         Bind port (default: 8000)\n"
+            "  BESPOKE_DESTROY_ON_CLOSE           Set to 0 to keep sandboxes on shutdown\n"
+        ),
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"%(prog)s {__version__}",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
     """Run the HTTP server using environment-based configuration."""
+    if argv is not None:
+        _build_parser().parse_args(argv)
+    elif any(arg in {"-h", "--help", "--version"} for arg in sys.argv[1:]):
+        _build_parser().parse_args(sys.argv[1:])
     try:
         import uvicorn
     except ImportError as exc:

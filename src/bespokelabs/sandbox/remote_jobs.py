@@ -599,7 +599,7 @@ class JobClient:
                         )
                         continue
                     raise RemoteJobError(
-                        "Hosted-job HTTP request rejected",
+                        f"Hosted-job HTTP request rejected (HTTP {status})",
                         status_code=status,
                         code="http_status",
                         op="stream_logs",
@@ -623,7 +623,7 @@ class JobClient:
                     resp.close()
                     if status != 200:
                         raise RemoteJobError(
-                            "Unexpected hosted-job HTTP status",
+                            f"Unexpected hosted-job HTTP status (HTTP {status})",
                             status_code=status,
                             code="http_status",
                             op="stream_logs",
@@ -635,7 +635,7 @@ class JobClient:
                     )
                 return resp, used_token
             raise RemoteJobError(
-                "Hosted-job HTTP request rejected",
+                "Hosted-job HTTP request rejected (HTTP 401)",
                 status_code=401,
                 code="http_status",
                 op="stream_logs",
@@ -1087,7 +1087,8 @@ class JobClient:
                 ) as response:
                     if response.status != expected:
                         raise RemoteJobError(
-                            "Unexpected hosted-job HTTP status",
+                            "Unexpected hosted-job HTTP status "
+                            f"(HTTP {response.status})",
                             status_code=response.status,
                             code="http_status",
                             op="http_request",
@@ -1120,7 +1121,7 @@ class JobClient:
                         )
                     continue
                 raise RemoteJobError(
-                    "Hosted-job HTTP request rejected",
+                    f"Hosted-job HTTP request rejected (HTTP {status})",
                     status_code=status,
                     code="http_status",
                     op="http_request",

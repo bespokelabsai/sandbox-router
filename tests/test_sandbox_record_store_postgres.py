@@ -430,3 +430,34 @@ def test_simultaneous_orphan_claims_have_one_owner(pg):
     assert claim(10) == []
     # A stale claim is taken over by exactly one instance, too.
     assert len(claim(500)) == 1
+
+
+def test_postgres_jwt_synthetic_actor_skips_api_key_fk(pg):
+    record, _ = pg.records.claim_sandbox_creation(
+        pg.org,
+        "local",
+        {},
+        timestamp=at(10),
+        creator_api_key_id="tok:jwt-create-1",
+    )
+    assert record.creator_api_key_id is None
+    pg.records.mark_lifecycle(
+        record.id,
+        "destroyed",
+        at(20),
+        actor_api_key_id="tok:jwt-delete-1",
+        reason="operator",
+    )
+    updated = pg.records.get_sandbox(pg.org, record.id)
+    assert updated.status == "destroyed"
+    assert updated.terminated_by_api_key_id is None
+    audit_id = pg.authority.record_audit(
+        pg.org,
+        action="sandbox.delete",
+        outcome="success",
+        created_at=at(20),
+        api_key_id="tok:jwt-delete-1",
+        resource_type="sandbox",
+        resource_id=record.id,
+    )
+    assert audit_id.startswith("aud_")

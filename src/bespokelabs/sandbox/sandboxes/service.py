@@ -3936,11 +3936,16 @@ class SandboxService:
             if runtime is not None:
                 release_owned_transport(runtime)
         terminated_at = self._now().isoformat()
+        terminator_api_key_id = (
+            None
+            if principal.api_key_id.startswith("tok:")
+            else principal.api_key_id
+        )
         self.store.mark_lifecycle(
             sandbox_id,
             "destroyed",
             terminated_at,
-            actor_api_key_id=principal.api_key_id,
+            actor_api_key_id=terminator_api_key_id,
             reason="operator",
         )
         record = self.store.get_sandbox(principal.organization_id, sandbox_id)

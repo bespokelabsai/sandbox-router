@@ -63,6 +63,14 @@ from bespokelabs.sandbox.sandboxes.security import (
     sanitize_execution_response,
 )
 
+
+def _fk_api_key_id(value: str | None) -> str | None:
+    """Return *value* only if it can reference an ``api_keys(id)`` row."""
+    if value is None or value.startswith("tok:"):
+        return None
+    return value
+
+
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS organizations (
     id TEXT PRIMARY KEY,
@@ -2004,6 +2012,10 @@ class SQLiteStore(LifecycleAccounting):
         """Append a redacted audit record; no update API is exposed."""
         audit_id = _id("aud")
         safe_details = redact_payload(details or {})
+        fk_key_id = _fk_api_key_id(api_key_id)
+        if api_key_id is not None and fk_key_id is None:
+            safe_details = dict(safe_details)
+            safe_details.setdefault("actor_token_id", api_key_id)
         with self._connect() as connection:
             connection.execute(
                 """INSERT INTO audit_log(
@@ -2013,7 +2025,7 @@ class SQLiteStore(LifecycleAccounting):
                 (
                     audit_id,
                     organization_id,
-                    api_key_id,
+                    fk_key_id,
                     session_id,
                     action,
                     resource_type,
@@ -2209,6 +2221,7 @@ class SQLiteStore(LifecycleAccounting):
         existing_id: str | None = None
         denied: PolicyDeniedError | None = None
         capacity_error: NoBackendCapacityError | None = None
+        fk_creator = _fk_api_key_id(creator_api_key_id)
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             if idempotency_key is not None:
@@ -2330,7 +2343,7 @@ class SQLiteStore(LifecycleAccounting):
                         str(hourly_rate_usd),
                         currency,
                         pricing_source,
-                        creator_api_key_id,
+                        fk_creator,
                         expires_at,
                         timestamp,
                         int(idle_timeout_secs)
@@ -2697,7 +2710,7 @@ class SQLiteStore(LifecycleAccounting):
                     status,
                     status,
                     status,
-                    actor_api_key_id,
+                    _fk_api_key_id(actor_api_key_id),
                     status,
                     reason,
                     change_seq,
