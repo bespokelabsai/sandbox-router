@@ -1768,10 +1768,11 @@ Exported symbols from `bespokelabs.sandbox`:
 - `TokenSourceError` — `SandboxError` subclass (`ErrorCode.TOKEN_SOURCE`) raised
   when `token_source` raises or returns an invalid token, keeping issuer-side
   refusals distinct from service HTTP `401`/`403` responses. The original
-  issuer exception is chained on both `__cause__` and `.cause` (preserving
-  custom attributes such as budget limits or retry-after values) across initial
-  fetches, proactive refreshes, and 401 retries, while `message`, `str()`, and
-  `repr()` never include token text or raw exception messages.
+  issuer exception is preserved on `.cause` (preserving custom attributes such
+  as budget limits or retry-after values) across initial fetches, proactive
+  refreshes, and 401 retries, while `__cause__` is suppressed (`from None`) so
+  `message`, `str()`, `repr()`, `traceback.format_exc()`, and
+  `logger.exception()` never leak token text or raw exception messages.
 - `AsyncRemoteSandboxClient` / `AsyncRemoteSandbox` and `AsyncJobClient` /
   `AsyncRemoteJob` — async counterparts to `RemoteSandboxClient` /
   `RemoteSandbox` and `JobClient` / `RemoteJob`.
@@ -1786,9 +1787,10 @@ Header and refresh behavior:
   `X-Create-Approval: <approval>` alongside `Authorization: Bearer <api_key>`
   when both are provided. An unconsumed approval is cached for retries of the
   same create request (reusing the exact same approval token, replacement
-  `body`, and replacement `idempotency_key` after a lost response or 5xx
-  without asking the issuer again unless expired), and evicted once the create
-  succeeds.
+  `body`, and replacement `idempotency_key` after a lost response or 5xx, and
+  fetching again only if the cached approval has expired or entered the
+  configured `refresh_margin_secs`), and evicted once the create response is
+  successfully validated.
 - **Per-resource requests:** Tokens are fetched via
   `get_resource_token(resource_kind, resource_id, actions)` using the action
   names from `ROUTE_ACTION_MAP` and cached per

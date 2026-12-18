@@ -278,8 +278,19 @@ def _normalize_token(
     )
 
 
-def _normalize_create_approval(raw: object, *, op: str) -> Token:
+def _normalize_create_approval(
+    raw: object, *, op: str, max_idempotency_key_len: int = 512
+) -> Token:
     if isinstance(raw, Token):
+        if (
+            raw.idempotency_key is not None
+            and len(raw.idempotency_key) > max_idempotency_key_len
+        ):
+            raise TokenSourceError(
+                "Token source returned an idempotency_key exceeding "
+                f"{max_idempotency_key_len} characters",
+                op=op,
+            )
         expires_at = (
             raw.expires_at
             if raw.expires_at is not None
@@ -367,14 +378,20 @@ class _TokenManager:
         try:
             raw = self._source.get_create_approval(request)
         except Exception as exc:
-            # Never reflect exception messages; they may hold a credential.
+            # Never reflect exception messages or chain __cause__; tracebacks
+            # and logger.exception would otherwise print raw credentials.
             raise TokenSourceError(
                 "Token source failed to provide a create approval "
                 f"({type(exc).__name__})",
                 op="get_create_approval",
                 cause=exc,
-            ) from exc
-        token = _normalize_create_approval(raw, op="get_create_approval")
+            ) from None
+        max_key_len = 255 if request.resource_kind == "sandbox" else 512
+        token = _normalize_create_approval(
+            raw,
+            op="get_create_approval",
+            max_idempotency_key_len=max_key_len,
+        )
         with self._lock:
             self._approval_cache[key] = token
         return token
@@ -424,13 +441,14 @@ class _TokenManager:
                 resource_kind, resource_id, action_set
             )
         except Exception as exc:
-            # Never reflect exception messages; they may hold a credential.
+            # Never reflect exception messages or chain __cause__; tracebacks
+            # and logger.exception would otherwise print raw credentials.
             raise TokenSourceError(
                 "Token source failed to provide a resource token "
                 f"({type(exc).__name__})",
                 op="get_resource_token",
                 cause=exc,
-            ) from exc
+            ) from None
         value, expires_at = _normalize_token(
             raw, kind="resource token", op="get_resource_token"
         )
@@ -518,13 +536,20 @@ class _AsyncTokenManager:
                 self._source.get_create_approval, request
             )
         except Exception as exc:
+            # Never reflect exception messages or chain __cause__; tracebacks
+            # and logger.exception would otherwise print raw credentials.
             raise TokenSourceError(
                 "Token source failed to provide a create approval "
                 f"({type(exc).__name__})",
                 op="get_create_approval",
                 cause=exc,
-            ) from exc
-        token = _normalize_create_approval(raw, op="get_create_approval")
+            ) from None
+        max_key_len = 255 if request.resource_kind == "sandbox" else 512
+        token = _normalize_create_approval(
+            raw,
+            op="get_create_approval",
+            max_idempotency_key_len=max_key_len,
+        )
         with self._lock:
             self._approval_cache[key] = token
         return token
@@ -574,12 +599,14 @@ class _AsyncTokenManager:
                 action_set,
             )
         except Exception as exc:
+            # Never reflect exception messages or chain __cause__; tracebacks
+            # and logger.exception would otherwise print raw credentials.
             raise TokenSourceError(
                 "Token source failed to provide a resource token "
                 f"({type(exc).__name__})",
                 op="get_resource_token",
                 cause=exc,
-            ) from exc
+            ) from None
         value, expires_at = _normalize_token(
             raw, kind="resource token", op="get_resource_token"
         )

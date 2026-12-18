@@ -59,9 +59,12 @@ authoritative; this client does not add policy or discover provider credentials.
 | `stream_logs(job_id, *, tail=1000, follow=False)` | `GET /v1/jobs/{id}/logs/stream` | `jobs:logs` | `Iterator[str]` over SSE (bounded frame and total limits; `tail` 0–1000) |
 | `cancel(job_id)` | `POST /v1/jobs/{id}/cancel` | `jobs:cancel` | `RemoteJobStatus` |
 
-There is no delete, binding discovery, async wrapper, or provider fallback
-method. Clients in separate processes can observe the same opaque job ID or
-discover organization jobs via `list()`; no local handle registry is required.
+There is no delete, binding discovery, or provider fallback method. For
+asyncio callers, use `AsyncJobClient` and `AsyncRemoteJob` (importable from
+`bespokelabs.sandbox` or `bespokelabs.sandbox.aio`), which mirror the
+synchronous methods including `stream_logs()`. Clients in separate processes
+can observe the same opaque job ID or discover organization jobs via `list()`;
+no local handle registry is required.
 
 ## Idempotency, timeouts, and uncertainty
 
@@ -290,6 +293,6 @@ No workers, hosting configuration, or deployment is included.
 This SDK addition is not evidence that a service is production-ready or deployed.
 
 Listing/discovery, version-pinned replay (`binding_version`), SSE log streaming,
-and server-side wait are supported via the routes and client methods listed
-above. Delete, binding discovery, an async wrapper, and client-side provider
-fallback remain unsupported.
+server-side wait, and async wrappers (`AsyncJobClient` / `AsyncRemoteJob`) are
+supported via the routes and client methods listed above. Delete, binding
+discovery, and client-side provider fallback remain unsupported.

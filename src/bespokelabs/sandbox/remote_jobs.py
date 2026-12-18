@@ -210,6 +210,42 @@ def _identifier(value: str) -> str:
     return value
 
 
+def _build_list_query(
+    *,
+    phase: str | None = None,
+    state: JobState | str | None = None,
+    backend: str | None = None,
+    cursor: str | None = None,
+    limit: int = 50,
+) -> str:
+    """Validate hosted-job list filters and return the encoded query string."""
+    if type(limit) is not int or not 1 <= limit <= 200:
+        raise ValueError("limit must be an integer between 1 and 200")
+    params: dict[str, str] = {"limit": str(limit)}
+    if phase is not None:
+        if not isinstance(phase, str) or phase not in _VALID_PHASES:
+            raise ValueError("Invalid hosted-job phase")
+        params["phase"] = phase
+    if state is not None:
+        state_value = state.value if isinstance(state, JobState) else state
+        if not isinstance(state_value, str) or state_value not in _VALID_STATES:
+            raise ValueError("Invalid hosted-job state")
+        params["state"] = state_value
+    if backend is not None:
+        if not isinstance(backend, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]{1,255}", backend
+        ):
+            raise ValueError("Invalid hosted-job backend")
+        params["backend"] = backend
+    if cursor is not None:
+        if not isinstance(cursor, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]{1,256}", cursor
+        ):
+            raise ValueError("Invalid pagination cursor")
+        params["cursor"] = cursor
+    return urllib.parse.urlencode(params)
+
+
 def _header(value: str, name: str, maximum: int) -> str:
     if not isinstance(value, str) or not re.fullmatch(
         rf"[\x21-\x7e]{{1,{maximum}}}", value
@@ -472,34 +508,13 @@ class JobClient:
         limit: int = 50,
     ) -> RemoteJobList:
         """List durable jobs for the authenticated organization, newest first."""
-        if type(limit) is not int or not 1 <= limit <= 200:
-            raise ValueError("limit must be an integer between 1 and 200")
-        params: dict[str, str] = {"limit": str(limit)}
-        if phase is not None:
-            if not isinstance(phase, str) or phase not in _VALID_PHASES:
-                raise ValueError("Invalid hosted-job phase")
-            params["phase"] = phase
-        if state is not None:
-            state_value = state.value if isinstance(state, JobState) else state
-            if (
-                not isinstance(state_value, str)
-                or state_value not in _VALID_STATES
-            ):
-                raise ValueError("Invalid hosted-job state")
-            params["state"] = state_value
-        if backend is not None:
-            if not isinstance(backend, str) or not re.fullmatch(
-                r"[A-Za-z0-9_.-]{1,255}", backend
-            ):
-                raise ValueError("Invalid hosted-job backend")
-            params["backend"] = backend
-        if cursor is not None:
-            if not isinstance(cursor, str) or not re.fullmatch(
-                r"[A-Za-z0-9_-]{1,256}", cursor
-            ):
-                raise ValueError("Invalid pagination cursor")
-            params["cursor"] = cursor
-        query = urllib.parse.urlencode(params)
+        query = _build_list_query(
+            phase=phase,
+            state=state,
+            backend=backend,
+            cursor=cursor,
+            limit=limit,
+        )
         return self._request("GET", f"/jobs?{query}", RemoteJobList)
 
     def find(self, idempotency_key: str) -> RemoteJobStatus | None:
@@ -1075,6 +1090,7 @@ class JobClient:
             else _MAX_REQUEST_BYTES
         )
         raw = b""
+        approval_ctx: dict[str, Any] | None = None
         for attempt in range(2):
             headers = self._caller_headers()
             auth_headers, used_token, override_body, override_key = (
@@ -1126,11 +1142,6 @@ class JobClient:
                             context=approval_ctx,
                         )
                     raw = response.read(limit + 1)
-                if (
-                    create_approval is not None
-                    and self._token_manager is not None
-                ):
-                    self._token_manager.consume_create_approval(create_approval)
                 break
             except urllib.error.HTTPError as exc:
                 status = exc.code
@@ -1180,13 +1191,17 @@ class JobClient:
         try:
             if len(raw) > limit:
                 raise ValueError()
-            return model.model_validate_json(raw)
+            parsed = model.model_validate_json(raw)
         except (ValueError, RecursionError):
             raise RemoteJobError(
                 "Invalid or oversized hosted-job response; remote outcome unknown",
                 code="invalid_response",
                 op="http_request",
+                context=approval_ctx,
             ) from None
+        if create_approval is not None and self._token_manager is not None:
+            self._token_manager.consume_create_approval(create_approval)
+        return parsed
 
 
 class RemoteJob:

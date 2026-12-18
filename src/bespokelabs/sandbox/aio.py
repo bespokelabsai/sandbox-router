@@ -26,7 +26,7 @@ import asyncio
 import copy
 import logging
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, overload
 
@@ -45,6 +45,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxConflictError,
     SandboxCreationError,
     SandboxNotFoundError,
+    TokenSourceError,
 )
 from bespokelabs.sandbox.presets import SandboxPreset
 from bespokelabs.sandbox.protocols import (
@@ -1239,6 +1240,10 @@ class AsyncRemoteSandboxClient:
         )
         from bespokelabs.sandbox.token_source import _AsyncTokenManager
 
+        if not isinstance(base_url, str) or not base_url.startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("base_url must start with http:// or https://")
         if api_key is None and token_source is None:
             raise ValueError("Pass api_key, token_source, or both")
         if api_key is not None and (
@@ -1515,6 +1520,12 @@ class AsyncRemoteSandboxClient:
             if effective_key is not None and not (
                 1 <= len(effective_key) <= 255
             ):
+                if override_key is not None:
+                    raise TokenSourceError(
+                        "Token source returned an idempotency_key exceeding "
+                        "255 characters",
+                        op="get_create_approval",
+                    )
                 raise ValueError(
                     "idempotency key must contain 1 to 255 characters"
                 )
@@ -1545,11 +1556,6 @@ class AsyncRemoteSandboxClient:
                     opener=self._opener,
                     timeout_secs=self._timeout_secs,
                 )
-                if (
-                    create_approval is not None
-                    and self._token_manager is not None
-                ):
-                    self._token_manager.consume_create_approval(create_approval)
                 break
             except urllib.error.HTTPError as exc:
                 raw_err = exc.read()
@@ -1603,9 +1609,10 @@ class AsyncRemoteSandboxClient:
                     retryable=True,
                     outcome="unknown",
                 ) from exc
-        if raw_response:
-            return raw
-        return json.loads(raw) if raw else None
+        result = raw if raw_response else (json.loads(raw) if raw else None)
+        if create_approval is not None and self._token_manager is not None:
+            self._token_manager.consume_create_approval(create_approval)
+        return result
 
 
 class AsyncRemoteSandbox:
@@ -2015,52 +2022,39 @@ class AsyncJobClient:
         limit: int = 50,
         cursor: str | None = None,
     ) -> Any:
-        import urllib.parse
-
         from bespokelabs.sandbox.remote_jobs import (
-            _VALID_PHASES,
             RemoteJobList,
+            _build_list_query,
         )
-        from bespokelabs.sandbox.types import JobState
 
-        if (
-            isinstance(limit, bool)
-            or not isinstance(limit, int)
-            or not (1 <= limit <= 200)
-        ):
-            raise ValueError("limit must be an integer between 1 and 200")
-        params: list[tuple[str, str]] = [("limit", str(limit))]
-        if phase is not None:
-            if not isinstance(phase, str) or phase not in _VALID_PHASES:
-                raise ValueError(f"Invalid hosted-job phase: {phase!r}")
-            params.append(("phase", phase))
-        if state is not None:
-            state_val = state.value if isinstance(state, JobState) else state
-            if not isinstance(state_val, str) or state_val not in {
-                s.value for s in JobState
-            }:
-                raise ValueError(f"Invalid hosted-job state: {state!r}")
-            params.append(("state", state_val))
-        if backend is not None:
-            if not isinstance(backend, str) or not 1 <= len(backend) <= 255:
-                raise ValueError("backend must contain 1 to 255 characters")
-            params.append(("backend", backend))
-        if cursor is not None:
-            if not isinstance(cursor, str) or not 1 <= len(cursor) <= 512:
-                raise ValueError("cursor must contain 1 to 512 characters")
-            params.append(("cursor", cursor))
-        query = urllib.parse.urlencode(params)
+        query = _build_list_query(
+            phase=phase,
+            state=state,
+            backend=backend,
+            cursor=cursor,
+            limit=limit,
+        )
         return await self._request("GET", f"/jobs?{query}", RemoteJobList)
 
     async def find(self, idempotency_key: str) -> Any:
-        from bespokelabs.sandbox.remote_jobs import RemoteJobStatus, _header
-
-        return await self._request(
-            "GET",
-            "/jobs",
+        from bespokelabs.sandbox.remote_jobs import (
+            RemoteJobError,
             RemoteJobStatus,
-            key=_header(idempotency_key, "idempotency_key", 512),
+            _header,
         )
+
+        key = _header(idempotency_key, "idempotency_key", 512)
+        try:
+            return await self._request(
+                "GET",
+                "/jobs",
+                RemoteJobStatus,
+                key=key,
+            )
+        except RemoteJobError as exc:
+            if exc.status_code == 404:
+                return None
+            raise
 
     async def status(self, job_id: str) -> Any:
         from bespokelabs.sandbox.remote_jobs import (
@@ -2099,6 +2093,388 @@ class AsyncJobClient:
                 _LogsResponse,
             )
         ).logs
+
+    def stream_logs(
+        self, job_id: str, *, tail: int = 1000, follow: bool = False
+    ) -> AsyncIterator[str]:
+        """Stream log text chunks over SSE with bounded frame and total limits."""
+        import http.client
+        import json
+        import re
+        import urllib.error
+        import urllib.request
+
+        from bespokelabs.sandbox.remote import _resolve_extra_headers
+        from bespokelabs.sandbox.remote_jobs import (
+            _MAX_DEDUP_CHARS,
+            _MAX_ERROR_BYTES,
+            _MAX_RESPONSE_BYTES,
+            _MAX_SSE_FRAME_BYTES,
+            _MAX_SSE_LINE_BYTES,
+            RemoteJobError,
+            _identifier,
+            _strip_suffix_prefix_overlap,
+        )
+        from bespokelabs.sandbox.token_source import is_token_expired_response
+
+        job_id = _identifier(job_id)
+        if type(tail) is not int or not 0 <= tail <= 1000:
+            raise ValueError("tail must be an integer between 0 and 1000")
+        if type(follow) is not bool:
+            raise ValueError("follow must be a boolean")
+        follow_param = "true" if follow else "false"
+        url = (
+            f"{self._base_url}{self._api_prefix}/jobs/{job_id}/logs/stream"
+            f"?tail={tail}&follow={follow_param}"
+        )
+        stream_auth = ("job", job_id, ("stream_logs",))
+
+        async def _open_stream(
+            last_event_id: str | None, *, force_initial_refresh: bool = False
+        ) -> tuple[Any, str | None]:
+            for attempt in range(2):
+                headers = _resolve_extra_headers(
+                    self._extra_headers, error_cls=RemoteJobError
+                )
+                auth_headers, used_token, _, _ = await self._auth_headers(
+                    create_approval=None,
+                    resource_auth=stream_auth,
+                    force_refresh=force_initial_refresh or attempt > 0,
+                )
+                headers.update(auth_headers)
+                headers["Accept"] = "text/event-stream"
+                if last_event_id is not None:
+                    headers["Last-Event-ID"] = last_event_id
+                request = urllib.request.Request(
+                    url, headers=headers, method="GET"
+                )
+                try:
+                    resp = await asyncio.to_thread(
+                        self._opener.open, request, timeout=self._timeout_secs
+                    )
+                except urllib.error.HTTPError as exc:
+                    status = exc.code
+                    err_body = b""
+                    try:
+                        err_body = exc.read(_MAX_ERROR_BYTES)
+                    except (OSError, http.client.HTTPException):
+                        pass
+                    finally:
+                        exc.close()
+                    if (
+                        attempt == 0
+                        and self._token_manager is not None
+                        and is_token_expired_response(status, err_body)
+                    ):
+                        self._token_manager.invalidate(
+                            "job",
+                            job_id,
+                            ("stream_logs",),
+                            failed_token=used_token,
+                        )
+                        continue
+                    raise RemoteJobError(
+                        "Hosted-job HTTP request rejected",
+                        status_code=status,
+                        code="http_status",
+                        op="stream_logs",
+                    ) from None
+                except (
+                    OSError,
+                    urllib.error.URLError,
+                    http.client.HTTPException,
+                ):
+                    raise RemoteJobError(
+                        "Hosted-job transport unavailable; remote outcome unknown",
+                        code="connection",
+                        op="stream_logs",
+                        retryable=True,
+                    ) from None
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if resp.status != 200 or not content_type.startswith(
+                    "text/event-stream"
+                ):
+                    status = resp.status
+                    resp.close()
+                    if status != 200:
+                        raise RemoteJobError(
+                            "Unexpected hosted-job HTTP status",
+                            status_code=status,
+                            code="http_status",
+                            op="stream_logs",
+                        )
+                    raise RemoteJobError(
+                        "Invalid hosted-job log stream content type",
+                        code="invalid_response",
+                        op="stream_logs",
+                    )
+                return resp, used_token
+            raise RemoteJobError(
+                "Hosted-job HTTP request rejected",
+                status_code=401,
+                code="http_status",
+                op="stream_logs",
+            )
+
+        async def _iter_events() -> AsyncIterator[str]:
+            response, current_token = await _open_stream(None)
+            total_bytes = 0
+            event_name = "message"
+            data_lines: list[str] = []
+            frame_bytes = 0
+            frame_event_id: str | None = None
+            last_event_id: str | None = None
+            emitted_tail = ""
+            dedup_pending = False
+            dedup_snapshot = ""
+            dedup_buf = ""
+            saw_chunk_this_conn = False
+            consecutive_empty_expiries = 0
+
+            def dispatch_frame() -> tuple[str, str | None, str | None]:
+                nonlocal event_name, data_lines, frame_bytes, frame_event_id
+                current_id = frame_event_id
+                frame_event_id = None
+                if not data_lines:
+                    event_name = "message"
+                    frame_bytes = 0
+                    return "none", None, current_id
+                name = event_name
+                raw_data = "\n".join(data_lines)
+                event_name = "message"
+                data_lines = []
+                frame_bytes = 0
+                try:
+                    payload = json.loads(raw_data)
+                except ValueError:
+                    raise RemoteJobError(
+                        "Invalid hosted-job log stream frame",
+                        code="invalid_response",
+                        op="stream_logs",
+                    ) from None
+                if not isinstance(payload, dict):
+                    raise RemoteJobError(
+                        "Invalid hosted-job log stream frame",
+                        code="invalid_response",
+                        op="stream_logs",
+                    )
+                if name == "done":
+                    return "done", None, current_id
+                if name == "token_expired":
+                    return "token_expired", None, current_id
+                if name == "error":
+                    raise RemoteJobError(
+                        "Hosted-job log stream failed",
+                        code="stream_error",
+                        op="stream_logs",
+                    )
+                if name == "message":
+                    chunk = payload.get("chunk")
+                    if not isinstance(chunk, str):
+                        raise RemoteJobError(
+                            "Invalid hosted-job log stream frame",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    return "message", chunk, current_id
+                raise RemoteJobError(
+                    "Invalid hosted-job log stream event",
+                    code="invalid_response",
+                    op="stream_logs",
+                )
+
+            def _flush_dedup() -> str | None:
+                nonlocal dedup_pending, dedup_buf, emitted_tail
+                if not dedup_pending or not dedup_buf:
+                    dedup_pending = False
+                    dedup_buf = ""
+                    return None
+                remaining = _strip_suffix_prefix_overlap(
+                    dedup_snapshot, dedup_buf
+                )
+                dedup_pending = False
+                dedup_buf = ""
+                if not remaining:
+                    return None
+                emitted_tail = (emitted_tail + remaining)[-_MAX_DEDUP_CHARS:]
+                return remaining
+
+            def _dedup_chunk(chunk: str, current_id: str | None) -> str | None:
+                nonlocal last_event_id, emitted_tail
+                nonlocal dedup_pending, dedup_buf
+                if current_id is not None:
+                    last_event_id = current_id
+                    flushed = _flush_dedup() or ""
+                    out = flushed + chunk
+                    if out:
+                        emitted_tail = (emitted_tail + out)[-_MAX_DEDUP_CHARS:]
+                    return out
+                if dedup_pending:
+                    dedup_buf += chunk
+                    if dedup_snapshot.endswith(dedup_buf):
+                        dedup_buf = ""
+                        dedup_pending = False
+                        return None
+                    if (
+                        len(dedup_buf) < len(dedup_snapshot)
+                        and dedup_buf in dedup_snapshot
+                    ):
+                        return None
+                    return _flush_dedup()
+                if chunk:
+                    emitted_tail = (emitted_tail + chunk)[-_MAX_DEDUP_CHARS:]
+                return chunk
+
+            async def _reconnect() -> None:
+                nonlocal response, current_token, saw_chunk_this_conn
+                nonlocal consecutive_empty_expiries, event_name, data_lines
+                nonlocal frame_bytes, frame_event_id
+                nonlocal dedup_pending, dedup_snapshot, dedup_buf
+                if self._token_manager is None:
+                    raise RemoteJobError(
+                        "Hosted-job log stream token expired",
+                        status_code=401,
+                        code="token_expired",
+                        op="stream_logs",
+                    )
+                if saw_chunk_this_conn:
+                    consecutive_empty_expiries = 0
+                else:
+                    consecutive_empty_expiries += 1
+                    if consecutive_empty_expiries > 3:
+                        raise RemoteJobError(
+                            "Hosted-job log stream token expired repeatedly",
+                            status_code=401,
+                            code="token_expired",
+                            op="stream_logs",
+                        )
+                response.close()
+                self._token_manager.invalidate(
+                    "job",
+                    job_id,
+                    ("stream_logs",),
+                    failed_token=current_token,
+                )
+                resume_id = last_event_id if tail != 0 else None
+                response, current_token = await _open_stream(
+                    resume_id, force_initial_refresh=True
+                )
+                if tail > 0 and emitted_tail:
+                    dedup_pending = True
+                    dedup_snapshot = emitted_tail
+                    dedup_buf = ""
+                else:
+                    dedup_pending = False
+                    dedup_snapshot = ""
+                    dedup_buf = ""
+                saw_chunk_this_conn = False
+                event_name = "message"
+                data_lines = []
+                frame_bytes = 0
+                frame_event_id = None
+
+            try:
+                while True:
+                    try:
+                        raw_line = await asyncio.to_thread(
+                            response.readline, _MAX_SSE_LINE_BYTES + 1
+                        )
+                    except (
+                        OSError,
+                        urllib.error.URLError,
+                        http.client.HTTPException,
+                    ):
+                        raise RemoteJobError(
+                            "Hosted-job log stream interrupted",
+                            code="connection",
+                            op="stream_logs",
+                            retryable=True,
+                        ) from None
+                    if not raw_line:
+                        kind, chunk, current_id = dispatch_frame()
+                        if kind == "token_expired":
+                            flushed = _flush_dedup()
+                            if flushed is not None:
+                                saw_chunk_this_conn = True
+                                yield flushed
+                            await _reconnect()
+                            continue
+                        if chunk is not None:
+                            out = _dedup_chunk(chunk, current_id)
+                            if out is not None:
+                                yield out
+                        flushed = _flush_dedup()
+                        if flushed is not None:
+                            yield flushed
+                        return
+                    if len(raw_line) > _MAX_SSE_LINE_BYTES:
+                        raise RemoteJobError(
+                            "Hosted-job log stream line limit exceeded",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    total_bytes += len(raw_line)
+                    if total_bytes > _MAX_RESPONSE_BYTES:
+                        raise RemoteJobError(
+                            "Hosted-job log stream size limit exceeded",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    try:
+                        line = raw_line.decode("utf-8")
+                    except UnicodeDecodeError:
+                        raise RemoteJobError(
+                            "Invalid UTF-8 in hosted-job log stream",
+                            code="invalid_response",
+                            op="stream_logs",
+                        ) from None
+                    stripped = line.rstrip("\r\n")
+                    if stripped == "":
+                        kind, chunk, current_id = dispatch_frame()
+                        if kind == "token_expired":
+                            flushed = _flush_dedup()
+                            if flushed is not None:
+                                saw_chunk_this_conn = True
+                                yield flushed
+                            await _reconnect()
+                            continue
+                        if chunk is not None:
+                            out = _dedup_chunk(chunk, current_id)
+                            if out is not None:
+                                saw_chunk_this_conn = True
+                                yield out
+                        if kind == "done":
+                            flushed = _flush_dedup()
+                            if flushed is not None:
+                                yield flushed
+                            return
+                        continue
+                    if stripped.startswith(":"):
+                        continue
+                    frame_bytes += len(raw_line)
+                    if frame_bytes > _MAX_SSE_FRAME_BYTES:
+                        raise RemoteJobError(
+                            "Hosted-job log stream frame limit exceeded",
+                            code="invalid_response",
+                            op="stream_logs",
+                        )
+                    field, sep, value = stripped.partition(":")
+                    if value.startswith(" "):
+                        value = value[1:]
+                    if not sep:
+                        continue
+                    if field == "event":
+                        event_name = value
+                    elif field == "data":
+                        data_lines.append(value)
+                    elif field == "id" and re.fullmatch(
+                        r"[\x21-\x7e]{1,512}", value
+                    ):
+                        frame_event_id = value
+            finally:
+                response.close()
+
+        return _iter_events()
 
     async def wait(
         self,
@@ -2301,6 +2677,7 @@ class AsyncJobClient:
             else _MAX_REQUEST_BYTES
         )
         raw = b""
+        approval_ctx: dict[str, Any] | None = None
         for attempt in range(2):
             headers = _resolve_extra_headers(
                 self._extra_headers, error_cls=RemoteJobError
@@ -2358,11 +2735,6 @@ class AsyncJobClient:
                         op="http_request",
                         context=approval_ctx,
                     )
-                if (
-                    create_approval is not None
-                    and self._token_manager is not None
-                ):
-                    self._token_manager.consume_create_approval(create_approval)
                 break
             except urllib.error.HTTPError as exc:
                 status = exc.code
@@ -2411,13 +2783,17 @@ class AsyncJobClient:
         try:
             if len(raw) > limit:
                 raise ValueError()
-            return model.model_validate_json(raw)
+            parsed = model.model_validate_json(raw)
         except (ValueError, RecursionError):
             raise RemoteJobError(
                 "Invalid or oversized hosted-job response; remote outcome unknown",
                 code="invalid_response",
                 op="http_request",
+                context=approval_ctx,
             ) from None
+        if create_approval is not None and self._token_manager is not None:
+            self._token_manager.consume_create_approval(create_approval)
+        return parsed
 
 
 class AsyncRemoteJob:
@@ -2440,6 +2816,12 @@ class AsyncRemoteJob:
 
     async def logs(self, *, tail: int = 1000) -> str:
         return await self._client.logs(self.id, tail=tail)
+
+    def stream_logs(
+        self, *, tail: int = 1000, follow: bool = False
+    ) -> AsyncIterator[str]:
+        """Stream log chunks over SSE for this job."""
+        return self._client.stream_logs(self.id, tail=tail, follow=follow)
 
     async def wait(
         self,

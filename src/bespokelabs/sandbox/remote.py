@@ -16,6 +16,7 @@ from typing import Any
 from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxConfigurationError,
+    TokenSourceError,
 )
 from bespokelabs.sandbox.token_source import (
     DEFAULT_REFRESH_MARGIN_SECS,
@@ -537,6 +538,12 @@ class RemoteSandboxClient:
             if effective_key is not None and not (
                 1 <= len(effective_key) <= 255
             ):
+                if override_key is not None:
+                    raise TokenSourceError(
+                        "Token source returned an idempotency_key exceeding "
+                        "255 characters",
+                        op="get_create_approval",
+                    )
                 raise ValueError(
                     "idempotency key must contain 1 to 255 characters"
                 )
@@ -568,11 +575,6 @@ class RemoteSandboxClient:
                 )
                 with response_ctx as response:
                     raw = response.read()
-                if (
-                    create_approval is not None
-                    and self._token_manager is not None
-                ):
-                    self._token_manager.consume_create_approval(create_approval)
                 break
             except urllib.error.HTTPError as exc:
                 raw = exc.read()
@@ -626,9 +628,10 @@ class RemoteSandboxClient:
                     retryable=True,
                     outcome="unknown",
                 ) from exc
-        if raw_response:
-            return raw
-        return json.loads(raw) if raw else None
+        result = raw if raw_response else (json.loads(raw) if raw else None)
+        if create_approval is not None and self._token_manager is not None:
+            self._token_manager.consume_create_approval(create_approval)
+        return result
 
 
 def _path_query(path: str) -> str:

@@ -219,8 +219,9 @@ class TokenSourceError(SandboxError):
 
     Distinct from service HTTP 401/403 responses so callers can tell an
     issuer-side refusal apart from a rejection by the sandbox or job service.
-    The original issuer exception is preserved on both ``__cause__`` and
-    :attr:`cause` without copying its message into :attr:`message`.
+    The original issuer exception is preserved on :attr:`cause` without copying
+    its message into :attr:`message` or chaining it on ``__cause__`` (so
+    tracebacks and ``logger.exception`` never leak raw issuer exception text).
     """
 
     code = ErrorCode.TOKEN_SOURCE
@@ -233,6 +234,10 @@ class TokenSourceError(SandboxError):
         backend: str | None = None,
         op: str | None = None,
         context: dict[str, Any] | None = None,
+        retryable: bool | None = None,
+        code: ErrorCode | None = None,
+        outcome: ErrorOutcome | str = ErrorOutcome.FAILED,
+        provider_message: str | None = None,
         cause: BaseException | None = None,
     ) -> None:
         super().__init__(
@@ -240,6 +245,10 @@ class TokenSourceError(SandboxError):
             backend=backend,
             op=op,
             context=context,
+            retryable=retryable,
+            code=code,
+            outcome=outcome,
+            provider_message=provider_message,
         )
         self.cause: BaseException | None = cause
 

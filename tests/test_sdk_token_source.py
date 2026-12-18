@@ -17,6 +17,8 @@ from unittest import mock
 import pytest
 
 from bespokelabs.sandbox import (
+    AsyncJobClient,
+    AsyncRemoteSandboxClient,
     AsyncTokenSource,
     CreateApprovalRequest,
     ErrorCode,
@@ -828,10 +830,10 @@ def test_refusing_token_source_raises_token_source_error_without_leaking(
     assert not isinstance(e_appr.value, RemoteSandboxError)
     assert e_appr.value.code is ErrorCode.TOKEN_SOURCE
     assert e_res.value.code is ErrorCode.TOKEN_SOURCE
-    assert isinstance(e_appr.value.__cause__, RuntimeError)
-    assert e_appr.value.cause is e_appr.value.__cause__
-    assert isinstance(e_res.value.__cause__, PermissionError)
-    assert e_res.value.cause is e_res.value.__cause__
+    assert e_appr.value.__cause__ is None
+    assert isinstance(e_appr.value.cause, RuntimeError)
+    assert e_res.value.__cause__ is None
+    assert isinstance(e_res.value.cause, PermissionError)
 
     rendered = "\n".join(
         [
@@ -1166,21 +1168,21 @@ def test_token_source_error_preserves_cause_on_initial_proactive_and_401_refresh
     # Initial success populates cache.
     assert client.get("sbx_1")["id"] == "sbx_1"
 
-    # Proactive refresh fails -> preserves BudgetExceededError as cause & __cause__.
+    # Proactive refresh fails -> preserves BudgetExceededError on .cause only.
     phase[0] = "fail"
     clock[0] += 55.0
     with caplog.at_level(logging.DEBUG):
         with pytest.raises(TokenSourceError) as caught_proactive:
             client.get("sbx_1")
-    assert isinstance(caught_proactive.value.__cause__, BudgetExceededError)
-    assert caught_proactive.value.cause is caught_proactive.value.__cause__
+    assert caught_proactive.value.__cause__ is None
+    assert isinstance(caught_proactive.value.cause, BudgetExceededError)
     assert caught_proactive.value.cause.limit_usd == 50.0
     assert caught_proactive.value.cause.retry_after == 120
     assert secret_hint not in str(caught_proactive.value)
     assert secret_hint not in repr(caught_proactive.value)
     assert secret_hint not in caplog.text
 
-    # 401 token_expired refresh fails -> preserves BudgetExceededError as cause.
+    # 401 token_expired refresh fails -> preserves BudgetExceededError on .cause.
     phase[0] = "ok"
     clock[0] = 2000.0
     client._token_manager._cache.clear()
@@ -1193,8 +1195,8 @@ def test_token_source_error_preserves_cause_on_initial_proactive_and_401_refresh
     monkeypatch.setattr("urllib.request.urlopen", fake_urlopen_401)
     with pytest.raises(TokenSourceError) as caught_401:
         client.get("sbx_1")
-    assert isinstance(caught_401.value.__cause__, BudgetExceededError)
-    assert caught_401.value.cause is caught_401.value.__cause__
+    assert caught_401.value.__cause__ is None
+    assert isinstance(caught_401.value.cause, BudgetExceededError)
     assert caught_401.value.cause.retry_after == 120
     assert secret_hint not in str(caught_401.value)
 
@@ -1291,11 +1293,11 @@ def test_async_remote_sandbox_and_job_clients_with_async_and_sync_token_sources(
         await aclient.get("sbx_async_1")
         assert resource_count == 3  # proactive (2) -> 401 -> retry (3)
 
-        # Error chaining preserves custom attributes without leaking text.
+        # Error handling preserves custom attributes on .cause without leaking text.
         with pytest.raises(TokenSourceError) as err:
             await aclient.get("sbx_refuse")
-        assert isinstance(err.value.__cause__, QuotaRefusal)
-        assert err.value.cause is err.value.__cause__
+        assert err.value.__cause__ is None
+        assert isinstance(err.value.cause, QuotaRefusal)
         assert err.value.cause.retry_after == 45
         assert "secret_tok_abc" not in str(err.value)
 
@@ -1333,5 +1335,370 @@ def test_async_remote_sandbox_and_job_clients_with_async_and_sync_token_sources(
         assert (
             job_calls[1][0].get_header("Authorization") == "Bearer sync_res_job"
         )
+
+    asyncio.run(_run())
+
+
+def test_async_remote_sandbox_client_rejects_non_http_scheme() -> None:
+    for bad_url in (
+        "ftp://sandbox.example",
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "sandbox.example",
+        "",
+    ):
+        with pytest.raises(ValueError, match="http:// or https://"):
+            AsyncRemoteSandboxClient(bad_url, api_key="k_test")
+
+
+def test_async_job_client_list_validates_backend_and_cursor(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    calls = _patch_job_opener(
+        monkeypatch,
+        [_JsonResponse({"items": [], "next_cursor": None})],
+    )
+    client = AsyncJobClient("https://jobs.example.test", api_key="k_test")
+
+    async def _run() -> None:
+        for bad_backend in ("e2b&evil=1", "bad space", "a/b", "", "x" * 256):
+            with pytest.raises(ValueError, match="Invalid hosted-job backend"):
+                await client.list(backend=bad_backend)
+        for bad_cursor in ("bad cursor", "cur&x=1", "a/b", "", "c" * 257):
+            with pytest.raises(ValueError, match="Invalid pagination cursor"):
+                await client.list(cursor=bad_cursor)
+
+        listed = await client.list(
+            backend="gcp_batch-1.0", cursor="cur_abc-123", limit=10
+        )
+        assert listed.items == ()
+        assert "backend=gcp_batch-1.0" in calls[0][0].full_url
+        assert "cursor=cur_abc-123" in calls[0][0].full_url
+
+    asyncio.run(_run())
+
+
+def test_token_source_error_traceback_and_logger_exception_never_leak_secret(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import asyncio
+    import traceback
+
+    secret = "tok_ultra_secret_do_not_log_999"
+
+    class SecretIssuerError(RuntimeError):
+
+        def __init__(self) -> None:
+            super().__init__(f"failed with bearer {secret}")
+            self.retry_after = 33
+
+    sync_src = _RecordingTokenSource(
+        approval_fn=lambda req: (_ for _ in ()).throw(SecretIssuerError()),
+        resource_fn=lambda k, r, a: (_ for _ in ()).throw(SecretIssuerError()),
+    )
+    sync_client = RemoteSandboxClient(
+        "https://sandbox.example", token_source=sync_src
+    )
+    async_client = AsyncRemoteSandboxClient(
+        "https://sandbox.example", token_source=sync_src
+    )
+    log = logging.getLogger("test.token_source.redaction")
+
+    def _check_redacted(fn) -> None:
+        with caplog.at_level(logging.ERROR):
+            try:
+                fn()
+            except TokenSourceError as exc:
+                assert exc.__cause__ is None
+                assert isinstance(exc.cause, SecretIssuerError)
+                assert exc.cause.retry_after == 33
+                tb = traceback.format_exc()
+                log.exception("token source failure")
+                assert secret not in tb
+                assert secret not in caplog.text
+                assert secret not in str(exc)
+                assert secret not in repr(exc)
+            else:  # pragma: no cover
+                raise AssertionError("Expected TokenSourceError")
+
+    _check_redacted(lambda: sync_client.create("e2b"))
+    _check_redacted(lambda: sync_client.get("sbx_1"))
+
+    async def _check_async(coro) -> None:
+        with caplog.at_level(logging.ERROR):
+            try:
+                await coro
+            except TokenSourceError as exc:
+                assert exc.__cause__ is None
+                assert isinstance(exc.cause, SecretIssuerError)
+                assert exc.cause.retry_after == 33
+                tb = traceback.format_exc()
+                log.exception("async token source failure")
+                assert secret not in tb
+                assert secret not in caplog.text
+            else:  # pragma: no cover
+                raise AssertionError("Expected TokenSourceError")
+
+    asyncio.run(_check_async(async_client.create("e2b")))
+    asyncio.run(_check_async(async_client.get("sbx_1")))
+
+
+def test_async_job_client_find_returns_none_on_404_and_reraises_other_errors(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    _patch_job_opener(
+        monkeypatch,
+        [
+            _http_error(404, {"detail": "not found"}),
+            _JsonResponse(_job_status("hjob_found")),
+            _http_error(500, {"detail": "server error"}),
+        ],
+    )
+    client = AsyncJobClient("https://jobs.example.test", api_key="k_test")
+
+    async def _run() -> None:
+        assert await client.find("idem-missing") is None
+        found = await client.find("idem-present")
+        assert found is not None and found.id == "hjob_found"
+        with pytest.raises(RemoteJobError) as err:
+            await client.find("idem-boom")
+        assert err.value.status_code == 500
+
+    asyncio.run(_run())
+
+
+def test_token_source_error_forwards_sandbox_error_kwargs() -> None:
+    from bespokelabs.sandbox.exceptions import ErrorOutcome
+
+    inner = RuntimeError("inner")
+    err = TokenSourceError(
+        "refused",
+        backend="e2b",
+        op="get_create_approval",
+        context={"attempt": 1},
+        retryable=True,
+        code=ErrorCode.RATE_LIMITED,
+        outcome=ErrorOutcome.UNKNOWN,
+        provider_message="quota exceeded",
+        cause=inner,
+    )
+    assert err.backend == "e2b"
+    assert err.op == "get_create_approval"
+    assert err.context == {"attempt": 1}
+    assert err.retryable is True
+    assert err.code is ErrorCode.RATE_LIMITED
+    assert err.outcome is ErrorOutcome.UNKNOWN
+    assert err.provider_message == "quota exceeded"
+    assert err.cause is inner
+
+
+def test_create_approval_idempotency_key_length_reconciled_per_resource_kind(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    long_key = "k" * 300  # > 255 (sandbox max) but <= 512 (job max)
+    src = _RecordingTokenSource(
+        approval_fn=lambda req: Token(
+            value="appr_long_key",
+            idempotency_key=long_key,
+        )
+    )
+    sbx_client = RemoteSandboxClient(
+        "https://sandbox.example", token_source=src
+    )
+    with pytest.raises(TokenSourceError, match="255"):
+        sbx_client.create("e2b")
+    assert sbx_client._token_manager._approval_cache == {}
+
+    asbx_client = AsyncRemoteSandboxClient(
+        "https://sandbox.example", token_source=src
+    )
+    with pytest.raises(TokenSourceError, match="255"):
+        asyncio.run(asbx_client.create("e2b"))
+    assert asbx_client._token_manager._approval_cache == {}
+
+    # Hosted jobs still accept up to 512 chars on both sync and async clients.
+    job_calls = _patch_job_opener(
+        monkeypatch,
+        [
+            _JsonResponse(_job_status("hjob_long_1"), status=202),
+            _JsonResponse(_job_status("hjob_long_2"), status=202),
+        ],
+    )
+    job_client = JobClient("https://jobs.example.test", token_source=src)
+    assert (
+        job_client.submit(JobSpec(command=["true"]), binding_id="b1").id
+        == "hjob_long_1"
+    )
+    assert job_calls[0][0].get_header("Idempotency-key") == long_key
+
+    ajob_client = AsyncJobClient("https://jobs.example.test", token_source=src)
+    assert (
+        asyncio.run(
+            ajob_client.submit(JobSpec(command=["true"]), binding_id="b1")
+        ).id
+        == "hjob_long_2"
+    )
+    assert job_calls[1][0].get_header("Idempotency-key") == long_key
+
+
+def test_job_submit_preserves_cached_approval_on_invalid_202_response(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    approved_body = b'{"binding_id":"b1","spec":{"command":["true"]}}'
+    approved_key = "approval:jti-preserve-on-invalid"
+    clock = [5000.0]
+
+    # Sync JobClient
+    sync_src = _RecordingTokenSource(
+        approval_fn=lambda req: Token(
+            value="appr_sync_invalid",
+            expires_at=clock[0] + 120.0,
+            body=approved_body,
+            idempotency_key=approved_key,
+        )
+    )
+    sync_calls = _patch_job_opener(
+        monkeypatch,
+        [
+            _JsonResponse(b"{truncated-json", status=202),
+            _JsonResponse(_job_status("hjob_recovered"), status=202),
+            _JsonResponse(_job_status("hjob_fresh"), status=202),
+        ],
+    )
+    client = JobClient("https://jobs.example.test", token_source=sync_src)
+    client._token_manager._clock = lambda: clock[0]
+
+    with pytest.raises(RemoteJobError) as err:
+        client.submit(JobSpec(command=["echo", "hi"]), binding_id="b1")
+    assert err.value.code == "invalid_response"
+    assert len(sync_src.approval_requests) == 1
+
+    # Retry reuses the cached approval without calling the issuer again.
+    recovered = client.submit(JobSpec(command=["echo", "hi"]), binding_id="b1")
+    assert recovered.id == "hjob_recovered"
+    assert len(sync_src.approval_requests) == 1
+    assert sync_calls[1][0].data == approved_body
+    assert sync_calls[1][0].get_header("Idempotency-key") == approved_key
+
+    # Now that the valid 202 response was validated, the approval was consumed.
+    fresh = client.submit(JobSpec(command=["echo", "hi"]), binding_id="b1")
+    assert fresh.id == "hjob_fresh"
+    assert len(sync_src.approval_requests) == 2
+
+    # Async AsyncJobClient
+    async def _run_async() -> None:
+        async_src = _RecordingTokenSource(
+            approval_fn=lambda req: Token(
+                value="appr_async_invalid",
+                expires_at=clock[0] + 120.0,
+                body=approved_body,
+                idempotency_key=approved_key,
+            )
+        )
+        async_calls = _patch_job_opener(
+            monkeypatch,
+            [
+                _JsonResponse(b"not-valid-json", status=202),
+                _JsonResponse(_job_status("hjob_async_recovered"), status=202),
+                _JsonResponse(_job_status("hjob_async_fresh"), status=202),
+            ],
+        )
+        aclient = AsyncJobClient(
+            "https://jobs.example.test", token_source=async_src
+        )
+        aclient._token_manager._clock = lambda: clock[0]
+
+        with pytest.raises(RemoteJobError) as aerr:
+            await aclient.submit(
+                JobSpec(command=["echo", "hi"]), binding_id="b1"
+            )
+        assert aerr.value.code == "invalid_response"
+        assert len(async_src.approval_requests) == 1
+
+        arecovered = await aclient.submit(
+            JobSpec(command=["echo", "hi"]), binding_id="b1"
+        )
+        assert arecovered.id == "hjob_async_recovered"
+        assert len(async_src.approval_requests) == 1
+        assert async_calls[1][0].data == approved_body
+        assert async_calls[1][0].get_header("Idempotency-key") == approved_key
+
+        afresh = await aclient.submit(
+            JobSpec(command=["echo", "hi"]), binding_id="b1"
+        )
+        assert afresh.id == "hjob_async_fresh"
+        assert len(async_src.approval_requests) == 2
+
+    asyncio.run(_run_async())
+
+
+def test_async_job_client_stream_logs_refresh_reconnect_and_handle_delegation(
+    monkeypatch,
+) -> None:
+    import asyncio
+
+    issued = 0
+
+    class AsyncStreamTokenSource:
+
+        async def get_create_approval(self, request):
+            return "appr"
+
+        async def get_resource_token(self, kind, resource_id, actions):
+            nonlocal issued
+            issued += 1
+            return Token(value=f"stream_tok_{issued}", expires_at=9999999999.0)
+
+    sse_first = (
+        "id: ev1\n"
+        'data: {"chunk": "hello "}\n\n'
+        "event: token_expired\n"
+        "data: {}\n\n"
+    )
+    sse_second = (
+        "id: ev2\n"
+        'data: {"chunk": "world"}\n\n'
+        "event: done\n"
+        "data: {}\n\n"
+    )
+    calls = _patch_job_opener(
+        monkeypatch,
+        [
+            _http_error(401, {"detail": {"code": "token_expired"}}),
+            _SseResponse(sse_first),
+            _SseResponse(sse_second),
+        ],
+    )
+    client = AsyncJobClient(
+        "https://jobs.example.test", token_source=AsyncStreamTokenSource()
+    )
+
+    # Synchronous validation errors before iteration starts.
+    with pytest.raises(ValueError, match="job_id"):
+        client.stream_logs("bad/id")
+    with pytest.raises(ValueError, match="tail"):
+        client.stream_logs("hjob_1", tail=1001)
+    with pytest.raises(ValueError, match="follow"):
+        client.stream_logs("hjob_1", follow="yes")  # type: ignore[arg-type]
+
+    async def _run() -> None:
+        handle = client.job("hjob_stream_1")
+        chunks = [
+            chunk async for chunk in handle.stream_logs(tail=10, follow=True)
+        ]
+        assert chunks == ["hello ", "world"]
+        assert len(calls) == 3
+        assert calls[0][0].get_header("Authorization") == "Bearer stream_tok_1"
+        assert calls[1][0].get_header("Authorization") == "Bearer stream_tok_2"
+        assert calls[2][0].get_header("Authorization") == "Bearer stream_tok_3"
+        assert calls[2][0].get_header("Last-event-id") == "ev1"
 
     asyncio.run(_run())
