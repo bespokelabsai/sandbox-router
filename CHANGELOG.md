@@ -32,6 +32,15 @@ All notable user-facing changes to `bespokelabs-sandbox` and
   - Threaded `exec_timeout=` through `Sandbox.resume`, `SandboxClient.resume`,
     `AsyncSandbox.resume`, and `AsyncSandboxClient.resume`.
 
+### Fixed
+
+- Fixed a timeout race in `AsyncModalControl.wait_ready` where passing equal
+  outer `timeout` and inner `probe_timeout` values to `is_scheduled()` could
+  fire the outer `_with_sandbox` timeout before the inner `probe_timeout` when
+  `_get_task_id` hung; the outer timeout now includes a margin above
+  `probe_timeout` so unscheduled sandboxes reliably classify as
+  `SandboxCapacityError`.
+
 ## [0.8.3] - 2026-12-18
 
 ### Added

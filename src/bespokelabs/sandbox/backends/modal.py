@@ -3182,10 +3182,13 @@ class AsyncModalControl:
             delay = min(delay * 2.0, max_poll_interval_val)
 
         scheduled: bool | None = None
+        outer_is_scheduled_timeout = is_scheduled_timeout_val + min(
+            5.0, max(0.5, is_scheduled_timeout_val * 0.5)
+        )
         try:
             scheduled = await self.is_scheduled(
                 sandbox_id,
-                timeout=is_scheduled_timeout_val,
+                timeout=outer_is_scheduled_timeout,
                 probe_timeout=is_scheduled_timeout_val,
             )
         except SandboxError:
