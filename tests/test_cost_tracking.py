@@ -446,9 +446,16 @@ class CostTrackingInvariantTests(unittest.TestCase):
             gdata = grouped.json()
             self.assertEqual(gdata["group_by"], "backend")
             self.assertIsInstance(gdata["items"], list)
-            self.assertTrue(
-                any(item["key"] == "daytona" for item in gdata["items"])
-            )
+            daytona_rows = [
+                item for item in gdata["items"] if item.get("key") == "daytona"
+            ]
+            self.assertEqual(len(daytona_rows), 1)
+            for field in (
+                "runtime_seconds",
+                "provider_cost_usd",
+                "customer_cost_usd",
+            ):
+                self.assertIn(field, daytona_rows[0])
 
     def test_extract_shape_and_label(self) -> None:
         shape = extract_shape(

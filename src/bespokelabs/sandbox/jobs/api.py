@@ -629,7 +629,8 @@ def install_job_routes(
             task_count=task_count,
             allow_deferred_finalization=allow_deferred_finalization,
         )
-        payload["cost"] = entry["cost"]
+        if principal.allows("usage:read"):
+            payload["cost"] = entry["cost"]
         return payload
 
     @app.post("/v1/jobs", status_code=202)

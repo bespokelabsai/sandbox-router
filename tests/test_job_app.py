@@ -260,10 +260,19 @@ def test_job_is_found_by_its_idempotency_key(h):
     found = find("lookup-key-secret")
     assert found.status_code == 200
     found_body = found.json()
-    assert "cost" in found_body
+    cost = found_body.get("cost")
+    assert isinstance(cost, dict)
+    assert cost["currency"] == "USD"
+    assert isinstance(cost["estimated"], bool)
+    assert isinstance(cost["shape_label"], str) and cost["shape_label"]
+    assert "cost_usd" in cost and "hourly_rate_usd" in cost
     assert {k: v for k, v in found_body.items() if k != "cost"} == {
         k: v for k, v in job.items() if k != "cost"
     }
+    # A caller with jobs:read only (no usage:read) does not receive cost.
+    read_only = find("lookup-key-secret", h.scoped("jobs:read"))
+    assert read_only.status_code == 200
+    assert "cost" not in read_only.json()
     assert found.headers["cache-control"] == "no-store"
     # Another organization's use of the same key is another job, or none.
     assert find("lookup-key-secret", h.bearer(h.other_key)).status_code == 404
@@ -292,7 +301,7 @@ def test_job_is_found_by_its_idempotency_key(h):
     assert [item["id"] for item in listed.json()["items"]] == [job["id"]]
     assert h.backend.submits == 2
     actions = [(row[2], row[3]) for row in h.audit() if row[2] == "job.find"]
-    assert actions.count(("job.find", "success")) == 3
+    assert actions.count(("job.find", "success")) == 4
     assert ("job.find", "denied") in actions
     assert "lookup-key-secret" not in json.dumps(h.audit())
 

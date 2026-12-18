@@ -208,8 +208,10 @@ Pass `token_source` (and optional `refresh_margin_secs=30.0`) to
 - Use `client.job(job_id)` to rebuild a `RemoteJob` handle in any process with
   only a `job_id` and `token_source`. Issuer failures raise `TokenSourceError`
   without exposing raw tokens or exception messages.
-- `RemoteJobStatus` also accepts optional `owner_ref`, `approval_id`, and
-  `labels` fields when returned by approval-enabled servers.
+- `RemoteJobStatus` also accepts optional `owner_ref`, `approval_id`, `labels`
+  (when returned by approval-enabled servers), and `cost` (the server-owned
+  compute cost object when the caller holds `usage:read`; costs are still
+  persisted and finalized server-side for all jobs).
 
 ## Calling a service behind a platform that authenticates requests
 
