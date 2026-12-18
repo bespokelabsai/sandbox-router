@@ -343,7 +343,7 @@ class SandboxResult:
     stdout: str = ""
     stderr: str = ""
     exit_code: int | None = 0
-    timed_out: bool = False
+    timed_out: bool = field(default=False, kw_only=True)
 
 
 @dataclass(frozen=True)

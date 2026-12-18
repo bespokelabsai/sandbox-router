@@ -1683,7 +1683,14 @@ class Post081GapTests(_KubernetesTest):
         self.assertFalse(real_124.timed_out)
 
     def test_file_transfer_timeouts_and_separate_exec_timeout(self) -> None:
-        from bespokelabs.sandbox import SandboxClient
+        import asyncio
+        import tempfile
+
+        from bespokelabs.sandbox import (
+            AsyncSandbox,
+            FeatureNotSupportedError,
+            SandboxClient,
+        )
 
         client = SandboxClient(
             "kubernetes",
@@ -1694,13 +1701,81 @@ class Post081GapTests(_KubernetesTest):
         self.assertEqual(sb._session._timeout, 0.05)
         self.assertEqual(self.pod()["spec"]["activeDeadlineSeconds"], 3600)
 
+        captured_timeouts: list[float | int | None] = []
+        orig_exec = sb._session._exec
+
+        def _spy_exec(
+            argv: list[str],
+            *,
+            stdin: bytes = b"",
+            timeout: float | int | None = None,
+        ) -> tuple[bytes, bytes, int | None]:
+            captured_timeouts.append(timeout)
+            return orig_exec(argv, stdin=stdin, timeout=timeout)
+
+        sb._session._exec = _spy_exec  # type: ignore[method-assign]
         self.cluster.exec_hangs = True
-        with self.assertRaises(SandboxTimeoutError):
-            sb.read_file("/etc/hosts", timeout=0.02)
-        with self.assertRaises(SandboxTimeoutError):
-            sb.write_file("/tmp/a.txt", b"data", timeout=0.02)
-        with self.assertRaises(SandboxTimeoutError):
-            sb._session.list_files("/", timeout=0.02)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            src_path = os.path.join(tmpdir, "src.bin")
+            dst_path = os.path.join(tmpdir, "dst.bin")
+            with open(src_path, "wb") as f:
+                f.write(b"payload")
+
+            with self.assertRaises(SandboxTimeoutError) as ctx_read:
+                sb.read_file("/etc/hosts", timeout=0.02)
+            self.assertIn("0.02s", str(ctx_read.exception))
+
+            with self.assertRaises(SandboxTimeoutError) as ctx_write:
+                sb.write_file("/tmp/a.txt", b"data", timeout=0.02)
+            self.assertIn("0.02s", str(ctx_write.exception))
+
+            with self.assertRaises(SandboxTimeoutError) as ctx_list:
+                sb._session.list_files("/", timeout=0.02)
+            self.assertIn("0.02s", str(ctx_list.exception))
+
+            with self.assertRaises(SandboxTimeoutError) as ctx_up:
+                sb.upload_file(src_path, "/tmp/up.bin", timeout=0.02)
+            self.assertIn("0.02s", str(ctx_up.exception))
+
+            with self.assertRaises(SandboxTimeoutError) as ctx_down:
+                sb.download_file("/etc/hosts", dst_path, timeout=0.02)
+            self.assertIn("0.02s", str(ctx_down.exception))
+
+            async def _run_async() -> None:
+                asb = AsyncSandbox(sb)
+                with self.assertRaises(SandboxTimeoutError):
+                    await asb.upload_file(
+                        src_path, "/tmp/up2.bin", timeout=0.02
+                    )
+                with self.assertRaises(SandboxTimeoutError):
+                    await asb.download_file(
+                        "/etc/hosts", dst_path, timeout=0.02
+                    )
+
+            asyncio.run(_run_async())
+
+        self.assertEqual(len(captured_timeouts), 7)
+        self.assertTrue(
+            all(t == 0.02 for t in captured_timeouts),
+            f"expected every exec to honor timeout=0.02, got {captured_timeouts}",
+        )
+
+        # Backends whose session upload_file/download_file lack timeout= raise
+        # FeatureNotSupportedError when timeout is specified.
+        class _NoTimeoutSession:
+
+            def upload_file(self, local_path: str, remote_path: str) -> None:
+                return None
+
+            def download_file(self, remote_path: str, local_path: str) -> None:
+                return None
+
+        sb._session = _NoTimeoutSession()  # type: ignore[assignment]
+        with self.assertRaises(FeatureNotSupportedError):
+            sb.upload_file("/tmp/a", "/tmp/b", timeout=1.0)
+        with self.assertRaises(FeatureNotSupportedError):
+            sb.download_file("/tmp/a", "/tmp/b", timeout=1.0)
 
     def test_cleanup_orphaned_secrets(self) -> None:
         session = self.create(backend_options={"secret_env": {"LIVE": "1"}})
@@ -1752,15 +1827,66 @@ class Post081GapTests(_KubernetesTest):
         # Cleaned up after becoming ready.
         self.assertEqual(self.cluster.daemonsets, {})
 
-        # With cleanup=False, DaemonSet stays active for newly scaled nodes.
+        # With cleanup=False, DaemonSet stays active for newly scaled nodes,
+        # and its manifest carries nodeSelector, imagePullSecrets, and
+        # shell-free init/pause containers.
         res_keep = client.warm_image(
             "ghcr.io/example/worker:v1",
+            node_selector={"pool": "sandbox"},
+            image_pull_secrets=["regcred"],
             cleanup=False,
         )
         self.assertFalse(res_keep["cleaned_up"])
+        self.assertEqual(res_keep["daemonset"], res["daemonset"])
         self.assertIn(
             ("team-a", res_keep["daemonset"]), self.cluster.daemonsets
         )
+        ds = self.cluster.daemonsets[("team-a", res_keep["daemonset"])]
+        pod_spec = ds["spec"]["template"]["spec"]
+        self.assertEqual(pod_spec["nodeSelector"], {"pool": "sandbox"})
+        self.assertEqual(pod_spec["imagePullSecrets"], [{"name": "regcred"}])
+        self.assertEqual(
+            pod_spec["volumes"], [{"name": "warm-bin", "emptyDir": {}}]
+        )
+        init_containers = pod_spec["initContainers"]
+        self.assertEqual(len(init_containers), 2)
+        self.assertEqual(init_containers[0]["name"], "bootstrap")
+        self.assertEqual(
+            init_containers[0]["image"], k8s_pod.PREPULL_BOOTSTRAP_IMAGE
+        )
+        self.assertEqual(
+            init_containers[0]["command"],
+            ["cp", "/bin/busybox", "/.warm/busybox"],
+        )
+        self.assertEqual(init_containers[1]["name"], "prepull")
+        self.assertEqual(
+            init_containers[1]["image"], "ghcr.io/example/worker:v1"
+        )
+        self.assertEqual(
+            init_containers[1]["command"], ["/.warm/busybox", "true"]
+        )
+        containers = pod_spec["containers"]
+        self.assertEqual(len(containers), 1)
+        self.assertEqual(containers[0]["name"], "pause")
+        self.assertEqual(containers[0]["image"], k8s_pod.PREPULL_PAUSE_IMAGE)
+        self.assertNotIn("command", containers[0])
+
+        # Same image with different scheduling/pull options gets a distinct
+        # DaemonSet name and does not adopt the first DaemonSet.
+        res_other_pool = client.warm_image(
+            "ghcr.io/example/worker:v1",
+            node_selector={"pool": "gpu"},
+            image_pull_secrets=["regcred"],
+            cleanup=False,
+        )
+        self.assertNotEqual(res_other_pool["daemonset"], res_keep["daemonset"])
+        self.assertIn(
+            ("team-a", res_other_pool["daemonset"]), self.cluster.daemonsets
+        )
+        other_pod_spec = self.cluster.daemonsets[
+            ("team-a", res_other_pool["daemonset"])
+        ]["spec"]["template"]["spec"]
+        self.assertEqual(other_pod_spec["nodeSelector"], {"pool": "gpu"})
 
         # AsyncSandboxClient.warm_image also works.
         async def _run_async() -> None:
@@ -1788,6 +1914,102 @@ class Post081GapTests(_KubernetesTest):
             "ghcr.io/example/slow:v1",
             json.dumps(list(self.cluster.daemonsets.values())),
         )
+
+    def test_wait_running_retries_transient_missing_secret_config_error(
+        self,
+    ) -> None:
+        polls = 0
+
+        def _transient_missing_secret(pod: dict) -> dict:
+            nonlocal polls
+            polls += 1
+            if polls == 1:
+                pod_name = pod["metadata"]["name"]
+                return {
+                    "phase": "Pending",
+                    "containerStatuses": [
+                        {
+                            "name": k8s_pod.CONTAINER_NAME,
+                            "state": {
+                                "waiting": {
+                                    "reason": "CreateContainerConfigError",
+                                    "message": (
+                                        f'secret "sandbox-env-{pod_name}" '
+                                        "not found"
+                                    ),
+                                }
+                            },
+                        }
+                    ],
+                }
+            return {
+                "phase": "Running",
+                "containerStatuses": [
+                    {
+                        "name": k8s_pod.CONTAINER_NAME,
+                        "state": {"running": {}},
+                    }
+                ],
+            }
+
+        self.cluster.status_for = _transient_missing_secret
+        session = self.create(backend_options={"secret_env": {"TOKEN": "s"}})
+        self.assertEqual(polls, 2)
+        self.assertIsNotNone(session._secret_name)
+
+        # Without an ephemeral secret, CreateContainerConfigError still fails fast.
+        self.cluster.status_for = lambda pod: {
+            "phase": "Pending",
+            "containerStatuses": [
+                {
+                    "name": k8s_pod.CONTAINER_NAME,
+                    "state": {
+                        "waiting": {
+                            "reason": "CreateContainerConfigError",
+                            "message": 'secret "missing-user-secret" not found',
+                        }
+                    },
+                }
+            ],
+        }
+        with self.assertRaises(SandboxCreationError):
+            self.create()
+
+    def test_exec_timeout_overflow_raises_configuration_error(self) -> None:
+        with self.assertRaises(SandboxConfigurationError):
+            k8s_pod.parse_options({"exec_timeout": 10**400})
+
+    def test_job_rejects_exec_timeout_option(self) -> None:
+        from bespokelabs.sandbox.backends import _kubernetes_job as k8s_job
+        from bespokelabs.sandbox.types import JobSpec
+
+        spec = JobSpec(
+            image="alpine:3.20",
+            command=["true"],
+            backend_options={"exec_timeout": 30},
+        )
+        with self.assertRaises(SandboxConfigurationError) as ctx:
+            k8s_job.pod_options(spec)
+        self.assertIn("exec_timeout", str(ctx.exception))
+
+    def test_sandbox_result_timed_out_keyword_only_for_subclasses(self) -> None:
+        from bespokelabs.sandbox.remote import RemoteSandboxResult
+        from bespokelabs.sandbox.types import SandboxResult
+
+        remote = RemoteSandboxResult(
+            "out", "err", 0, "req-123", {"tokens": "10"}
+        )
+        self.assertEqual(remote.stdout, "out")
+        self.assertEqual(remote.stderr, "err")
+        self.assertEqual(remote.exit_code, 0)
+        self.assertEqual(remote.request_id, "req-123")
+        self.assertEqual(remote.usage, {"tokens": "10"})
+        self.assertFalse(remote.timed_out)
+
+        res = SandboxResult("out", "err", 124, timed_out=True)
+        self.assertTrue(res.timed_out)
+        with self.assertRaises(TypeError):
+            SandboxResult("out", "err", 0, True)  # type: ignore[misc]
 
     def test_public_resume_threads_exec_timeout(self) -> None:
         import asyncio

@@ -83,7 +83,12 @@ _SPEC_FIELDS = {
     "create_timeout": "wait_job(timeout_secs=...)",
 }
 _SANDBOX_ONLY_KEYS = frozenset(
-    {"secret_env", "env_vars_in_secret", "network_policy_labels"}
+    {
+        "secret_env",
+        "env_vars_in_secret",
+        "network_policy_labels",
+        "exec_timeout",
+    }
 )
 _JOB_NAME_RE = re.compile(r"[a-z]([a-z0-9-]{0,61}[a-z0-9])?")
 _JOB_ID_RE = re.compile(

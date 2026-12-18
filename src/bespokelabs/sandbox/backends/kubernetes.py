@@ -842,15 +842,17 @@ class KubernetesClient:
         image_pull_policy: str | None = None,
         service_account: str | None = None,
         runtime_class: str | None = None,
+        bootstrap_image: str = _pod.PREPULL_BOOTSTRAP_IMAGE,
+        pause_image: str = _pod.PREPULL_PAUSE_IMAGE,
         timeout: float = 300.0,
         cleanup: bool = True,
     ) -> dict[str, Any]:
         """Pre-pull *image* onto matching sandbox nodes via a managed DaemonSet.
 
         Creates (or adopts) a deterministic ``sandbox-prepull-<hash>``
-        ``apps/v1`` DaemonSet targeting *node_selector* / *tolerations*, waits
-        until all scheduled nodes report ready (within *timeout* seconds), and
-        deletes the DaemonSet when *cleanup* is ``True``. Pass
+        ``apps/v1`` DaemonSet keyed by *image* and effective scheduling / pull
+        options, waits until all scheduled nodes report ready (within *timeout*
+        seconds), and deletes the DaemonSet when *cleanup* is ``True``. Pass
         ``cleanup=False`` to keep the DaemonSet active so newly scaled nodes
         also pre-pull the image.
         """
@@ -870,7 +872,28 @@ class KubernetesClient:
                 op="warm_image",
             )
         resolved_ns = self._namespace(cluster, namespace)
-        digest = hashlib.sha256(image.encode("utf-8")).hexdigest()[:12]
+        key_payload = json.dumps(
+            {
+                "image": image,
+                "node_selector": (
+                    dict(sorted(node_selector.items()))
+                    if node_selector
+                    else None
+                ),
+                "tolerations": tolerations or None,
+                "image_pull_secrets": (
+                    list(image_pull_secrets) if image_pull_secrets else None
+                ),
+                "image_pull_policy": image_pull_policy,
+                "service_account": service_account,
+                "runtime_class": runtime_class,
+                "bootstrap_image": bootstrap_image,
+                "pause_image": pause_image,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        digest = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:12]
         ds_name = f"sandbox-prepull-{digest}"
         manifest = _pod.pre_pull_daemonset_manifest(
             ds_name,
@@ -881,6 +904,8 @@ class KubernetesClient:
             image_pull_policy=image_pull_policy,
             service_account=service_account,
             runtime_class=runtime_class,
+            bootstrap_image=bootstrap_image,
+            pause_image=pause_image,
         )
         try:
             try:
@@ -1344,7 +1369,9 @@ class KubernetesSession:
         deadline = time.monotonic() + timeout
         where = f"Pod {self._namespace}/{self._name}"
         while True:
-            state, why = _pod.diagnose(self._read_pod())
+            state, why = _pod.diagnose(
+                self._read_pod(), allow_missing_secret=self._secret_name
+            )
             if state == "running":
                 return
             if state == "failed":

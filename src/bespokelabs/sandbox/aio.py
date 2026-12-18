@@ -383,16 +383,31 @@ class AsyncSandbox:
         """Async version of :meth:`Sandbox.get_end_status`."""
         return await asyncio.to_thread(self._sandbox.get_end_status)
 
-    async def upload_file(self, local_path: str, remote_path: str) -> None:
+    async def upload_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Async version of :meth:`Sandbox.upload_file`."""
         await asyncio.to_thread(
-            self._sandbox.upload_file, local_path, remote_path
+            self._sandbox.upload_file, local_path, remote_path, timeout=timeout
         )
 
-    async def download_file(self, remote_path: str, local_path: str) -> None:
+    async def download_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Async version of :meth:`Sandbox.download_file`."""
         await asyncio.to_thread(
-            self._sandbox.download_file, remote_path, local_path
+            self._sandbox.download_file,
+            remote_path,
+            local_path,
+            timeout=timeout,
         )
 
     async def upload_dir(

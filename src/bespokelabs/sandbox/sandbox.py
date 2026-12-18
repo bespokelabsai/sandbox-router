@@ -756,15 +756,49 @@ class Sandbox:
             )
         return self._session.write_file(path, content, timeout=timeout)
 
-    def upload_file(self, local_path: str, remote_path: str) -> None:
+    def upload_file(
+        self,
+        local_path: str,
+        remote_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Upload a local file into the sandbox."""
         self._check_alive()
-        self._session.upload_file(local_path, remote_path)
+        if timeout is None:
+            self._session.upload_file(local_path, remote_path)
+            return
+        sig = inspect.signature(self._session.upload_file)
+        if "timeout" not in sig.parameters:
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "per-call upload_file timeouts",
+                backend=self._config.backend,
+                op="upload_file",
+            )
+        self._session.upload_file(local_path, remote_path, timeout=timeout)
 
-    def download_file(self, remote_path: str, local_path: str) -> None:
+    def download_file(
+        self,
+        remote_path: str,
+        local_path: str,
+        *,
+        timeout: float | int | None = None,
+    ) -> None:
         """Download a file from the sandbox to a local path."""
         self._check_alive()
-        self._session.download_file(remote_path, local_path)
+        if timeout is None:
+            self._session.download_file(remote_path, local_path)
+            return
+        sig = inspect.signature(self._session.download_file)
+        if "timeout" not in sig.parameters:
+            raise FeatureNotSupportedError(
+                f"The '{self._config.backend}' backend does not support "
+                "per-call download_file timeouts",
+                backend=self._config.backend,
+                op="download_file",
+            )
+        self._session.download_file(remote_path, local_path, timeout=timeout)
 
     def upload_dir(
         self,

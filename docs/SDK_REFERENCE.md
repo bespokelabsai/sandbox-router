@@ -461,14 +461,14 @@ files = sb.list_files("/home")
 for f in files:
     print(f.path, f.is_dir, f.size)
 
-# Read / write in-memory content
+# Read / write in-memory content (optional per-call timeout= on backends that support it)
 sb.write_file("/tmp/config.json", '{"key": "value"}')
 data = sb.read_file("/tmp/config.json")  # returns bytes
 
-# Upload a local file into the sandbox
+# Upload a local file into the sandbox (optional timeout= on supported backends)
 sb.upload_file("./local_data.csv", "/home/user/data.csv")
 
-# Download a file from the sandbox to local disk
+# Download a file from the sandbox to local disk (optional timeout= on supported backends)
 sb.download_file("/home/user/results.json", "./results.json")
 
 # Move a whole directory tree in or out (preserves structure + executable bits).

@@ -520,11 +520,14 @@ calls take.
 snapshots. To minimize cold-start latency:
 1. Build and push content-addressed images using the in-cluster BuildKit helper
    (`dockerfile=` + `backend_options["build_registry"]`, see below) or CI.
-2. Call `client.warm_image(image, node_selector=..., tolerations=..., image_pull_secrets=..., timeout=300.0, cleanup=True)`
+2. Call `client.warm_image(image, node_selector=..., tolerations=..., image_pull_secrets=..., bootstrap_image="busybox:1.36", pause_image="registry.k8s.io/pause:3.10", timeout=300.0, cleanup=True)`
    (available on `SandboxClient`, `AsyncSandboxClient`, and `KubernetesClient`)
    to pre-pull the image onto matching sandbox nodes via a managed `apps/v1`
-   DaemonSet (`sandbox-prepull-<hash>`). Pass `cleanup=False` to keep the
-   DaemonSet running so newly scaled nodes also pre-pull the image.
+   DaemonSet (`sandbox-prepull-<hash>`, keyed by image and effective scheduling
+   and pull options). The DaemonSet does not require `sh` or `tail` inside the
+   target image (it works on distroless and `scratch` images). Pass
+   `cleanup=False` to keep the DaemonSet running so newly scaled nodes also
+   pre-pull the image.
 3. Set `backend_options={"image_pull_policy": "IfNotPresent"}` so pods reuse
    cached node images instead of querying the registry on every start.
 

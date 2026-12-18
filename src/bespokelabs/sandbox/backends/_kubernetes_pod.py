@@ -47,6 +47,9 @@ RESERVED_LABELS = frozenset({MANAGED_BY_LABEL, KIND_LABEL, ID_LABEL})
 
 # Keeps the container alive without depending on a shell or on GNU sleep.
 KEEPALIVE_COMMAND = ["tail", "-f", "/dev/null"]
+# Helper images for shell-free DaemonSet image pre-pulling.
+PREPULL_BOOTSTRAP_IMAGE = "busybox:1.36"
+PREPULL_PAUSE_IMAGE = "registry.k8s.io/pause:3.10"
 
 OPTION_KEYS = frozenset(
     {
@@ -393,17 +396,26 @@ def parse_options(backend_options: dict) -> PodOptions:
     exec_timeout_raw = options.get("exec_timeout")
     exec_timeout: float | None = None
     if exec_timeout_raw is not None:
-        if (
-            isinstance(exec_timeout_raw, bool)
-            or not isinstance(exec_timeout_raw, (int, float))
-            or not math.isfinite(float(exec_timeout_raw))
-            or float(exec_timeout_raw) <= 0
+        if isinstance(exec_timeout_raw, bool) or not isinstance(
+            exec_timeout_raw, (int, float)
         ):
             raise _bad(
                 "backend_options['exec_timeout'] must be a finite number "
                 f"greater than 0, got {exec_timeout_raw!r}"
             )
-        exec_timeout = float(exec_timeout_raw)
+        try:
+            parsed_timeout = float(exec_timeout_raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise _bad(
+                "backend_options['exec_timeout'] must be a finite number "
+                f"greater than 0, got {exec_timeout_raw!r}"
+            ) from exc
+        if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+            raise _bad(
+                "backend_options['exec_timeout'] must be a finite number "
+                f"greater than 0, got {exec_timeout_raw!r}"
+            )
+        exec_timeout = parsed_timeout
     return PodOptions(
         context=_text(options, "context"),
         namespace=_text(options, "namespace"),
@@ -707,38 +719,54 @@ def pre_pull_daemonset_manifest(
     image_pull_policy: str | None = None,
     service_account: str | None = None,
     runtime_class: str | None = None,
+    bootstrap_image: str = PREPULL_BOOTSTRAP_IMAGE,
+    pause_image: str = PREPULL_PAUSE_IMAGE,
 ) -> dict[str, Any]:
-    """Build an ``apps/v1`` DaemonSet that pre-pulls *image* onto matching nodes."""
+    """Build an ``apps/v1`` DaemonSet that pre-pulls *image* onto matching nodes.
+
+    Copies a static ``busybox`` binary into an ``emptyDir`` volume so the
+    target *image* can be pulled and exited cleanly even when it is distroless
+    or ``FROM scratch`` (no ``sh`` or ``tail`` required), then holds the pod
+    ready with a minimal ``pause`` container.
+    """
     labels = {
         MANAGED_BY_LABEL: MANAGED_BY,
         KIND_LABEL: "image-prepull",
         ID_LABEL: name,
     }
+    helper_resources = {
+        "requests": {"cpu": "10m", "memory": "16Mi"},
+        "limits": {"cpu": "100m", "memory": "64Mi"},
+    }
+    bootstrap_container: dict[str, Any] = {
+        "name": "bootstrap",
+        "image": bootstrap_image,
+        "imagePullPolicy": "IfNotPresent",
+        "command": ["cp", "/bin/busybox", "/.warm/busybox"],
+        "volumeMounts": [{"name": "warm-bin", "mountPath": "/.warm"}],
+        "resources": helper_resources,
+    }
     pull_container: dict[str, Any] = {
         "name": "prepull",
         "image": image,
-        "command": ["sh", "-c", "true"],
-        "resources": {
-            "requests": {"cpu": "10m", "memory": "16Mi"},
-            "limits": {"cpu": "100m", "memory": "64Mi"},
-        },
+        "command": ["/.warm/busybox", "true"],
+        "volumeMounts": [
+            {"name": "warm-bin", "mountPath": "/.warm", "readOnly": True}
+        ],
+        "resources": helper_resources,
     }
     if image_pull_policy:
         pull_container["imagePullPolicy"] = image_pull_policy
     keepalive_container: dict[str, Any] = {
         "name": "pause",
-        "image": image,
-        "command": list(KEEPALIVE_COMMAND),
-        "resources": {
-            "requests": {"cpu": "10m", "memory": "16Mi"},
-            "limits": {"cpu": "100m", "memory": "64Mi"},
-        },
+        "image": pause_image,
+        "imagePullPolicy": "IfNotPresent",
+        "resources": helper_resources,
     }
-    if image_pull_policy:
-        keepalive_container["imagePullPolicy"] = image_pull_policy
     pod_spec_dict: dict[str, Any] = {
         "automountServiceAccountToken": False,
-        "initContainers": [pull_container],
+        "volumes": [{"name": "warm-bin", "emptyDir": {}}],
+        "initContainers": [bootstrap_container, pull_container],
         "containers": [keepalive_container],
     }
     if node_selector:
@@ -922,11 +950,18 @@ def pod_phase(pod: dict) -> str:
     return str((pod.get("status") or {}).get("phase") or "Unknown")
 
 
-def diagnose(pod: dict) -> tuple[str, str]:
+def diagnose(
+    pod: dict, *, allow_missing_secret: str | None = None
+) -> tuple[str, str]:
     """Classify a pod as ``running``, ``pending`` or ``failed``, with why.
 
     The message comes from the pod's own status: the container's waiting or
     terminated reason, or the scheduler's ``PodScheduled`` condition.
+
+    When *allow_missing_secret* is set, a transient
+    ``CreateContainerConfigError`` is treated as ``pending`` rather than
+    immediately fatal so kubelet can retry while an atomic Pod-owned Secret
+    is being created and synced.
     """
     status = pod.get("status") or {}
     phase = pod_phase(pod)
@@ -944,7 +979,18 @@ def diagnose(pod: dict) -> tuple[str, str]:
     waiting = state.get("waiting") or {}
     reason = waiting.get("reason") or ""
     if reason:
-        text = f"{reason}: {waiting.get('message') or 'no detail reported'}"
+        detail_msg = waiting.get("message") or ""
+        text = f"{reason}: {detail_msg or 'no detail reported'}"
+        if (
+            reason == "CreateContainerConfigError"
+            and allow_missing_secret is not None
+            and (
+                not detail_msg
+                or allow_missing_secret in detail_msg
+                or "secret" in detail_msg.lower()
+            )
+        ):
+            return "pending", text
         return ("failed" if reason in _FATAL_WAITING_REASONS else "pending"), (
             text
         )
