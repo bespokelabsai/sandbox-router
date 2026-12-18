@@ -1,5 +1,5 @@
 {
-  "last_updated": "2026-03-28",
+  "last_updated": "2026-08-10",
   "note": "Prices are best-effort estimates. Run examples/update_pricing.py to refresh from the web.",
   "backends": {
     "monty": {
@@ -68,20 +68,42 @@
     "daytona": {
       "vcpu_per_hour_usd": 0.036,
       "ram_gib_per_hour_usd": 0.018,
+      "disk_gib_per_hour_usd": 0.000108,
+      "free_disk_gib": 5,
       "storage_gib_per_month_usd": 0.0003,
       "per_execution_usd": 0.0,
       "free_tier": "Free tier available",
       "pricing_url": "https://www.daytona.io/pricing",
-      "notes": "Billed per vCPU-hour + per GiB RAM-hour + storage."
+      "notes": "Billed per vCPU-hour + per GiB RAM-hour + disk (first 5 GiB free, then $0.000108/GiB-hour)."
     },
     "modal": {
       "vcpu_per_hour_usd": 0.047,
       "ram_gib_per_hour_usd": 0.0098,
       "storage_gib_per_month_usd": 0.0,
       "per_execution_usd": 0.0,
+      "tiers": {
+        "sandbox": {
+          "vcpu_per_hour_usd": 0.141912,
+          "ram_gib_per_hour_usd": 0.024012
+        }
+      },
+      "gpu_per_hour_usd": {
+        "T4": 0.5904,
+        "L4": 0.7992,
+        "A10": 1.1016,
+        "L40S": 1.9512,
+        "A100": 2.0988,
+        "A100-40GB": 2.0988,
+        "A100-80GB": 2.4984,
+        "RTX-PRO-6000": 3.0312,
+        "H100": 3.9492,
+        "H200": 4.5396,
+        "B200": 6.2496,
+        "B300": 7.0992
+      },
       "free_tier": "$30/month free compute credits",
       "pricing_url": "https://modal.com/pricing",
-      "notes": "Billed per vCPU-second + per GiB RAM-second. Per-second granularity."
+      "notes": "Base rates are the standard function tier; tiers.sandbox reflects sandbox-tier CPU/RAM rates (about 3x function vCPU). GPUs are billed at the same rate across tiers. Per-second granularity."
     },
     "tensorlake": {
       "vcpu_per_hour_usd": 0.05,

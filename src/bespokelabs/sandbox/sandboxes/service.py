@@ -1173,12 +1173,38 @@ class SandboxService:
             raise
 
     @staticmethod
-    def _estimate_hourly_rate(backend: str, config: dict[str, Any]) -> Decimal:
-        price = pricing.get_backend_pricing(backend) or {}
-        return Decimal(str(price.get("vcpu_per_hour_usd", 0))) * Decimal(
-            str(config.get("cpu", 1))
-        ) + Decimal(str(price.get("ram_gib_per_hour_usd", 0))) * (
-            Decimal(str(config.get("memory_mb", 1024))) / Decimal(1024)
+    def _estimate_hourly_rate(
+        backend: str,
+        config: dict[str, Any],
+        *,
+        gpu_type: str | None = None,
+        gpu_count: int | None = None,
+    ) -> Decimal:
+        disk_mb = config.get("disk_mb")
+        disk_gib = float(disk_mb) / 1024.0 if disk_mb is not None else None
+        config_gpu = config.get("gpu")
+        effective_gpu = config_gpu if config_gpu else gpu_type
+        base_gpu = effective_gpu
+        suffix_count = 0
+        if isinstance(effective_gpu, str) and ":" in effective_gpu:
+            head, tail = effective_gpu.split(":", 1)
+            if tail.strip().isdigit():
+                base_gpu = head
+                suffix_count = int(tail.strip())
+        placement_count = (
+            gpu_count if gpu_count is not None and gpu_count > 0 else 0
+        )
+        effective_gpu_count = max(suffix_count, placement_count) or (
+            1 if base_gpu else 0
+        )
+        return pricing.cost_per_hour_usd(
+            backend,
+            vcpu=float(config.get("cpu", 1)),
+            ram_gib=float(config.get("memory_mb", 1024)) / 1024.0,
+            gpu=base_gpu,
+            gpu_count=effective_gpu_count,
+            disk_gib=disk_gib,
+            tier="sandbox",
         )
 
     @contextmanager
@@ -1343,8 +1369,14 @@ class SandboxService:
             raise ValueError(f"unsupported sandbox configuration: {names}")
 
         config = dict(config)
-        coerced_gpu_count: int | None = None
-        coerced_gpu_type: str | None = None
+        opts = placement if isinstance(placement, dict) else {}
+        raw_gpu_type = opts.get("gpu_class")
+        if raw_gpu_type is not None and not isinstance(raw_gpu_type, str):
+            raise ValueError("placement.gpu_class must be a string")
+        coerced_gpu_type: str | None = raw_gpu_type
+        coerced_gpu_count: int | None = self._coerce_placement_gpu_count(
+            opts.get("gpu_count")
+        )
         coerced_machine_type: str | None = None
         if approval is not None:
             effective_key = approval.idempotency_key
@@ -1356,20 +1388,12 @@ class SandboxService:
                     "idempotency key conflicts with create approval identifier"
                 )
             idempotency_key = effective_key
-            opts = placement if isinstance(placement, dict) else {}
             raw_machine_type = opts.get("machine_type")
             if raw_machine_type is not None and not isinstance(
                 raw_machine_type, str
             ):
                 raise ValueError("placement.machine_type must be a string")
             coerced_machine_type = raw_machine_type
-            raw_gpu_type = opts.get("gpu_class")
-            if raw_gpu_type is not None and not isinstance(raw_gpu_type, str):
-                raise ValueError("placement.gpu_class must be a string")
-            coerced_gpu_type = raw_gpu_type
-            coerced_gpu_count = self._coerce_placement_gpu_count(
-                opts.get("gpu_count")
-            )
             if (
                 approval.limits.max_lifetime_secs is not None
                 and config.get("timeout_secs") is None
@@ -1687,7 +1711,10 @@ class SandboxService:
         timestamp = self._now().isoformat()
         self._accrue_active(principal, timestamp=timestamp)
         hourly_rate = self._estimate_hourly_rate(
-            decision.selected_backend, config
+            decision.selected_backend,
+            config,
+            gpu_type=coerced_gpu_type,
+            gpu_count=coerced_gpu_count,
         )
         creator_api_key_id = (
             None
@@ -1973,7 +2000,10 @@ class SandboxService:
                             record.id,
                             next_backend=next_backend,
                             next_hourly_rate_usd=self._estimate_hourly_rate(
-                                next_backend, config
+                                next_backend,
+                                config,
+                                gpu_type=coerced_gpu_type,
+                                gpu_count=coerced_gpu_count,
                             ),
                             error=payload,
                             retry_status=retry_status,

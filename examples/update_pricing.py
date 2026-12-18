@@ -156,7 +156,11 @@ def main() -> None:
                 print(f"  SKIPPED {provider_key} (fetch failed)\n")
                 continue
 
-            pricing["backends"][provider_key] = result.model_dump()
+            existing = pricing["backends"].get(provider_key, {})
+            pricing["backends"][provider_key] = {
+                **(existing if isinstance(existing, dict) else {}),
+                **result.model_dump(),
+            }
             print(
                 f"  OK: {provider_key} -> ${result.vcpu_per_hour_usd}/vCPU-hr\n"
             )
