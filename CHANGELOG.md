@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.8.3] - 2026-12-18
+
 ### Added
 
 - Extended the SDK token-source contract (`bespokelabs.sandbox.token_source`,
