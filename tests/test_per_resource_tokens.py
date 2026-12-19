@@ -958,3 +958,55 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         self.assertEqual(r_hdr.status_code, 200, r_hdr.text)
         second_exp = self.store.get_sandbox(self.org_a, sbx_id).expires_at
         self.assertGreater(second_exp, first_exp)
+
+        # 8. Contradictory token markers (e.g. token_use="extend_approval" with
+        #    kind="resource", or the reverse) must never be accepted as extend
+        #    approvals.
+        for bad_claims in (
+            {"token_use": "extend_approval", "kind": "resource"},
+            {"token_use": "resource", "kind": "extend_approval"},
+        ):
+            conflict_tok = _sign(
+                self.priv,
+                org_id=self.org_a,
+                resource_kind="sandbox",
+                resource_id=sbx_id,
+                actions=["sandbox:read", "sandbox:exec"],
+                extend_secs=60,
+                jti=f"ext-conflict-{bad_claims['token_use']}",
+                **bad_claims,
+            )
+            r_conflict = self.client.post(
+                f"/v1/sandboxes/{sbx_id}/extend",
+                json={"extend_secs": 60},
+                headers={"Authorization": f"Bearer {conflict_tok}"},
+            )
+            self.assertEqual(r_conflict.status_code, 403, r_conflict.text)
+
+        # 9. A post-commit audit write failure must not turn a committed
+        #    extension into an HTTP 500 error.
+        orig_record_audit = self.store.record_audit
+
+        def _failing_audit(*args, **kwargs):
+            raise RuntimeError("transient audit failure")
+
+        self.store.record_audit = _failing_audit
+        try:
+            audit_fail_tok = _sign(
+                self.priv,
+                org_id=self.org_a,
+                token_use="extend_approval",
+                resource_kind="sandbox",
+                resource_id=sbx_id,
+                extend_secs=60,
+                jti="ext-jti-audit-fail",
+            )
+            r_audit_fail = self.client.post(
+                f"/v1/sandboxes/{sbx_id}/extend",
+                headers={"Authorization": f"Bearer {audit_fail_tok}"},
+            )
+            self.assertEqual(r_audit_fail.status_code, 200, r_audit_fail.text)
+            third_exp = self.store.get_sandbox(self.org_a, sbx_id).expires_at
+            self.assertGreater(third_exp, second_exp)
+        finally:
+            self.store.record_audit = orig_record_audit

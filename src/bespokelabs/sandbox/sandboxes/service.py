@@ -2146,20 +2146,27 @@ class SandboxService:
             now=now_iso,
             approval_id=approval_id,
         )
-        self.store.record_audit(
-            principal.organization_id,
-            action="sandbox.extend",
-            outcome="succeeded",
-            created_at=now_iso,
-            api_key_id=principal.api_key_id,
-            resource_type="sandbox",
-            resource_id=sandbox_id,
-            details={
-                "extend_secs": extend_secs,
-                "approval_id": approval_id,
-                "expires_at": updated.expires_at,
-            },
-        )
+        try:
+            self.store.record_audit(
+                principal.organization_id,
+                action="sandbox.extend",
+                outcome="succeeded",
+                created_at=now_iso,
+                api_key_id=principal.api_key_id,
+                resource_type="sandbox",
+                resource_id=sandbox_id,
+                details={
+                    "extend_secs": extend_secs,
+                    "approval_id": approval_id,
+                    "expires_at": updated.expires_at,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to record sandbox.extend audit event for sandbox %s",
+                sandbox_id,
+                exc_info=True,
+            )
         return updated
 
     def _lifecycle_lock(self, sandbox_id: str) -> threading.Lock:

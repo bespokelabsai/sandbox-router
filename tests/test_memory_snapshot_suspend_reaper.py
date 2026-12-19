@@ -822,7 +822,7 @@ def test_sqlite_migration_v19_to_v20(tmp_path) -> None:
         max_ver = conn.execute(
             "SELECT MAX(version) FROM schema_migrations"
         ).fetchone()[0]
-    assert max_ver == 20
+    assert max_ver >= 20
     assert {"suspended_at", "suspended_secs"}.issubset(sb_cols)
     assert "snapshot_retention_days" in ret_cols
 

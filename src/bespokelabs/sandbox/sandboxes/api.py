@@ -7,6 +7,7 @@ import csv
 import dataclasses
 import io
 import json
+import logging
 import secrets
 import time
 from collections import defaultdict
@@ -682,15 +683,23 @@ def create_app(
                     if request.url.path.startswith("/v1/jobs")
                     else request.url.path[:255]
                 )
-                record_request_audit(
-                    principal,
-                    action=action_name,
-                    outcome=audit_outcome(response.status_code),
-                    session_id=state.get("session_id"),
-                    resource_type="http_route",
-                    resource_id=resource_id,
-                    details={"status_code": response.status_code},
-                )
+                try:
+                    record_request_audit(
+                        principal,
+                        action=action_name,
+                        outcome=audit_outcome(response.status_code),
+                        session_id=state.get("session_id"),
+                        resource_type="http_route",
+                        resource_id=resource_id,
+                        details={"status_code": response.status_code},
+                    )
+                except Exception:
+                    logging.getLogger(__name__).warning(
+                        "Failed to record HTTP request audit event for %s %s",
+                        request.method,
+                        request.url.path,
+                        exc_info=True,
+                    )
             route_label = matched_route_template(request) or "unmatched"
             control_plane.metrics.record_http_request(
                 method=request.method,

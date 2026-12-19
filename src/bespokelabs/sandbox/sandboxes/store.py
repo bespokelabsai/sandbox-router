@@ -645,6 +645,18 @@ _MIGRATIONS = (
             "CHECK(snapshot_retention_days IS NULL OR snapshot_retention_days >= 1)",
         ),
     ),
+    (
+        21,
+        (
+            """CREATE TABLE IF NOT EXISTS consumed_approval_tokens (
+                organization_id TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                consumed_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, approval_id)
+            )""",
+        ),
+    ),
 )
 
 _LIFECYCLE_ISSUE_TYPES = frozenset(
@@ -2921,15 +2933,6 @@ class SQLiteStore(LifecycleAccounting):
         """Atomically extend ``expires_at`` and optionally consume single-use ``approval_id``."""
         with self._connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            connection.execute(
-                """CREATE TABLE IF NOT EXISTS consumed_approval_tokens (
-                    organization_id TEXT NOT NULL,
-                    approval_id TEXT NOT NULL,
-                    resource_id TEXT NOT NULL,
-                    consumed_at TEXT NOT NULL,
-                    PRIMARY KEY (organization_id, approval_id)
-                )"""
-            )
             row = connection.execute(
                 "SELECT status, expires_at FROM sandboxes "
                 "WHERE organization_id=? AND id=?",

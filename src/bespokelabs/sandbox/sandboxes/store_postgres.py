@@ -801,6 +801,18 @@ _SANDBOX_MIGRATIONS = (
             "DOUBLE PRECISION NOT NULL DEFAULT 0.0",
         ),
     ),
+    (
+        7,
+        (
+            """CREATE TABLE IF NOT EXISTS consumed_approval_tokens (
+                organization_id TEXT NOT NULL,
+                approval_id TEXT NOT NULL,
+                resource_id TEXT NOT NULL,
+                consumed_at TEXT NOT NULL,
+                PRIMARY KEY (organization_id, approval_id)
+            )""",
+        ),
+    ),
 )
 
 # Complete statements, repeated rather than assembled from parts.
@@ -1542,15 +1554,6 @@ class PostgresSandboxRecordStore:
     ) -> SandboxRecord:
         """Atomically extend ``expires_at`` and optionally consume single-use ``approval_id``."""
         with transaction(self._connections) as cursor:
-            cursor.execute(
-                """CREATE TABLE IF NOT EXISTS consumed_approval_tokens (
-                    organization_id TEXT NOT NULL,
-                    approval_id TEXT NOT NULL,
-                    resource_id TEXT NOT NULL,
-                    consumed_at TEXT NOT NULL,
-                    PRIMARY KEY (organization_id, approval_id)
-                )"""
-            )
             cursor.execute(
                 "SELECT status, expires_at FROM sandboxes "
                 "WHERE organization_id=%s AND id=%s FOR UPDATE",

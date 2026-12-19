@@ -235,6 +235,18 @@ class SandboxRecordStore(Protocol):
         """Record that running sandboxes were used at ``timestamp``."""
         ...
 
+    def extend_sandbox_lifetime(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        extend_secs: int,
+        now: str,
+        approval_id: str | None = None,
+    ) -> SandboxRecord:
+        """Atomically extend ``expires_at`` and optionally consume ``approval_id``."""
+        ...
+
     def begin_termination(
         self,
         organization_id: str,

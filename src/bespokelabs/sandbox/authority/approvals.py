@@ -163,12 +163,13 @@ class ExtendApproval:
 
 def is_extend_approval_claims(claims: VerifiedTokenClaims) -> bool:
     """Return True when verified token claims represent an extend approval."""
-    token_use = claims.raw_claims.get("token_use")
-    kind = claims.raw_claims.get("kind")
-    if token_use == "extend_approval" or kind == "extend_approval":
-        return True
-    if token_use is not None or kind is not None:
-        return False
+    explicit = [
+        claims.raw_claims.get(key)
+        for key in ("token_use", "kind", "token_type")
+        if claims.raw_claims.get(key) is not None
+    ]
+    if explicit:
+        return all(marker == "extend_approval" for marker in explicit)
     return claims.token_type == "extend_approval"
 
 

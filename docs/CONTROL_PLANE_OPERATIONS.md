@@ -577,6 +577,10 @@ Per-organization hosted-job caps add:
   `machine_shape_json` and `started_at` columns to `hosted_jobs` so
   `GET /v1/usage/jobs` reports admitted compute shapes, live running time, and
   estimated cost.
+- **SQLite control plane (`schema_migrations` v21) and PostgreSQL sandboxes
+  (`sandbox_schema_migrations` v7):** create `consumed_approval_tokens`
+  (`PRIMARY KEY (organization_id, approval_id)`) in a serialized migration to
+  enforce single-use replay protection for `extend_approval` intent tokens.
 
 **Concurrency and commit-order visibility:** In SQLite, `BEGIN IMMEDIATE`
 serializes writers so `change_seq` assignment and commit order always match. In
