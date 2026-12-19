@@ -6,6 +6,7 @@ import asyncio
 import csv
 import dataclasses
 import io
+import json
 import secrets
 import time
 from collections import defaultdict
@@ -35,8 +36,12 @@ from bespokelabs.sandbox.authority.approvals import (
     APPROVAL_BYPASS_SCOPE,
     ApprovalLimitError,
     CreateApproval,
+    ExtendApproval,
+    enforce_extend_approval,
     is_create_approval_claims,
+    is_extend_approval_claims,
     parse_create_approval,
+    parse_extend_approval,
 )
 from bespokelabs.sandbox.authority.scopes import (
     DEFAULT_TOKEN_STREAM_GRACE_SECS,
@@ -540,6 +545,10 @@ def create_app(
                 "POST",
                 "/v1/sandboxes/{sandbox_id}/heartbeat",
             ): "sandbox.heartbeat",
+            (
+                "POST",
+                "/v1/sandboxes/{sandbox_id}/extend",
+            ): "sandbox.extend",
             ("POST", "/v1/sandboxes/{sandbox_id}/attach"): "sandbox.attach",
             ("GET", "/v1/sandboxes/{sandbox_id}/files"): "sandbox.list_files",
             (
@@ -728,6 +737,21 @@ def create_app(
                     api_key_id=f"tok:{claims.token_id}",
                     scopes=frozenset(),
                 )
+                route_tpl = matched_route_template(request_obj)
+                if (
+                    route_tpl == "/v1/sandboxes/{sandbox_id}/extend"
+                    and is_extend_approval_claims(claims)
+                ):
+                    principal = Principal(
+                        organization_id=claims.organization_id,
+                        api_key_id=f"tok:{claims.token_id}",
+                        scopes=frozenset({"sandboxes:execute"}),
+                    )
+                    state["principal"] = principal
+                    state["bearer_extend_approval_claims"] = claims
+                    if request_obj is not None:
+                        request_obj.state.bearer_extend_approval_claims = claims
+                    return principal
                 scopes = token_scopes_for_request(
                     claims, request_obj, require_mapped_route=True
                 )
@@ -1635,6 +1659,117 @@ def create_app(
         return sandbox_payload(
             control_plane.heartbeat_sandbox(principal, sandbox_id)
         )
+
+    @app.post("/v1/sandboxes/{sandbox_id}/extend")
+    async def extend_sandbox(
+        sandbox_id: str,
+        request: Request,
+        authorization: Annotated[str | None, Header()] = None,
+        x_extend_approval: Annotated[str | None, Header()] = None,
+    ) -> dict:
+        principal = authenticate(authorization, "sandboxes:execute")
+        raw_body = await request.body()
+        requested_secs: int | None = None
+        if raw_body:
+            try:
+                parsed_body = json.loads(raw_body.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                raise HTTPException(
+                    status_code=422, detail="Invalid JSON body."
+                ) from None
+            if not isinstance(parsed_body, dict):
+                raise HTTPException(
+                    status_code=422, detail="Extend body must be a JSON object."
+                )
+            unknown_keys = sorted(set(parsed_body) - {"extend_secs"}, key=repr)
+            if unknown_keys:
+                raise HTTPException(
+                    status_code=422,
+                    detail=f"Unknown extend field(s): {unknown_keys}",
+                )
+            if "extend_secs" in parsed_body:
+                raw_secs = parsed_body["extend_secs"]
+                if (
+                    isinstance(raw_secs, bool)
+                    or not isinstance(raw_secs, int)
+                    or raw_secs < 1
+                ):
+                    raise HTTPException(
+                        status_code=422,
+                        detail="extend_secs must be a positive integer.",
+                    )
+                requested_secs = raw_secs
+
+        state = request_auth.get({})
+        bearer_extend_claims = state.get("bearer_extend_approval_claims")
+        extend_approval: ExtendApproval | None = None
+        if bearer_extend_claims is not None:
+            if x_extend_approval is not None:
+                raise ApprovalLimitError(
+                    "approval_invalid",
+                    "Provide an extend approval in either Authorization or "
+                    "X-Extend-Approval, not both.",
+                    limit="extend_approval",
+                )
+            extend_approval = parse_extend_approval(bearer_extend_claims)
+        elif x_extend_approval is not None:
+            raw_tok = x_extend_approval.strip()
+            if not raw_tok:
+                raise ApprovalLimitError(
+                    "approval_invalid",
+                    "X-Extend-Approval header must not be empty.",
+                    limit="extend_approval",
+                )
+            if token_verifier is None:
+                raise ApprovalLimitError(
+                    "approval_invalid",
+                    "Signed extend approval verification is not configured.",
+                    limit="extend_approval",
+                )
+            extend_approval = parse_extend_approval(
+                token_verifier.verify(raw_tok)
+            )
+        else:
+            mode = pinned_approval_mode(principal.organization_id)
+            if (
+                mode == "required"
+                and APPROVAL_BYPASS_SCOPE not in principal.scopes
+            ):
+                raise ApprovalLimitError(
+                    "approval_required",
+                    "A signed extend approval is required for this organization.",
+                    limit="extend_approval",
+                )
+
+        if extend_approval is not None:
+            effective_secs = enforce_extend_approval(
+                extend_approval,
+                organization_id=principal.organization_id,
+                sandbox_id=sandbox_id,
+                requested_extend_secs=requested_secs,
+                raw_body=raw_body,
+            )
+        else:
+            if requested_secs is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="extend_secs is required when no extend approval is supplied.",
+                )
+            effective_secs = requested_secs
+
+        updated = await run_in_threadpool(
+            lambda: control_plane.extend_sandbox(
+                principal,
+                sandbox_id,
+                extend_secs=effective_secs,
+                approval_id=(
+                    extend_approval.approval_id
+                    if extend_approval is not None
+                    else None
+                ),
+            )
+        )
+        return sandbox_payload(updated)
 
     @app.post("/v1/sandboxes/{sandbox_id}/execute")
     def execute(

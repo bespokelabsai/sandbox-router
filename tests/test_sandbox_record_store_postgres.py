@@ -461,3 +461,24 @@ def test_postgres_jwt_synthetic_actor_skips_api_key_fk(pg):
         resource_id=record.id,
     )
     assert audit_id.startswith("aud_")
+
+
+def test_postgres_extend_sandbox_lifetime_and_single_use_jti(pg):
+    record = pg.create()
+    extended = pg.records.extend_sandbox_lifetime(
+        pg.org,
+        record.id,
+        extend_secs=600,
+        now=at(10),
+        approval_id="ext-pg-jti-1",
+    )
+    assert extended.expires_at is not None
+    assert extended.version == record.version + 1
+    with pytest.raises(ConflictError, match="already been used"):
+        pg.records.extend_sandbox_lifetime(
+            pg.org,
+            record.id,
+            extend_secs=600,
+            now=at(11),
+            approval_id="ext-pg-jti-1",
+        )

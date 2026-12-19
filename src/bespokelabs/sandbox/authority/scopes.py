@@ -239,6 +239,10 @@ ROUTE_ACTION_MAP: Mapping[tuple[str, str], RouteAction] = MappingProxyType(
             resource_kind="sandbox",
             resource_param="sandbox_id",
         ),
+        # Billable lifetime extension is forbidden for plain per-resource
+        # tokens; callers must present a single-use extend_approval intent
+        # token (or an API key when approval mode allows it).
+        ("POST", "/v1/sandboxes/{sandbox_id}/extend"): _DENIED,
         ("POST", "/v1/sandboxes/{sandbox_id}/execute"): RouteAction(
             action="exec",
             resource_kind="sandbox",

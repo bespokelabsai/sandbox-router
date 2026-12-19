@@ -779,3 +779,182 @@ class PerResourceTokenHttpTest(unittest.TestCase):
         self.assertEqual(
             matching[0]["details"]["actor_token_id"], "tok:jwt-delete-fk-1"
         )
+
+    def test_extend_sandbox_requires_single_use_extend_approval_and_rejects_resource_tokens(
+        self,
+    ) -> None:
+        import hashlib
+        import json
+
+        sbx = self._create_sandbox(self.key_a.secret)
+        sbx_id = sbx["id"]
+
+        # 1. Plain per-resource tokens (even with heartbeat/exec/*) MUST be
+        #    rejected on POST /v1/sandboxes/{id}/extend.
+        for actions in (["heartbeat"], ["exec"], ["*"]):
+            res_tok = _sign(
+                self.priv,
+                org_id=self.org_a,
+                resource=sbx_id,
+                actions=actions,
+            )
+            r = self.client.post(
+                f"/v1/sandboxes/{sbx_id}/extend",
+                json={"extend_secs": 300},
+                headers={"Authorization": f"Bearer {res_tok}"},
+            )
+            self.assertEqual(r.status_code, 403, f"actions={actions}: {r.text}")
+
+        # 2. Valid single-use extend_approval JWT via Authorization: Bearer
+        #    succeeds and extends expires_at.
+        body_bytes = json.dumps(
+            {"extend_secs": 600}, separators=(",", ":")
+        ).encode("utf-8")
+        ext_tok = _sign(
+            self.priv,
+            org_id=self.org_a,
+            token_use="extend_approval",
+            resource_kind="sandbox",
+            resource_id=sbx_id,
+            extend_secs=600,
+            max_extend_secs=900,
+            request_sha256=hashlib.sha256(body_bytes).hexdigest(),
+            jti="ext-jti-1",
+        )
+        r_ok = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            content=body_bytes,
+            headers={
+                "Authorization": f"Bearer {ext_tok}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        first_exp = self.store.get_sandbox(self.org_a, sbx_id).expires_at
+        self.assertIsNotNone(first_exp)
+
+        # 3. Replaying the exact same single-use jti fails with 409 Conflict
+        #    and does NOT extend expires_at again.
+        r_replay = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            content=body_bytes,
+            headers={
+                "Authorization": f"Bearer {ext_tok}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(r_replay.status_code, 409, r_replay.text)
+        self.assertEqual(
+            self.store.get_sandbox(self.org_a, sbx_id).expires_at, first_exp
+        )
+
+        # 4. Wrong resource_id -> 403 approval_resource_mismatch.
+        wrong_res_tok = _sign(
+            self.priv,
+            org_id=self.org_a,
+            token_use="extend_approval",
+            resource_kind="sandbox",
+            resource_id="sbx_other",
+            extend_secs=300,
+            jti="ext-jti-wrong-res",
+        )
+        r_wrong_res = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            headers={"Authorization": f"Bearer {wrong_res_tok}"},
+        )
+        self.assertEqual(r_wrong_res.status_code, 403)
+        self.assertEqual(
+            r_wrong_res.json()["detail"]["code"], "approval_resource_mismatch"
+        )
+
+        # 5. Body hash mismatch -> 403 approval_body_hash_mismatch.
+        bad_hash_tok = _sign(
+            self.priv,
+            org_id=self.org_a,
+            token_use="extend_approval",
+            resource_kind="sandbox",
+            resource_id=sbx_id,
+            extend_secs=300,
+            request_sha256="0" * 64,
+            jti="ext-jti-bad-hash",
+        )
+        r_bad_hash = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            content=body_bytes,
+            headers={
+                "Authorization": f"Bearer {bad_hash_tok}",
+                "Content-Type": "application/json",
+            },
+        )
+        self.assertEqual(r_bad_hash.status_code, 403)
+        self.assertEqual(
+            r_bad_hash.json()["detail"]["code"], "approval_body_hash_mismatch"
+        )
+
+        # 6. Exceeding max_extend_secs -> 403 approval_lifetime_exceeded.
+        cap_tok = _sign(
+            self.priv,
+            org_id=self.org_a,
+            token_use="extend_approval",
+            resource_kind="sandbox",
+            resource_id=sbx_id,
+            max_extend_secs=120,
+            jti="ext-jti-cap",
+        )
+        r_cap = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            json={"extend_secs": 300},
+            headers={"Authorization": f"Bearer {cap_tok}"},
+        )
+        self.assertEqual(r_cap.status_code, 403)
+        self.assertEqual(
+            r_cap.json()["detail"]["code"], "approval_lifetime_exceeded"
+        )
+
+        # 7. Under create_approval_mode="required", API key without
+        #    X-Extend-Approval (and without approvals:bypass) is rejected 403;
+        #    providing X-Extend-Approval succeeds.
+        exec_key = self.store.issue_api_key(
+            self.org_a, name="exec-only", scopes=("sandboxes:execute",)
+        )
+        self.store.set_policy(
+            self.org_a,
+            actor_api_key_id=self.key_a.id,
+            max_concurrent_sandboxes=None,
+            hourly_spend_limit_usd=None,
+            daily_spend_limit_usd=None,
+            allowed_backends=None,
+            allowed_gpu_types=None,
+            max_sandbox_lifetime_secs=None,
+            create_approval_mode="required",
+            update_create_approval_mode=True,
+        )
+        r_no_appr = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            json={"extend_secs": 120},
+            headers={"Authorization": f"Bearer {exec_key.secret}"},
+        )
+        self.assertEqual(r_no_appr.status_code, 403)
+        self.assertEqual(
+            r_no_appr.json()["detail"]["code"], "approval_required"
+        )
+
+        hdr_tok = _sign(
+            self.priv,
+            org_id=self.org_a,
+            token_use="extend_approval",
+            resource_kind="sandbox",
+            resource_id=sbx_id,
+            extend_secs=120,
+            jti="ext-jti-header-1",
+        )
+        r_hdr = self.client.post(
+            f"/v1/sandboxes/{sbx_id}/extend",
+            headers={
+                "Authorization": f"Bearer {exec_key.secret}",
+                "X-Extend-Approval": hdr_tok,
+            },
+        )
+        self.assertEqual(r_hdr.status_code, 200, r_hdr.text)
+        second_exp = self.store.get_sandbox(self.org_a, sbx_id).expires_at
+        self.assertGreater(second_exp, first_exp)

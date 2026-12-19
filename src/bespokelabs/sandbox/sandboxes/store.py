@@ -2909,6 +2909,86 @@ class SQLiteStore(LifecycleAccounting):
                 ],
             )
 
+    def extend_sandbox_lifetime(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        extend_secs: int,
+        now: str,
+        approval_id: str | None = None,
+    ) -> SandboxRecord:
+        """Atomically extend ``expires_at`` and optionally consume single-use ``approval_id``."""
+        with self._connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS consumed_approval_tokens (
+                    organization_id TEXT NOT NULL,
+                    approval_id TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    consumed_at TEXT NOT NULL,
+                    PRIMARY KEY (organization_id, approval_id)
+                )"""
+            )
+            row = connection.execute(
+                "SELECT status, expires_at FROM sandboxes "
+                "WHERE organization_id=? AND id=?",
+                (organization_id, sandbox_id),
+            ).fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] not in {"running", "suspended"}:
+                raise ConflictError(f"sandbox is {row['status']}")
+            if approval_id is not None:
+                try:
+                    connection.execute(
+                        """INSERT INTO consumed_approval_tokens(
+                           organization_id, approval_id, resource_id, consumed_at
+                           ) VALUES (?, ?, ?, ?)""",
+                        (organization_id, approval_id, sandbox_id, now),
+                    )
+                except sqlite3.IntegrityError:
+                    raise ConflictError(
+                        "extend approval token has already been used"
+                    ) from None
+            now_dt = datetime.fromisoformat(now)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            cur_exp = row["expires_at"]
+            base_dt = now_dt
+            if cur_exp:
+                try:
+                    parsed_exp = datetime.fromisoformat(cur_exp)
+                    if parsed_exp.tzinfo is None:
+                        parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                    if parsed_exp > base_dt:
+                        base_dt = parsed_exp
+                except ValueError:
+                    pass
+            new_expires_at = (
+                base_dt + timedelta(seconds=extend_secs)
+            ).isoformat()
+            change_seq = self._next_sandbox_change_seq(connection)
+            connection.execute(
+                """UPDATE sandboxes
+                   SET expires_at=?,
+                       last_activity_at=CASE
+                           WHEN last_activity_at IS NULL OR last_activity_at < ?
+                           THEN ? ELSE last_activity_at END,
+                       change_seq=?,
+                       version=version+1
+                   WHERE id=? AND organization_id=?""",
+                (
+                    new_expires_at,
+                    now,
+                    now,
+                    change_seq,
+                    sandbox_id,
+                    organization_id,
+                ),
+            )
+        return self.get_sandbox(organization_id, sandbox_id)
+
     def claim_idle_sandboxes(
         self,
         *,

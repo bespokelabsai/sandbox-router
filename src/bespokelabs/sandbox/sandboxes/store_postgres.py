@@ -1531,6 +1531,87 @@ class PostgresSandboxRecordStore:
                     (timestamp, sandbox_id, timestamp),
                 )
 
+    def extend_sandbox_lifetime(
+        self,
+        organization_id: str,
+        sandbox_id: str,
+        *,
+        extend_secs: int,
+        now: str,
+        approval_id: str | None = None,
+    ) -> SandboxRecord:
+        """Atomically extend ``expires_at`` and optionally consume single-use ``approval_id``."""
+        with transaction(self._connections) as cursor:
+            cursor.execute(
+                """CREATE TABLE IF NOT EXISTS consumed_approval_tokens (
+                    organization_id TEXT NOT NULL,
+                    approval_id TEXT NOT NULL,
+                    resource_id TEXT NOT NULL,
+                    consumed_at TEXT NOT NULL,
+                    PRIMARY KEY (organization_id, approval_id)
+                )"""
+            )
+            cursor.execute(
+                "SELECT status, expires_at FROM sandboxes "
+                "WHERE organization_id=%s AND id=%s FOR UPDATE",
+                (organization_id, sandbox_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                raise NotFoundError("sandbox not found")
+            if row["status"] not in {"running", "suspended"}:
+                raise ConflictError(f"sandbox is {row['status']}")
+            if approval_id is not None:
+                cursor.execute(
+                    """INSERT INTO consumed_approval_tokens(
+                       organization_id, approval_id, resource_id, consumed_at
+                       ) VALUES (%s, %s, %s, %s)
+                       ON CONFLICT (organization_id, approval_id) DO NOTHING
+                       RETURNING approval_id""",
+                    (organization_id, approval_id, sandbox_id, now),
+                )
+                if cursor.fetchone() is None:
+                    raise ConflictError(
+                        "extend approval token has already been used"
+                    )
+            now_dt = datetime.fromisoformat(now)
+            if now_dt.tzinfo is None:
+                now_dt = now_dt.replace(tzinfo=timezone.utc)
+            cur_exp = row["expires_at"]
+            base_dt = now_dt
+            if cur_exp:
+                try:
+                    parsed_exp = datetime.fromisoformat(cur_exp)
+                    if parsed_exp.tzinfo is None:
+                        parsed_exp = parsed_exp.replace(tzinfo=timezone.utc)
+                    if parsed_exp > base_dt:
+                        base_dt = parsed_exp
+                except ValueError:
+                    pass
+            new_expires_at = (
+                base_dt + timedelta(seconds=extend_secs)
+            ).isoformat()
+            change_seq = self._next_sandbox_change_seq(cursor, organization_id)
+            cursor.execute(
+                """UPDATE sandboxes
+                   SET expires_at=%s,
+                       last_activity_at=CASE
+                           WHEN last_activity_at IS NULL OR last_activity_at < %s
+                           THEN %s ELSE last_activity_at END,
+                       change_seq=%s,
+                       version=version+1
+                   WHERE id=%s AND organization_id=%s""",
+                (
+                    new_expires_at,
+                    now,
+                    now,
+                    change_seq,
+                    sandbox_id,
+                    organization_id,
+                ),
+            )
+        return self.get_sandbox(organization_id, sandbox_id)
+
     def begin_termination(
         self,
         organization_id: str,
