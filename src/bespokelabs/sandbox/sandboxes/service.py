@@ -2120,6 +2120,55 @@ class SandboxService:
             raise ConflictError(f"sandbox is {updated.status}")
         return updated
 
+    def extend_sandbox(
+        self,
+        principal: Principal,
+        sandbox_id: str,
+        *,
+        extend_secs: int,
+        approval_id: str | None = None,
+    ) -> SandboxRecord:
+        """Extend a running or suspended sandbox's billable lifetime."""
+        self.require(principal, "sandboxes:execute")
+        if (
+            isinstance(extend_secs, bool)
+            or not isinstance(extend_secs, int)
+            or not 1 <= extend_secs <= 86400 * 30
+        ):
+            raise ValueError(
+                "extend_secs must be an integer between 1 and 2592000"
+            )
+        now_iso = self._now().isoformat()
+        updated = self.store.extend_sandbox_lifetime(
+            principal.organization_id,
+            sandbox_id,
+            extend_secs=extend_secs,
+            now=now_iso,
+            approval_id=approval_id,
+        )
+        try:
+            self.store.record_audit(
+                principal.organization_id,
+                action="sandbox.extend",
+                outcome="succeeded",
+                created_at=now_iso,
+                api_key_id=principal.api_key_id,
+                resource_type="sandbox",
+                resource_id=sandbox_id,
+                details={
+                    "extend_secs": extend_secs,
+                    "approval_id": approval_id,
+                    "expires_at": updated.expires_at,
+                },
+            )
+        except Exception:
+            logger.warning(
+                "Failed to record sandbox.extend audit event for sandbox %s",
+                sandbox_id,
+                exc_info=True,
+            )
+        return updated
+
     def _lifecycle_lock(self, sandbox_id: str) -> threading.Lock:
         """Share a per-sandbox lock across policy updates and termination."""
         with self._lock:

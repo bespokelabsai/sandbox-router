@@ -5,6 +5,21 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Added
+
+- Added billable sandbox lifetime extension (`POST /v1/sandboxes/{sandbox_id}/extend`)
+  backed by single-use trusted-issuer intent tokens (`token_use="extend_approval"`,
+  via `Authorization: Bearer <token>` or `X-Extend-Approval: <token>`):
+  - Plain per-resource/session JWTs (`token_use="resource"`) are explicitly
+    denied (`403`) on `POST /v1/sandboxes/{sandbox_id}/extend`, ensuring
+    holders of session tokens cannot unilaterally extend billable sandbox time
+    without going back to the trusted issuer.
+  - `extend_approval` tokens bind `organization_id`, `resource_kind="sandbox"`,
+    `resource_id` (`sandbox_id`), optional `request_sha256`, `extend_secs` /
+    `max_extend_secs`, and single-use `jti` (durably enforced via
+    `consumed_approval_tokens` in both SQLite and PostgreSQL, returning `409`
+    on replay).
+
 ## [0.9.1] - 2026-12-19
 
 ### Added

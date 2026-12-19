@@ -174,7 +174,7 @@ def test_postgres_store_imports_without_the_driver():
 def test_migrations_are_journaled_idempotent_and_need_the_authority(pg):
     journal = "SELECT * FROM sandbox_schema_migrations"
     applied = pg.rows(journal)
-    assert [row[0] for row in applied] == [1, 2, 3, 4, 5, 6]
+    assert [row[0] for row in applied] == [1, 2, 3, 4, 5, 6, 7]
     record = pg.create()
     pg.store()
     assert pg.rows(journal) == applied
@@ -223,7 +223,7 @@ def test_instances_starting_together_migrate_once(pg):
         with psycopg.connect(pg.dsn, options=options) as connection:
             assert connection.execute(
                 "SELECT version FROM sandbox_schema_migrations ORDER BY version"
-            ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,)]
+            ).fetchall() == [(1,), (2,), (3,), (4,), (5,), (6,), (7,)]
     finally:
         with psycopg.connect(pg.dsn, autocommit=True) as connection:
             connection.execute(f"DROP SCHEMA {schema} CASCADE")
@@ -461,3 +461,24 @@ def test_postgres_jwt_synthetic_actor_skips_api_key_fk(pg):
         resource_id=record.id,
     )
     assert audit_id.startswith("aud_")
+
+
+def test_postgres_extend_sandbox_lifetime_and_single_use_jti(pg):
+    record = pg.create()
+    extended = pg.records.extend_sandbox_lifetime(
+        pg.org,
+        record.id,
+        extend_secs=600,
+        now=at(10),
+        approval_id="ext-pg-jti-1",
+    )
+    assert extended.expires_at == at(610)
+    assert extended.version == record.version + 1
+    with pytest.raises(ConflictError, match="already been used"):
+        pg.records.extend_sandbox_lifetime(
+            pg.org,
+            record.id,
+            extend_secs=600,
+            now=at(11),
+            approval_id="ext-pg-jti-1",
+        )

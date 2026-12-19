@@ -270,6 +270,7 @@ Stable per-resource scope rejection codes (HTTP `403`,
 | `PUT` | `/v1/sandboxes/{sandbox_id}/network` | `network` | `sandbox` | `sandbox_id` | `sandboxes:network` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/attach` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/heartbeat` | `heartbeat` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
+| `POST` | `/v1/sandboxes/{sandbox_id}/extend` | denied | — | — | — |
 | `POST` | `/v1/sandboxes/{sandbox_id}/execute` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `GET` | `/v1/sandboxes/{sandbox_id}/executions/{exec_id}` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
 | `POST` | `/v1/sandboxes/{sandbox_id}/executions/{exec_id}/cancel` | `exec` | `sandbox` | `sandbox_id` | `sandboxes:execute` |
@@ -359,7 +360,8 @@ snapshot (`sandboxes:snapshot`).
 | `GET /v1/sandboxes/{id}` | `sandboxes:read` | Lifecycle record |
 | `GET /v1/sandboxes/{id}/detail` | `sandboxes:read` | Timeline, attempts, executions, cost, observations |
 | `PUT /v1/sandboxes/{id}/network` | `sandboxes:network` | Replace egress policy; returns updated lifecycle record |
-| `POST /v1/sandboxes/{id}/heartbeat` | `sandboxes:execute` | Refresh `last_activity_at` on a running sandbox without changing its version |
+| `POST /v1/sandboxes/{id}/heartbeat` | `sandboxes:execute` | Refresh `last_activity_at` on a running sandbox without changing its version or `expires_at` |
+| `POST /v1/sandboxes/{id}/extend` | `sandboxes:execute` (or single-use `extend_approval` JWT) | Extend a running or suspended sandbox's billable `expires_at` by `extend_secs` (1–2592000). Plain per-resource JWTs are denied (`403`); when `create_approval_mode` is `"required"`, callers must supply a signed single-use `token_use="extend_approval"` JWT via `Authorization: Bearer` or `X-Extend-Approval` (unless holding `approvals:bypass`). Replaying a consumed `jti` returns `409`. |
 | `POST /v1/sandboxes/{id}/execute` | `sandboxes:execute` | Exactly one code or command request |
 | `GET /v1/sandboxes/{id}/files?path=` | `sandboxes:execute` | List a directory (default `/`) |
 | `GET /v1/sandboxes/{id}/files/content?path=` | `sandboxes:execute` | Read one file as raw bytes |

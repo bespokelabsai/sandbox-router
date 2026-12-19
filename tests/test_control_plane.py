@@ -532,10 +532,10 @@ class SQLiteMigrationTest(unittest.TestCase):
                 ).fetchone()
 
             # Assert the new tip and retain every original phase-5 assertion.
-            self.assertEqual(versions.pop(), (20,))
+            self.assertEqual(versions.pop(), (21,))
             self.assertEqual(
                 versions,
-                [(n,) for n in range(1, 20)],
+                [(n,) for n in range(1, 21)],
             )
             self.assertIn("create_approval_mode", policy_columns)
             for col in (
@@ -641,10 +641,10 @@ class SQLiteMigrationTest(unittest.TestCase):
             self.assertIn("owner_ref", sandbox_columns)
             self.assertIn("approval_id", sandbox_columns)
             self.assertEqual(approval_index, ("sandboxes_approval_idx",))
-            self.assertEqual(versions.pop(), (20,))
+            self.assertEqual(versions.pop(), (21,))
             self.assertEqual(
                 versions,
-                [(n,) for n in range(1, 20)],
+                [(n,) for n in range(1, 21)],
             )
             self.assertEqual(observation_table, ("provider_observations",))
             self.assertEqual(policy_table, ("organization_policies",))

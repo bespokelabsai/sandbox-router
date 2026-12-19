@@ -34,6 +34,7 @@ APPROVAL_ERROR_CODES = frozenset(
         "approval_image_not_allowed",
         "approval_lifetime_exceeded",
         "approval_task_count_exceeded",
+        "approval_resource_mismatch",
     }
 )
 
@@ -140,6 +141,221 @@ def is_create_approval_claims(claims: VerifiedTokenClaims) -> bool:
     if claims.token_type == "create_approval":
         return True
     return isinstance(claims.raw_claims.get("approval"), Mapping)
+
+
+_MAX_EXTEND_SECS = 86400 * 30
+
+
+@dataclass(frozen=True)
+class ExtendApproval:
+    """Verified, immutable single-use intent token for extending sandbox lifetime."""
+
+    approval_id: str
+    organization_id: str
+    resource_kind: str
+    resource_id: str
+    owner_ref: str | None = None
+    expires_at: float = 0.0
+    extend_secs: int | None = None
+    max_extend_secs: int | None = None
+    request_sha256: str | None = None
+
+
+def is_extend_approval_claims(claims: VerifiedTokenClaims) -> bool:
+    """Return True when verified token claims represent an extend approval."""
+    explicit = [
+        claims.raw_claims.get(key)
+        for key in ("token_use", "kind", "token_type")
+        if claims.raw_claims.get(key) is not None
+    ]
+    if explicit:
+        return all(marker == "extend_approval" for marker in explicit)
+    return claims.token_type == "extend_approval"
+
+
+def parse_extend_approval(claims: VerifiedTokenClaims) -> ExtendApproval:
+    """Parse and validate an :class:`ExtendApproval` from verified JWT claims."""
+    if not is_extend_approval_claims(claims):
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Token is not an extend approval.",
+            limit="token_use",
+        )
+    approval_id = claims.token_id
+    if (
+        not isinstance(approval_id, str)
+        or not approval_id.strip()
+        or len(approval_id) > MAX_APPROVAL_ID_LENGTH
+    ):
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval token identifier (jti) is missing or too long.",
+            limit="jti",
+        )
+    raw_claims = claims.raw_claims
+    if "approval" in raw_claims and raw_claims["approval"] is not None:
+        payload = raw_claims["approval"]
+        if not isinstance(payload, Mapping):
+            raise ApprovalLimitError(
+                "approval_invalid",
+                "Approval claim must be an object.",
+                limit="approval",
+            )
+    else:
+        payload = raw_claims
+
+    resource_kind = payload.get("resource_kind", "sandbox")
+    if resource_kind != "sandbox":
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval resource_kind must be 'sandbox'.",
+            limit="resource_kind",
+        )
+
+    resource_id = payload.get("resource_id") or payload.get("resource")
+    if (
+        not isinstance(resource_id, str)
+        or not resource_id.strip()
+        or len(resource_id) > 255
+    ):
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval resource_id must be a non-empty string.",
+            limit="resource_id",
+        )
+
+    owner_ref = payload.get("owner_ref")
+    if owner_ref is not None and (
+        not isinstance(owner_ref, str)
+        or not owner_ref.strip()
+        or len(owner_ref) > 255
+    ):
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval owner_ref must be a non-empty string of at most 255 characters.",
+            limit="owner_ref",
+        )
+
+    extend_secs = payload.get("extend_secs")
+    if extend_secs is not None:
+        if (
+            isinstance(extend_secs, bool)
+            or not isinstance(extend_secs, int)
+            or not 1 <= extend_secs <= _MAX_EXTEND_SECS
+        ):
+            raise ApprovalLimitError(
+                "approval_invalid",
+                f"Extend approval extend_secs must be an integer between 1 and {_MAX_EXTEND_SECS}.",
+                limit="extend_secs",
+            )
+
+    max_extend_secs = payload.get("max_extend_secs")
+    if max_extend_secs is not None:
+        if (
+            isinstance(max_extend_secs, bool)
+            or not isinstance(max_extend_secs, int)
+            or not 1 <= max_extend_secs <= _MAX_EXTEND_SECS
+        ):
+            raise ApprovalLimitError(
+                "approval_invalid",
+                f"Extend approval max_extend_secs must be an integer between 1 and {_MAX_EXTEND_SECS}.",
+                limit="max_extend_secs",
+            )
+
+    if extend_secs is None and max_extend_secs is None:
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval must specify extend_secs or max_extend_secs.",
+            limit="extend_secs",
+        )
+    if max_extend_secs is None:
+        max_extend_secs = extend_secs
+    elif extend_secs is not None and extend_secs > max_extend_secs:
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval extend_secs cannot exceed max_extend_secs.",
+            limit="max_extend_secs",
+        )
+
+    request_sha256 = payload.get("request_sha256")
+    if request_sha256 is not None and (
+        not isinstance(request_sha256, str)
+        or not _SHA256_HEX_RE.fullmatch(request_sha256)
+    ):
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "Extend approval request_sha256 must be a lowercase 64-character hex digest.",
+            limit="request_sha256",
+        )
+
+    return ExtendApproval(
+        approval_id=approval_id,
+        organization_id=claims.organization_id,
+        resource_kind=resource_kind,
+        resource_id=resource_id.strip(),
+        owner_ref=owner_ref,
+        expires_at=claims.expires_at,
+        extend_secs=extend_secs,
+        max_extend_secs=max_extend_secs,
+        request_sha256=request_sha256,
+    )
+
+
+def enforce_extend_approval(
+    approval: ExtendApproval,
+    *,
+    organization_id: str,
+    sandbox_id: str,
+    requested_extend_secs: int | None,
+    raw_body: bytes | None = None,
+) -> int:
+    """Validate an extend request against *approval* and return effective seconds."""
+    if approval.organization_id != organization_id:
+        raise ApprovalLimitError(
+            "approval_organization_mismatch",
+            "Extend approval organization does not match caller organization.",
+            limit="organization_id",
+        )
+    if approval.resource_id != sandbox_id:
+        raise ApprovalLimitError(
+            "approval_resource_mismatch",
+            "Extend approval is not bound to this sandbox.",
+            limit="resource_id",
+        )
+    if approval.request_sha256 is not None:
+        actual = hashlib.sha256(raw_body or b"").hexdigest()
+        if not hmac.compare_digest(actual, approval.request_sha256):
+            raise ApprovalLimitError(
+                "approval_body_hash_mismatch",
+                "Request body does not match extend approval request_sha256.",
+                limit="request_sha256",
+            )
+    effective = (
+        requested_extend_secs
+        if requested_extend_secs is not None
+        else approval.extend_secs
+    )
+    if (
+        effective is None
+        or isinstance(effective, bool)
+        or not isinstance(effective, int)
+        or effective < 1
+    ):
+        raise ApprovalLimitError(
+            "approval_invalid",
+            "extend_secs must be a positive integer.",
+            limit="extend_secs",
+        )
+    if (
+        approval.max_extend_secs is not None
+        and effective > approval.max_extend_secs
+    ):
+        raise ApprovalLimitError(
+            "approval_lifetime_exceeded",
+            "Requested extend_secs exceeds extend approval max_extend_secs.",
+            limit="max_extend_secs",
+        )
+    return effective
 
 
 def _validate_approval_labels(raw: Any) -> dict[str, str]:
