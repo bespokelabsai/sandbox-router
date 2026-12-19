@@ -2140,6 +2140,25 @@ class Post081GapTests(_KubernetesTest):
             ],
         )
 
+        # Exponent quantities (e.g. '1e3', '1.5E6') are valid Kubernetes
+        # resource quantities and must be accepted.
+        parsed_exp = k8s_pod.parse_ephemeral_block_volumes(
+            [
+                {
+                    "name": "exp-lower",
+                    "device_path": "/dev/xvda",
+                    "size": "1e3",
+                },
+                {
+                    "name": "exp-upper",
+                    "device_path": "/dev/xvdb",
+                    "size": "1.5E6",
+                },
+            ]
+        )
+        self.assertEqual(parsed_exp[0]["storage"], "1e3")
+        self.assertEqual(parsed_exp[1]["storage"], "1.5E6")
+
         # Client-level default is snapshotted deeply so caller mutations
         # after init cannot alter later pods.
         modes = ["ReadWriteOnce"]
@@ -2201,6 +2220,8 @@ class Post081GapTests(_KubernetesTest):
             [{"name": "a", "device_path": "/dev/xvda", "size": "not-a-size"}],
             [{"name": "a", "device_path": "/dev/xvda", "size": "0Gi"}],
             [{"name": "a", "device_path": "/dev/xvda", "size": "0.0Gi"}],
+            [{"name": "a", "device_path": "/dev/xvda", "size": "0e3"}],
+            [{"name": "a", "device_path": "/dev/xvda", "size": "1e3Gi"}],
             [
                 {
                     "name": "a",

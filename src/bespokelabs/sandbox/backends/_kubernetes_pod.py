@@ -87,7 +87,10 @@ _ACCESS_MODES = frozenset(
 _BLOCK_VOL_KEYS = frozenset(
     {"name", "device_path", "size_gb", "size", "storage_class", "access_modes"}
 )
-_STORAGE_QUANTITY_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)(?:[EPTGMK]i?)?$")
+_STORAGE_QUANTITY_RE = re.compile(
+    r"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)"
+    r"(?:(?:[eE][+-]?[0-9]+)|(?:[EPTGMK]i|[EPTGMk]|m))?$"
+)
 _DEVICE_PATH_RE = re.compile(r"^/dev/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*$")
 
 # Container waiting reasons that will not fix themselves: fail the create
