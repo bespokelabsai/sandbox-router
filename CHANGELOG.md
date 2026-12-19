@@ -5,6 +5,16 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Added
+
+- Added generic ephemeral raw block volume support to the Kubernetes backend
+  (`backend_options["ephemeral_block_volumes"]` and
+  `KubernetesClient(ephemeral_block_volumes=...)`): emits container
+  `volumeDevices` and Pod `ephemeral.volumeClaimTemplate` specs with
+  `volumeMode: Block` (supporting `name`, `device_path`, `size_gb` or `size`,
+  optional `storage_class`, and optional `access_modes`), enabling fast block
+  storage for microVM / Kata Docker-in-Docker pods.
+
 ## [0.9.0] - 2026-12-18
 
 ### Added

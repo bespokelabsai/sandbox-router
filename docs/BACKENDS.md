@@ -406,6 +406,7 @@ namespace of the pod or of the kubeconfig context, else `default`.
 | `secret_env_vars` | Variables read from pre-existing Kubernetes Secrets in the pod's namespace, as `{"NAME": "<secret name>/<key>"}` (injected via `secretKeyRef`, never plain-text values) |
 | `env_from_secrets` | List of pre-existing Kubernetes Secret names injected via `envFrom` (`secretRef`) |
 | `secret_env` | Mapping of variable names to sensitive string values stored in an ephemeral, pod-owned `Opaque` Secret (`sandbox-env-<pod>`) and injected via `envFrom` so values never appear in the Pod spec |
+| `ephemeral_block_volumes` | List of ephemeral raw block volume specs (`{"name": ..., "device_path": "/dev/...", "size_gb": 50, "storage_class": "...", "access_modes": ["ReadWriteOnce"]}` — or `"size": "50Gi"` instead of `"size_gb"`). Emits `volumeDevices` on the container and `ephemeral.volumeClaimTemplate` with `volumeMode: Block` on the Pod (useful for fast overlayfs/ext4 storage inside microVM / Kata Docker-in-Docker pods). Can also be set as a default on `KubernetesClient(ephemeral_block_volumes=...)` |
 | `env_vars_in_secret` | When `True`, moves `env_vars` into the same ephemeral, pod-owned `Opaque` Secret instead of plain-text container `env`. Default `False` |
 | `create_timeout` | Seconds to wait for the pod to run (default 300) |
 
