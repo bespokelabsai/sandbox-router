@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.9.1] - 2026-12-19
+
 ### Added
 
 - Added generic ephemeral raw block volume support to the Kubernetes backend
