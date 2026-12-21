@@ -5,6 +5,8 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-12-21
+
 ### Added
 
 - Added billable sandbox lifetime extension (`POST /v1/sandboxes/{sandbox_id}/extend`)
