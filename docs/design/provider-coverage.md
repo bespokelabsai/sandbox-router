@@ -131,6 +131,7 @@ A read-only property returning the provider's own live object:
 |---|---|
 | `daytona` | Daytona SDK `Sandbox` |
 | `e2b` | E2B SDK `Sandbox` |
+| `phron` | E2B SDK `Sandbox` |
 | `novita` | Novita SDK `Sandbox` |
 | `modal` | `modal.Sandbox` |
 | `tensorlake` | Tensorlake SDK sandbox object |

@@ -5,6 +5,13 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 
 ## [Unreleased]
 
+### Added
+
+- Added the `phron` backend (`bespokelabs-sandbox[phron]`, Python 3.11+) for
+  Phron gVisor and VM sandboxes through Phron's E2B-compatible API, with
+  `PHRON_API_KEY`, optional `PHRON_DOMAIN`, `env_vars` and `labels` set at
+  creation, and `suspend()` / `wake()`.
+
 ## [0.9.2] - 2026-12-21
 
 ### Added

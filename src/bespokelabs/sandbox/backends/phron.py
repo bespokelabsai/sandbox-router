@@ -1,0 +1,323 @@
+"""Phron Sandboxes backend (the optional ``phron`` extra).
+
+Phron serves an E2B-compatible API, so the adapter drives the core ``e2b``
+SDK against Phron's domain with its own credentials.
+"""
+
+from __future__ import annotations
+
+import os
+import pathlib
+import re
+import shlex
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from bespokelabs.sandbox.backends.e2b import _classify_e2b_error
+from bespokelabs.sandbox.exceptions import (
+    BackendNotInstalledError,
+    FeatureNotSupportedError,
+    SandboxAuthenticationError,
+    SandboxConfigurationError,
+    SandboxError,
+    SandboxNotFoundError,
+    SandboxPathNotFoundError,
+)
+from bespokelabs.sandbox.types import (
+    BackendCapabilities,
+    ExposedPort,
+    FileInfo,
+    SandboxConfig,
+    SandboxResult,
+    SnapshotInfo,
+)
+
+_DEFAULT_DOMAIN = "phronsandbox.com"
+_VCPU_SIZES = (1, 2, 4, 8)
+
+
+@contextmanager
+def _operation(op: str) -> Iterator[None]:
+    """Translate SDK failures into the public error taxonomy."""
+    try:
+        yield
+    except SandboxError:
+        raise
+    except Exception as exc:
+        message = f"Phron {op} failed: {exc}"
+        name = type(exc).__name__
+        if name == "FileNotFoundException":
+            raise SandboxPathNotFoundError(
+                message, backend="phron", op=op
+            ) from exc
+        if name == "SandboxNotFoundException":
+            raise SandboxNotFoundError(message, backend="phron", op=op) from exc
+        raise _classify_e2b_error(
+            exc, op=op, default_msg=message, backend="phron"
+        ) from exc
+
+
+def _connection(op: str) -> dict[str, Any]:
+    """Return the SDK connection arguments for Phron.
+
+    Every value is passed explicitly, so ``E2B_API_KEY``, ``E2B_DOMAIN``,
+    ``E2B_API_URL`` and ``E2B_DEBUG`` cannot redirect a Phron request or mix
+    the two providers' credentials.
+    """
+    api_key = os.environ.get("PHRON_API_KEY")
+    if not api_key:
+        raise SandboxAuthenticationError(
+            "PHRON_API_KEY environment variable is not set",
+            backend="phron",
+            op=op,
+        )
+    # The SDK has no argument that switches this override off.
+    if os.environ.get("E2B_SANDBOX_URL"):
+        raise SandboxConfigurationError(
+            "Unset E2B_SANDBOX_URL to use the phron backend: the E2B SDK "
+            "would send Phron sandbox traffic to that URL",
+            backend="phron",
+            op=op,
+        )
+    domain = os.environ.get("PHRON_DOMAIN") or _DEFAULT_DOMAIN
+    if not re.fullmatch(r"[a-zA-Z0-9](?:[a-zA-Z0-9.-]*[a-zA-Z0-9])?", domain):
+        raise SandboxConfigurationError(
+            "PHRON_DOMAIN must be a hostname", backend="phron", op=op
+        )
+    return {
+        "api_key": api_key,
+        "domain": domain,
+        "api_url": f"https://api.{domain}",
+        "debug": False,
+    }
+
+
+def _size(cpu: float, memory_mb: int) -> tuple[int, int]:
+    """Round a request up to a Phron size: ``(vcpus, memory_mb)``.
+
+    Sizes are 1, 2, 4 or 8 vCPUs with 2, 3 or 4 GiB of memory per vCPU.
+    """
+    for vcpus in _VCPU_SIZES:
+        if vcpus < cpu:
+            continue
+        for gib_per_vcpu in (2, 3, 4):
+            size_mb = vcpus * gib_per_vcpu * 1024
+            if size_mb >= memory_mb:
+                return vcpus, size_mb
+    raise SandboxConfigurationError(
+        f"No Phron size fits cpu={cpu}, memory_mb={memory_mb}; "
+        "the largest is 8 vCPUs with 32768 MiB",
+        backend="phron",
+        op="create",
+    )
+
+
+def _template(template: str | None, disk_mb: int | None) -> str | None:
+    """Add a requested disk size to the template name (``base@disk=20``)."""
+    if disk_mb is None:
+        return template
+    name = template or "base"
+    separator = "," if "@" in name else "@"
+    return f"{name}{separator}disk={-(-disk_mb // 1024)}"
+
+
+class PhronClient:
+    """Factory for Phron sandboxes."""
+
+    capabilities = BackendCapabilities(
+        signed_url_transfer=True,
+        expose_port=True,
+        suspend_wake=True,
+        disk=True,
+    )
+
+    def __init__(self) -> None:
+        try:
+            from e2b import Sandbox as E2BSandbox
+        except ImportError as exc:
+            raise BackendNotInstalledError(
+                "E2B SDK not installed. Run: pip install "
+                "'bespokelabs-sandbox[phron]' (Python 3.11 or newer)"
+            ) from exc
+        self._sandbox_cls = E2BSandbox
+
+    def create(self, config: SandboxConfig) -> PhronSession:
+        connection = _connection("create")
+        if not config.allow_internet:
+            raise FeatureNotSupportedError(
+                "Phron does not support allow_internet=False at creation",
+                backend="phron",
+                op="create",
+            )
+        cpu_count, memory_mb = _size(config.cpu, config.memory_mb)
+        kwargs: dict[str, Any] = {
+            "timeout": config.timeout_secs,
+            "cpu_count": cpu_count,
+            "memory_mb": memory_mb,
+            **connection,
+        }
+        template = _template(config.template, config.disk_mb)
+        if template:
+            kwargs["template"] = template
+        if config.env_vars:
+            kwargs["envs"] = dict(config.env_vars)
+        if config.labels:
+            kwargs["metadata"] = dict(config.labels)
+        option_metadata = config.backend_options.get("metadata")
+        kwargs.update(config.backend_options)
+        if config.labels and isinstance(option_metadata, dict):
+            kwargs["metadata"] = {**config.labels, **option_metadata}
+        with _operation("create"):
+            sandbox = self._sandbox_cls.create(**kwargs)
+        return PhronSession(
+            sandbox=sandbox,
+            timeout_secs=config.timeout_secs,
+            workdir=config.workdir,
+        )
+
+    def resume(self, data: dict) -> PhronSession:
+        """Reconnect to a sandbox; a paused sandbox resumes."""
+        connection = _connection("resume")
+        sandbox_id = data.get("sandbox_id")
+        # The ID becomes part of a hostname that receives the access token.
+        if not isinstance(sandbox_id, str) or not re.fullmatch(
+            r"[a-zA-Z0-9_-]+", sandbox_id
+        ):
+            raise SandboxConfigurationError(
+                "Invalid Phron sandbox_id", backend="phron", op="resume"
+            )
+        timeout_secs = data.get("timeout_secs")
+        with _operation("resume"):
+            sandbox = self._sandbox_cls.connect(
+                sandbox_id, timeout=timeout_secs, **connection
+            )
+        return PhronSession(
+            sandbox=sandbox,
+            timeout_secs=timeout_secs,
+            workdir=data.get("workdir"),
+        )
+
+
+class PhronSession:
+    """One Phron sandbox."""
+
+    def __init__(
+        self,
+        *,
+        sandbox: Any,
+        timeout_secs: int | None = None,
+        workdir: str | None = None,
+    ) -> None:
+        self._sandbox = sandbox
+        self._timeout_secs = timeout_secs
+        self._workdir = workdir
+        self._destroyed = False
+
+    @property
+    def provider_resource_id(self) -> str:
+        return self._sandbox.sandbox_id
+
+    @property
+    def native(self) -> Any:
+        """Return the E2B SDK ``Sandbox`` object.
+
+        Not portable: see ``Sandbox.native``.
+        """
+        return self._sandbox
+
+    def execute_code(
+        self, code: str, language: str = "python"
+    ) -> SandboxResult:
+        interpreter = "python3" if language == "python" else language
+        return self.execute_command(interpreter, ["-c", code])
+
+    def execute_command(
+        self, command: str, args: list[str] | None = None
+    ) -> SandboxResult:
+        full_command = command if not args else f"{command} {shlex.join(args)}"
+        kwargs: dict[str, Any] = {}
+        if self._workdir:
+            kwargs["cwd"] = self._workdir
+        with _operation("execute_command"):
+            try:
+                result = self._sandbox.commands.run(full_command, **kwargs)
+            except Exception as exc:
+                # The SDK raises on a non-zero exit; that is a result here.
+                if type(exc).__name__ != "CommandExitException":
+                    raise
+                result = exc
+            return SandboxResult(
+                stdout=result.stdout,
+                stderr=result.stderr,
+                exit_code=result.exit_code,
+            )
+
+    def list_files(self, path: str = "/") -> list[FileInfo]:
+        with _operation("list_files"):
+            return [
+                FileInfo(
+                    path=entry.path,
+                    is_dir=getattr(entry.type, "value", None) == "dir",
+                    size=entry.size,
+                )
+                for entry in self._sandbox.files.list(path)
+            ]
+
+    def read_file(self, path: str) -> bytes:
+        with _operation("read_file"):
+            return bytes(self._sandbox.files.read(path, format="bytes"))
+
+    def write_file(self, path: str, content: bytes | str) -> None:
+        with _operation("write_file"):
+            self._sandbox.files.write(path, content)
+
+    def upload_file(self, local_path: str, remote_path: str) -> None:
+        with _operation("upload_file"):
+            data = pathlib.Path(local_path).read_bytes()
+            self._sandbox.files.write(remote_path, data)
+
+    def download_file(self, remote_path: str, local_path: str) -> None:
+        with _operation("download_file"):
+            data = self._sandbox.files.read(remote_path, format="bytes")
+            pathlib.Path(local_path).write_bytes(bytes(data))
+
+    def expose_port(self, port: int) -> ExposedPort:
+        """Return the sandbox URL for *port*.
+
+        Ports are private: requests need the returned header.
+        """
+        with _operation("expose_port"):
+            host = self._sandbox.get_host(port)
+        token = self._sandbox.traffic_access_token
+        headers = {"e2b-traffic-access-token": token} if token else {}
+        return ExposedPort(port=port, url=f"https://{host}", headers=headers)
+
+    def suspend(self) -> None:
+        """Pause the sandbox, keeping memory, processes and files."""
+        with _operation("suspend"):
+            self._sandbox.pause()
+
+    def wake(self) -> None:
+        with _operation("wake"):
+            self._sandbox = self._sandbox.connect(timeout=self._timeout_secs)
+
+    def snapshot(self) -> SnapshotInfo:
+        raise FeatureNotSupportedError(
+            "Phron has no snapshot API", backend="phron", op="snapshot"
+        )
+
+    def session_state(self) -> dict:
+        state: dict[str, Any] = {"sandbox_id": self.provider_resource_id}
+        if self._timeout_secs is not None:
+            state["timeout_secs"] = self._timeout_secs
+        if self._workdir:
+            state["workdir"] = self._workdir
+        return state
+
+    def destroy(self) -> None:
+        if self._destroyed:
+            return
+        with _operation("destroy"):
+            # kill() returns False for a sandbox that is already gone.
+            self._sandbox.kill()
+        self._destroyed = True

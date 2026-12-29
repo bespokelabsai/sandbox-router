@@ -104,7 +104,7 @@ class Sandbox:
     """A live sandbox session with a unified interface across backends.
 
     Supported backends are Local, Safehouse, Docker, Ray, Daytona, Tensorlake,
-    Modal, RunPod, E2B, boxd, Maritime, and Kubernetes.
+    Modal, RunPod, E2B, Phron, boxd, Maritime, and Kubernetes.
 
     Usage:
         with Sandbox("safehouse", timeout_secs=300) as sb:
@@ -544,7 +544,8 @@ class Sandbox:
 
         Returns, by backend:
 
-        - ``daytona``, ``e2b``, ``novita``: the provider SDK's ``Sandbox``
+        - ``daytona``, ``e2b``, ``novita``, ``phron``: the provider SDK's
+          ``Sandbox``
         - ``modal``: ``modal.Sandbox``
         - ``tensorlake``: the Tensorlake SDK sandbox
         - ``docker``: the docker SDK ``Container``
@@ -1068,8 +1069,8 @@ class Sandbox:
     def suspend(self) -> None:
         """Pause the sandbox, keeping its memory and disk, until :meth:`wake`.
 
-        A suspended sandbox runs nothing and cannot execute commands.  Only
-        Tensorlake supports this; other backends raise
+        A suspended sandbox runs nothing and cannot execute commands.
+        Tensorlake and Phron support this; other backends raise
         FeatureNotSupportedError.
         """
         self._lifecycle_call("suspend", "be suspended")

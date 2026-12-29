@@ -12,6 +12,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Maritime: cloud microVMs](#maritime-cloud-microvms)
 - [Monty: local Python execution](#monty-local-python-execution)
 - [Novita: Code Interpreter](#novita-code-interpreter)
+- [Phron: gVisor and VM sandboxes](#phron-gvisor-and-vm-sandboxes)
 - [Kubernetes: pods on your own cluster](#kubernetes-pods-on-your-own-cluster)
 - [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)
 - [Feature Support Matrix](#feature-support-matrix)
@@ -43,6 +44,7 @@ the runtime requirements listed below.
 | [RunPod](https://www.runpod.io) | _(none)_ | `RUNPOD_API_KEY` + registered SSH key |
 | [E2B](https://e2b.dev) | `[e2b]` | `E2B_API_KEY` |
 | [Novita](https://novita.ai) | `[novita]` | `NOVITA_API_KEY` |
+| [Phron](https://phron.net/products/sandboxes/) | `[phron]` (Python 3.11+) | `PHRON_API_KEY` |
 | [boxd](https://boxd.sh) | `[boxd]` | `BOXD_API_KEY` |
 | [Maritime](https://maritime.sh) | _(none)_ | `MARITIME_API_KEY` |
 | [Google Cloud Batch](https://cloud.google.com/batch) (jobs only) | `[gcp-batch]` | Application Default Credentials |
@@ -339,6 +341,58 @@ retrying in another zone or region), and `batch_failed` for anything else.
 See [Detached jobs](SDK_REFERENCE.md#detached-jobs-google-cloud-batch) for
 every key and its validation, and [Hosted jobs](HOSTED_JOBS.md) for which of
 them a remote caller of the hosted API may send.
+
+## Phron: gVisor and VM sandboxes
+
+[Phron](https://phron.net/products/sandboxes/) runs gVisor sandboxes (the
+default) and VM sandboxes: a virtual machine with its own Linux kernel, Docker,
+systemd and a desktop. It serves an
+[E2B-compatible API](https://phron.net/docs/sandboxes/e2b/), so the adapter
+uses the core `e2b` SDK. Install `bespokelabs-sandbox[phron]` (Python 3.11 or
+newer) and set `PHRON_API_KEY`. `PHRON_DOMAIN` optionally overrides
+`phronsandbox.com`. The `E2B_API_KEY`, `E2B_DOMAIN` and `E2B_API_URL`
+variables do not apply to this backend, and it refuses to run while
+`E2B_SANDBOX_URL` is set.
+
+```python
+from bespokelabs.sandbox import Sandbox
+
+with Sandbox("phron", cpu=2, memory_mb=4096) as sb:
+    print(sb.execute_command("echo hello").stdout)
+    sb.suspend()  # memory, processes and files are kept
+    sb.wake()
+```
+
+Sizes are 1, 2, 4 or 8 vCPUs with 2, 3 or 4 GiB of memory per vCPU. `cpu` and
+`memory_mb` are rounded up to the next size (the defaults become 1 vCPU and
+2 GiB); a request above 8 vCPUs or 32 GiB raises
+`SandboxConfigurationError`. `disk_mb` rounds up to whole GiB and is added to
+the template name (`base@disk=20`). `template=` picks a template (default
+`base`). Sandboxes run in Europe: Falkenstein by default, and
+`template="base@hel1"` selects Helsinki.
+
+`template="computer"` asks for a VM sandbox, in the same vCPU and memory steps.
+Creating a VM sandbox through this adapter has not been verified against the
+live service.
+
+`timeout_secs` is the sandbox lifetime: a sandbox is deleted when it passes.
+A pause ends that timer, and `wake()` or `resume()` starts a new one with the
+same value. Each command stops after the SDK's default of 60 seconds.
+`execute_code()` runs `<language> -c <code>` (`python` means `python3`); there
+is no persistent interpreter between calls.
+
+`env_vars` are set when the sandbox is created, and every command gets them,
+also after `suspend()` / `wake()` or `resume()`; they are not part of
+`session_state()`. Code in the sandbox can read them. Phron keeps them only in
+the sandbox's memory: they are lost on a restart that starts from disk, and
+they are not carried into saved templates. `labels` are stored as the
+sandbox's metadata, and `backend_options["metadata"]` entries merge on top.
+The limits are 64 KiB for environment variables and 16 KiB for metadata.
+`name` is ignored. `allow_internet=False` and `network=` modes other than `public` are
+rejected; set the
+[egress policy](https://phron.net/docs/sandboxes/egress/) on Phron instead.
+There is no snapshot API and no GPU. Ports are private: send the headers that
+`expose_port()` returns. `backend_options` is merged into `Sandbox.create`.
 
 ## Kubernetes: pods on your own cluster
 
@@ -858,6 +912,7 @@ using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
 | `modal` | Yes | SDK-gated (opt-in) | No | `memory_snapshot=True` capability when Modal SDK exposes `Sandbox.snapshot_memory` or (`Sandbox.experimental_snapshot` / `Sandbox._experimental_snapshot` with `Sandbox.create(..., _experimental_enable_snapshot=...)`). Pass `memory_snapshot=True` at create time (default `False`) to opt in to `_experimental_enable_snapshot=True`; restore uses `from_memory_snapshot` / `from_snapshot` / `_experimental_from_snapshot` / `create(..., snapshot=...)` |
 | `daytona` | No | No | No | `DaytonaSession.snapshot()` is not supported; declarative client-level snapshots are managed via `DaytonaClient.create_snapshot` |
 | `docker` | Yes | No | No | Container commit filesystem snapshot |
+| `phron` | No | No | Yes | Pause keeps memory, processes and files (`suspend()` / `wake()`) |
 | `boxd` | No | No | No | `BoxdSession.snapshot()` captures memory and disk without a kind parameter; kind-aware snapshot capabilities are not declared |
 | `e2b`, `kubernetes`, `novita`, `runpod`, `local`, `safehouse`, `ray`, `monty`, `maritime`, `gcp_batch` | No | No | No | — |
 
@@ -869,38 +924,38 @@ Monty's Python-only capability set is described [above](#monty-local-python-exec
 Novita's reattachment limitations are covered in the
 [Novita section](#novita-code-interpreter).
 
-| Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | boxd | Maritime | Kubernetes |
-|---|---|---|---|---|---|---|---|---|---|---|---| --- | --- |
-| `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter | Interpreter | Interpreter |
-| `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell | Shell | Shell |
-| `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | File API | `find` / `ls` |
-| `read_file` | Native | Native | `get_archive` | Native | Native SDK | via `cat` | Native SDK | via SSH | Native SDK | Binary SDK | Native SDK | Binary file API | tar over exec |
-| `write_file` | Native | Native | `put_archive` | Native | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | Binary file API | tar over exec |
-| `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
-| `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Native SDK | Whole file | tar over exec |
-| `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | Yes | Yes (disk) | No |
-| `snapshot(kind=)` | No | No | No | No | No | filesystem, memory | No | No | No | No | No | No | No |
-| `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | Client-level | Yes | No | No | No | No | No | No | No |
-| `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | No | No | No |
-| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | In-cluster BuildKit build |
-| `image_import` (control plane) | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
-| `image_prepare` (control plane) | No | No | Direct no-op | No | Direct no-op | Yes | Direct no-op | No | No | No | No | No | Direct no-op |
-| `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
-| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
-| `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Yes | Yes | Yes (NetworkPolicy) |
-| `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | all | all (no CIDRs) | public, none, allowlist (CIDRs only) |
-| `docker=True` (Docker-in-sandbox) | Rejected | Rejected | Rejected | Rejected | Yes (Sysbox) | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Yes (`privileged` pod) |
-| `labels=` (portable metadata) | Ignored | Ignored | Ignored | Ignored | `labels` (normalized) | Ignored | `tags` (max 10, normalized) | Ignored | `metadata` | Ignored | Ignored | Ignored | `labels` |
-| `name=` (portable sandbox name) | Ignored | Ignored | Ignored | Ignored | `name` (normalized) | Ignored | `name` (normalized) | Ignored | Ignored | Ignored | Ignored | Ignored | Ignored |
-| `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | Metadata | Labels |
-| Detached jobs (`submit_job` / `wait_job` / `list_jobs`) | No | No | No | No | Yes (sandbox) | No | Yes (sandbox) | No | No | No | No | No | Yes (`batch/v1`, no `list_jobs`) |
-| `signed_url_transfer` (requires `ObjectStore`, allowed egress, and `python3` in image) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
-| `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No |
-| `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | Yes | Yes | No |
-| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Full VM | MicroVM | Container (or your `runtime_class`) |
-| `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No | `CoreV1Api` client |
-| `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | Yes (count) |
-| Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key | Cluster access |
+| Feature | Local | Safehouse | Docker | Ray | Daytona | Tensorlake | Modal | RunPod | E2B | Novita | Phron | boxd | Maritime | Kubernetes |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `execute_code` | Interpreter | Interpreter | Interpreter | Interpreter | Python | Interpreter | Interpreter | Interpreter | Python | Python | Interpreter | Interpreter | Interpreter | Interpreter |
+| `execute_command` | Shell | Shell | Shell | Shell | Shell | Shell | Shell | SSH | Shell | Shell | Shell | Shell | Shell | Shell |
+| `list_files` | Native | Native | `find` / `ls` | Native | Native SDK | via `ls` | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | Native SDK | File API | `find` / `ls` |
+| `read_file` | Native | Native | `get_archive` | Native | Native SDK | via `cat` | Native SDK | via SSH | Native SDK | Binary SDK | Native SDK | Native SDK | Binary file API | tar over exec |
+| `write_file` | Native | Native | `put_archive` | Native | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Native SDK | Native SDK | Native SDK | Binary file API | tar over exec |
+| `upload_file` | `shutil.copy` | `shutil.copy` | `put_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Whole file | Native SDK | Whole file | tar over exec |
+| `download_file` | `shutil.copy` | `shutil.copy` | `get_archive` | Actor RPC | Native SDK | via base64 | Native SDK | via SSH | Native SDK | Whole file | Whole file | Native SDK | Whole file | tar over exec |
+| `snapshot` | No | No | Yes | No | No | Yes | Yes | No | No | No | No | Yes | Yes (disk) | No |
+| `snapshot(kind=)` | No | No | No | No | No | filesystem, memory | No | No | No | No | No | No | No | No |
+| `list_snapshots()` / `delete_snapshot(id)` | No | No | No | No | Client-level | Yes | No | No | No | No | No | No | No | No |
+| `suspend()` / `wake()` | No | No | No | No | No | Named sandboxes | No | No | No | No | Yes | No | No | No |
+| `dockerfile=` | Rejected | Rejected | Local build | Rejected | Declarative build | Rejected | `Image.from_dockerfile` | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | In-cluster BuildKit build |
+| `image_import` (control plane) | No | No | No | No | No | Yes | No | No | No | No | No | No | No | No |
+| `image_prepare` (control plane) | No | No | Direct no-op | No | Direct no-op | Yes | Direct no-op | No | No | No | No | No | No | Direct no-op |
+| `expose_port` | No | No | Published port | No | Preview link + token | Proxy URL + API key | Tunnel | No | `get_host` | `get_host` + token | `get_host` + token | Public HTTPS proxy | Private HTTPS + token | Pod IP (in-cluster only) |
+| Resource limits | No | No | cpu, memory | cpu (Ray) | cpu, memory, disk | cpu, memory, disk, gpu | cpu, memory, gpu | cpu, memory, disk, gpu | Tier-based | Template-defined | cpu, memory, disk (fixed steps) | cpu, memory (size class) | cpu, memory, disk | cpu, memory, disk, gpu |
+| `allow_internet=False` (legacy, prefer `network=`) | Ignored | Ignored | Yes | Ignored | Ignored | Yes | Ignored | Rejected | Ignored | Ignored | Rejected | Yes | Yes | Yes (NetworkPolicy) |
+| `network=` modes | public | public | public, none | public | all | public, none | all | public | public | public | public | all | all (no CIDRs) | public, none, allowlist (CIDRs only) |
+| `docker=True` (Docker-in-sandbox) | Rejected | Rejected | Rejected | Rejected | Yes (Sysbox) | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Rejected | Yes (`privileged` pod) |
+| `labels=` (portable metadata) | Ignored | Ignored | Ignored | Ignored | `labels` (normalized) | Ignored | `tags` (max 10, normalized) | Ignored | `metadata` | Ignored | `metadata` | Ignored | Ignored | `labels` |
+| `name=` (portable sandbox name) | Ignored | Ignored | Ignored | Ignored | `name` (normalized) | Ignored | `name` (normalized) | Ignored | Ignored | Ignored | Ignored | Ignored | Ignored | Ignored |
+| `list_sandboxes(labels)` | No | No | No | No | Labels | `name` only | Tags | No | No | No | No | No | Metadata | Labels |
+| Detached jobs (`submit_job` / `wait_job` / `list_jobs`) | No | No | No | No | Yes (sandbox) | No | Yes (sandbox) | No | No | No | No | No | No | Yes (`batch/v1`, no `list_jobs`) |
+| `signed_url_transfer` (requires `ObjectStore`, allowed egress, and `python3` in image) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
+| `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
+| `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | No | Yes | Yes | No |
+| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | gVisor, or VM (`template="computer"`) | Full VM | MicroVM | Container (or your `runtime_class`) |
+| `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No | `CoreV1Api` client |
+| `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No | Yes (count) |
+| Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key | API key | Cluster access |
 
 Daytona applies CPU/RAM/disk overrides when creating from `image`; the snapshot
 creation path uses the snapshot's resources. Passing `timeout_secs` explicitly
@@ -965,6 +1020,7 @@ minimum is **60 seconds**.
 | `runpod` | No | Yes | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes (SSH); Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 | `e2b` | No | No | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 | `novita` | No | No | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
+| `phron` | No | No | No | No (`public` only) | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 | `local` | No | No | No | No | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 | `safehouse` | No | No | No | No | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
 | `ray` | No | No | No | No | Control-plane buffered `offset`/`cursor` & cancel (`exec_stream_reconnect=False`) | Files: Yes; Snapshot: No; Copy: No; Persistent volumes: No | Control-plane `bulk-terminate`; control-plane default `0` (off) |
@@ -1008,6 +1064,10 @@ export E2B_API_KEY=your_key
 # Novita
 export NOVITA_API_KEY=your_key
 # NOVITA_DOMAIN is optional; omit it to use the SDK default region.
+
+# Phron (gVisor and VM sandboxes)
+export PHRON_API_KEY=your_key
+export PHRON_DOMAIN=phronsandbox.com   # optional
 
 # boxd
 export BOXD_API_KEY=your_key

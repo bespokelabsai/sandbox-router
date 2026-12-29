@@ -35,7 +35,7 @@ from bespokelabs.sandbox.types import (
 
 
 def _classify_e2b_error(
-    exc: Exception, *, op: str, default_msg: str
+    exc: Exception, *, op: str, default_msg: str, backend: str = "e2b"
 ) -> SandboxError:
     """Translate E2B SDK exceptions into the public error taxonomy."""
     if isinstance(exc, SandboxError):
@@ -47,7 +47,7 @@ def _classify_e2b_error(
     if isinstance(status_code, int):
         context["provider_status"] = status_code
     common: dict[str, Any] = {
-        "backend": "e2b",
+        "backend": backend,
         "op": op,
         "context": context or None,
     }

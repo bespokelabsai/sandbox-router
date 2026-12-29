@@ -37,7 +37,7 @@ _VALID_NETWORK_MODES: frozenset[str] = frozenset(
     {"public", "none", "allowlist"}
 )
 _DISK_BACKENDS: frozenset[str] = frozenset(
-    {"daytona", "runpod", "tensorlake", "kubernetes"}
+    {"daytona", "runpod", "tensorlake", "kubernetes", "phron"}
 )
 _CANONICAL_GPU_TOKENS: tuple[str, ...] = (
     "B200",
@@ -182,6 +182,14 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "dockerfile": False,
         "expose_port": True,
         "suspend_wake": False,
+        "snapshots": False,
+        "docker": False,
+    },
+    "phron": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        "suspend_wake": True,
         "snapshots": False,
         "docker": False,
     },

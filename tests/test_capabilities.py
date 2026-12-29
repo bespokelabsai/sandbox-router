@@ -28,6 +28,7 @@ from bespokelabs.sandbox.backends.maritime import MaritimeSession
 from bespokelabs.sandbox.backends.modal import ModalSession
 from bespokelabs.sandbox.backends.monty import MontySession
 from bespokelabs.sandbox.backends.novita import NovitaSession
+from bespokelabs.sandbox.backends.phron import PhronSession
 from bespokelabs.sandbox.backends.ray import RaySession
 from bespokelabs.sandbox.backends.runpod import RunpodSession
 from bespokelabs.sandbox.backends.safehouse import SafehouseSession
@@ -49,6 +50,7 @@ _SESSION_CLASSES = {
     "modal": ModalSession,
     "e2b": E2BSession,
     "novita": NovitaSession,
+    "phron": PhronSession,
     "docker": DockerSession,
     "local": LocalSession,
     "monty": MontySession,

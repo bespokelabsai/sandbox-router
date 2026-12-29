@@ -743,7 +743,13 @@ class TestRouterServiceIntegration:
             for name, candidate in profiles.items()
             if candidate.capabilities.get("disk") is True
         }
-        assert disk_capable == {"daytona", "runpod", "tensorlake", "kubernetes"}
+        assert disk_capable == {
+            "daytona",
+            "runpod",
+            "tensorlake",
+            "kubernetes",
+            "phron",
+        }
 
         router = BackendRouter()
         decision = router.select(

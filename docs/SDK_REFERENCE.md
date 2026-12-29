@@ -37,11 +37,11 @@ For a complete first workflow, see [process a file in a sandbox](../README.md#pr
 from bespokelabs.sandbox import Sandbox
 
 sb = Sandbox(
-    "local",              # "local" | "safehouse" | "docker" | "ray" | "daytona" | "tensorlake" | "modal" | "runpod" | "e2b" | "boxd" | "kubernetes"
+    "local",              # "local" | "safehouse" | "docker" | "ray" | "daytona" | "tensorlake" | "modal" | "runpod" | "e2b" | "phron" | "boxd" | "kubernetes"
     preset=None,          # Preset name or SandboxPreset object
-    cpu=1.0,              # vCPUs (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
-    memory_mb=1024,       # RAM in MB (Tensorlake, Modal, Docker, Daytona, RunPod, boxd)
-    disk_mb=None,         # Disk in MB (Daytona, RunPod, Tensorlake, Kubernetes, Maritime)
+    cpu=1.0,              # vCPUs (Tensorlake, Modal, Docker, Daytona, RunPod, boxd, Phron)
+    memory_mb=1024,       # RAM in MB (Tensorlake, Modal, Docker, Daytona, RunPod, boxd, Phron)
+    disk_mb=None,         # Disk in MB (Daytona, RunPod, Tensorlake, Kubernetes, Maritime, Phron)
     gpu=None,             # GPU type/count (Modal, RunPod, Tensorlake)
     timeout_secs=None,    # Omitted: preset default, otherwise 600 seconds
     cpu_limit=None,       # Optional CPU burst/upper limit (>= cpu; Modal)
@@ -53,7 +53,7 @@ sb = Sandbox(
     image=None,           # OCI image, or Tensorlake project image name
     dockerfile=None,      # Local Dockerfile to build instead of image (Docker, Daytona, Modal, Kubernetes)
     context_dir=None,     # Build context for dockerfile (default: its directory)
-    template=None,        # Template ID (E2B, RunPod)
+    template=None,        # Template ID (E2B, Phron, RunPod)
     env_vars=None,        # dict of environment variables
     allow_internet=True,  # Legacy best-effort flag; prefer network= (see Network policy)
     network=None,         # NetworkPolicy: enforced egress policy, or an error
@@ -81,8 +81,8 @@ isolation on RunPod or `docker=True` on backends without
   `backend_options`). Raises `FeatureNotSupportedError` on other backends.
 - **`labels`:** Portable `dict[str, str]` forwarded to provider-native metadata
   on **Daytona** (`labels`), **Kubernetes** (`labels`), **Modal** (`tags`, at
-  most 10 tags per sandbox — validated before creating), and **E2B**
-  (`metadata`). On **Daytona** and **Modal**, values that exceed 63 characters
+  most 10 tags per sandbox — validated before creating), and **E2B** and
+  **Phron** (`metadata`). On **Daytona** and **Modal**, values that exceed 63 characters
   or contain disallowed characters are deterministically normalized (sanitized
   to `-`, truncated, and suffixed with `-<8-hex-sha256>` of the raw UTF-8
   value so colliding prefixes remain distinct), while already-valid short
@@ -239,7 +239,7 @@ that prints nothing for 30 minutes, so the adapter writes a NUL byte to stderr
 every five minutes while one runs and strips it from the result.
 
 `timeout_secs` is a command timeout on Local, Safehouse, Docker, Ray, and
-RunPod. E2B and Modal pass it as the provider sandbox timeout; Tensorlake passes
+RunPod. E2B, Phron and Modal pass it as the provider sandbox timeout; Tensorlake passes
 it to `create_and_connect`. Daytona maps an explicit value to a wall-clock
 `ttl_minutes` deadline, rounded up to at least one minute.
 RunPod creation has a separate 10-minute default readiness timeout, adjustable
@@ -801,6 +801,7 @@ with Sandbox("docker") as sb:
 | `daytona` | Daytona SDK `Sandbox` |
 | `e2b` | E2B SDK `Sandbox` |
 | `novita` | Novita SDK `Sandbox` |
+| `phron` | E2B SDK `Sandbox` |
 | `modal` | `modal.Sandbox` |
 | `tensorlake` | Tensorlake SDK sandbox |
 | `docker` | docker SDK `Container` |
@@ -861,6 +862,7 @@ destroying either affects the other.
 | Docker | container id (`containers.get`) | `container_id` |
 | E2B | sandbox id (`Sandbox.connect`) | `sandbox_id` |
 | Modal | sandbox id (`Sandbox.from_id`) | `sandbox_id` |
+| Phron | sandbox id (`Sandbox.connect`; resumes a paused sandbox) | `sandbox_id`, `timeout_secs`, `workdir` (when set); `env_vars` stay in the sandbox |
 | Tensorlake | sandbox id (`client.connect`) | `sandbox_id`, `workdir`, `snapshot_timeout_secs` (when non-default); `env_vars` are omitted |
 | Daytona | sandbox id (`client.get`) | `sandbox_id`, `workdir` (when set) |
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |
@@ -1637,9 +1639,9 @@ sb.suspend()
 sb.wake()
 ```
 
-Only Tensorlake supports this, and only for sandboxes created with a name;
-Tensorlake refuses to suspend an unnamed sandbox. Other backends raise
-`FeatureNotSupportedError`.
+Tensorlake and Phron support this. Tensorlake does so only for sandboxes
+created with a name and refuses to suspend an unnamed sandbox. Other backends
+raise `FeatureNotSupportedError`.
 
 ### Lifecycle
 
