@@ -9,7 +9,7 @@ from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import ANY, MagicMock, patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 
@@ -108,17 +108,9 @@ class PhronBackendTests(unittest.TestCase):
             timeout=300,
             cpu_count=1,
             memory_mb=2048,
-            idempotency_key=ANY,
+            retries=0,
             **_CONNECTION,
         )
-
-    def test_each_create_has_its_own_idempotency_key(self):
-        Sandbox("phron")
-        Sandbox("phron")
-        keys = {
-            c.kwargs["idempotency_key"] for c in self.sdk.create.call_args_list
-        }
-        self.assertEqual(len(keys), 2)
 
     def test_sizes_round_up(self):
         for cpu, memory_mb, expected in (
@@ -233,12 +225,12 @@ class PhronBackendTests(unittest.TestCase):
         sb = Sandbox("phron", timeout_secs=900)
         sb.suspend()
         sb.wake()
-        self.native.pause.assert_called_once_with()
-        self.native.connect.assert_called_once_with(timeout=900)
+        self.native.pause.assert_called_once_with(retries=3)
+        self.native.connect.assert_called_once_with(timeout=900, retries=3)
         session = PhronSession(sandbox=self.native)
         session.destroy()
         session.destroy()
-        self.native.kill.assert_called_once_with()
+        self.native.kill.assert_called_once_with(retries=3)
 
     def test_resume(self):
         client = PhronClient()
@@ -341,7 +333,7 @@ class PhronBackendTests(unittest.TestCase):
         self.assertEqual(sb.session_state().data["timeout_secs"], 3600)
         sb.suspend()
         sb.wake()
-        self.native.connect.assert_called_once_with(timeout=3600)
+        self.native.connect.assert_called_once_with(timeout=3600, retries=3)
 
     def test_command_deadline_is_the_sandbox_lifetime(self):
         Sandbox("phron", timeout_secs=1800).execute_command("true")

@@ -385,16 +385,21 @@ A pause ends that timer, and `wake()` or `resume()` starts a new one with the
 same value; a `backend_options["timeout"]` override is that value. A command
 may run as long as that lifetime (600 seconds when the session does not know
 it), in place of the SDK's default of 60 seconds; extending the lifetime on the
-native object does not extend this. If a create may have arrived but gets no usable
-answer (a timeout or a dropped connection, a 502 or 504, or an answer the SDK
-cannot read), `SandboxCreationError` has `outcome="unknown"`: the sandbox may
-exist, and the control plane does not fail over. A connection that could not be
-made raises `SandboxConnectionError`, and the control plane can fail over; if
-an earlier attempt of the SDK got a 502 or 504, that sandbox may still exist. Each create carries an `Idempotency-Key`, so
-the SDK's own retries reach the same sandbox instead of making more; one that
-does not start in time is then kept until its lifetime ends.
+native object does not extend this.
 `execute_code()` runs `<language> -c <code>` (`python` means `python3`); there
 is no persistent interpreter between calls.
+
+If a create may have arrived but gets no usable answer (a timeout or a dropped
+connection, a 502 or 504, or an answer the SDK cannot read),
+`SandboxCreationError` has `outcome="unknown"`: the sandbox may exist, and the
+control plane does not fail over. A connection that could not be made raises
+`SandboxConnectionError`, and the control plane can fail over.
+
+The SDK does not retry a create here (the adapter passes `retries=0`), so a
+failed create is reported once, and SDK users lose the SDK's automatic retry of
+a 429 on create. `destroy()`, `suspend()`, `wake()` and `resume()` keep the
+SDK's retries. The object from `native` keeps `retries=0` after a create: pass
+`retries=` on control-plane calls made on it.
 
 `env_vars` are set when the sandbox is created, and every command gets them,
 also after `suspend()` / `wake()` or `resume()`; they are not part of

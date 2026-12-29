@@ -10,7 +10,6 @@ import os
 import pathlib
 import re
 import shlex
-import uuid
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Iterator
@@ -39,6 +38,8 @@ from bespokelabs.sandbox.types import (
 )
 
 _DEFAULT_DOMAIN = "phronsandbox.com"
+# The SDK's own count of retries for a control-plane call.
+_SDK_RETRIES = 3
 # A command's deadline when the session's lifetime is not known.
 _DEFAULT_COMMAND_TIMEOUT_SECS = SandboxConfig.timeout_secs
 # The first release tested with Phron; `create` needs `memory_mb` (2.66+).
@@ -190,9 +191,9 @@ class PhronClient:
             "timeout": config.timeout_secs,
             "cpu_count": cpu_count,
             "memory_mb": memory_mb,
-            # The SDK sends a create again after a 429, 502, 503 or 504.
-            # Phron answers a repeated key with the same sandbox.
-            "idempotency_key": str(uuid.uuid4()),
+            # One attempt: the SDK would send a create again after a 429,
+            # 502, 503 or 504, and only the last answer would be seen here.
+            "retries": 0,
             **connection,
         }
         template = _template(config.template, config.disk_mb)
@@ -211,9 +212,7 @@ class PhronClient:
                 sandbox = self._sandbox_cls.create(**kwargs)
             except Exception as exc:
                 if _was_never_sent(exc):
-                    # The router may fail over. This is the last attempt's
-                    # error: it does not show an earlier SDK attempt that got
-                    # a 502 or 504.
+                    # Nothing was sent, so the router may fail over.
                     raise SandboxConnectionError(
                         f"Phron create could not connect: {exc}",
                         backend="phron",
@@ -359,11 +358,14 @@ class PhronSession:
     def suspend(self) -> None:
         """Pause the sandbox, keeping memory, processes and files."""
         with _operation("suspend"):
-            self._sandbox.pause()
+            self._sandbox.pause(retries=_SDK_RETRIES)
 
     def wake(self) -> None:
         with _operation("wake"):
-            self._sandbox = self._sandbox.connect(timeout=self._timeout_secs)
+            # The created object carries create's retries=0.
+            self._sandbox = self._sandbox.connect(
+                timeout=self._timeout_secs, retries=_SDK_RETRIES
+            )
 
     def snapshot(self) -> SnapshotInfo:
         raise FeatureNotSupportedError(
@@ -383,5 +385,5 @@ class PhronSession:
             return
         with _operation("destroy"):
             # kill() returns False for a sandbox that is already gone.
-            self._sandbox.kill()
+            self._sandbox.kill(retries=_SDK_RETRIES)
         self._destroyed = True
