@@ -10,6 +10,7 @@ import os
 import pathlib
 import re
 import shlex
+import uuid
 from contextlib import contextmanager
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Iterator
@@ -179,6 +180,9 @@ class PhronClient:
             "timeout": config.timeout_secs,
             "cpu_count": cpu_count,
             "memory_mb": memory_mb,
+            # The SDK sends a create again after a 429, 502, 503 or 504.
+            # Phron answers a repeated key with the same sandbox.
+            "idempotency_key": str(uuid.uuid4()),
             **connection,
         }
         template = _template(config.template, config.disk_mb)

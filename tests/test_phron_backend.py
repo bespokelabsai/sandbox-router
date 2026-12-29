@@ -9,7 +9,7 @@ from decimal import Decimal
 from importlib.metadata import PackageNotFoundError
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import ANY, MagicMock, patch
 
 import httpx
 
@@ -104,8 +104,20 @@ class PhronBackendTests(unittest.TestCase):
     def test_create_passes_phron_connection_and_rounded_size(self):
         Sandbox("phron", timeout_secs=300)
         self.sdk.create.assert_called_once_with(
-            timeout=300, cpu_count=1, memory_mb=2048, **_CONNECTION
+            timeout=300,
+            cpu_count=1,
+            memory_mb=2048,
+            idempotency_key=ANY,
+            **_CONNECTION,
         )
+
+    def test_each_create_has_its_own_idempotency_key(self):
+        Sandbox("phron")
+        Sandbox("phron")
+        keys = {
+            c.kwargs["idempotency_key"] for c in self.sdk.create.call_args_list
+        }
+        self.assertEqual(len(keys), 2)
 
     def test_sizes_round_up(self):
         for cpu, memory_mb, expected in (

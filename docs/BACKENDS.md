@@ -387,7 +387,9 @@ have no time limit of their own (the SDK's 60-second default is turned off);
 the sandbox lifetime bounds them. If a create gets no response (a timeout or a
 dropped connection), a 502 or 504, or an answer the SDK cannot read,
 `SandboxCreationError` has `outcome="unknown"`: the sandbox may exist, and the
-control plane does not fail over.
+control plane does not fail over. Each create carries an `Idempotency-Key`, so
+the SDK's own retries reach the same sandbox instead of making more; one that
+does not start in time is then kept until its lifetime ends.
 `execute_code()` runs `<language> -c <code>` (`python` means `python3`); there
 is no persistent interpreter between calls.
 
