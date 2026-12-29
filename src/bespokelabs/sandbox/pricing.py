@@ -18,6 +18,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+from bespokelabs.sandbox.shapes import estimated_shape
+
 _PRICING_PATH = Path(__file__).parent / "pricing.json"
 _ZERO = Decimal("0")
 _SECONDS_PER_HOUR = Decimal("3600")
@@ -108,12 +110,15 @@ def cost_per_hour_usd(
     Returns ``Decimal("0")`` for free/local backends or unknown backends.
     Uses the backend's ``tiers[tier]`` overrides when present (default
     ``"sandbox"``), falling back to base rates otherwise. Pass the *request*
-    (not burst limit) for ``vcpu`` and ``ram_gib``.
+    (not burst limit) for ``vcpu`` and ``ram_gib``; a backend that rounds a
+    request up to a fixed size is priced at that size.
     """
     info = get_backend_pricing(backend)
     if info is None:
         return _ZERO
     effective = _resolve_tier_pricing(info, tier)
+    vcpu, memory_mb = estimated_shape(backend, vcpu, ram_gib * 1024)
+    ram_gib = memory_mb / 1024
 
     vcpu_rate = Decimal(str(effective.get("vcpu_per_hour_usd", 0.0)))
     ram_rate = Decimal(str(effective.get("ram_gib_per_hour_usd", 0.0)))

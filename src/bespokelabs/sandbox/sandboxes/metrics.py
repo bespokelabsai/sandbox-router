@@ -37,6 +37,7 @@ _ALLOWED_REASON_PREFIXES = (
     "unsupported_network_mode:",
     "unsupported_network_allowlist:",
     "unsupported_gpu",
+    "shape_unsupported",
     "no_eligible_backend",
 )
 

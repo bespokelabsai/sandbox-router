@@ -349,7 +349,8 @@ default) and VM sandboxes: a virtual machine with its own Linux kernel, Docker,
 systemd and a desktop. It serves an
 [E2B-compatible API](https://phron.net/docs/sandboxes/e2b/), so the adapter
 uses the core `e2b` SDK. Install `bespokelabs-sandbox[phron]` (Python 3.11 or
-newer) and set `PHRON_API_KEY`. `PHRON_DOMAIN` optionally overrides
+newer; an `e2b` older than 2.68.1 raises `BackendNotInstalledError`) and set
+`PHRON_API_KEY`. `PHRON_DOMAIN` optionally overrides
 `phronsandbox.com`. The `E2B_API_KEY`, `E2B_DOMAIN` and `E2B_API_URL`
 variables do not apply to this backend, and it refuses to run while
 `E2B_SANDBOX_URL` is set.
@@ -366,10 +367,14 @@ with Sandbox("phron", cpu=2, memory_mb=4096) as sb:
 Sizes are 1, 2, 4 or 8 vCPUs with 2, 3 or 4 GiB of memory per vCPU. `cpu` and
 `memory_mb` are rounded up to the next size (the defaults become 1 vCPU and
 2 GiB); a request above 8 vCPUs or 32 GiB raises
-`SandboxConfigurationError`. `disk_mb` rounds up to whole GiB and is added to
+`SandboxConfigurationError`. The control plane uses the rounded size for
+create-approval limits, placement and cost estimates (estimates do not include
+the default disk or a separate VM sandbox rate). `disk_mb` rounds up to whole GiB and is added to
 the template name (`base@disk=20`). `template=` picks a template (default
 `base`). Sandboxes run in Europe: Falkenstein by default, and
-`template="base@hel1"` selects Helsinki.
+`template="base@hel1"` selects Helsinki. An explicit `image=` raises
+`FeatureNotSupportedError`, and `backend="auto"` placement skips Phron for such
+a request; presets run their setup commands instead of using their image.
 
 `template="computer"` asks for a VM sandbox, in the same vCPU and memory steps.
 Creating a VM sandbox through this adapter has not been verified against the
@@ -377,7 +382,11 @@ live service.
 
 `timeout_secs` is the sandbox lifetime: a sandbox is deleted when it passes.
 A pause ends that timer, and `wake()` or `resume()` starts a new one with the
-same value. Each command stops after the SDK's default of 60 seconds.
+same value; a `backend_options["timeout"]` override is that value. Commands
+have no time limit of their own (the SDK's 60-second default is turned off);
+the sandbox lifetime bounds them. If a create gets no response (a timeout or a
+dropped connection), `SandboxCreationError` has `outcome="unknown"`: the
+sandbox may exist, and the control plane does not fail over.
 `execute_code()` runs `<language> -c <code>` (`python` means `python3`); there
 is no persistent interpreter between calls.
 
@@ -392,7 +401,13 @@ The limits are 64 KiB for environment variables and 16 KiB for metadata.
 rejected; set the
 [egress policy](https://phron.net/docs/sandboxes/egress/) on Phron instead.
 There is no snapshot API and no GPU. Ports are private: send the headers that
-`expose_port()` returns. `backend_options` is merged into `Sandbox.create`.
+`expose_port()` returns. A request to an exposed port may resume a paused
+sandbox; this has not been verified. `backend_options` is merged into
+`Sandbox.create`.
+
+The control plane does not offer suspend and wake for Phron yet, because it has
+no way to reach a paused sandbox again after a server restart. `suspend()` and
+`wake()` work in the SDK.
 
 ## Kubernetes: pods on your own cluster
 
@@ -912,7 +927,7 @@ using the shared detached-job launcher in `bespokelabs.sandbox._jobs`.
 | `modal` | Yes | SDK-gated (opt-in) | No | `memory_snapshot=True` capability when Modal SDK exposes `Sandbox.snapshot_memory` or (`Sandbox.experimental_snapshot` / `Sandbox._experimental_snapshot` with `Sandbox.create(..., _experimental_enable_snapshot=...)`). Pass `memory_snapshot=True` at create time (default `False`) to opt in to `_experimental_enable_snapshot=True`; restore uses `from_memory_snapshot` / `from_snapshot` / `_experimental_from_snapshot` / `create(..., snapshot=...)` |
 | `daytona` | No | No | No | `DaytonaSession.snapshot()` is not supported; declarative client-level snapshots are managed via `DaytonaClient.create_snapshot` |
 | `docker` | Yes | No | No | Container commit filesystem snapshot |
-| `phron` | No | No | Yes | Pause keeps memory, processes and files (`suspend()` / `wake()`) |
+| `phron` | No | No | Yes | Pause keeps memory, processes and files (`suspend()` / `wake()`); SDK only, not through the control plane |
 | `boxd` | No | No | No | `BoxdSession.snapshot()` captures memory and disk without a kind parameter; kind-aware snapshot capabilities are not declared |
 | `e2b`, `kubernetes`, `novita`, `runpod`, `local`, `safehouse`, `ray`, `monty`, `maritime`, `gcp_batch` | No | No | No | — |
 

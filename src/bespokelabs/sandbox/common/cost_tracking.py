@@ -27,6 +27,7 @@ from bespokelabs.sandbox.common.postgres import (
     apply_migrations,
     transaction,
 )
+from bespokelabs.sandbox.shapes import estimated_shape
 
 ResourceKind = Literal["sandbox", "job"]
 
@@ -265,8 +266,12 @@ def resolve_shape_pricing(
     """
     normalized_backend = (backend or "").strip().lower()
     shape_label = build_shape_label(shape)
-    cpu = float(shape.get("cpu", 1.0))
-    memory_mb = int(shape.get("memory_mb", 1024))
+    # The basis names the size that is priced, which may be rounded up.
+    cpu, memory_mb = estimated_shape(
+        normalized_backend,
+        float(shape.get("cpu", 1.0)),
+        int(shape.get("memory_mb", 1024)),
+    )
     ram_gib = memory_mb / 1024.0
     disk_mb = shape.get("disk_mb")
     disk_gib = (

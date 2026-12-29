@@ -11,18 +11,22 @@ import pathlib
 import re
 import shlex
 from contextlib import contextmanager
+from importlib.metadata import PackageNotFoundError, version
 from typing import Any, Iterator
 
 from bespokelabs.sandbox.backends.e2b import _classify_e2b_error
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
+    ErrorOutcome,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
     SandboxConfigurationError,
+    SandboxCreationError,
     SandboxError,
     SandboxNotFoundError,
     SandboxPathNotFoundError,
 )
+from bespokelabs.sandbox.shapes import provisioned_shape
 from bespokelabs.sandbox.types import (
     BackendCapabilities,
     ExposedPort,
@@ -33,7 +37,30 @@ from bespokelabs.sandbox.types import (
 )
 
 _DEFAULT_DOMAIN = "phronsandbox.com"
-_VCPU_SIZES = (1, 2, 4, 8)
+# The first release tested with Phron; `create` needs `memory_mb` (2.66+).
+_MIN_E2B = (2, 68, 1)
+# Base classes of the errors raised when no HTTP response arrived (httpx, e2b).
+_TRANSPORT_ERRORS = frozenset({"TransportError", "TimeoutException"})
+
+
+def _is_transport_failure(exc: Exception) -> bool:
+    """Whether *exc* leaves open that the request took effect."""
+    return isinstance(exc, (ConnectionError, TimeoutError)) or any(
+        cls.__name__ in _TRANSPORT_ERRORS for cls in type(exc).__mro__
+    )
+
+
+def _check_sdk_version() -> None:
+    try:
+        installed = version("e2b")
+    except PackageNotFoundError:
+        return  # Importable without package metadata: nothing to compare.
+    release = re.match(r"\d+(?:\.\d+)*", installed)
+    if release and tuple(map(int, release[0].split("."))) < _MIN_E2B:
+        raise BackendNotInstalledError(
+            f"The Phron backend needs e2b 2.68.1 or later, found {installed}. "
+            "Run: pip install 'bespokelabs-sandbox[phron]'"
+        )
 
 
 @contextmanager
@@ -92,26 +119,6 @@ def _connection(op: str) -> dict[str, Any]:
     }
 
 
-def _size(cpu: float, memory_mb: int) -> tuple[int, int]:
-    """Round a request up to a Phron size: ``(vcpus, memory_mb)``.
-
-    Sizes are 1, 2, 4 or 8 vCPUs with 2, 3 or 4 GiB of memory per vCPU.
-    """
-    for vcpus in _VCPU_SIZES:
-        if vcpus < cpu:
-            continue
-        for gib_per_vcpu in (2, 3, 4):
-            size_mb = vcpus * gib_per_vcpu * 1024
-            if size_mb >= memory_mb:
-                return vcpus, size_mb
-    raise SandboxConfigurationError(
-        f"No Phron size fits cpu={cpu}, memory_mb={memory_mb}; "
-        "the largest is 8 vCPUs with 32768 MiB",
-        backend="phron",
-        op="create",
-    )
-
-
 def _template(template: str | None, disk_mb: int | None) -> str | None:
     """Add a requested disk size to the template name (``base@disk=20``)."""
     if disk_mb is None:
@@ -139,6 +146,7 @@ class PhronClient:
                 "E2B SDK not installed. Run: pip install "
                 "'bespokelabs-sandbox[phron]' (Python 3.11 or newer)"
             ) from exc
+        _check_sdk_version()
         self._sandbox_cls = E2BSandbox
 
     def create(self, config: SandboxConfig) -> PhronSession:
@@ -149,7 +157,15 @@ class PhronClient:
                 backend="phron",
                 op="create",
             )
-        cpu_count, memory_mb = _size(config.cpu, config.memory_mb)
+        if config.image is not None:
+            raise FeatureNotSupportedError(
+                "Phron takes a template, not an image; pass template= instead",
+                backend="phron",
+                op="create",
+            )
+        cpu_count, memory_mb = provisioned_shape(
+            "phron", config.cpu, config.memory_mb
+        )
         kwargs: dict[str, Any] = {
             "timeout": config.timeout_secs,
             "cpu_count": cpu_count,
@@ -168,10 +184,22 @@ class PhronClient:
         if config.labels and isinstance(option_metadata, dict):
             kwargs["metadata"] = {**config.labels, **option_metadata}
         with _operation("create"):
-            sandbox = self._sandbox_cls.create(**kwargs)
+            try:
+                sandbox = self._sandbox_cls.create(**kwargs)
+            except Exception as exc:
+                if not _is_transport_failure(exc):
+                    raise
+                # No response: the sandbox may exist, so nothing may retry.
+                raise SandboxCreationError(
+                    f"Phron create got no response, the sandbox may exist: "
+                    f"{exc}",
+                    backend="phron",
+                    op="create",
+                    outcome=ErrorOutcome.UNKNOWN,
+                ) from exc
         return PhronSession(
             sandbox=sandbox,
-            timeout_secs=config.timeout_secs,
+            timeout_secs=kwargs["timeout"],
             workdir=config.workdir,
         )
 
@@ -235,7 +263,9 @@ class PhronSession:
         self, command: str, args: list[str] | None = None
     ) -> SandboxResult:
         full_command = command if not args else f"{command} {shlex.join(args)}"
-        kwargs: dict[str, Any] = {}
+        # 0 lifts the SDK's 60-second limit on a command; the sandbox
+        # lifetime still bounds it.
+        kwargs: dict[str, Any] = {"timeout": 0}
         if self._workdir:
             kwargs["cwd"] = self._workdir
         with _operation("execute_command"):

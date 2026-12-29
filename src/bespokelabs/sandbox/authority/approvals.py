@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Literal
 
+from bespokelabs.sandbox.shapes import estimated_shape
+
 from .tokens import VerifiedTokenClaims
 
 CREATE_APPROVAL_MODES = frozenset({"ignored", "accepted", "required"})
@@ -624,6 +626,41 @@ def parse_gpu_spec(gpu: str | None) -> tuple[str | None, int]:
     return gpu_type, 1 if gpu_type is not None else 0
 
 
+def _limited_shape(
+    backend: str | None, cpu: float | None, memory_mb: int | None
+) -> tuple[float, float, float, float]:
+    """Return the requested and the provisioned ``(cpu, memory_mb)``."""
+    requested_cpu = 1.0 if cpu is None else float(cpu)
+    requested_memory = 1024 if memory_mb is None else int(memory_mb)
+    provisioned_cpu, provisioned_memory = estimated_shape(
+        backend if isinstance(backend, str) else None,
+        requested_cpu,
+        requested_memory,
+    )
+    return (
+        requested_cpu,
+        requested_memory,
+        float(provisioned_cpu),
+        int(provisioned_memory),
+    )
+
+
+def shape_within_limits(
+    limits: CreateApprovalLimits,
+    backend: str,
+    cpu: float | None,
+    memory_mb: int | None,
+) -> bool:
+    """Whether what *backend* provisions fits the CPU and memory limits."""
+    _, _, provisioned_cpu, provisioned_memory = _limited_shape(
+        backend, cpu, memory_mb
+    )
+    return (limits.max_cpu is None or provisioned_cpu <= limits.max_cpu) and (
+        limits.max_memory_mb is None
+        or provisioned_memory <= limits.max_memory_mb
+    )
+
+
 def enforce_approval_limits(
     approval: CreateApproval,
     *,
@@ -698,23 +735,31 @@ def enforce_approval_limits(
                 limit="allowed_backends",
             )
 
-    if limits.max_cpu is not None:
-        effective_cpu = 1.0 if cpu is None else float(cpu)
-        if effective_cpu > limits.max_cpu:
-            raise ApprovalLimitError(
-                "approval_cpu_exceeded",
-                f"Requested CPU ({effective_cpu}) exceeds approval limit ({limits.max_cpu}).",
-                limit="max_cpu",
-            )
+    requested_cpu, requested_memory, effective_cpu, effective_memory = (
+        _limited_shape(backend, cpu, memory_mb)
+    )
+    if limits.max_cpu is not None and effective_cpu > limits.max_cpu:
+        label = "Requested" if effective_cpu == requested_cpu else "Provisioned"
+        raise ApprovalLimitError(
+            "approval_cpu_exceeded",
+            f"{label} CPU ({effective_cpu}) exceeds approval limit ({limits.max_cpu}).",
+            limit="max_cpu",
+        )
 
-    if limits.max_memory_mb is not None:
-        effective_memory = 1024 if memory_mb is None else int(memory_mb)
-        if effective_memory > limits.max_memory_mb:
-            raise ApprovalLimitError(
-                "approval_memory_exceeded",
-                f"Requested memory ({effective_memory} MB) exceeds approval limit ({limits.max_memory_mb} MB).",
-                limit="max_memory_mb",
-            )
+    if (
+        limits.max_memory_mb is not None
+        and effective_memory > limits.max_memory_mb
+    ):
+        label = (
+            "Requested"
+            if effective_memory == requested_memory
+            else "Provisioned"
+        )
+        raise ApprovalLimitError(
+            "approval_memory_exceeded",
+            f"{label} memory ({effective_memory} MB) exceeds approval limit ({limits.max_memory_mb} MB).",
+            limit="max_memory_mb",
+        )
 
     parsed_gpu_type, parsed_gpu_count = parse_gpu_spec(gpu)
     effective_gpu_count = max(parsed_gpu_count, int(gpu_count or 0))

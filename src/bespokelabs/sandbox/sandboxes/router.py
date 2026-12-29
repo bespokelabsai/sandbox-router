@@ -19,10 +19,13 @@ from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.exceptions import (
     ErrorCode,
     ErrorOutcome,
+    SandboxConfigurationError,
     SandboxError,
 )
 from bespokelabs.sandbox.pricing import get_backend_pricing
 from bespokelabs.sandbox.protocols import get_backend_capabilities
+from bespokelabs.sandbox.shapes import estimated_shape, provisioned_shape
+from bespokelabs.sandbox.types import BackendCapabilities
 
 from .errors import ControlPlaneError
 
@@ -189,7 +192,10 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "commands": True,
         "dockerfile": False,
         "expose_port": True,
-        "suspend_wake": True,
+        # No control-plane recovery path for a paused Phron sandbox yet;
+        # direct SDK pause still works.
+        "suspend_wake": False,
+        "image": False,
         "snapshots": False,
         "docker": False,
     },
@@ -276,6 +282,21 @@ def _normalize_name(name: str) -> str:
     return name.strip().lower()
 
 
+def control_plane_capabilities(
+    backend: str, caps: BackendCapabilities
+) -> BackendCapabilities:
+    """Return *caps* without what the control plane does not offer.
+
+    Suspend is withheld where ``_BACKEND_CAPABILITIES`` turns it off for a
+    backend whose SDK adapter has it: a paused sandbox would outlive the
+    server process with no way to reach or end it.
+    """
+    static = _BACKEND_CAPABILITIES.get(_normalize_name(backend), {})
+    if not caps.suspend_resume or static.get("suspend_wake", True):
+        return caps
+    return replace(caps, suspend_wake=False, suspend_resume=False)
+
+
 def _normalize_backend_tuple(values: Collection[str]) -> tuple[str, ...]:
     seen: list[str] = []
     for value in values:
@@ -351,6 +372,7 @@ class PlacementRequest:
     requires_persistent_volumes: bool = False
     requires_build_from_context: bool = False
     requires_exec_stream_reconnect: bool = False
+    requires_image: bool = False
 
     def __post_init__(self) -> None:
         if self.cpu <= 0:
@@ -498,6 +520,7 @@ class BackendCandidate:
         ):
             vcpu_rate = self.vcpu_hourly_rate_usd or Decimal("0")
             ram_rate = self.ram_gib_hourly_rate_usd or Decimal("0")
+            cpu, memory_mb = estimated_shape(self.backend, cpu, memory_mb)
             ram_gib = Decimal(memory_mb) / Decimal(1024)
             return vcpu_rate * Decimal(str(cpu)) + ram_rate * ram_gib
         return self.hourly_rate_usd
@@ -678,7 +701,10 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
         ram_rate = Decimal(str(pricing.get("ram_gib_per_hour_usd", 0.0)))
         base_hourly = vcpu_rate + ram_rate
 
-        backend_caps = get_backend_capabilities(client_cls, backend=normalized)
+        backend_caps = control_plane_capabilities(
+            normalized,
+            get_backend_capabilities(client_cls, backend=normalized),
+        )
         network_modes = (
             frozenset(_normalize_name(m) for m in backend_caps.network_modes)
             if backend_caps.network_modes
@@ -707,6 +733,7 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             "persistent_volumes": bool(backend_caps.persistent_volumes),
             "exec_stream_reconnect": bool(backend_caps.exec_stream_reconnect),
             "disk": bool(static_caps.get("disk", normalized in _DISK_BACKENDS)),
+            "image": bool(static_caps.get("image", True)),
             "network_modes": network_modes,
             "network_allowlist_domains": (
                 "allowlist" in network_modes and normalized != "kubernetes"
@@ -858,6 +885,12 @@ def _rejection_reason(
         return "missing_capability:exec_stream_reconnect", 2
     if request.disk_mb is not None and not caps.get("disk", True):
         return "missing_capability:disk", 2
+    if request.requires_image and not caps.get("image", True):
+        return "missing_capability:image", 2
+    try:
+        provisioned_shape(name, request.cpu, request.memory_mb)
+    except SandboxConfigurationError:
+        return "shape_unsupported", 2
 
     raw_modes = caps.get("network_modes")
     supported_modes = (

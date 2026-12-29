@@ -2012,7 +2012,9 @@ def _validate_tenant_label(tenant_label: str) -> str:
     return label_key
 
 
-_LABEL_CAPABLE_PROVIDERS = frozenset({"daytona", "kubernetes", "modal", "e2b"})
+_LABEL_CAPABLE_PROVIDERS = frozenset(
+    {"daytona", "kubernetes", "modal", "e2b", "phron"}
+)
 _MODAL_MAX_TAGS = 10
 _K8S_LABEL_PREFIX_RE = re.compile(
     r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"
@@ -2065,7 +2067,7 @@ def apply_provider_labels(
 
     Forwards caller labels to provider-native metadata on label-supporting
     backends (``daytona`` / ``kubernetes`` -> ``labels``, ``modal`` -> ``tags``,
-    ``e2b`` -> ``metadata``). Existing provider options win so system ownership
+    ``e2b`` / ``phron`` -> ``metadata``). Existing provider options win so system ownership
     and provenance tags can never be overwritten by caller labels. No-op on
     providers without portable label maps (e.g. ``tensorlake``, ``local``).
     """
@@ -2077,7 +2079,7 @@ def apply_provider_labels(
 
     updated = dict(config)
     options = dict(updated.get("backend_options") or {})
-    if normalized == "e2b":
+    if normalized in {"e2b", "phron"}:
         option_key = "metadata"
     elif normalized == "modal":
         option_key = "tags"

@@ -258,12 +258,13 @@ class Sandbox:
         # The ordinary preset OCI images do not run an SSH daemon. boxd
         # machines boot boxd's own image, and Maritime sandboxes boot a
         # Maritime template, so presets run their setup commands there too.
+        # Phron takes templates, not images, and runs the setup commands.
         # Everything else uses the OCI `image` field.
         preset_image_for_backend = None
         if resolved_preset:
             if backend == "tensorlake":
                 preset_image_for_backend = resolved_preset.tensorlake_image
-            elif backend not in ("runpod", "boxd", "maritime"):
+            elif backend not in ("runpod", "boxd", "maritime", "phron"):
                 preset_image_for_backend = resolved_preset.image
         if dockerfile_path is not None:
             # The Dockerfile replaces the preset image; setup commands run.

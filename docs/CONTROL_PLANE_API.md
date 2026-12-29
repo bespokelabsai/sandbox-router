@@ -129,6 +129,11 @@ existing resource; reusing it with a different body or a conflicting
 return `401`. Sandbox create and get responses include `owner_ref`,
 `approval_id`, and the stamped `labels`.
 
+`max_cpu` and `max_memory_mb` are compared with the size the backend
+provisions. `phron` rounds a request up to its fixed sizes, so a 1024 MiB
+request counts as 2048 MiB. With `backend="auto"`, candidates whose size
+exceeds the limits are skipped, for the first attempt and for failover.
+
 Violations return HTTP `403` with
 `{"detail": {"code": "<error_code>", "limit": "<limit_name>", "message": "..."}}`:
 
@@ -451,6 +456,10 @@ Supported `placement` fields:
   `requires_suspend_wake`, `requires_snapshots`, `requires_commands`,
   `requires_docker` (also inferred from top-level `docker`).
 
+A backend that has no size for the requested CPU and memory is rejected as
+`shape_unsupported`. A request with `image` rejects `phron`, which takes
+templates only, as `missing_capability:image`.
+
 `BackendRouter` (`sandboxes/router.py`) intersects the server's
 `BESPOKE_ALLOWED_BACKENDS` with the organization's policy allowlist, filters out
 unhealthy/unconfigured backends and capability mismatches, and ranks eligible
@@ -538,8 +547,8 @@ else returns `422` and creates nothing. Reserved system keys
 `422`. Validated labels are stored with the sandbox record, returned as `labels`
 by every sandbox response (`{}` when none were given), and forwarded to
 provider-native metadata on label-supporting backends (`daytona` and
-`kubernetes` `labels`, `modal` `tags`, `e2b` `metadata`; no-op on backends
-without portable label maps such as `tensorlake` or `local`). System ownership
+`kubernetes` `labels`, `modal` `tags`, `e2b` and `phron` `metadata`; no-op on
+backends without portable label maps such as `tensorlake` or `local`). System ownership
 and provenance tags always take precedence over caller labels. Note that Modal
 enforces a hard limit of 10 tags per sandbox **including** system ownership and
 provenance tags (up to 4 slots when provenance signing is configured), so a
@@ -746,7 +755,9 @@ organization, or accept all unrecorded IDs for every organization; see
 **Suspend and resume (`wake`).** Both `POST /v1/sandboxes/{id}/suspend` and
 `POST /v1/sandboxes/{id}/resume` (or `/wake`) check
 `BackendCapabilities.suspend_resume` at admission and return HTTP `501`
-(`capability_not_supported`) on backends that do not support it. On success:
+(`capability_not_supported`) on backends that do not support it. `phron` is one
+of them: its SDK adapter can pause, but the control plane has no way to reach a
+paused Phron sandbox again after a restart. On success:
 
 - `suspend` transitions a `running` sandbox to `status = "suspended"`, records
   `suspended_at`, and sets `desired_state = "suspended"`. Listings

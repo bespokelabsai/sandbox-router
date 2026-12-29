@@ -2,19 +2,49 @@
 
 import os
 import sys
+import tempfile
 import unittest
+from decimal import Decimal
+from importlib.metadata import PackageNotFoundError
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import MagicMock, patch
 
-from bespokelabs.sandbox import Sandbox
+import httpx
+
+from bespokelabs.sandbox import Sandbox, pricing
+from bespokelabs.sandbox.authority.approvals import (
+    ApprovalLimitError,
+    CreateApproval,
+    CreateApprovalLimits,
+)
 from bespokelabs.sandbox.backends.phron import PhronClient, PhronSession
 from bespokelabs.sandbox.exceptions import (
+    BackendNotInstalledError,
+    CapabilityNotSupportedError,
+    ErrorOutcome,
     FeatureNotSupportedError,
     SandboxAuthenticationError,
+    SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxCreationError,
     SandboxNotFoundError,
     SandboxPathNotFoundError,
+    SandboxRateLimitError,
 )
+from bespokelabs.sandbox.sandboxes.cli import (
+    _provider_settings_from_environment,
+)
+from bespokelabs.sandbox.sandboxes.metrics import normalize_placement_reason
+from bespokelabs.sandbox.sandboxes.provider_ops import apply_provider_labels
+from bespokelabs.sandbox.sandboxes.router import (
+    BackendRouter,
+    PlacementRequest,
+    default_backend_profiles,
+    is_retryable_placement_error,
+)
+from bespokelabs.sandbox.sandboxes.service import SandboxService
+from bespokelabs.sandbox.sandboxes.store import SQLiteStore
 
 _CONNECTION = {
     "api_key": "phron-key",
@@ -38,6 +68,10 @@ class SandboxNotFoundException(Exception):
     pass
 
 
+class RateLimitException(Exception):
+    pass
+
+
 class PhronBackendTests(unittest.TestCase):
 
     def setUp(self):
@@ -49,6 +83,11 @@ class PhronBackendTests(unittest.TestCase):
         )
         module = ModuleType("e2b")
         module.Sandbox = self.sdk
+        version = patch(
+            "bespokelabs.sandbox.backends.phron.version", return_value="2.68.1"
+        )
+        self.version = version.start()
+        self.addCleanup(version.stop)
         for patcher in (
             patch.dict(sys.modules, {"e2b": module}),
             patch.dict(
@@ -125,6 +164,7 @@ class PhronBackendTests(unittest.TestCase):
         # The sandbox holds the variables; commands do not send them again.
         self.native.commands.run.assert_called_with(
             "python3 -c 'print('\"'\"'hi'\"'\"')'",
+            timeout=0,
             cwd="/home/user",
         )
         self.assertNotIn("env_vars", sb.session_state().data)
@@ -193,6 +233,208 @@ class PhronBackendTests(unittest.TestCase):
         )
         with self.assertRaises(SandboxConfigurationError):
             client.resume({"sandbox_id": "evil.example.com/x"})
+
+    def test_explicit_image_is_rejected(self):
+        with self.assertRaises(FeatureNotSupportedError):
+            Sandbox("phron", image="python:3.12")
+        self.sdk.create.assert_not_called()
+
+    def test_preset_runs_setup_instead_of_its_image(self):
+        Sandbox("phron", preset="claude-code")
+        self.sdk.create.assert_called_once()
+        self.native.commands.run.assert_called()
+
+    def test_create_without_a_response_is_unknown(self):
+        for raised in (
+            httpx.ReadTimeout("timed out"),
+            httpx.ConnectError("connection reset"),
+            httpx.RemoteProtocolError("server disconnected"),
+            ConnectionError("reset"),
+        ):
+            with self.subTest(raised=type(raised).__name__):
+                self.sdk.create.side_effect = raised
+                with self.assertRaises(SandboxCreationError) as ctx:
+                    Sandbox("phron")
+                self.assertIs(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
+                self.assertFalse(is_retryable_placement_error(ctx.exception))
+
+    def test_create_refused_by_the_api_stays_retryable(self):
+        self.sdk.create.side_effect = RateLimitException("429: slow down")
+        with self.assertRaises(SandboxRateLimitError) as ctx:
+            Sandbox("phron")
+        self.assertIs(ctx.exception.outcome, ErrorOutcome.FAILED)
+        self.assertTrue(is_retryable_placement_error(ctx.exception))
+
+    def test_session_keeps_the_overridden_timeout(self):
+        sb = Sandbox(
+            "phron", timeout_secs=300, backend_options={"timeout": 3600}
+        )
+        self.assertEqual(sb.session_state().data["timeout_secs"], 3600)
+        sb.suspend()
+        sb.wake()
+        self.native.connect.assert_called_once_with(timeout=3600)
+
+    def test_old_sdk_is_rejected(self):
+        for installed in ("1.11.1", "2.66.0", "2.68.0"):
+            with self.subTest(installed=installed):
+                self.version.return_value = installed
+                with self.assertRaises(BackendNotInstalledError):
+                    PhronClient()
+        for installed in ("2.68.1", "2.69.0rc1", "3.0"):
+            self.version.return_value = installed
+            PhronClient()
+        self.version.side_effect = PackageNotFoundError("e2b")
+        PhronClient()
+
+
+def _approval(organization_id: str, **limits) -> CreateApproval:
+    return CreateApproval(
+        approval_id="apr-shape",
+        organization_id=organization_id,
+        resource_kind="sandbox",
+        owner_ref=None,
+        limits=CreateApprovalLimits(**limits),
+    )
+
+
+class _Runtime:
+    capabilities = PhronClient.capabilities
+
+    def __init__(self, backend: str) -> None:
+        self.provider_resource_id = f"{backend}-1"
+
+    def estimate_compute_cost(self, seconds: float) -> float:
+        return 0.0
+
+    def destroy(self) -> None:
+        return None
+
+
+class PhronControlPlaneTests(unittest.TestCase):
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.attempts = []
+        self.configs = []
+        self.failures = {}
+        self.cp = SandboxService(
+            store=SQLiteStore(
+                Path(directory.name) / "cp.db", key_pepper="test-pepper"
+            ),
+            sandbox_factory=self._factory,
+            allowed_backends=("phron", "e2b"),
+            supervision_interval_secs=0,
+            resource_sampling_interval_secs=0,
+        )
+        self.addCleanup(self.cp.close)
+        _, key = self.cp.bootstrap_organization("acme")
+        self.principal = self.cp.authenticate(key.secret, "sandboxes:create")
+
+    def _factory(self, backend, **config):
+        self.attempts.append(backend)
+        self.configs.append(config)
+        if backend in self.failures:
+            raise self.failures[backend]
+        return _Runtime(backend)
+
+    def _create(self, config, *, first="phron", **kwargs):
+        second = "e2b" if first == "phron" else "phron"
+        return self.cp.create_sandbox(
+            self.principal,
+            None,
+            config,
+            placement={
+                "preferred_backends": (first, second),
+                "strategy": "preference",
+            },
+            **kwargs,
+        )
+
+    def test_approval_is_checked_against_the_provisioned_size(self):
+        approval = _approval(self.principal.organization_id, max_memory_mb=1024)
+        with self.assertRaises(ApprovalLimitError) as ctx:
+            self.cp.create_sandbox(
+                self.principal, "phron", {}, approval=approval
+            )
+        self.assertEqual(ctx.exception.code, "approval_memory_exceeded")
+        self.assertIn("Provisioned memory (2048 MB)", str(ctx.exception))
+        self.assertEqual(self.attempts, [])
+
+    def test_approval_skips_candidates_that_round_past_it(self):
+        approval = _approval(self.principal.organization_id, max_cpu=3)
+        record = self._create({"cpu": 3.0}, approval=approval)
+        self.assertEqual((record.backend, self.attempts), ("e2b", ["e2b"]))
+
+    def test_approval_also_covers_fallbacks(self):
+        self.failures["e2b"] = SandboxCapacityError(
+            "out of capacity", backend="e2b", op="create"
+        )
+        approval = _approval(self.principal.organization_id, max_cpu=3)
+        with self.assertRaises(SandboxCapacityError):
+            self._create({"cpu": 3.0}, first="e2b", approval=approval)
+        self.assertEqual(self.attempts, ["e2b"])
+
+    def test_create_without_a_response_does_not_fail_over(self):
+        self.failures["phron"] = SandboxCreationError(
+            "no response",
+            backend="phron",
+            op="create",
+            outcome=ErrorOutcome.UNKNOWN,
+        )
+        with self.assertRaises(SandboxCreationError):
+            self._create({})
+        self.assertEqual(self.attempts, ["phron"])
+
+    def test_labels_become_metadata(self):
+        self._create({}, labels={"team": "evals"})
+        self.assertEqual(
+            self.configs[0]["backend_options"]["metadata"], {"team": "evals"}
+        )
+        self.assertEqual(
+            apply_provider_labels("phron", {}, {"a": "b"}),
+            {"backend_options": {"metadata": {"a": "b"}}},
+        )
+
+    def test_suspend_is_not_offered(self):
+        record = self._create({})
+        with self.assertRaises(CapabilityNotSupportedError):
+            self.cp.suspend_sandbox(self.principal, record.id)
+        profile = default_backend_profiles()["phron"]
+        self.assertFalse(profile.capabilities["suspend_wake"])
+        self.assertFalse(profile.capabilities["suspend_resume"])
+        self.assertTrue(PhronClient.capabilities.suspend_wake)
+
+
+class PhronPlacementTests(unittest.TestCase):
+
+    def test_placement_skips_what_phron_cannot_run(self):
+        for request, reason in (
+            (PlacementRequest(cpu=16), "shape_unsupported"),
+            (PlacementRequest(memory_mb=40000), "shape_unsupported"),
+            (PlacementRequest(requires_image=True), "missing_capability:image"),
+        ):
+            with self.subTest(reason=reason):
+                decision = BackendRouter().select(
+                    request, allowed_backends=("phron", "e2b")
+                )
+                self.assertEqual(decision.ordered_backends, ("e2b",))
+                self.assertEqual(decision.rejected["phron"], reason)
+                self.assertEqual(normalize_placement_reason(reason), reason)
+
+    def test_estimates_price_the_provisioned_size(self):
+        expected = Decimal("0.011600")  # 4 vCPUs and 8 GiB
+        profile = default_backend_profiles()["phron"]
+        self.assertEqual(
+            profile.estimate_hourly_rate(cpu=3, memory_mb=1024), expected
+        )
+        self.assertEqual(
+            pricing.cost_per_hour_usd("phron", vcpu=3, ram_gib=1.0), expected
+        )
+
+    def test_control_plane_reads_the_phron_key(self):
+        settings = _provider_settings_from_environment({"PHRON_API_KEY": "k"})
+        self.assertEqual(settings["phron"], {"PHRON_API_KEY": "k"})
 
 
 if __name__ == "__main__":

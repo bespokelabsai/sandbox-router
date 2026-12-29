@@ -10,7 +10,9 @@ All notable user-facing changes to `bespokelabs-sandbox` and
 - Added the `phron` backend (`bespokelabs-sandbox[phron]`, Python 3.11+) for
   Phron standard and VM sandboxes through Phron's E2B-compatible API, with
   `PHRON_API_KEY`, optional `PHRON_DOMAIN`, `env_vars` and `labels` set at
-  creation, and `suspend()` / `wake()`.
+  creation, and `suspend()` / `wake()` in the SDK (not yet through the control
+  plane). Create-approval limits, placement and cost estimates use the size
+  Phron rounds a request up to.
 
 ## [0.9.2] - 2026-12-21
 

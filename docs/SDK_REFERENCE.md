@@ -1639,7 +1639,8 @@ sb.suspend()
 sb.wake()
 ```
 
-Tensorlake and Phron support this. Tensorlake does so only for sandboxes
+Tensorlake and Phron support this (the control plane offers it for Tensorlake,
+not for Phron). Tensorlake does so only for sandboxes
 created with a name and refuses to suspend an unnamed sandbox. Other backends
 raise `FeatureNotSupportedError`.
 
