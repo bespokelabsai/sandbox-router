@@ -28,6 +28,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxAuthenticationError,
     SandboxCapacityError,
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxNotFoundError,
@@ -261,8 +262,9 @@ class PhronBackendTests(unittest.TestCase):
     def test_create_without_a_response_is_unknown(self):
         for raised in (
             httpx.ReadTimeout("timed out"),
-            httpx.ConnectError("connection reset"),
-            httpx.RemoteProtocolError("server disconnected"),
+            httpx.WriteTimeout("timed out"),
+            httpx.RemoteProtocolError("connection reset"),
+            httpx.WriteError("broken pipe"),
             ConnectionError("reset"),
         ):
             with self.subTest(raised=type(raised).__name__):
@@ -271,6 +273,18 @@ class PhronBackendTests(unittest.TestCase):
                     Sandbox("phron")
                 self.assertIs(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
                 self.assertFalse(is_retryable_placement_error(ctx.exception))
+
+    def test_create_that_never_connected_can_fail_over(self):
+        for raised in (
+            httpx.ConnectError("name not found"),
+            httpx.ConnectTimeout("timed out"),
+        ):
+            with self.subTest(raised=type(raised).__name__):
+                self.sdk.create.side_effect = raised
+                with self.assertRaises(SandboxConnectionError) as ctx:
+                    Sandbox("phron")
+                self.assertIs(ctx.exception.outcome, ErrorOutcome.FAILED)
+                self.assertTrue(is_retryable_placement_error(ctx.exception))
 
     def test_create_gateway_timeout_is_unknown(self):
         class GatewayError(Exception):

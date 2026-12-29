@@ -22,6 +22,7 @@ from bespokelabs.sandbox.exceptions import (
     FeatureNotSupportedError,
     SandboxAuthenticationError,
     SandboxConfigurationError,
+    SandboxConnectionError,
     SandboxCreationError,
     SandboxError,
     SandboxNotFoundError,
@@ -50,6 +51,13 @@ _GATEWAY_TIMEOUTS = frozenset({502, 504})
 # a gateway's HTML page on a 504; the status is lost with it. A missing body
 # raises a bare Exception.
 _UNREADABLE_ANSWER = (ValueError, KeyError, AttributeError, TypeError)
+
+
+def _was_never_sent(exc: Exception) -> bool:
+    """Whether the connection failed before the request was written."""
+    import httpx  # Installed with e2b.
+
+    return isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout))
 
 
 def _may_have_created(exc: Exception) -> bool:
@@ -202,6 +210,15 @@ class PhronClient:
             try:
                 sandbox = self._sandbox_cls.create(**kwargs)
             except Exception as exc:
+                if _was_never_sent(exc):
+                    # The router may fail over. This is the last attempt's
+                    # error: it does not show an earlier SDK attempt that got
+                    # a 502 or 504.
+                    raise SandboxConnectionError(
+                        f"Phron create could not connect: {exc}",
+                        backend="phron",
+                        op="create",
+                    ) from exc
                 if not _may_have_created(exc):
                     raise
                 # The sandbox may exist, so nothing may retry.
