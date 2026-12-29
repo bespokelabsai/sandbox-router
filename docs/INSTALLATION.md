@@ -96,7 +96,7 @@ including native SDK connect lifecycle effects and verified protected-service ac
 
 The Phron extra installs `e2b>=2.68.1`, the tested SDK release for Phron's
 E2B-compatible API. That release needs Python 3.11 or newer; on Python 3.10 the
-extra installs nothing. See [Phron setup](BACKENDS.md#phron-gvisor-and-vm-sandboxes).
+extra installs nothing. See [Phron setup](BACKENDS.md#phron-standard-and-vm-sandboxes).
 
 The RunPod backend has no Python extra; it uses the system OpenSSH client.
 The Safehouse backend also has no Python extra. Install its CLI separately on

@@ -140,7 +140,7 @@
       "per_execution_usd": 0.0,
       "free_tier": null,
       "pricing_url": "https://phron.net/pricing/sandboxes/",
-      "notes": "gVisor sandbox list prices in USD before tax, read 2026-12-28. Billed per second; disk is 4 GiB unless you choose more. Storage is $0.000096/GiB-hour. VM sandboxes (template computer) have their own price per size (https://phron.net/pricing/devbox/)."
+      "notes": "standard sandbox list prices in USD before tax, read 2026-12-28. Billed per second; disk is 4 GiB unless you choose more. Storage is $0.000096/GiB-hour. VM sandboxes (template computer) have their own price per size (https://phron.net/pricing/devbox/)."
     }
   }
 }

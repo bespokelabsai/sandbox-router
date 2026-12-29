@@ -12,7 +12,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Maritime: cloud microVMs](#maritime-cloud-microvms)
 - [Monty: local Python execution](#monty-local-python-execution)
 - [Novita: Code Interpreter](#novita-code-interpreter)
-- [Phron: gVisor and VM sandboxes](#phron-gvisor-and-vm-sandboxes)
+- [Phron: standard and VM sandboxes](#phron-standard-and-vm-sandboxes)
 - [Kubernetes: pods on your own cluster](#kubernetes-pods-on-your-own-cluster)
 - [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)
 - [Feature Support Matrix](#feature-support-matrix)
@@ -342,9 +342,9 @@ See [Detached jobs](SDK_REFERENCE.md#detached-jobs-google-cloud-batch) for
 every key and its validation, and [Hosted jobs](HOSTED_JOBS.md) for which of
 them a remote caller of the hosted API may send.
 
-## Phron: gVisor and VM sandboxes
+## Phron: standard and VM sandboxes
 
-[Phron](https://phron.net/products/sandboxes/) runs gVisor sandboxes (the
+[Phron](https://phron.net/products/sandboxes/) runs standard sandboxes (the
 default) and VM sandboxes: a virtual machine with its own Linux kernel, Docker,
 systemd and a desktop. It serves an
 [E2B-compatible API](https://phron.net/docs/sandboxes/e2b/), so the adapter
@@ -952,7 +952,7 @@ Novita's reattachment limitations are covered in the
 | `signed_url_transfer` (requires `ObjectStore`, allowed egress, and `python3` in image) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | No | Yes | Yes | No |
-| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | gVisor, or VM (`template="computer"`) | Full VM | MicroVM | Container (or your `runtime_class`) |
+| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | standard, or VM (`template="computer"`) | Full VM | MicroVM | Container (or your `runtime_class`) |
 | `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No | `CoreV1Api` client |
 | `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No | Yes (count) |
 | Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key | API key | Cluster access |
@@ -1065,7 +1065,7 @@ export E2B_API_KEY=your_key
 export NOVITA_API_KEY=your_key
 # NOVITA_DOMAIN is optional; omit it to use the SDK default region.
 
-# Phron (gVisor and VM sandboxes)
+# Phron (standard and VM sandboxes)
 export PHRON_API_KEY=your_key
 export PHRON_DOMAIN=phronsandbox.com   # optional
 
