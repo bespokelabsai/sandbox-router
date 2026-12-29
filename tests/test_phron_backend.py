@@ -1,5 +1,6 @@
 """Offline tests for the Phron backend; the ``e2b`` SDK is faked."""
 
+import json
 import os
 import sys
 import tempfile
@@ -285,6 +286,20 @@ class PhronBackendTests(unittest.TestCase):
         with self.assertRaises(SandboxError) as ctx:
             Sandbox("phron")
         self.assertIsNot(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
+
+    def test_create_with_an_unreadable_answer_is_unknown(self):
+        # What the SDK raises for a body it does not expect.
+        for raised in (
+            json.JSONDecodeError("Expecting value", "<html>", 0),
+            KeyError("code"),
+            AttributeError("'list' object has no attribute 'items'"),
+            Exception("Body of the request is None"),
+        ):
+            with self.subTest(raised=type(raised).__name__):
+                self.sdk.create.side_effect = raised
+                with self.assertRaises(SandboxCreationError) as ctx:
+                    Sandbox("phron")
+                self.assertIs(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
 
     def test_create_refused_by_the_api_stays_retryable(self):
         self.sdk.create.side_effect = RateLimitException("429: slow down")

@@ -43,14 +43,19 @@ _MIN_E2B = (2, 68, 1)
 _TRANSPORT_ERRORS = frozenset({"TransportError", "TimeoutException"})
 # A gateway that gave up (502, 504) may already have passed the create on.
 _GATEWAY_TIMEOUTS = frozenset({502, 504})
+# What the SDK's response parsing raises on a body it does not expect, such as
+# a gateway's HTML page on a 504; the status is lost with it. A missing body
+# raises a bare Exception.
+_UNREADABLE_ANSWER = (ValueError, KeyError, AttributeError, TypeError)
 
 
-def _is_transport_failure(exc: Exception) -> bool:
-    """Whether *exc* leaves open that the request took effect."""
-    if getattr(exc, "status_code", None) in _GATEWAY_TIMEOUTS:
-        return True
-    return isinstance(exc, (ConnectionError, TimeoutError)) or any(
-        cls.__name__ in _TRANSPORT_ERRORS for cls in type(exc).__mro__
+def _may_have_created(exc: Exception) -> bool:
+    """Whether a failed create leaves open that a sandbox exists."""
+    return (
+        isinstance(exc, (ConnectionError, TimeoutError, *_UNREADABLE_ANSWER))
+        or type(exc) is Exception
+        or getattr(exc, "status_code", None) in _GATEWAY_TIMEOUTS
+        or any(cls.__name__ in _TRANSPORT_ERRORS for cls in type(exc).__mro__)
     )
 
 
@@ -191,12 +196,12 @@ class PhronClient:
             try:
                 sandbox = self._sandbox_cls.create(**kwargs)
             except Exception as exc:
-                if not _is_transport_failure(exc):
+                if not _may_have_created(exc):
                     raise
-                # No response: the sandbox may exist, so nothing may retry.
+                # The sandbox may exist, so nothing may retry.
                 raise SandboxCreationError(
-                    f"Phron create got no response, the sandbox may exist: "
-                    f"{exc}",
+                    f"Phron create got no usable answer, the sandbox may "
+                    f"exist: {exc}",
                     backend="phron",
                     op="create",
                     outcome=ErrorOutcome.UNKNOWN,

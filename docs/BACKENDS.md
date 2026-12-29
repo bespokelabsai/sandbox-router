@@ -385,8 +385,9 @@ A pause ends that timer, and `wake()` or `resume()` starts a new one with the
 same value; a `backend_options["timeout"]` override is that value. Commands
 have no time limit of their own (the SDK's 60-second default is turned off);
 the sandbox lifetime bounds them. If a create gets no response (a timeout or a
-dropped connection), `SandboxCreationError` has `outcome="unknown"`: the
-sandbox may exist, and the control plane does not fail over.
+dropped connection), a 502 or 504, or an answer the SDK cannot read,
+`SandboxCreationError` has `outcome="unknown"`: the sandbox may exist, and the
+control plane does not fail over.
 `execute_code()` runs `<language> -c <code>` (`python` means `python3`); there
 is no persistent interpreter between calls.
 

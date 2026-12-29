@@ -111,8 +111,8 @@ runs; it is `healthy` only after a successful check.
 
 `phron` has no built-in health check, reconciliation or out-of-process
 terminator, and suspend and wake are not offered for it. A create that got no
-response is recorded with an unknown outcome; check the Phron console for a
-sandbox it may have left.
+response, a 502 or 504, or an unreadable answer is recorded with an unknown
+outcome; check the Phron console for a sandbox it may have left.
 
 Before enabling a provider, verify create, execute, terminate, not-found
 cleanup, ambiguous-create cleanup, list/reconcile, reported cost, and credential
