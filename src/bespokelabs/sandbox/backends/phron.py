@@ -41,10 +41,14 @@ _DEFAULT_DOMAIN = "phronsandbox.com"
 _MIN_E2B = (2, 68, 1)
 # Base classes of the errors raised when no HTTP response arrived (httpx, e2b).
 _TRANSPORT_ERRORS = frozenset({"TransportError", "TimeoutException"})
+# A gateway that gave up (502, 504) may already have passed the create on.
+_GATEWAY_TIMEOUTS = frozenset({502, 504})
 
 
 def _is_transport_failure(exc: Exception) -> bool:
     """Whether *exc* leaves open that the request took effect."""
+    if getattr(exc, "status_code", None) in _GATEWAY_TIMEOUTS:
+        return True
     return isinstance(exc, (ConnectionError, TimeoutError)) or any(
         cls.__name__ in _TRANSPORT_ERRORS for cls in type(exc).__mro__
     )

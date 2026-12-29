@@ -28,6 +28,7 @@ from bespokelabs.sandbox.exceptions import (
     SandboxCapacityError,
     SandboxConfigurationError,
     SandboxCreationError,
+    SandboxError,
     SandboxNotFoundError,
     SandboxPathNotFoundError,
     SandboxRateLimitError,
@@ -257,6 +258,33 @@ class PhronBackendTests(unittest.TestCase):
                     Sandbox("phron")
                 self.assertIs(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
                 self.assertFalse(is_retryable_placement_error(ctx.exception))
+
+    def test_create_gateway_timeout_is_unknown(self):
+        class GatewayError(Exception):
+
+            def __init__(self, status: int) -> None:
+                super().__init__(f"{status}: gateway")
+                self.status_code = status
+
+        for status in (502, 504):
+            with self.subTest(status=status):
+                self.sdk.create.side_effect = GatewayError(status)
+                with self.assertRaises(SandboxCreationError) as ctx:
+                    Sandbox("phron")
+                self.assertIs(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
+                self.assertFalse(is_retryable_placement_error(ctx.exception))
+
+    def test_create_other_gateway_status_is_not_unknown(self):
+        class GatewayError(Exception):
+
+            def __init__(self, status: int) -> None:
+                super().__init__(f"{status}: refused")
+                self.status_code = status
+
+        self.sdk.create.side_effect = GatewayError(400)
+        with self.assertRaises(SandboxError) as ctx:
+            Sandbox("phron")
+        self.assertIsNot(ctx.exception.outcome, ErrorOutcome.UNKNOWN)
 
     def test_create_refused_by_the_api_stays_retryable(self):
         self.sdk.create.side_effect = RateLimitException("429: slow down")
