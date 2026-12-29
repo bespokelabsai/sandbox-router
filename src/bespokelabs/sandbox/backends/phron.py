@@ -38,6 +38,8 @@ from bespokelabs.sandbox.types import (
 )
 
 _DEFAULT_DOMAIN = "phronsandbox.com"
+# A command's deadline when the session's lifetime is not known.
+_DEFAULT_COMMAND_TIMEOUT_SECS = SandboxConfig.timeout_secs
 # The first release tested with Phron; `create` needs `memory_mb` (2.66+).
 _MIN_E2B = (2, 68, 1)
 # Base classes of the errors raised when no HTTP response arrived (httpx, e2b).
@@ -276,9 +278,11 @@ class PhronSession:
         self, command: str, args: list[str] | None = None
     ) -> SandboxResult:
         full_command = command if not args else f"{command} {shlex.join(args)}"
-        # 0 lifts the SDK's 60-second limit on a command; the sandbox
-        # lifetime still bounds it.
-        kwargs: dict[str, Any] = {"timeout": 0}
+        # The SDK's default is 60 seconds, and with 0 a stalled connection
+        # blocks forever. No command needs longer than its sandbox lives.
+        kwargs: dict[str, Any] = {
+            "timeout": self._timeout_secs or _DEFAULT_COMMAND_TIMEOUT_SECS
+        }
         if self._workdir:
             kwargs["cwd"] = self._workdir
         with _operation("execute_command"):

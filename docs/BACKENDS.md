@@ -382,9 +382,10 @@ live service.
 
 `timeout_secs` is the sandbox lifetime: a sandbox is deleted when it passes.
 A pause ends that timer, and `wake()` or `resume()` starts a new one with the
-same value; a `backend_options["timeout"]` override is that value. Commands
-have no time limit of their own (the SDK's 60-second default is turned off);
-the sandbox lifetime bounds them. If a create gets no response (a timeout or a
+same value; a `backend_options["timeout"]` override is that value. A command
+may run as long as that lifetime (600 seconds when the session does not know
+it), in place of the SDK's default of 60 seconds; extending the lifetime on the
+native object does not extend this. If a create gets no response (a timeout or a
 dropped connection), a 502 or 504, or an answer the SDK cannot read,
 `SandboxCreationError` has `outcome="unknown"`: the sandbox may exist, and the
 control plane does not fail over. Each create carries an `Idempotency-Key`, so

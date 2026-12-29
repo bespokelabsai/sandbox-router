@@ -178,7 +178,7 @@ class PhronBackendTests(unittest.TestCase):
         # The sandbox holds the variables; commands do not send them again.
         self.native.commands.run.assert_called_with(
             "python3 -c 'print('\"'\"'hi'\"'\"')'",
-            timeout=0,
+            timeout=600,
             cwd="/home/user",
         )
         self.assertNotIn("env_vars", sb.session_state().data)
@@ -328,6 +328,12 @@ class PhronBackendTests(unittest.TestCase):
         sb.suspend()
         sb.wake()
         self.native.connect.assert_called_once_with(timeout=3600)
+
+    def test_command_deadline_is_the_sandbox_lifetime(self):
+        Sandbox("phron", timeout_secs=1800).execute_command("true")
+        self.native.commands.run.assert_called_with("true", timeout=1800)
+        PhronSession(sandbox=self.native).execute_command("true")
+        self.native.commands.run.assert_called_with("true", timeout=600)
 
     def test_old_sdk_is_rejected(self):
         for installed in ("1.11.1", "2.66.0", "2.68.0"):
