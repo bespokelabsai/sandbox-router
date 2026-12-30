@@ -627,7 +627,10 @@ def parse_gpu_spec(gpu: str | None) -> tuple[str | None, int]:
 
 
 def _limited_shape(
-    backend: str | None, cpu: float | None, memory_mb: int | None
+    backend: str | None,
+    cpu: float | None,
+    memory_mb: int | None,
+    template: str | None = None,
 ) -> tuple[float, float, float, float]:
     """Return the requested and the provisioned ``(cpu, memory_mb)``."""
     requested_cpu = 1.0 if cpu is None else float(cpu)
@@ -636,6 +639,7 @@ def _limited_shape(
         backend if isinstance(backend, str) else None,
         requested_cpu,
         requested_memory,
+        template,
     )
     return (
         requested_cpu,
@@ -650,10 +654,11 @@ def shape_within_limits(
     backend: str,
     cpu: float | None,
     memory_mb: int | None,
+    template: str | None = None,
 ) -> bool:
     """Whether what *backend* provisions fits the CPU and memory limits."""
     _, _, provisioned_cpu, provisioned_memory = _limited_shape(
-        backend, cpu, memory_mb
+        backend, cpu, memory_mb, template
     )
     return (limits.max_cpu is None or provisioned_cpu <= limits.max_cpu) and (
         limits.max_memory_mb is None
@@ -677,6 +682,7 @@ def enforce_approval_limits(
     image: str | None = None,
     timeout_secs: int | None = None,
     task_count: int | None = None,
+    template: str | None = None,
 ) -> int | None:
     """Enforce every constraint present on ``approval``.
 
@@ -736,7 +742,7 @@ def enforce_approval_limits(
             )
 
     requested_cpu, requested_memory, effective_cpu, effective_memory = (
-        _limited_shape(backend, cpu, memory_mb)
+        _limited_shape(backend, cpu, memory_mb, template)
     )
     if limits.max_cpu is not None and effective_cpu > limits.max_cpu:
         label = "Requested" if effective_cpu == requested_cpu else "Provisioned"

@@ -12,7 +12,7 @@ Provider requirements, Monty usage, adapter capabilities, and authentication set
 - [Maritime: cloud microVMs](#maritime-cloud-microvms)
 - [Monty: local Python execution](#monty-local-python-execution)
 - [Novita: Code Interpreter](#novita-code-interpreter)
-- [Phron: standard and VM sandboxes](#phron-standard-and-vm-sandboxes)
+- [Phron: Sandboxes and Devboxes](#phron-sandboxes-and-devboxes)
 - [Kubernetes: pods on your own cluster](#kubernetes-pods-on-your-own-cluster)
 - [Daytona: lifecycle defaults, keepalive, and idle-gap metrics](#daytona-lifecycle-defaults-keepalive-and-idle-gap-metrics)
 - [Feature Support Matrix](#feature-support-matrix)
@@ -342,11 +342,9 @@ See [Detached jobs](SDK_REFERENCE.md#detached-jobs-google-cloud-batch) for
 every key and its validation, and [Hosted jobs](HOSTED_JOBS.md) for which of
 them a remote caller of the hosted API may send.
 
-## Phron: standard and VM sandboxes
+## Phron: Sandboxes and Devboxes
 
-[Phron](https://phron.net/products/sandboxes/) runs standard sandboxes (the
-default) and VM sandboxes: a virtual machine with its own Linux kernel, Docker,
-systemd and a desktop. It serves an
+[Phron](https://phron.net/products/sandboxes/) serves an
 [E2B-compatible API](https://phron.net/docs/sandboxes/e2b/), so the adapter
 uses the core `e2b` SDK. Install `bespokelabs-sandbox[phron]` (Python 3.11 or
 newer; an `e2b` older than 2.68.1 raises `BackendNotInstalledError`) and set
@@ -364,21 +362,36 @@ with Sandbox("phron", cpu=2, memory_mb=4096) as sb:
     sb.wake()
 ```
 
-Sizes are 1, 2, 4 or 8 vCPUs with 2, 3 or 4 GiB of memory per vCPU. `cpu` and
-`memory_mb` are rounded up to the next size (the defaults become 1 vCPU and
-2 GiB); a request above 8 vCPUs or 32 GiB raises
-`SandboxConfigurationError`. The control plane uses the rounded size for
-create-approval limits, placement and cost estimates (estimates do not include
-the default disk or a separate VM sandbox rate). `disk_mb` rounds up to whole GiB and is added to
+`template=` chooses one of three
+[types](https://phron.net/docs/sandboxes/types/):
+
+| Type | `template=` | vCPUs | GiB of memory per vCPU |
+|---|---|---|---|
+| Standard Sandbox, an isolated environment for running code | `base` (default), or another template | 1, 2, 4, 8, 16, 24 | 2, 3, 4 |
+| Standard Devbox, a full Linux machine with its own kernel, Docker, systemd and a desktop | `computer` | 1, 2, 4, 8 | 2, 3, 4 |
+| Performance Devbox, the same on faster processors, in Germany only | `computer@cpu=performance` | 1, 2, 4, 8, 16, 24 | 2, 3, 4, 6 (24 vCPUs: 2, 3, 4) |
+
+```python
+with Sandbox(
+    "phron", template="computer@cpu=performance", cpu=4, memory_mb=8192
+) as machine:
+    print(machine.execute_command("docker --version").stdout)
+```
+
+`cpu` and `memory_mb` are rounded up to the next size of the type (the defaults
+become 1 vCPU and 2 GiB); a request above the type's largest size raises
+`SandboxConfigurationError`. The adapter reads the type from the template name,
+so your own Devbox template counts as a Standard Sandbox unless it ends in
+`@cpu=performance`. The control plane uses the type's rounded size and rates for
+create-approval limits, placement and cost estimates. Devboxes
+[cost more](https://phron.net/pricing/devbox/) and include 10 GiB of disk per
+vCPU. A Standard Sandbox estimate leaves out the default disk when `disk_mb` is
+not set. `disk_mb` rounds up to whole GiB and is added to
 the template name (`base@disk=20`). `template=` picks a template (default
 `base`). Sandboxes run in Europe: Falkenstein by default, and
 `template="base@hel1"` selects Helsinki. An explicit `image=` raises
 `FeatureNotSupportedError`, and `backend="auto"` placement skips Phron for such
 a request; presets run their setup commands instead of using their image.
-
-`template="computer"` asks for a VM sandbox, in the same vCPU and memory steps.
-Creating a VM sandbox through this adapter has not been verified against the
-live service.
 
 `timeout_secs` is the sandbox lifetime: a sandbox is deleted when it passes.
 A pause ends that timer, and `wake()` or `resume()` starts a new one with the
@@ -978,7 +991,7 @@ Novita's reattachment limitations are covered in the
 | `signed_url_transfer` (requires `ObjectStore`, allowed egress, and `python3` in image) | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes | Yes |
 | `stop_app(name)` / `list_apps()` | No | No | No | No | No | No | Yes | No | No | No | No | No | No | No |
 | `set_network()` | No | No | No | No | Yes | No | public, allowlist | No | No | No | No | Yes | Yes | No |
-| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | standard, or VM (`template="computer"`) | Full VM | MicroVM | Container (or your `runtime_class`) |
+| Isolation | Process-level | macOS `sandbox-exec` | Container | Process | Full VM | Container | Container | Container | Full VM | MicroVM | Standard Sandbox, or a Devbox (`template="computer"`) | Full VM | MicroVM | Container (or your `runtime_class`) |
 | `native` | No | No | `Container` | Actor handle | SDK `Sandbox` | SDK sandbox | `modal.Sandbox` | No | SDK `Sandbox` | SDK `Sandbox` | SDK `Sandbox` | `boxd` client | No | `CoreV1Api` client |
 | `gpu=` reservation | No | No | No | No | No | Yes | Yes | Yes | No | No | No | No | No | Yes (count) |
 | Needs install | Nothing | `safehouse` CLI | Docker daemon | `ray` | API key | `tl login` | API key | API key + OpenSSH | API key | API key | API key | API key | API key | Cluster access |
@@ -1091,7 +1104,7 @@ export E2B_API_KEY=your_key
 export NOVITA_API_KEY=your_key
 # NOVITA_DOMAIN is optional; omit it to use the SDK default region.
 
-# Phron (standard and VM sandboxes)
+# Phron (Standard Sandbox, Standard Devbox, Performance Devbox)
 export PHRON_API_KEY=your_key
 export PHRON_DOMAIN=phronsandbox.com   # optional
 

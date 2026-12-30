@@ -18,7 +18,7 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
-from bespokelabs.sandbox.shapes import estimated_shape
+from bespokelabs.sandbox.shapes import estimated_shape, phron_type
 
 _PRICING_PATH = Path(__file__).parent / "pricing.json"
 _ZERO = Decimal("0")
@@ -78,6 +78,17 @@ def _resolve_tier_pricing(
     return merged
 
 
+def pricing_tier(
+    backend: str, template: str | None, tier: str | None = "sandbox"
+) -> str | None:
+    """Return the ``tiers`` key that prices *template* on *backend*."""
+    if (backend or "").strip().lower() == "phron":
+        kind = phron_type(template)
+        if kind != "sandbox":
+            return kind
+    return tier
+
+
 def lookup_gpu_hourly_rate(
     info: Mapping[str, Any], gpu: str | None, *, tier: str | None = "sandbox"
 ) -> Decimal | None:
@@ -104,6 +115,7 @@ def cost_per_hour_usd(
     gpu_count: int = 1,
     disk_gib: float | None = None,
     tier: str | None = "sandbox",
+    template: str | None = None,
 ) -> Decimal:
     """Estimated hourly USD cost for a backend using ``Decimal`` arithmetic.
 
@@ -111,13 +123,16 @@ def cost_per_hour_usd(
     Uses the backend's ``tiers[tier]`` overrides when present (default
     ``"sandbox"``), falling back to base rates otherwise. Pass the *request*
     (not burst limit) for ``vcpu`` and ``ram_gib``; a backend that rounds a
-    request up to a fixed size is priced at that size.
+    request up to a fixed size is priced at that size. *template* selects
+    the rates where a backend's templates differ in price (Phron).
     """
     info = get_backend_pricing(backend)
     if info is None:
         return _ZERO
-    effective = _resolve_tier_pricing(info, tier)
-    vcpu, memory_mb = estimated_shape(backend, vcpu, ram_gib * 1024)
+    effective = _resolve_tier_pricing(
+        info, pricing_tier(backend, template, tier)
+    )
+    vcpu, memory_mb = estimated_shape(backend, vcpu, ram_gib * 1024, template)
     ram_gib = memory_mb / 1024
 
     vcpu_rate = Decimal(str(effective.get("vcpu_per_hour_usd", 0.0)))
@@ -134,6 +149,9 @@ def cost_per_hour_usd(
 
     if disk_gib is not None:
         free_disk = Decimal(str(effective.get("free_disk_gib", 0.0)))
+        free_disk += Decimal(
+            str(effective.get("free_disk_gib_per_vcpu", 0.0))
+        ) * Decimal(str(vcpu))
         billable_disk = max(_ZERO, Decimal(str(disk_gib)) - free_disk)
         disk_rate = Decimal(str(effective.get("disk_gib_per_hour_usd", 0.0)))
         total += disk_rate * billable_disk

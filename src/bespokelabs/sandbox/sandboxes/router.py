@@ -22,7 +22,11 @@ from bespokelabs.sandbox.exceptions import (
     SandboxConfigurationError,
     SandboxError,
 )
-from bespokelabs.sandbox.pricing import get_backend_pricing
+from bespokelabs.sandbox.pricing import (
+    cost_per_hour_usd,
+    get_backend_pricing,
+    pricing_tier,
+)
 from bespokelabs.sandbox.protocols import get_backend_capabilities
 from bespokelabs.sandbox.shapes import estimated_shape, provisioned_shape
 from bespokelabs.sandbox.types import BackendCapabilities
@@ -372,6 +376,8 @@ class PlacementRequest:
     requires_build_from_context: bool = False
     requires_exec_stream_reconnect: bool = False
     requires_image: bool = False
+    # Only for backends whose templates differ in sizes and prices (Phron).
+    template: str | None = None
 
     def __post_init__(self) -> None:
         if self.cpu <= 0:
@@ -510,9 +516,21 @@ class BackendCandidate:
             )
 
     def estimate_hourly_rate(
-        self, *, cpu: float = 1.0, memory_mb: int = 1024
+        self,
+        *,
+        cpu: float = 1.0,
+        memory_mb: int = 1024,
+        template: str | None = None,
     ) -> Decimal:
         """Estimate hourly USD rate for the requested CPU and memory."""
+        if pricing_tier(self.backend, template, None) is not None:
+            # A template with its own price list, not the profile's rates.
+            return cost_per_hour_usd(
+                self.backend,
+                vcpu=cpu,
+                ram_gib=memory_mb / 1024,
+                template=template,
+            )
         if (
             self.vcpu_hourly_rate_usd is not None
             or self.ram_gib_hourly_rate_usd is not None
@@ -887,7 +905,9 @@ def _rejection_reason(
     if request.requires_image and not caps.get("image", True):
         return "missing_capability:image", 2
     try:
-        provisioned_shape(name, request.cpu, request.memory_mb)
+        provisioned_shape(
+            name, request.cpu, request.memory_mb, request.template
+        )
     except SandboxConfigurationError:
         return "shape_unsupported", 2
 
@@ -1052,7 +1072,9 @@ class BackendRouter:
                 rejected[name] = reason
             else:
                 rate = candidate.estimate_hourly_rate(
-                    cpu=request.cpu, memory_mb=request.memory_mb
+                    cpu=request.cpu,
+                    memory_mb=request.memory_mb,
+                    template=request.template,
                 )
                 eligible.append((candidate, health_rank, rate))
 

@@ -18,8 +18,10 @@ from bespokelabs.sandbox.authority.approvals import (
     ApprovalLimitError,
     CreateApproval,
     CreateApprovalLimits,
+    shape_within_limits,
 )
 from bespokelabs.sandbox.backends.phron import PhronClient, PhronSession
+from bespokelabs.sandbox.common.cost_tracking import resolve_shape_pricing
 from bespokelabs.sandbox.exceptions import (
     BackendNotInstalledError,
     CapabilityNotSupportedError,
@@ -129,9 +131,106 @@ class PhronBackendTests(unittest.TestCase):
                 )
 
     def test_oversized_request_is_rejected(self):
-        with self.assertRaises(SandboxConfigurationError):
-            Sandbox("phron", cpu=16)
+        for template, cpu, memory_mb in (
+            (None, 32, 1024),
+            ("computer", 16, 1024),
+            ("computer", 1, 40000),
+            ("computer@cpu=performance", 24, 100000),
+        ):
+            with self.subTest(template=template, cpu=cpu, memory_mb=memory_mb):
+                with self.assertRaises(SandboxConfigurationError):
+                    Sandbox(
+                        "phron",
+                        template=template,
+                        cpu=cpu,
+                        memory_mb=memory_mb,
+                    )
         self.sdk.create.assert_not_called()
+
+    def test_each_type_has_its_own_sizes(self):
+        performance = "computer@cpu=performance"
+        for template, cpu, memory_mb, expected in (
+            (None, 16, 1024, (16, 32768)),
+            ("base", 24, 98304, (24, 98304)),
+            ("computer", 1, 5000, (2, 6144)),
+            ("computer", 8, 32768, (8, 32768)),
+            (performance, 1, 5000, (1, 6144)),
+            (performance + ",disk=40", 2, 12288, (2, 12288)),
+            (performance, 16, 98304, (16, 98304)),
+            (performance, 24, 98304, (24, 98304)),
+        ):
+            with self.subTest(template=template, cpu=cpu, memory_mb=memory_mb):
+                self.sdk.create.reset_mock()
+                Sandbox(
+                    "phron", template=template, cpu=cpu, memory_mb=memory_mb
+                )
+                kwargs = self.sdk.create.call_args.kwargs
+                self.assertEqual(
+                    (kwargs["cpu_count"], kwargs["memory_mb"]), expected
+                )
+                self.assertEqual(kwargs.get("template"), template)
+
+    def test_template_in_backend_options_decides_the_size(self):
+        Sandbox(
+            "phron",
+            memory_mb=6144,
+            backend_options={"template": "computer@cpu=performance"},
+        )
+        kwargs = self.sdk.create.call_args.kwargs
+        self.assertEqual((kwargs["cpu_count"], kwargs["memory_mb"]), (1, 6144))
+
+    def test_devbox_prices(self):
+        performance = "computer@cpu=performance"
+        for template, cpu, ram_gib, disk_gib, expected in (
+            (None, 2, 4, None, "0.0058"),
+            ("computer", 2, 4, None, "0.011"),
+            ("computer", 2, 4, 20, "0.011"),
+            ("computer", 2, 4, 30, "0.01196"),
+            (performance, 2, 4, None, "0.0152"),
+            (performance, 16, 96, None, "0.32"),
+        ):
+            with self.subTest(template=template, cpu=cpu, disk_gib=disk_gib):
+                self.assertEqual(
+                    pricing.cost_per_hour_usd(
+                        "phron",
+                        vcpu=cpu,
+                        ram_gib=ram_gib,
+                        disk_gib=disk_gib,
+                        template=template,
+                    ),
+                    Decimal(expected),
+                )
+
+    def test_control_plane_estimates_use_the_type(self):
+        template = "computer@cpu=performance"
+        config = {"cpu": 2, "memory_mb": 4096, "template": template}
+        self.assertEqual(
+            SandboxService._estimate_hourly_rate("phron", config),
+            Decimal("0.0152"),
+        )
+        self.assertEqual(
+            default_backend_profiles()["phron"].estimate_hourly_rate(
+                cpu=2, memory_mb=4096, template=template
+            ),
+            Decimal("0.0152"),
+        )
+        shape = resolve_shape_pricing("phron", config)
+        self.assertEqual(shape.hourly_rate_usd, Decimal("0.0152"))
+        self.assertIn("devbox_performance", shape.basis)
+
+    def test_placement_and_approval_limits_use_the_type(self):
+        template = "computer@cpu=performance"
+        router = BackendRouter()
+        request = PlacementRequest(cpu=1, memory_mb=6144, template=template)
+        with patch.object(router, "_rank", wraps=router._rank) as rank:
+            router.select(request, allowed_backends=("phron",))
+        rates = {c.backend: rate for c, _, rate in rank.call_args.args[0]}
+        self.assertEqual(rates["phron"], Decimal("0.02"))
+        approval = CreateApprovalLimits(max_cpu=1, max_memory_mb=6144)
+        self.assertTrue(
+            shape_within_limits(approval, "phron", 1, 6144, template)
+        )
+        self.assertFalse(shape_within_limits(approval, "phron", 1, 6144))
 
     def test_template_disk_and_domain_override(self):
         os.environ["PHRON_DOMAIN"] = "sandbox.example.com"
@@ -477,8 +576,8 @@ class PhronPlacementTests(unittest.TestCase):
 
     def test_placement_skips_what_phron_cannot_run(self):
         for request, reason in (
-            (PlacementRequest(cpu=16), "shape_unsupported"),
-            (PlacementRequest(memory_mb=40000), "shape_unsupported"),
+            (PlacementRequest(cpu=32), "shape_unsupported"),
+            (PlacementRequest(memory_mb=100000), "shape_unsupported"),
             (PlacementRequest(requires_image=True), "missing_capability:image"),
         ):
             with self.subTest(reason=reason):

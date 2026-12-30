@@ -184,8 +184,12 @@ class PhronClient:
                 backend="phron",
                 op="create",
             )
+        # The template names the Sandbox type, and each type has its sizes.
+        template = config.backend_options.get("template") or _template(
+            config.template, config.disk_mb
+        )
         cpu_count, memory_mb = provisioned_shape(
-            "phron", config.cpu, config.memory_mb
+            "phron", config.cpu, config.memory_mb, template
         )
         kwargs: dict[str, Any] = {
             "timeout": config.timeout_secs,
@@ -196,7 +200,6 @@ class PhronClient:
             "retries": 0,
             **connection,
         }
-        template = _template(config.template, config.disk_mb)
         if template:
             kwargs["template"] = template
         if config.env_vars:

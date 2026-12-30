@@ -199,6 +199,7 @@ def _within_approval_shape(
             candidate[0],
             config.get("cpu"),
             config.get("memory_mb"),
+            config.get("template"),
         )
     ]
     if not fitting or len(fitting) == len(candidates):
@@ -1109,6 +1110,7 @@ class SandboxService:
             cpu=float(config.get("cpu", 1.0)),
             memory_mb=int(config.get("memory_mb", 1024)),
             disk_mb=config.get("disk_mb"),
+            template=config.get("template"),
             gpu_class=gpu_class,
             gpu_count=gpu_count,
             network_mode=network_mode,
@@ -1241,6 +1243,7 @@ class SandboxService:
             gpu_count=effective_gpu_count,
             disk_gib=disk_gib,
             tier="sandbox",
+            template=config.get("template"),
         )
 
     @contextmanager
@@ -1586,6 +1589,7 @@ class SandboxService:
                         gpu_type=coerced_gpu_type,
                         machine_type=coerced_machine_type,
                         image=config.get("image"),
+                        template=config.get("template"),
                         timeout_secs=config.get("timeout_secs"),
                     )
                 return existing
@@ -1733,6 +1737,7 @@ class SandboxService:
                 gpu_type=coerced_gpu_type,
                 machine_type=coerced_machine_type,
                 image=config.get("image"),
+                template=config.get("template"),
                 timeout_secs=config.get("timeout_secs"),
             )
             if approval.limits.allowed_backends is not None:

@@ -130,7 +130,8 @@ return `401`. Sandbox create and get responses include `owner_ref`,
 `approval_id`, and the stamped `labels`.
 
 `max_cpu` and `max_memory_mb` are compared with the size the backend
-provisions. `phron` rounds a request up to its fixed sizes, so a 1024 MiB
+provisions. `phron` rounds a request up to the fixed sizes of the type that
+`template` names, so a 1024 MiB
 request counts as 2048 MiB. With `backend="auto"`, candidates whose size
 exceeds the limits are skipped, for the first attempt and for failover.
 
