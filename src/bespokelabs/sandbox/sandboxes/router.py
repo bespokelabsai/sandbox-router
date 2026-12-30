@@ -282,17 +282,16 @@ def _normalize_name(name: str) -> str:
     return name.strip().lower()
 
 
+# The SDK adapter can pause these, but the control plane has no way to reach a
+# paused sandbox again after a server restart, so it does not offer it.
+_SDK_ONLY_SUSPEND: frozenset[str] = frozenset({"phron"})
+
+
 def control_plane_capabilities(
     backend: str, caps: BackendCapabilities
 ) -> BackendCapabilities:
-    """Return *caps* without what the control plane does not offer.
-
-    Suspend is withheld where ``_BACKEND_CAPABILITIES`` turns it off for a
-    backend whose SDK adapter has it: a paused sandbox would outlive the
-    server process with no way to reach or end it.
-    """
-    static = _BACKEND_CAPABILITIES.get(_normalize_name(backend), {})
-    if not caps.suspend_resume or static.get("suspend_wake", True):
+    """Return *caps* without what the control plane does not offer."""
+    if _normalize_name(backend) not in _SDK_ONLY_SUSPEND:
         return caps
     return replace(caps, suspend_wake=False, suspend_resume=False)
 
