@@ -13,6 +13,7 @@ from bespokelabs.sandbox.backends.maritime import MaritimeClient
 from bespokelabs.sandbox.backends.modal import ModalClient
 from bespokelabs.sandbox.backends.monty import MontyClient
 from bespokelabs.sandbox.backends.novita import NovitaClient
+from bespokelabs.sandbox.backends.phron import PhronClient
 from bespokelabs.sandbox.backends.ray import RayClient
 from bespokelabs.sandbox.backends.runpod import RunpodClient
 from bespokelabs.sandbox.backends.safehouse import SafehouseClient
@@ -28,6 +29,7 @@ BACKENDS: dict[str, type] = {
     "modal": ModalClient,
     "e2b": E2BClient,
     "novita": NovitaClient,
+    "phron": PhronClient,
     "docker": DockerClient,
     "local": LocalClient,
     "monty": MontyClient,

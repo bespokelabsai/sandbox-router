@@ -19,10 +19,17 @@ from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.exceptions import (
     ErrorCode,
     ErrorOutcome,
+    SandboxConfigurationError,
     SandboxError,
 )
-from bespokelabs.sandbox.pricing import get_backend_pricing
+from bespokelabs.sandbox.pricing import (
+    cost_per_hour_usd,
+    get_backend_pricing,
+    pricing_tier,
+)
 from bespokelabs.sandbox.protocols import get_backend_capabilities
+from bespokelabs.sandbox.shapes import estimated_shape, provisioned_shape
+from bespokelabs.sandbox.types import BackendCapabilities
 
 from .errors import ControlPlaneError
 
@@ -37,7 +44,7 @@ _VALID_NETWORK_MODES: frozenset[str] = frozenset(
     {"public", "none", "allowlist"}
 )
 _DISK_BACKENDS: frozenset[str] = frozenset(
-    {"daytona", "runpod", "tensorlake", "kubernetes"}
+    {"daytona", "runpod", "tensorlake", "kubernetes", "phron"}
 )
 _CANONICAL_GPU_TOKENS: tuple[str, ...] = (
     "B200",
@@ -185,6 +192,17 @@ _BACKEND_CAPABILITIES: dict[str, dict[str, bool]] = {
         "snapshots": False,
         "docker": False,
     },
+    "phron": {
+        "commands": True,
+        "dockerfile": False,
+        "expose_port": True,
+        # No control-plane recovery path for a paused Phron sandbox yet;
+        # direct SDK pause still works.
+        "suspend_wake": False,
+        "image": False,
+        "snapshots": False,
+        "docker": False,
+    },
     "ray": {
         "commands": True,
         "dockerfile": False,
@@ -268,6 +286,20 @@ def _normalize_name(name: str) -> str:
     return name.strip().lower()
 
 
+# The SDK adapter can pause these, but the control plane has no way to reach a
+# paused sandbox again after a server restart, so it does not offer it.
+_SDK_ONLY_SUSPEND: frozenset[str] = frozenset({"phron"})
+
+
+def control_plane_capabilities(
+    backend: str, caps: BackendCapabilities
+) -> BackendCapabilities:
+    """Return *caps* without what the control plane does not offer."""
+    if _normalize_name(backend) not in _SDK_ONLY_SUSPEND:
+        return caps
+    return replace(caps, suspend_wake=False, suspend_resume=False)
+
+
 def _normalize_backend_tuple(values: Collection[str]) -> tuple[str, ...]:
     seen: list[str] = []
     for value in values:
@@ -343,6 +375,9 @@ class PlacementRequest:
     requires_persistent_volumes: bool = False
     requires_build_from_context: bool = False
     requires_exec_stream_reconnect: bool = False
+    requires_image: bool = False
+    # Only for backends whose templates differ in sizes and prices (Phron).
+    template: str | None = None
 
     def __post_init__(self) -> None:
         if self.cpu <= 0:
@@ -481,15 +516,28 @@ class BackendCandidate:
             )
 
     def estimate_hourly_rate(
-        self, *, cpu: float = 1.0, memory_mb: int = 1024
+        self,
+        *,
+        cpu: float = 1.0,
+        memory_mb: int = 1024,
+        template: str | None = None,
     ) -> Decimal:
         """Estimate hourly USD rate for the requested CPU and memory."""
+        if pricing_tier(self.backend, template, None) is not None:
+            # A template with its own price list, not the profile's rates.
+            return cost_per_hour_usd(
+                self.backend,
+                vcpu=cpu,
+                ram_gib=memory_mb / 1024,
+                template=template,
+            )
         if (
             self.vcpu_hourly_rate_usd is not None
             or self.ram_gib_hourly_rate_usd is not None
         ):
             vcpu_rate = self.vcpu_hourly_rate_usd or Decimal("0")
             ram_rate = self.ram_gib_hourly_rate_usd or Decimal("0")
+            cpu, memory_mb = estimated_shape(self.backend, cpu, memory_mb)
             ram_gib = Decimal(memory_mb) / Decimal(1024)
             return vcpu_rate * Decimal(str(cpu)) + ram_rate * ram_gib
         return self.hourly_rate_usd
@@ -670,7 +718,10 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
         ram_rate = Decimal(str(pricing.get("ram_gib_per_hour_usd", 0.0)))
         base_hourly = vcpu_rate + ram_rate
 
-        backend_caps = get_backend_capabilities(client_cls, backend=normalized)
+        backend_caps = control_plane_capabilities(
+            normalized,
+            get_backend_capabilities(client_cls, backend=normalized),
+        )
         network_modes = (
             frozenset(_normalize_name(m) for m in backend_caps.network_modes)
             if backend_caps.network_modes
@@ -699,6 +750,7 @@ def default_backend_profiles() -> dict[str, BackendCandidate]:
             "persistent_volumes": bool(backend_caps.persistent_volumes),
             "exec_stream_reconnect": bool(backend_caps.exec_stream_reconnect),
             "disk": bool(static_caps.get("disk", normalized in _DISK_BACKENDS)),
+            "image": bool(static_caps.get("image", True)),
             "network_modes": network_modes,
             "network_allowlist_domains": (
                 "allowlist" in network_modes and normalized != "kubernetes"
@@ -850,6 +902,14 @@ def _rejection_reason(
         return "missing_capability:exec_stream_reconnect", 2
     if request.disk_mb is not None and not caps.get("disk", True):
         return "missing_capability:disk", 2
+    if request.requires_image and not caps.get("image", True):
+        return "missing_capability:image", 2
+    try:
+        provisioned_shape(
+            name, request.cpu, request.memory_mb, request.template
+        )
+    except SandboxConfigurationError:
+        return "shape_unsupported", 2
 
     raw_modes = caps.get("network_modes")
     supported_modes = (
@@ -1012,7 +1072,9 @@ class BackendRouter:
                 rejected[name] = reason
             else:
                 rate = candidate.estimate_hourly_rate(
-                    cpu=request.cpu, memory_mb=request.memory_mb
+                    cpu=request.cpu,
+                    memory_mb=request.memory_mb,
+                    template=request.template,
                 )
                 eligible.append((candidate, health_rank, rate))
 

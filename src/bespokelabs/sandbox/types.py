@@ -141,14 +141,15 @@ class SandboxConfig:
 
     Not all backends honour every field:
       - cpu / memory_mb: Daytona, Tensorlake, Modal, Docker, RunPod,
-        Kubernetes, boxd (rounded up to the smallest boxd machine size)
+        Kubernetes, boxd (rounded up to the smallest boxd machine size),
+        Phron (rounded up to a Phron size)
       - gpu: Modal (e.g. ``"L4"`` or ``"H100:2"``), RunPod (exact GPU
         type ID, optionally followed by a count, e.g.
         ``"NVIDIA H100 80GB HBM3:2"``), Tensorlake (GPU model, optionally
         followed by a count, e.g. ``"A10"`` or ``"H100:2"``), Kubernetes (a
         count, e.g. ``"1"``)
       - disk_mb: Daytona and RunPod (container disk), Tensorlake (root disk),
-        Kubernetes (ephemeral storage)
+        Kubernetes (ephemeral storage), Phron (rounded up to whole GiB)
       - image: Modal, Daytona, RunPod (OCI image), Docker, Kubernetes
                (e.g. "python:3.12-slim"),
                Tensorlake (project-scoped image name, e.g. "tensorlake/ubuntu-minimal")
@@ -158,7 +159,7 @@ class SandboxConfig:
         paths; the context
         defaults to the Dockerfile's directory.  Mutually exclusive with
         ``image`` and ``snapshot_id``.
-      - template: E2B, Novita (Code Interpreter compatible), and RunPod
+      - template: E2B, Novita (Code Interpreter compatible), Phron, and RunPod
       - app_name: Modal only
       - allow_internet: legacy best-effort flag, mapped by Docker,
         Tensorlake and boxd, rejected when false on RunPod, ignored
@@ -190,7 +191,8 @@ class SandboxConfig:
         ``BackendCapabilities.docker``.
       - labels: portable caller key/value labels forwarded to provider-native
         metadata on Daytona (``labels``), Modal (``tags``), Kubernetes
-        (``labels``), and E2B (``metadata``). Daytona and Modal deterministically
+        (``labels``), and E2B and Phron (``metadata``). Daytona and Modal
+        deterministically
         normalize values that violate their character or length rules (appending
         a short SHA-256 suffix so colliding prefixes stay distinct) while
         leaving already-valid short values unchanged. Explicit

@@ -31,6 +31,7 @@ from bespokelabs.sandbox.authority.approvals import (
     CreateApproval,
     enforce_approval_limits,
     merge_approval_labels,
+    shape_within_limits,
 )
 from bespokelabs.sandbox.backends import BACKENDS
 from bespokelabs.sandbox.common.coordination import Lease, LeaseCoordinator
@@ -146,6 +147,7 @@ from bespokelabs.sandbox.sandboxes.router import (
     NoEligibleBackendError,
     PlacementDecision,
     PlacementRequest,
+    control_plane_capabilities,
     is_retryable_placement_error,
 )
 from bespokelabs.sandbox.sandboxes.security import (
@@ -176,6 +178,40 @@ from bespokelabs.sandbox.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _within_approval_shape(
+    decision: PlacementDecision,
+    approval: CreateApproval,
+    config: Mapping[str, Any],
+) -> PlacementDecision:
+    """Drop candidates that would provision more than the approval allows.
+
+    The decision is returned unchanged when none fits, so the limit check on
+    the selected backend reports the violation.
+    """
+    candidates = decision.ordered_candidates
+    fitting = [
+        candidate
+        for candidate in candidates
+        if shape_within_limits(
+            approval.limits,
+            candidate[0],
+            config.get("cpu"),
+            config.get("memory_mb"),
+            config.get("template"),
+        )
+    ]
+    if not fitting or len(fitting) == len(candidates):
+        return decision
+    (selected, account), *fallbacks = fitting
+    return replace(
+        decision,
+        selected_backend=selected,
+        selected_account=account,
+        fallback_backends=tuple(backend for backend, _ in fallbacks),
+        fallback_accounts=tuple(name for _, name in fallbacks),
+    )
 
 
 def _destroy_runtime(runtime: Any, *, backend: str | None = None) -> None:
@@ -1074,6 +1110,7 @@ class SandboxService:
             cpu=float(config.get("cpu", 1.0)),
             memory_mb=int(config.get("memory_mb", 1024)),
             disk_mb=config.get("disk_mb"),
+            template=config.get("template"),
             gpu_class=gpu_class,
             gpu_count=gpu_count,
             network_mode=network_mode,
@@ -1116,6 +1153,7 @@ class SandboxService:
             requires_exec_stream_reconnect=bool(
                 opts.get("requires_exec_stream_reconnect", False)
             ),
+            requires_image=config.get("image") is not None,
             preferred_backends=tuple(opts.get("preferred_backends") or ()),
             excluded_backends=tuple(opts.get("excluded_backends") or ()),
             strategy=opts.get("strategy", "balanced"),
@@ -1205,6 +1243,7 @@ class SandboxService:
             gpu_count=effective_gpu_count,
             disk_gib=disk_gib,
             tier="sandbox",
+            template=config.get("template"),
         )
 
     @contextmanager
@@ -1550,6 +1589,7 @@ class SandboxService:
                         gpu_type=coerced_gpu_type,
                         machine_type=coerced_machine_type,
                         image=config.get("image"),
+                        template=config.get("template"),
                         timeout_secs=config.get("timeout_secs"),
                     )
                 return existing
@@ -1635,6 +1675,9 @@ class SandboxService:
                     op="create",
                 )
 
+        if approval is not None:
+            decision = _within_approval_shape(decision, approval, config)
+
         if config.get("build_context_url") is not None:
             built = self.build_image_from_context(
                 principal,
@@ -1694,6 +1737,7 @@ class SandboxService:
                 gpu_type=coerced_gpu_type,
                 machine_type=coerced_machine_type,
                 image=config.get("image"),
+                template=config.get("template"),
                 timeout_secs=config.get("timeout_secs"),
             )
             if approval.limits.allowed_backends is not None:
@@ -2753,14 +2797,17 @@ class SandboxService:
     def _capabilities_for(
         self, backend: str, runtime: Any = None
     ) -> BackendCapabilities:
+        normalized = backend.lower().strip()
         if runtime is not None:
             caps = getattr(runtime, "capabilities", None)
             if isinstance(caps, BackendCapabilities):
-                return caps
-        normalized = backend.lower().strip()
+                return control_plane_capabilities(normalized, caps)
         client_cls = BACKENDS.get(normalized)
         if client_cls is not None:
-            return get_backend_capabilities(client_cls, backend=normalized)
+            return control_plane_capabilities(
+                normalized,
+                get_backend_capabilities(client_cls, backend=normalized),
+            )
         profile = self._router.profiles.get(normalized)
         if profile is not None:
             pc = profile.capabilities

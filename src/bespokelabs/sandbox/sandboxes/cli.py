@@ -37,6 +37,7 @@ _PROVIDER_ENVIRONMENT = {
     "tensorlake": ("TENSORLAKE_API_KEY",),
     "boxd": ("BOXD_API_KEY",),
     "maritime": ("MARITIME_API_KEY",),
+    "phron": ("PHRON_API_KEY",),
 }
 
 
