@@ -862,7 +862,7 @@ destroying either affects the other.
 | Docker | container id (`containers.get`) | `container_id` |
 | E2B | sandbox id (`Sandbox.connect`) | `sandbox_id` |
 | Modal | sandbox id (`Sandbox.from_id`) | `sandbox_id` |
-| Phron | sandbox id (`Sandbox.connect`; resumes a paused sandbox) | `sandbox_id`, `timeout_secs`, `workdir` (when set); `env_vars` stay in the sandbox |
+| Phron | sandbox id (`Sandbox.connect`; resumes a paused sandbox) | `sandbox_id`, `timeout_secs`, `workdir` (when set), `retries` (when chosen); `env_vars` stay in the sandbox |
 | Tensorlake | sandbox id (`client.connect`) | `sandbox_id`, `workdir`, `snapshot_timeout_secs` (when non-default); `env_vars` are omitted |
 | Daytona | sandbox id (`client.get`) | `sandbox_id`, `workdir` (when set) |
 | RunPod | Pod id (`GET /pods/{id}`) | `pod_id`, workdir and SSH transport settings |

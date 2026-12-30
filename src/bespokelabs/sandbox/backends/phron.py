@@ -195,9 +195,6 @@ class PhronClient:
             "timeout": config.timeout_secs,
             "cpu_count": cpu_count,
             "memory_mb": memory_mb,
-            # One attempt: the SDK would send a create again after a 429,
-            # 502, 503 or 504, and only the last answer would be seen here.
-            "retries": 0,
             **connection,
         }
         if template:
@@ -210,6 +207,10 @@ class PhronClient:
         kwargs.update(config.backend_options)
         if config.labels and isinstance(option_metadata, dict):
             kwargs["metadata"] = {**config.labels, **option_metadata}
+        # One attempt, whatever the caller's count: the SDK would send a create
+        # again after a 429, 502, 503 or 504, and only the last answer would be
+        # seen here. The caller's count applies to the later calls.
+        kwargs["retries"] = 0
         with _operation("create"):
             try:
                 sandbox = self._sandbox_cls.create(**kwargs)
@@ -235,6 +236,7 @@ class PhronClient:
             sandbox=sandbox,
             timeout_secs=kwargs["timeout"],
             workdir=config.workdir,
+            retries=config.backend_options.get("retries"),
         )
 
     def resume(self, data: dict) -> PhronSession:
@@ -249,6 +251,9 @@ class PhronClient:
                 "Invalid Phron sandbox_id", backend="phron", op="resume"
             )
         timeout_secs = data.get("timeout_secs")
+        retries = data.get("retries")
+        if retries is not None:
+            connection["retries"] = retries
         with _operation("resume"):
             sandbox = self._sandbox_cls.connect(
                 sandbox_id, timeout=timeout_secs, **connection
@@ -257,6 +262,7 @@ class PhronClient:
             sandbox=sandbox,
             timeout_secs=timeout_secs,
             workdir=data.get("workdir"),
+            retries=retries,
         )
 
 
@@ -269,11 +275,18 @@ class PhronSession:
         sandbox: Any,
         timeout_secs: int | None = None,
         workdir: str | None = None,
+        retries: int | None = None,
     ) -> None:
         self._sandbox = sandbox
         self._timeout_secs = timeout_secs
         self._workdir = workdir
         self._destroyed = False
+        # The caller's count, when one was chosen.
+        self._retries = retries
+
+    @property
+    def _lifecycle_retries(self) -> int:
+        return _SDK_RETRIES if self._retries is None else self._retries
 
     @property
     def provider_resource_id(self) -> str:
@@ -361,13 +374,13 @@ class PhronSession:
     def suspend(self) -> None:
         """Pause the sandbox, keeping memory, processes and files."""
         with _operation("suspend"):
-            self._sandbox.pause(retries=_SDK_RETRIES)
+            self._sandbox.pause(retries=self._lifecycle_retries)
 
     def wake(self) -> None:
         with _operation("wake"):
             # The created object carries create's retries=0.
             self._sandbox = self._sandbox.connect(
-                timeout=self._timeout_secs, retries=_SDK_RETRIES
+                timeout=self._timeout_secs, retries=self._lifecycle_retries
             )
 
     def snapshot(self) -> SnapshotInfo:
@@ -381,6 +394,8 @@ class PhronSession:
             state["timeout_secs"] = self._timeout_secs
         if self._workdir:
             state["workdir"] = self._workdir
+        if self._retries is not None:
+            state["retries"] = self._retries
         return state
 
     def destroy(self) -> None:
@@ -388,5 +403,5 @@ class PhronSession:
             return
         with _operation("destroy"):
             # kill() returns False for a sandbox that is already gone.
-            self._sandbox.kill(retries=_SDK_RETRIES)
+            self._sandbox.kill(retries=self._lifecycle_retries)
         self._destroyed = True

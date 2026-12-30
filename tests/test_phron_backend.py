@@ -130,6 +130,27 @@ class PhronBackendTests(unittest.TestCase):
                     (kwargs["cpu_count"], kwargs["memory_mb"]), expected
                 )
 
+    def test_lifecycle_calls_keep_the_callers_retry_count(self):
+        self.native.connect.return_value.sandbox_id = "sbx123"
+        sandbox = Sandbox("phron", backend_options={"retries": 0})
+        self.assertEqual(self.sdk.create.call_args.kwargs["retries"], 0)
+        sandbox.suspend()
+        self.native.pause.assert_called_once_with(retries=0)
+        sandbox.wake()
+        self.assertEqual(self.native.connect.call_args.kwargs["retries"], 0)
+        state = sandbox.session_state()
+        self.assertEqual(state.data["retries"], 0)
+        sandbox.destroy()
+        self.native.connect.return_value.kill.assert_called_once_with(retries=0)
+        resumed = PhronClient().resume(state.data)
+        self.assertEqual(self.sdk.connect.call_args.kwargs["retries"], 0)
+        resumed.destroy()
+        self.sdk.connect.return_value.kill.assert_called_once_with(retries=0)
+
+    def test_create_is_sent_once_whatever_the_callers_retry_count(self):
+        Sandbox("phron", backend_options={"retries": 5})
+        self.assertEqual(self.sdk.create.call_args.kwargs["retries"], 0)
+
     def test_oversized_request_is_rejected(self):
         for template, cpu, memory_mb in (
             (None, 32, 1024),

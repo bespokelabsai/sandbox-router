@@ -411,7 +411,8 @@ control plane does not fail over. A connection that could not be made raises
 The SDK does not retry a create here (the adapter passes `retries=0`), so a
 failed create is reported once, and SDK users lose the SDK's automatic retry of
 a 429 on create. `destroy()`, `suspend()`, `wake()` and `resume()` keep the
-SDK's retries. The object from `native` keeps `retries=0` after a create: pass
+SDK's retries. `backend_options["retries"]` sets the count for those four calls
+(and is kept in `session_state()`); it does not apply to the create. The object from `native` keeps `retries=0` after a create: pass
 `retries=` on control-plane calls made on it.
 
 `env_vars` are set when the sandbox is created, and every command gets them,
